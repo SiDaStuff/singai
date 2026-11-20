@@ -1,0 +1,628 @@
+//! Authentication service — the domain logic behind the auth routes.
+//!
+//! This module intentionally contains **no** Axum code so it can be unit-tested
+//! directly and reused by the CLI admin-bootstrap command. All authorization
+//! decisions live here (or in the routes that enforce role checks), never in the
+//! frontend.
+
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use sqlx::SqlitePool;
+
+use super::email::EmailSender;
+use super::password;
+use super::tokens;
+use crate::config::Config;
+use crate::errors::ApiError;
+
+use time::OffsetDateTime;
+
+/// Plain user row used across the service.
+#[derive(Debug, Clone)]
+pub struct User {
+    pub id: i64,
+    pub email: String,
+    pub username: String,
+    pub role: String,
+    pub status: String,
+    pub email_verified_at: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+pub struct AuthService {
+    db: SqlitePool,
+    pub config: Arc<Config>,
+    pub email: Arc<dyn EmailSender + Send + Sync>,
+}
+
+impl AuthService {
+    pub fn new(
+        db: SqlitePool,
+        config: Arc<Config>,
+        email: Arc<dyn EmailSender + Send + Sync>,
+    ) -> Self {
+        AuthService { db, config, email }
+    }
+
+    // ---------------------------------------------------------------------
+    // Registration
+    // ---------------------------------------------------------------------
+    pub async fn register(
+        &self,
+        username: &str,
+        email: &str,
+        password: &str,
+    ) -> Result<User, ApiError> {
+        let username = validate_username(username)?;
+        let email = normalize_email(email)?;
+        if email.len() > 254 {
+            return Err(ApiError::unprocessable("email address is too long"));
+        }
+        if !password_valid(password) {
+            return Err(ApiError::unprocessable(
+                "password must be between 8 and 128 characters",
+            ));
+        }
+
+        let password_hash = password::hash_password(password).map_err(|_| ApiError::internal())?;
+
+        let now = now_unix();
+
+        // Insert; enforce unique email. Use a transaction to also create the
+        // default model access + limits in one atomic step.
+        let mut tx = self.db.begin().await.map_err(|_| ApiError::internal())?;
+
+        let role = "user";
+        let status = "active";
+
+        let row = sqlx::query(
+            "INSERT INTO users (username, email, password_hash, role, status, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&username)
+        .bind(&email)
+        .bind(&password_hash)
+        .bind(role)
+        .bind(status)
+        .bind(now)
+        .bind(now)
+        .execute(&mut *tx)
+        .await;
+
+        let user_id = match row {
+            Ok(r) => r.last_insert_rowid(),
+            Err(sqlx::Error::Database(ref e)) if e.code().as_deref() == Some("2067") => {
+                // SQLITE_CONSTRAINT_UNIQUE — the email or username is already taken.
+                let message = e.message();
+                if message.contains("username") {
+                    return Err(ApiError::conflict("username already taken"));
+                }
+                return Err(ApiError::conflict(
+                    "an account with that email already exists",
+                ));
+            }
+            Err(_) => return Err(ApiError::internal()),
+        };
+
+        // Create default limits from configurable trial defaults.
+        sqlx::query(
+            "INSERT INTO user_limits
+               (user_id, trial_request_limit, trial_requests_used, daily_request_limit,
+                daily_requests_used, daily_window_date, max_output_tokens, max_concurrent_generations, unlimited)
+             VALUES (?, ?, 0, ?, 0, ?, ?, ?, 0)",
+        )
+        .bind(user_id)
+        .bind(self.config.trial.total_request_limit)
+        .bind(self.config.trial.daily_request_limit)
+        .bind(now)
+        .bind(self.config.trial.max_output_tokens)
+        .bind(self.config.trial.max_concurrent_generations)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| ApiError::internal())?;
+
+        // Grant default model access (the configured default model, with the
+        // admin-tunable app_config override taking precedence).
+        let default_model = self.default_model().await?;
+        self.grant_default_model_access(&mut tx, user_id, &default_model)
+            .await?;
+
+        tx.commit().await.map_err(|_| ApiError::internal())?;
+
+        let user = User {
+            id: user_id,
+            username,
+            email,
+            role: "user".into(),
+            status: "active".into(),
+            email_verified_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+        Ok(user)
+    }
+
+    /// Resolve the default model granted to new accounts: app_config override if
+    /// present, else the configured env default.
+    async fn default_model(&self) -> Result<String, ApiError> {
+        let override_val: Option<String> =
+            sqlx::query_scalar("SELECT value FROM app_config WHERE key = 'default_model'")
+                .fetch_optional(&self.db)
+                .await
+                .map_err(|_| ApiError::internal())?;
+        Ok(override_val.unwrap_or_else(|| self.config.trial.default_model.clone()))
+    }
+
+    /// Grant the default trial model to a new account, if it exists.
+    async fn grant_default_model_access(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        user_id: i64,
+        model_id_str: &str,
+    ) -> Result<(), ApiError> {
+        // model_id_str is like "logfare/auto"; look up provider + identifier.
+        if let Some((provider, identifier)) = model_id_str.split_once('/') {
+            let model_row = sqlx::query_as::<_, (i64,)>(
+                // first column = model id
+                "SELECT id FROM models WHERE provider = ? AND model_identifier = ? AND enabled = 1",
+            )
+            .bind(provider)
+            .bind(identifier)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(|_| ApiError::internal())?;
+
+            if let Some((model_id,)) = model_row {
+                sqlx::query(
+                    "INSERT OR IGNORE INTO user_model_access (user_id, model_id) VALUES (?, ?)",
+                )
+                .bind(user_id)
+                .bind(model_id)
+                .execute(&mut **tx)
+                .await
+                .map_err(|_| ApiError::internal())?;
+            }
+        }
+        Ok(())
+    }
+
+    // ---------------------------------------------------------------------
+    // Login / sessions
+    // ---------------------------------------------------------------------
+    pub async fn login(&self, email: &str, password: &str) -> Result<(String, i64), ApiError> {
+        let email = normalize_email(email)?;
+        let user = self.user_by_email(&email).await?;
+
+        if user.status == "suspended" {
+            return Err(ApiError::forbidden("account is suspended"));
+        }
+
+        let stored_hash = self.password_hash_for(user.id).await?;
+        if !password::verify_password(password, &stored_hash) {
+            return Err(ApiError::unauthorized("invalid email or password"));
+        }
+
+        // Rotate to a new user_limits row & update last-activity implicitly via session.
+        let session = self.create_session(user.id).await?;
+        Ok((session.raw, user.id))
+    }
+
+    /// Create a new session for a user; returns the raw token to give the client.
+    async fn create_session(&self, user_id: i64) -> Result<SessionRaw, ApiError> {
+        let raw = tokens::generate_token();
+        let hash = tokens::hash_token(&raw);
+        let now = now_unix();
+        let expires = now + self.config.session_ttl.whole_seconds();
+
+        sqlx::query("INSERT INTO sessions (user_id, token_hash, expires_at, created_at) VALUES (?, ?, ?, ?)")
+            .bind(user_id)
+            .bind(&hash)
+            .bind(expires)
+            .bind(now)
+            .execute(&self.db)
+            .await
+            .map_err(|_| ApiError::internal())?;
+
+        Ok(SessionRaw {
+            raw,
+            expires_at: expires,
+        })
+    }
+
+    pub async fn logout(&self, token: &str) -> Result<(), ApiError> {
+        let hash = tokens::hash_token(token);
+        sqlx::query("DELETE FROM sessions WHERE token_hash = ?")
+            .bind(&hash)
+            .execute(&self.db)
+            .await
+            .map_err(|_| ApiError::internal())?;
+        Ok(())
+    }
+
+    /// Update a user's username, enforcing validation and uniqueness. Returns
+    /// `Err(Conflict)` if another user already holds the requested username.
+    pub async fn update_username(&self, user_id: i64, username: &str) -> Result<(), ApiError> {
+        let username = validate_username(username)?;
+        let result = sqlx::query("UPDATE users SET username = ?, updated_at = ? WHERE id = ?")
+            .bind(&username)
+            .bind(now_unix())
+            .bind(user_id)
+            .execute(&self.db)
+            .await;
+        match result {
+            Ok(_) => Ok(()),
+            Err(sqlx::Error::Database(ref e)) if e.code().as_deref() == Some("2067") => {
+                Err(ApiError::conflict("username already taken"))
+            }
+            Err(_) => Err(ApiError::internal()),
+        }
+    }
+
+    /// Look up a user by a raw session token; returns `Err(Unauthorized)` if the
+    /// token is invalid, expired, or the user is suspended.
+    pub async fn user_for_session(&self, token: &str) -> Result<User, ApiError> {
+        let hash = tokens::hash_token(token);
+        let now = now_unix();
+        let row = sqlx::query_as::<_, (i64, i64, String, String, String, Option<i64>, i64)>(
+            "SELECT u.id, u.created_at, u.email, u.username, u.role, u.email_verified_at, u.updated_at
+             FROM sessions s JOIN users u ON u.id = s.user_id
+             WHERE s.token_hash = ? AND s.expires_at > ?",
+        )
+        .bind(&hash)
+        .bind(now)
+        .fetch_optional(&self.db)
+        .await
+        .map_err(|_| ApiError::internal())?
+        .ok_or_else(|| ApiError::unauthorized("session is invalid or expired"))?;
+
+        let (id, created, email, username, role, verified, updated) = row;
+        let status = self.status_for(id).await?;
+        if status == "suspended" {
+            return Err(ApiError::forbidden("account is suspended"));
+        }
+
+        Ok(User {
+            id,
+            email,
+            username,
+            role,
+            status,
+            email_verified_at: verified,
+            created_at: created,
+            updated_at: updated,
+        })
+    }
+
+    async fn status_for(&self, user_id: i64) -> Result<String, ApiError> {
+        sqlx::query_scalar::<_, String>("SELECT status FROM users WHERE id = ?")
+            .bind(user_id)
+            .fetch_optional(&self.db)
+            .await
+            .map_err(|_| ApiError::internal())?
+            .ok_or_else(|| ApiError::not_found("user"))
+    }
+
+    // ---------------------------------------------------------------------
+    // Email verification (development flow)
+    // ---------------------------------------------------------------------
+    pub async fn send_verification(&self, user_id: i64) -> Result<(), ApiError> {
+        let user = self.user_by_id(user_id).await?;
+        let raw = tokens::generate_token();
+        let hash = tokens::hash_token(&raw);
+        let expires = now_unix() + 24 * 3600;
+
+        sqlx::query("INSERT INTO email_verifications (user_id, token_hash, expires_at, created_at) VALUES (?, ?, ?, ?)")
+            .bind(user_id)
+            .bind(&hash)
+            .bind(expires)
+            .bind(now_unix())
+            .execute(&self.db)
+            .await
+            .map_err(|_| ApiError::internal())?;
+
+        let link = format!(
+            "{}/verify-email?token={}",
+            self.config.app_base_url.trim_end_matches('/'),
+            raw
+        );
+        self.email
+            .send(super::email::OutgoingEmail {
+                to: user.email,
+                subject: "Verify your Sing AI account".into(),
+                text_body: format!("Click to verify your email: {link}"),
+                html_body: format!("<a href=\"{link}\">Verify email</a>"),
+            })
+            .await
+            .map_err(|_| ApiError::internal())?;
+        Ok(())
+    }
+
+    /// Verify a user's email with a raw (already-hashed-for-lookup?) token.
+    ///
+    /// The token here is the raw one, which we hash for lookup.
+    pub async fn verify_email(&self, raw: &str) -> Result<(), ApiError> {
+        let hash = tokens::hash_token(raw);
+        let now = now_unix();
+        let row = sqlx::query_as::<_, (i64,)>(
+            // user_id
+            "SELECT user_id FROM email_verifications WHERE token_hash = ? AND expires_at > ?",
+        )
+        .bind(&hash)
+        .bind(now)
+        .fetch_optional(&self.db)
+        .await
+        .map_err(|_| ApiError::internal())?
+        .ok_or_else(|| ApiError::bad_request("invalid or expired verification token"))?;
+
+        let (user_id,) = row;
+        sqlx::query("UPDATE users SET email_verified_at = ?, updated_at = ? WHERE id = ?")
+            .bind(now)
+            .bind(now)
+            .bind(user_id)
+            .execute(&self.db)
+            .await
+            .map_err(|_| ApiError::internal())?;
+
+        // Invalidate all verification tokens for this user.
+        sqlx::query("DELETE FROM email_verifications WHERE user_id = ?")
+            .bind(user_id)
+            .execute(&self.db)
+            .await
+            .map_err(|_| ApiError::internal())?;
+
+        Ok(())
+    }
+
+    // ---------------------------------------------------------------------
+    // Password reset
+    // ---------------------------------------------------------------------
+    pub async fn request_password_reset(&self, email: &str) -> Result<(), ApiError> {
+        let user = self.user_by_email(&normalize_email(email)?).await;
+        let user = match user {
+            Ok(u) => u,
+            Err(_) => {
+                // Delay uniformly is not implemented here; but we must not reveal
+                // whether the address exists. We'll still return Ok.
+                return Ok(());
+            }
+        };
+        let raw = tokens::generate_token();
+        let hash = tokens::hash_token(&raw);
+        let expires = now_unix() + 3600;
+
+        sqlx::query("INSERT INTO password_resets (user_id, token_hash, expires_at, created_at) VALUES (?, ?, ?, ?)")
+            .bind(user.id)
+            .bind(&hash)
+            .bind(expires)
+            .bind(now_unix())
+            .execute(&self.db)
+            .await
+            .map_err(|_| ApiError::internal())?;
+
+        let link = format!(
+            "{}/reset-password?token={}",
+            self.config.app_base_url.trim_end_matches('/'),
+            raw
+        );
+        self.email
+            .send(super::email::OutgoingEmail {
+                to: user.email,
+                subject: "Reset your Sing AI password".into(),
+                text_body: format!("Click to reset your password (expires in 1 hour): {link}"),
+                html_body: format!("<a href=\"{link}\">Reset password</a>"),
+            })
+            .await
+            .map_err(|_| ApiError::internal())?;
+
+        Ok(())
+    }
+
+    /// Reset a password given a raw reset token; returns Ok if the token was
+    /// valid and consumed.
+    pub async fn reset_password(&self, raw: &str, new_password: &str) -> Result<(), ApiError> {
+        if !password_valid(new_password) {
+            return Err(ApiError::unprocessable("invalid new password"));
+        }
+        let hash = tokens::hash_token(raw);
+        let now = now_unix();
+
+        let row = sqlx::query_as::<_, (i64,)>(
+            "SELECT user_id FROM password_resets WHERE token_hash = ? AND expires_at > ? AND used_at IS NULL",
+        )
+        .bind(&hash)
+        .bind(now)
+        .fetch_optional(&self.db)
+        .await
+        .map_err(|_| ApiError::internal())?
+        .ok_or_else(|| ApiError::bad_request("invalid or expired reset token"))?;
+
+        let (user_id,) = row;
+        let new_hash = password::hash_password(new_password).map_err(|_| ApiError::internal())?;
+
+        let mut tx = self.db.begin().await.map_err(|_| ApiError::internal())?;
+        sqlx::query("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?")
+            .bind(&new_hash)
+            .bind(now)
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| ApiError::internal())?;
+
+        // Mark the token used and revoke all existing sessions.
+        sqlx::query("UPDATE password_resets SET used_at = ? WHERE token_hash = ?")
+            .bind(now)
+            .bind(&hash)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| ApiError::internal())?;
+        sqlx::query("DELETE FROM sessions WHERE user_id = ?")
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| ApiError::internal())?;
+
+        tx.commit().await.map_err(|_| ApiError::internal())?;
+        Ok(())
+    }
+
+    // ---------------------------------------------------------------------
+    // Helpers
+    // ---------------------------------------------------------------------
+    async fn user_by_email(&self, email: &str) -> Result<User, ApiError> {
+        let row = sqlx::query_as::<_, (i64, String, String, String, String, Option<i64>, i64, i64)>(
+            "SELECT id, email, username, role, status, email_verified_at, created_at, updated_at
+             FROM users WHERE lower(email) = lower(?)",
+        )
+        .bind(email)
+        .fetch_optional(&self.db)
+        .await
+        .map_err(|_| ApiError::internal())?
+        .ok_or_else(|| ApiError::unauthorized("invalid credentials"))?;
+
+        let (id, email, username, role, status, verified, created, updated) = row;
+        Ok(User {
+            id,
+            email,
+            username,
+            role,
+            status,
+            email_verified_at: verified,
+            created_at: created,
+            updated_at: updated,
+        })
+    }
+
+    async fn user_by_id(&self, user_id: i64) -> Result<User, ApiError> {
+        let row = sqlx::query_as::<_, (String, String, String, String, Option<i64>, i64, i64)>(
+            "SELECT email, username, role, status, email_verified_at, created_at, updated_at FROM users WHERE id = ?",
+        )
+        .bind(user_id)
+        .fetch_optional(&self.db)
+        .await
+        .map_err(|_| ApiError::internal())?
+        .ok_or_else(|| ApiError::not_found("user"))?;
+
+        let (email, username, role, status, verified, created, updated) = row;
+        Ok(User {
+            id: user_id,
+            email,
+            username,
+            role,
+            status,
+            email_verified_at: verified,
+            created_at: created,
+            updated_at: updated,
+        })
+    }
+
+    /// Fetch a user by id (public: used by auth routes to list a session's user).
+    pub async fn user_for_session_by_id(&self, user_id: i64) -> Result<User, ApiError> {
+        self.user_by_id(user_id).await
+    }
+
+    /// Fetch a user by email; returns a bare error (for resend flows) without
+    /// leaking existence — callers treat any error as "OK" to avoid enumeration.
+    pub async fn user_by_email_request(&self, email: &str) -> Result<User, ApiError> {
+        match self.user_by_email(email).await {
+            Ok(u) => Ok(u),
+            Err(_) => {
+                // Return a sentinel error the caller converts to a no-op.
+                Err(ApiError::not_found(
+                    "no account with that email; nothing sent",
+                ))
+            }
+        }
+    }
+
+    async fn password_hash_for(&self, user_id: i64) -> Result<String, ApiError> {
+        sqlx::query_scalar::<_, String>("SELECT password_hash FROM users WHERE id = ?")
+            .bind(user_id)
+            .fetch_optional(&self.db)
+            .await
+            .map_err(|_| ApiError::internal())?
+            .ok_or_else(|| ApiError::unauthorized("invalid credentials"))
+    }
+
+    /// A crate-internal wrapper carrying both the raw token and its expiry.
+    /// Used only to hand the raw token to the response layer.
+    pub fn session_ttl_seconds(&self) -> i64 {
+        self.config.session_ttl.whole_seconds()
+    }
+}
+
+/// Internal carrier for a newly created session.
+pub struct SessionRaw {
+    pub raw: String,
+    pub expires_at: i64,
+}
+
+pub fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+pub fn now_datetime() -> OffsetDateTime {
+    OffsetDateTime::now_utc()
+}
+
+fn normalize_email(email: &str) -> Result<String, ApiError> {
+    let trimmed = email.trim().to_lowercase();
+    if trimmed.is_empty() || !trimmed.contains('@') {
+        return Err(ApiError::unprocessable("a valid email address is required"));
+    }
+    Ok(trimmed)
+}
+
+/// Validate and normalize a username: 1–32 characters, allowing letters, digits,
+/// underscore, hyphen, and dot. Leading/trailing whitespace is trimmed.
+fn validate_username(username: &str) -> Result<String, ApiError> {
+    let trimmed = username.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::unprocessable("username is required"));
+    }
+    if trimmed.len() > 32 {
+        return Err(ApiError::unprocessable(
+            "username must be 32 characters or fewer",
+        ));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        return Err(ApiError::unprocessable(
+            "username may only contain letters, numbers, underscores, hyphens, and dots",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn password_valid(password: &str) -> bool {
+    password::valid_password_length(password.chars().count())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_lowercases() {
+        assert_eq!(normalize_email("Foo@Bar.COM ").unwrap(), "foo@bar.com");
+        assert!(normalize_email("").is_err());
+        assert!(normalize_email("no-at").is_err());
+    }
+
+    #[test]
+    fn username_validation() {
+        assert_eq!(validate_username(" alice ").unwrap(), "alice");
+        assert_eq!(validate_username("Alice_2-x.y").unwrap(), "Alice_2-x.y");
+        assert!(validate_username("").is_err());
+        assert!(validate_username("   ").is_err());
+        assert!(validate_username(&"a".repeat(33)).is_err());
+        assert!(validate_username("has space").is_err());
+        assert!(validate_username("has!symbol").is_err());
+    }
+}

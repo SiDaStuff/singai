@@ -1,0 +1,7 @@
+//! Chat: conversations, messages, and the streaming generator service.
+
+pub mod local_tool;
+pub mod service;
+pub mod stream;
+
+pub use service::{ChatService, Conversation, Message};

@@ -1,0 +1,229 @@
+//! Image editing tool — edits an attached image in memory via the provider's
+//! `/images/edits` endpoint. The source image is this turn's attachment (RAM,
+//! never persisted). Uses the configured image-editing/generation model.
+
+use serde_json::{json, Value};
+use sqlx::SqlitePool;
+
+use super::image_common::{media_client, resolve_model_for};
+use super::params;
+use crate::config::Config;
+use crate::tools::errors::ToolError;
+use crate::tools::registry::{ToolContext, ToolExecution, ToolRegistry};
+
+pub fn register(reg: &mut ToolRegistry) {
+    let p = vec![
+        params::string(
+            "prompt",
+            "the edit instruction applied to the attached image",
+            true,
+        ),
+        params::string("size", "optional size hint, e.g. '1024x1024'", false),
+    ];
+    reg.register(ToolExecution {
+        id: "image_edit",
+        display_name: "Edit image",
+        description: "Edit the attached image according to a text instruction, in memory.",
+        params: p,
+        timeout: std::time::Duration::from_secs(180),
+        run: |ctx: &ToolContext, args: Value| {
+            let db = ctx.db.clone();
+            let config = ctx.config.clone();
+            let user_id = ctx.user_id;
+            let attachments = ctx.turn_attachments.clone();
+            Box::pin(async move { run_edit(&db, &config, user_id, attachments, args).await })
+        },
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_edit(
+    db: &SqlitePool,
+    config: &std::sync::Arc<Config>,
+    user_id: i64,
+    attachments: std::sync::Arc<Vec<crate::chat::stream::GenerateAttachment>>,
+    args: Value,
+) -> Result<Value, ToolError> {
+    let prompt = args["prompt"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if prompt.is_empty() {
+        return Err(ToolError::validation("prompt is required"));
+    }
+    let size = args["size"]
+        .as_str()
+        .and_then(|s| (!s.is_empty()).then(|| s.to_string()));
+
+    // The image to edit is this turn's attachment (in-memory).
+    let image = attachments
+        .iter()
+        .find(|a| a.mime.starts_with("image/"))
+        .ok_or_else(|| {
+            ToolError::unavailable("No image is attached to edit. Attach an image and try again.")
+        })?;
+
+    // Resolve the editing model — capability-aware: it must genuinely support
+    // image-to-image. Never silently falls back to a pure text-to-image model
+    // (that would create a new image from text, not edit the existing one).
+    let model = resolve_model_for(
+        db,
+        config,
+        user_id,
+        "image_to_image",
+        &["image_to_image", "image_editing", "image_edit"],
+    )
+    .await?;
+
+    let client = media_client()?;
+
+    // Multipart: image + prompt + model (OpenAI-images-edits-compatible).
+    let part = reqwest::multipart::Part::bytes(image.bytes.clone())
+        .file_name(image.name.clone())
+        .mime_str(&image.mime)
+        .map_err(|_| ToolError::failure("invalid image payload"))?;
+    let mut form = reqwest::multipart::Form::new()
+        .text("model", model.model_id)
+        .text("prompt", prompt)
+        .text("n", "1".to_string())
+        .part("image", part);
+    if let Some(s) = size {
+        form = form.text("size", s);
+    }
+
+    let resp = client
+        .post(format!(
+            "{}/images/edits",
+            model.base_url.trim_end_matches('/')
+        ))
+        .bearer_auth(&model.api_key)
+        .multipart(form)
+        .send()
+        .await
+        .map_err(|_| ToolError::unavailable("Image provider is unavailable."))?;
+
+    let status = resp.status();
+    let payload: Value = resp.json().await.unwrap_or(Value::Null);
+    if !status.is_success() {
+        let msg = payload
+            .pointer("/error/message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("image provider error");
+        return Err(ToolError::failure(format!(
+            "Image edit failed (http {}): {msg}",
+            status.as_u16()
+        )));
+    }
+
+    let images: Vec<Value> = payload
+        .get("data")
+        .and_then(|d| d.as_array())
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .flat_map(|img| {
+            img.get("url")
+                .and_then(Value::as_str)
+                .map(|u| json!({ "url": u }))
+                .or_else(|| {
+                    img.get("b64_json")
+                        .and_then(Value::as_str)
+                        .map(|b64| json!({ "b64_json": b64 }))
+                })
+        })
+        .collect();
+
+    if images.is_empty() {
+        return Err(ToolError::failure(
+            "Image provider returned no edited image.",
+        ));
+    }
+
+    Ok(json!({
+        "status": "ok",
+        "model": model.display_name,
+        "provider": model.provider,
+        "images": images,
+    }))
+}
+
+#[cfg(test)]
+mod test_mocked_http {
+    use super::*;
+    use axum::body::Body;
+    use axum::routing::post;
+    use axum::Router;
+    use http_body_util::BodyExt;
+
+    #[tokio::test]
+    async fn image_edit_posts_multipart_and_returns_edited_image() {
+        let app = Router::new().route(
+            "/images/edits",
+            post(|body: Body| async move {
+                // Consume to prove the request arrived (we can't easily parse
+                // multipart here, so just confirm we got a body).
+                let bytes = body.collect().await.unwrap().to_bytes();
+                assert!(!bytes.is_empty());
+                axum::Json(json!({
+                    "data": [{ "url": "https://example.invalid/edited1.png" }]
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let db = crate::database::init("sqlite::memory:").await.unwrap();
+        crate::database::run_migrations(&db).await.unwrap();
+        let uid = sqlx::query_scalar::<_, i64>(
+            "INSERT INTO users (email, password_hash) VALUES ('edit@sing.ai','x') RETURNING id",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        // Grant + enable a usable image model for this user.
+        sqlx::query("UPDATE models SET enabled = 1 WHERE endpoint_operation = 'image_generation'")
+            .execute(&db)
+            .await
+            .unwrap();
+        let model_id: i64 =
+            sqlx::query_scalar("SELECT id FROM models WHERE model_identifier='flux-2-dev'")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        sqlx::query("INSERT OR IGNORE INTO user_model_access (user_id, model_id) VALUES (?, ?)")
+            .bind(uid)
+            .bind(model_id)
+            .execute(&db)
+            .await
+            .unwrap();
+
+        let mut cfg = Config::load();
+        cfg.logfare.api_key = Some("sk-test".into());
+        cfg.logfare.base_url = format!("http://{addr}");
+        let config = std::sync::Arc::new(cfg);
+
+        // A 1x1 PNG-ish image attachment in memory.
+        let img = crate::chat::stream::GenerateAttachment {
+            name: "photo.png".into(),
+            mime: "image/png".into(),
+            bytes: vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a],
+        };
+        let attachments = std::sync::Arc::new(vec![img]);
+
+        let out = run_edit(
+            &db,
+            &config,
+            uid,
+            attachments,
+            json!({"prompt": "make it sepia"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            out["images"][0]["url"],
+            "https://example.invalid/edited1.png"
+        );
+    }
+}

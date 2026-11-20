@@ -1,0 +1,518 @@
+import { ArrowUp, FileText, Image, Paperclip, Square, X } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
+import type { LimitInfo, ModelInfo } from '../lib/api'
+import { mimeForExtension } from '../lib/fileKinds'
+import {
+  MAX_FILES_PER_MESSAGE,
+  MAX_FILE_BYTES,
+  MAX_TOTAL_BYTES,
+  dataUrlByteSize,
+  formatBytes,
+} from '../lib/attachmentLimits'
+
+/** A pending local attachment. Media is kept as a Blob so it can be uploaded; the
+ *  backend independently validates MIME and size before storage. */
+export interface PendingAttachment {
+  name: string
+  mime: string
+  size: number
+  dataUrl: string
+}
+
+interface ComposerProps {
+  models: ModelInfo[]
+  model: string
+  onModelChange: (m: string) => void
+  onSend: (content: string, thinkingLevel: string, attachments?: PendingAttachment[]) => void
+  onStop: () => void
+  streaming: boolean
+  limits: LimitInfo | null
+  disabled?: boolean
+  /** A previously-attached image from this session (browser memory only) that the
+   *  user can re-use with one click, so image edits keep context without a
+   *  re-upload and without any server-side persistence. */
+  reusableImage?: { src: string; name: string; mime?: string }
+}
+
+/** MIME types the backend accepts. Anything else is rejected before upload so the
+ *  user gets an immediate, specific message instead of a failed turn. */
+const ACCEPTED_MIME: Record<string, true> = {
+  'image/png': true,
+  'image/jpeg': true,
+  'image/webp': true,
+  'image/gif': true,
+  'image/heic': true,
+  'image/heif': true,
+  'image/avif': true,
+  'image/svg+xml': true,
+  'text/plain': true,
+  'text/csv': true,
+  'text/markdown': true,
+  'text/html': true,
+  'text/xml': true,
+  'text/javascript': true,
+  'text/typescript': true,
+  'text/x-python': true,
+  'text/x-rust': true,
+  'text/x-go': true,
+  'text/x-c': true,
+  'text/x-c++': true,
+  'text/x-java-source': true,
+  'text/x-csharp': true,
+  'text/x-ruby': true,
+  'text/x-php': true,
+  'text/x-kotlin': true,
+  'text/x-swift': true,
+  'text/x-scala': true,
+  'text/x-lua': true,
+  'text/x-r': true,
+  'text/x-perl': true,
+  'text/x-sql': true,
+  'text/x-scss': true,
+  'text/x-sass': true,
+  'text/x-less': true,
+  'text/x-rst': true,
+  'text/x-tex': true,
+  'text/css': true,
+  'text/jsx': true,
+  'text/tsx': true,
+  'text/yaml': true,
+  'text/tab-separated-values': true,
+  'text/powershell': true,
+  'text/bat': true,
+  'text/rtf': true,
+  'application/json': true,
+  'application/xml': true,
+  'application/javascript': true,
+  'application/graphql': true,
+  'application/toml': true,
+  'application/x-sh': true,
+  'application/manifest+json': true,
+  'application/pdf': true,
+  'application/msword': true,
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': true,
+  'application/vnd.ms-excel': true,
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': true,
+  'application/vnd.ms-powerpoint': true,
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation': true,
+  'application/vnd.oasis.opendocument.text': true,
+  'application/vnd.oasis.opendocument.spreadsheet': true,
+  'application/zip': true,
+  'application/x-7z-compressed': true,
+  'application/gzip': true,
+  'audio/mpeg': true,
+  'audio/wav': true,
+  'audio/ogg': true,
+  'video/mp4': true,
+  'video/webm': true,
+}
+
+/** Resolve a usable MIME type. Browsers report an EMPTY type for many code and
+ *  text files (`.md`, `.py`, `.ts`, …), so fall back to the extension map. */
+function resolveMime(file: File): string {
+  const reported = (file.type || '').toLowerCase()
+  if (reported && reported !== 'application/octet-stream') return reported
+  return mimeForExtension(file.name)
+}
+
+/** True when the resolved MIME is one the backend accepts. */
+function isAcceptedMime(mime: string): boolean {
+  if (ACCEPTED_MIME[mime]) return true
+  // Any other text/* subtype is a text file the backend can fold into context.
+  return mime.startsWith('text/')
+}
+
+export function Composer({
+  models,
+  model,
+  onModelChange,
+  onSend,
+  onStop,
+  streaming,
+  limits,
+  disabled,
+  reusableImage,
+}: ComposerProps) {
+  const [text, setText] = useState('')
+  const [thinkingLevel, setThinkingLevel] = useState('medium')
+  const [attachments, setAttachments] = useState<PendingAttachment[]>([])
+  const [fileErr, setFileErr] = useState<string | null>(null)
+  const fileRef = useRef<HTMLInputElement>(null)
+  const taRef = useRef<HTMLTextAreaElement>(null)
+
+  const available = !disabled && !streaming
+  const overTotal =
+    limits && !limits.unlimited && limits.trial_requests_used >= limits.trial_request_limit
+
+  // A model is image-capable when its catalog input_modalities include image/video.
+  const current = models.find((m) => m.full_id === model)
+  const currentModalities = current?.input_modalities ?? ['text']
+  const acceptsMedia =
+    currentModalities.includes('image') || currentModalities.includes('video')
+
+  useEffect(() => {
+    const ta = taRef.current
+    if (!ta) return
+    ta.style.height = 'auto'
+    ta.style.height = Math.min(ta.scrollHeight, 200) + 'px'
+  }, [text])
+
+  const atFileLimit = attachments.length >= MAX_FILES_PER_MESSAGE
+  /** Mirror of `attachments` for the synchronous file-selection path (a state
+   *  updater must stay pure, so the cap/limit checks read this ref instead). */
+  const attachmentsRef = useRef<PendingAttachment[]>([])
+  useEffect(() => {
+    attachmentsRef.current = attachments
+  }, [attachments])
+
+  const handleFile = (files: FileList | null) => {
+    if (!files || files.length === 0) return
+    setFileErr(null)
+    const incoming = Array.from(files)
+    const current = attachmentsRef.current
+    let count = current.length
+    let bytes = current.reduce((n, a) => n + a.size, 0)
+    const errors: string[] = []
+    let skipped = 0
+    const accepted: { file: File; mime: string }[] = []
+    for (const f of incoming) {
+      if (count >= MAX_FILES_PER_MESSAGE) {
+        skipped += 1
+        continue
+      }
+      const mime = resolveMime(f)
+      if (!isAcceptedMime(mime)) {
+        errors.push(`"${f.name}" has an unsupported type (${mime || 'unknown'}).`)
+        continue
+      }
+      if (f.size > MAX_FILE_BYTES) {
+        errors.push(`"${f.name}" is ${formatBytes(f.size)} — the limit is ${formatBytes(MAX_FILE_BYTES)}.`)
+        continue
+      }
+      if (bytes + f.size > MAX_TOTAL_BYTES) {
+        errors.push(`Adding "${f.name}" would exceed the ${formatBytes(MAX_TOTAL_BYTES)} total limit.`)
+        continue
+      }
+      bytes += f.size
+      count += 1
+      accepted.push({ file: f, mime })
+    }
+    if (skipped > 0) {
+      errors.push(
+        `Only ${MAX_FILES_PER_MESSAGE} files can be sent at a time — ${skipped} file${skipped === 1 ? ' was' : 's were'} not added.`,
+      )
+    }
+    if (errors.length > 0) setFileErr(errors.join(' '))
+    // Read in parallel but keep the user's selection order: each file records its
+    // slot, and the list is sorted by slot before rendering.
+    const base = current.length
+    accepted.forEach(({ file, mime }) => {
+      const reader = new FileReader()
+      reader.onload = () => {
+        if (typeof reader.result !== 'string') return
+        const item: PendingAttachment = { name: file.name, mime, size: file.size, dataUrl: reader.result }
+        setAttachments((cur) => {
+          if (cur.length >= MAX_FILES_PER_MESSAGE) return cur
+          const next = [...cur, item]
+          // Stable order: the order the files were chosen, not the order their
+          // asynchronous reads happened to finish.
+          const order = new Map<string, number>()
+          accepted.forEach((a, i) => order.set(`${a.file.name}\u0000${a.file.size}`, base + i))
+          return next.sort(
+            (a, b) =>
+              (order.get(`${a.name}\u0000${a.size}`) ?? Number.MAX_SAFE_INTEGER) -
+              (order.get(`${b.name}\u0000${b.size}`) ?? Number.MAX_SAFE_INTEGER),
+          )
+        })
+      }
+      reader.readAsDataURL(file)
+    })
+    if (fileRef.current) fileRef.current.value = ''
+  }
+
+  const submit = () => {
+    const value = text.trim()
+    if ((!value && attachments.length === 0) || !available) return
+    // A re-used image carries no measured size; derive it from the payload so the
+    // server's "no usable payload" check never rejects a valid attachment.
+    const normalized = attachments.map((a) => ({
+      ...a,
+      size: a.size > 0 ? a.size : dataUrlByteSize(a.dataUrl),
+    }))
+    onSend(value, thinkingLevel, normalized.length ? normalized : undefined)
+    setText('')
+    setAttachments([])
+    setFileErr(null)
+  }
+
+  const onKeyDown = (e: React.KeyboardEvent) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault()
+      submit()
+    }
+  }
+
+  return (
+    <div className="border-t border-surface-2 bg-surface-0/90 px-3 pb-3 pt-2 backdrop-blur sm:px-6">
+      <div className="mx-auto max-w-3xl">
+        {overTotal && !streaming && (
+          <div className="mb-2 rounded-lg bg-amber-500/10 px-3 py-2 text-center text-sm text-amber-700 dark:text-amber-400">
+            You've reached your trial allowance. Ask an administrator for more requests.
+          </div>
+        )}
+        <div className="rounded-2xl border border-surface-3 bg-surface-1 shadow-sm transition-colors focus-within:border-brand-400">
+          {/* Attachments sit ABOVE the message text, exactly where they will appear
+              once sent, so the composer previews the final message layout. */}
+          {(attachments.length > 0 || fileErr) && (
+            <div className="flex flex-col gap-1.5 px-3 pt-2.5" data-testid="composer-attachments">
+              {attachments.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {attachments.map((a, i) => (
+                    <span
+                      key={`${a.name}-${i}`}
+                      className="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-surface-3 bg-surface-2 py-1 pl-2 pr-1 text-[11px] text-ink-700"
+                      data-testid="composer-attachment"
+                    >
+                      {a.mime.startsWith('image/') ? (
+                        <img
+                          src={a.dataUrl}
+                          alt=""
+                          className="h-6 w-6 shrink-0 rounded object-cover"
+                        />
+                      ) : (
+                        <FileText size={13} className="shrink-0 text-brand-500" />
+                      )}
+                      <span className="max-w-44 truncate">{a.name}</span>
+                      <span className="shrink-0 text-[10px] text-ink-400">{formatBytes(a.size)}</span>
+                      <button
+                        onClick={() => setAttachments((prev) => prev.filter((_, j) => j !== i))}
+                        className="shrink-0 rounded p-0.5 text-ink-400 hover:bg-surface-3 hover:text-ink-700"
+                        title={`Remove ${a.name}`}
+                        aria-label={`Remove ${a.name}`}
+                      >
+                        <X size={11} />
+                      </button>
+                    </span>
+                  ))}
+                  <span className="text-[10px] tabular-nums text-ink-400" data-testid="attachment-count">
+                    {attachments.length}/{MAX_FILES_PER_MESSAGE}
+                  </span>
+                </div>
+              )}
+              {fileErr && (
+                <span className="text-[11px] text-red-600" data-testid="attachment-error">
+                  {fileErr}
+                </span>
+              )}
+            </div>
+          )}
+          <textarea
+            ref={taRef}
+            rows={1}
+            value={text}
+            onChange={(e) => setText(e.target.value)}
+            onKeyDown={onKeyDown}
+            placeholder="Message Sing AI…"
+            disabled={!available}
+            className="block max-h-50 w-full resize-none bg-transparent px-4 pb-1 pt-3 text-[0.95rem] text-ink-900 outline-none placeholder:text-ink-400 disabled:cursor-not-allowed"
+          />
+          <div className="flex items-center justify-between px-3 pb-2 pt-1">
+            <div className="flex min-w-0 items-center gap-2">
+              <ModelSelect models={models} value={model} onChange={onModelChange} disabled={!available} />
+              {!streaming && (
+                <button
+                  onClick={() => fileRef.current?.click()}
+                  disabled={!available || atFileLimit}
+                  title={
+                    atFileLimit
+                      ? `Maximum ${MAX_FILES_PER_MESSAGE} files per message`
+                      : acceptsMedia
+                        ? 'Attach images, documents or code files'
+                        : 'Attach documents or code files'
+                  }
+                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-[12px] text-ink-500 transition-colors hover:bg-surface-2 hover:text-ink-700 disabled:opacity-50"
+                  data-testid="attach-button"
+                >
+                  {acceptsMedia ? <Image size={14} /> : <Paperclip size={14} />}
+                  <span className="hidden sm:inline">Attach</span>
+                </button>
+              )}
+              {!streaming && (
+                <div
+                  className="group/think relative flex items-center gap-0.5 rounded-full border border-surface-3 bg-surface-1 p-0.5"
+                  title="Effort mode — how thoroughly the agent works. Low: fast, minimal tools. Medium: tools when useful, verify important results. High: plan + research + delegate independent subtasks. Ultra: multi-stage — plan, execute, verify, final review."
+                >
+                  {(
+                    [
+                      { v: 'low', label: 'Low', dot: 'bg-ink-400' },
+                      { v: 'medium', label: 'Medium', dot: 'bg-brand-400' },
+                      { v: 'high', label: 'High', dot: 'bg-brand-500' },
+                      { v: 'ultra', label: 'Ultra', dot: 'bg-red-500' },
+                    ] as const
+                  ).map((o) => {
+                    const active = thinkingLevel === o.v
+                    const hint =
+                      o.v === 'low'
+                        ? '• fast'
+                        : o.v === 'medium'
+                          ? '• balanced'
+                          : o.v === 'high'
+                            ? '• thorough'
+                            : '• multi-stage'
+                    return (
+                      <button
+                        key={o.v}
+                        onClick={() => setThinkingLevel(o.v)}
+                        disabled={!available}
+                        aria-pressed={active}
+                        title={`${o.label} effort${o.v === 'ultra' ? ' — plan, execute, verify, final review' : ''}`}
+                        className={`relative flex items-center gap-1 rounded-full px-2 py-1 text-[11px] font-medium transition-all ${
+                          active
+                            ? 'bg-ink-900/90 text-white shadow-sm'
+                            : 'text-ink-500 hover:bg-surface-2 hover:text-ink-700'
+                        } disabled:opacity-50`}
+                      >
+                        <span
+                          className={`h-1.5 w-1.5 rounded-full ${active ? o.dot : 'bg-ink-400/60'}`}
+                        />
+                        {o.label}
+                        {o.v === 'ultra' && (
+                          <span className="hidden text-[10px] font-semibold sm:inline">✦</span>
+                        )}
+                        {active && (
+                          <span className="hidden text-[9px] font-normal opacity-80 sm:inline">
+                            {hint}
+                          </span>
+                        )}
+                      </button>
+                    )
+                  })}
+                </div>
+              )}
+              {limits && !limits.unlimited && (
+                <span className="hidden shrink-0 text-[12px] text-ink-400 sm:inline">
+                  {Math.max(0, limits.trial_request_limit - limits.trial_requests_used)}/
+                  {limits.trial_request_limit} tries
+                </span>
+              )}
+            </div>
+            {streaming ? (
+              <button
+                onClick={onStop}
+                title="Stop generating"
+                className="inline-flex h-9 w-9 items-center justify-center rounded-full bg-brand-600 text-white transition-opacity hover:bg-brand-500"
+              >
+                <Square size={15} fill="currentColor" />
+              </button>
+            ) : (
+              <button
+                onClick={submit}
+                disabled={(!text.trim() && attachments.length === 0) || !available}
+                title="Send"
+                className="inline-flex h-9 w-9 items-center justify-center rounded-full bg-brand-600 text-white transition-colors hover:bg-brand-500 disabled:cursor-not-allowed disabled:bg-surface-3 disabled:text-ink-400"
+              >
+                <ArrowUp size={18} />
+              </button>
+            )}
+          </div>
+          {reusableImage &&
+            !attachments.some((a) => a.dataUrl === reusableImage.src) &&
+            !streaming && (
+              <div className="flex flex-wrap items-center gap-2 px-3 pb-3 pt-1">
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-surface-3 bg-surface-2 px-2.5 py-1 text-[11px] text-ink-700">
+                  <Image size={12} className="text-brand-500" />
+                  <span className="max-w-40 truncate">{reusableImage.name}</span>
+                </span>
+                <button
+                  onClick={() =>
+                    setAttachments((prev) =>
+                      prev.length >= MAX_FILES_PER_MESSAGE
+                        ? prev
+                        : [
+                            ...prev,
+                            {
+                              name: reusableImage.name,
+                              mime: reusableImage.mime ?? 'image/png',
+                              size: 0,
+                              dataUrl: reusableImage.src,
+                            },
+                          ],
+                    )
+                  }
+                  className="rounded-lg border border-brand-400/40 bg-brand-500/10 px-2.5 py-1 text-[11px] font-medium text-brand-600 hover:bg-brand-500/20"
+                >
+                  Reuse this image
+                </button>
+              </div>
+            )}
+          <input
+            ref={fileRef}
+            type="file"
+            multiple
+            hidden
+            onChange={(e) => handleFile(e.target.files)}
+          />
+        </div>
+        <p className="mt-2 text-center text-[11px] text-ink-400">
+          Sing AI can make mistakes. Check important information.
+        </p>
+      </div>
+    </div>
+  )
+}
+
+function ModelSelect({
+  models,
+  value,
+  onChange,
+  disabled,
+}: {
+  models: ModelInfo[]
+  value: string
+  onChange: (m: string) => void
+  disabled?: boolean
+}) {
+  const [open, setOpen] = useState(false)
+  const current = models.find((m) => m.full_id === value)
+
+  return (
+    <div className="relative">
+      <button
+        onClick={() => !disabled && setOpen((o) => !o)}
+        disabled={disabled}
+        className="inline-flex max-w-44 items-center gap-1.5 rounded-lg px-2 py-1.5 text-[13px] font-medium text-ink-700 transition-colors hover:bg-surface-2 disabled:opacity-50"
+      >
+        <span className="truncate">{current?.display_name ?? value}</span>
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
+          <path d="m6 9 6 6 6-6" />
+        </svg>
+      </button>
+      {open && (
+        <>
+          <div className="fixed inset-0 z-10" onClick={() => setOpen(false)} />
+          <div className="absolute bottom-full left-0 z-20 mb-1 w-64 overflow-hidden rounded-xl border border-surface-3 bg-surface-1 py-1 shadow-lg">
+            {models.length === 0 ? (
+              <div className="px-3 py-2 text-sm text-ink-400">No models available</div>
+            ) : (
+              models.map((m) => (
+                <button
+                  key={m.id}
+                  onClick={() => {
+                    onChange(m.full_id)
+                    setOpen(false)
+                  }}
+                  className={`block w-full px-3 py-2 text-left text-[13px] hover:bg-surface-2 ${
+                    m.full_id === value ? 'text-brand-600' : 'text-ink-700'
+                  }`}
+                >
+                  {m.display_name}
+                  <span className="mt-0.5 block text-[11px] text-ink-400">{m.full_id}</span>
+                </button>
+              ))
+            )}
+          </div>
+        </>
+      )}
+    </div>
+  )
+}

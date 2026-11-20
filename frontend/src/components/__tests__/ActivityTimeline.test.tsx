@@ -1,0 +1,290 @@
+// ActivityTimeline component: the inline activity narrative. Real work items
+// render as plain lines in the conversation flow (Copilot-style) — no box, no
+// scroll region, no "N steps · done" summary. Lifecycle plumbing never renders.
+import { describe, it, expect } from 'vitest'
+import { render, screen } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { ThemeProvider } from '../../lib/theme'
+import { ActivityTimeline, TurnTimeline } from '../ActivityTimeline'
+import type { ActivityGroup, TurnSegment } from '../../lib/activity'
+
+const running: ActivityGroup[] = [
+  {
+    label: 'Thinking',
+    done: false,
+    entries: [{ id: 't', kind: 'thinking', label: 'Thinking', status: 'active', startedAt: Date.now() }],
+  },
+  {
+    label: 'Executing tools',
+    done: false,
+    entries: [
+      { id: 'w', kind: 'tool', label: 'Searching the web for "rust"', status: 'active', startedAt: Date.now() },
+      { id: 'c1', kind: 'tool', label: 'Calculator', status: 'failed' },
+    ],
+  },
+]
+
+const done: ActivityGroup[] = [
+  {
+    label: 'Executing tools',
+    done: true,
+    entries: [{ id: 'w', kind: 'tool', label: 'Searching the web for "rust"', status: 'completed' }],
+  },
+]
+
+// Plumbing entries that must NEVER render.
+const withPlumbing: ActivityGroup[] = [
+  {
+    label: 'Preparing context',
+    done: true,
+    entries: [{ id: 'c', kind: 'context', label: 'Preparing conversation context', status: 'completed' }],
+  },
+  {
+    label: 'Sending request',
+    done: true,
+    entries: [{ id: 'r', kind: 'request', label: 'Sending request', status: 'completed' }],
+  },
+  {
+    label: 'Saving response',
+    done: true,
+    entries: [{ id: 's', kind: 'saving', label: 'Saving your response', status: 'completed' }],
+  },
+  ...done,
+]
+
+function renderTimeline(groups: ActivityGroup[]) {
+  return render(
+    <ThemeProvider>
+      <ActivityTimeline groups={groups} />
+    </ThemeProvider>,
+  )
+}
+
+describe('ActivityTimeline (inline narrative)', () => {
+  it('renders nothing when there is no work', () => {
+    const { container } = render(
+      <ThemeProvider><ActivityTimeline groups={[]} /></ThemeProvider>,
+    )
+    expect(container.firstChild).toBeNull()
+  })
+
+  it('never renders lifecycle plumbing (Preparing context / Sending request / Saving response)', () => {
+    renderTimeline(withPlumbing)
+    expect(screen.queryByText(/Preparing context/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/Preparing conversation context/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/Sending request/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/Saving/)).not.toBeInTheDocument()
+    expect(screen.getByText('Searching the web for "rust"')).toBeInTheDocument()
+  })
+
+  it('renders flat inline lines while running (no stage headings, no box)', () => {
+    renderTimeline(running)
+    expect(screen.getByText('Searching the web for "rust"')).toBeInTheDocument()
+    expect(screen.getByText('Calculator')).toBeInTheDocument()
+    expect(screen.getByText('Thinking')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /Executing tools/ })).not.toBeInTheDocument()
+    expect(screen.getAllByTestId('activity-active').length).toBeGreaterThan(0)
+  })
+
+  it('keeps the narrative visible when done (no "N steps · done" summary line)', () => {
+    renderTimeline(done)
+    expect(screen.getByText('Searching the web for "rust"')).toBeInTheDocument()
+    expect(screen.queryByText(/steps? · done/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/steps? done/)).not.toBeInTheDocument()
+    expect(screen.queryByText('Hide steps')).not.toBeInTheDocument()
+  })
+
+  it('is a plain inline list — no bordered box and no inner scroll region', () => {
+    const { container } = renderTimeline(running)
+    const list = container.querySelector('[data-testid="activity-timeline"]')
+    expect(list?.tagName).toBe('UL')
+    // No element in the timeline scrolls on its own (the chat pane owns scrolling).
+    const scrollers = Array.from(container.querySelectorAll('*')).filter((el) =>
+      (el.className || '').toString().includes('overflow-y-auto'),
+    )
+    expect(scrollers).toHaveLength(0)
+    // No rounded/bordered container box.
+    const boxed = Array.from(container.querySelectorAll('*')).filter((el) => {
+      const c = (el.className || '').toString()
+      return c.includes('border') || c.includes('rounded-lg')
+    })
+    expect(boxed).toHaveLength(0)
+  })
+
+  it('keeps failed rows visible with their reason', () => {
+    const settled: ActivityGroup[] = [
+      {
+        label: 'Executing tools',
+        done: true,
+        entries: [
+          { id: 'w', kind: 'tool', label: 'Searching the web', status: 'completed' },
+          { id: 'c1', kind: 'tool', label: 'Calculator', status: 'failed', detail: 'Monthly credit limit reached for this account' },
+        ],
+      },
+    ]
+    renderTimeline(settled)
+    expect(screen.getByText('Searching the web')).toBeInTheDocument()
+    expect(screen.getByText('Calculator')).toBeInTheDocument()
+    expect(screen.getByText('Monthly credit limit reached for this account')).toBeInTheDocument()
+  })
+})
+
+describe('ActivityTimeline thinking row', () => {
+  const thinkingGroups: ActivityGroup[] = [
+    {
+      label: 'Thinking',
+      done: false,
+      entries: [
+        {
+          id: 't1',
+          kind: 'thinking',
+          label: 'Thinking',
+          status: 'active',
+          startedAt: Date.now() - 3000,
+          text: 'I should check the weather before answering.',
+        },
+      ],
+    },
+  ]
+
+  it('shows what the model is thinking about instead of a bare "Thinking"', () => {
+    renderTimeline(thinkingGroups)
+    expect(screen.getByText('Thinking')).toBeInTheDocument()
+    expect(screen.getByTestId('thinking-topic')).toHaveTextContent(
+      'I should check the weather before answering',
+    )
+  })
+
+  it('shows a live elapsed timer', () => {
+    renderTimeline(thinkingGroups)
+    expect(screen.getByTestId('thinking-elapsed')).toHaveTextContent(/[0-9]+s/)
+  })
+
+  it('expands to the streamed reasoning text on click', async () => {
+    const user = userEvent.setup()
+    renderTimeline(thinkingGroups)
+    expect(screen.queryByTestId('thinking-text')).not.toBeInTheDocument()
+    await user.click(screen.getByRole('button', { expanded: false }))
+    expect(screen.getByTestId('thinking-text')).toHaveTextContent(
+      'I should check the weather before answering.',
+    )
+  })
+
+  it('freezes the duration once the phase settles', () => {
+    const settled: ActivityGroup[] = [
+      {
+        label: 'Thinking',
+        done: true,
+        entries: [
+          {
+            id: 't1',
+            kind: 'thinking',
+            label: 'Thinking',
+            status: 'completed',
+            startedAt: 1_000,
+            endedAt: 18_000,
+            text: 'reasoning',
+          },
+        ],
+      },
+    ]
+    renderTimeline(settled)
+    expect(screen.getByTestId('thinking-elapsed')).toHaveTextContent('17s')
+  })
+})
+
+describe('TurnTimeline (interleaved transcript)', () => {
+  const segments: TurnSegment[] = [
+    { kind: 'text', text: 'Let me check that.' },
+    {
+      kind: 'thinking',
+      id: 't1',
+      text: 'I need the current weather.',
+      status: 'completed',
+      startedAt: 1_000,
+      endedAt: 4_000,
+    },
+    {
+      kind: 'activity',
+      id: 'w1',
+      label: 'Searching the web for "weather"',
+      status: 'completed',
+      startedAt: 4_000,
+      endedAt: 5_000,
+    },
+    { kind: 'text', text: 'It is 47F and clear.' },
+  ]
+
+  it('renders text, reasoning, and tools in order', () => {
+    const { container } = render(
+      <ThemeProvider>
+        <TurnTimeline segments={segments} />
+      </ThemeProvider>,
+    )
+    const root = container.querySelector('[data-testid="turn-timeline"]')!
+    const text = root.textContent ?? ''
+    const iText = text.indexOf('Let me check that.')
+    const iThink = text.indexOf('Thinking')
+    const iTool = text.indexOf('Searching the web')
+    const iAnswer = text.indexOf('It is 47F and clear.')
+    expect(iText).toBeGreaterThanOrEqual(0)
+    expect(iThink).toBeGreaterThan(iText)
+    expect(iTool).toBeGreaterThan(iThink)
+    expect(iAnswer).toBeGreaterThan(iTool)
+  })
+
+  it('renders nothing for an empty turn', () => {
+    const { container } = render(
+      <ThemeProvider><TurnTimeline segments={[]} /></ThemeProvider>,
+    )
+    expect(container.firstChild).toBeNull()
+  })
+
+  it('shows a live "Working…" row while streaming with no visible activity', () => {
+    // Regression: a long silent provider pass used to look frozen — every row was
+    // settled and nothing indicated the turn was still running.
+    render(
+      <ThemeProvider>
+        <TurnTimeline segments={segments} streaming lastEventAt={() => Date.now() - 5000} />
+      </ThemeProvider>,
+    )
+    expect(screen.getByTestId('working-row')).toBeInTheDocument()
+    expect(screen.getByText('Working…')).toBeInTheDocument()
+  })
+
+  it('does not show "Working…" once the turn has finished', () => {
+    render(
+      <ThemeProvider>
+        <TurnTimeline segments={segments} streaming={false} lastEventAt={() => Date.now() - 5000} />
+      </ThemeProvider>,
+    )
+    expect(screen.queryByTestId('working-row')).toBeNull()
+  })
+
+  it('shows "Working…" for a streaming turn with no segments yet', () => {
+    render(
+      <ThemeProvider>
+        <TurnTimeline segments={[]} streaming lastEventAt={() => Date.now()} />
+      </ThemeProvider>,
+    )
+    expect(screen.getByTestId('working-row')).toBeInTheDocument()
+  })
+
+  it('renders a "Continuing the work" progress stage', () => {
+    const groups: ActivityGroup[] = [
+      {
+        label: 'Working',
+        done: false,
+        entries: [
+          { id: 'progress', kind: 'progress', label: 'Continuing the work', status: 'active', startedAt: Date.now() },
+        ],
+      },
+    ]
+    render(
+      <ThemeProvider>
+        <ActivityTimeline groups={groups} streaming />
+      </ThemeProvider>,
+    )
+    expect(screen.getByText('Continuing the work')).toBeInTheDocument()
+  })
+})

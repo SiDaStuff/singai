@@ -1,0 +1,44 @@
+# Sing AI backend — systemd unit (production, Ubuntu ARM64).
+#
+# Install to /etc/systemd/system/sing-ai.service, then:
+#   systemctl daemon-reload
+#   systemctl enable --now sing-ai
+#
+# The service runs unprivileged, owns /var/lib/sing-ai, binds to localhost, and
+# is fronted by nginx. Use `journalctl -u sing-ai -f` to view logs.
+
+[Unit]
+Description=Sing AI backend API
+After=network.target
+
+[Service]
+Type=simple
+User=sing-ai
+Group=sing-ai
+WorkingDirectory=/opt/sing-ai
+
+# The binary reads config from these environment variables.
+Environment=SING_ENV=production
+Environment=SING_DATA_DIR=/var/lib/sing-ai
+# Credentialed CORS: the frontend origin (Cloudflare Pages).
+Environment=SING_ALLOWED_ORIGINS=https://singai.singdevelopments.com
+# DO NOT rely on dotenv in production. Sensitive secrets (the credential
+# master key, SMTP password) MUST come from the EnvironmentFile below, which is
+# root-only and not part of the repository.
+EnvironmentFile=/etc/sing-ai/env.cfg
+
+ExecStart=/opt/sing-ai/sing-ai-backend
+Restart=on-failure
+RestartSec=3
+
+# Hardening.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/sing-ai
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

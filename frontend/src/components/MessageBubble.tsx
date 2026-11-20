@@ -1,0 +1,538 @@
+import { AlertTriangle, BrainCircuit, Check, Copy, FileText, Pencil, RefreshCw } from 'lucide-react'
+import { useState } from 'react'
+import { Markdown } from './Markdown'
+import { SingAIMark } from './SingAILogo'
+import { ActivityTimeline, TurnTimeline } from './ActivityTimeline'
+import type { ToolActivity } from '../lib/api'
+import { formatBytes } from '../lib/attachmentLimits'
+
+/** Download a cross-origin remote image by fetching it to a blob + object URL
+ *  (revoked after use). Local/data URLs use the plain `download` attribute. */
+function downloadRemote(url: string, filename: string): void {
+  void (async () => {
+    try {
+      const res = await fetch(url, { credentials: 'omit' })
+      if (!res.ok) return
+      const blob = await res.blob()
+      const objectUrl = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = objectUrl
+      a.download = filename
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      URL.revokeObjectURL(objectUrl)
+    } catch {
+      // Cross-origin fetch blocked (CORS) — open in a new tab instead.
+      window.open(url, '_blank', 'noopener')
+    }
+  })()
+}
+
+export function AssistantAvatar({ variant = 'idle' }: { variant?: 'idle' | 'generating' }) {
+  // The four-color brand mark IS the assistant avatar — rendered directly with a
+  // consistent size, no padded/gray box around it.
+  return <SingAIMark size={26} variant={variant} className="shrink-0" />
+}
+
+export function UserAvatar() {
+  return (
+    <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-surface-3 text-ink-700">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+        <circle cx="12" cy="8" r="4" />
+        <path d="M4 21c0-4 3.6-6 8-6s8 2 8 6" />
+      </svg>
+    </div>
+  )
+}
+
+/** The message shape MessageBubble renders. Ids may be numeric (server-backed)
+ *  or string UUIDs (local-first); both are exposed. */
+interface BubbleMessage {
+  id: number | string
+  conversation_id?: number | string
+  conversationId?: number | string
+  role: 'user' | 'assistant' | 'system' | 'tool'
+  content: string
+  pending?: boolean
+  failed?: boolean
+  /** The turn finished normally but produced no user-facing content (a distinct
+   *  recoverable terminal, not a blank success and not a hard failure). */
+  emptyResponse?: boolean
+  thinking?: string
+  thinkingActive?: boolean
+  thinkingTitle?: string
+  toolActivity?: ToolActivity[]
+  /** Live per-subagent status keyed by delegate tool-call id (Phase 4D). */
+  subagents?: Record<string, { role: string; status: string; message?: string; retryable?: boolean; output?: string }>
+  images?: string[]
+  /** Files uploaded with this message (rendered above the text). */
+  attachments?: { name: string; mime: string; size: number; mediaId?: string }[]
+  outputImages?: string[]
+  imageLabels?: { text: string; kind: 'generated' | 'edited' | 'upload' }[]
+  imaging?: boolean
+  /** True when the response hit the provider output token limit. */
+  outputTruncated?: boolean
+  /** Why the response ended short: 'length' (output cap) | 'incomplete' (interrupted/EOF). */
+  incompleteReason?: 'length' | 'incomplete'
+  /** An ask_user pause: awaiting the user's answer. */
+  pendingQuestion?: {
+    pendingId: string
+    question: string
+    options: string[]
+    allowFreeText: boolean
+    conversationId: string
+  }
+}
+
+interface MessageBubbleProps {
+  message: BubbleMessage
+  streaming?: boolean
+  /** Optional unified activity timeline for this assistant response (ephemeral). */
+  activityGroups?: import('../lib/activity').ActivityGroup[]
+  /** The interleaved transcript (text / reasoning / tools in order) for the live
+   *  turn. When present it replaces the separate timeline + answer rendering. */
+  turnSegments?: import('../lib/activity').TurnSegment[]
+  /** Epoch ms of the most recent stream event for this turn (silence detection).
+   *  A getter so a token burst never re-renders the page just to update a clock. */
+  lastEventAt?: () => number
+  /** Open a popup with a named subagent's full stream/output. */
+  onViewSubagent?: (callId: string) => void
+  onRegenerate?: () => void
+  canRegenerate?: boolean
+  onThinkMore?: () => void
+  /** Edit one of the user's own messages. Resolves true on success. */
+  onEditMessage?: (convId: number | string, messageId: number | string, newContent: string) => Promise<boolean>
+  /** Continue generating after an output-limit truncation. */
+  onContinue?: () => void
+  /** Submit an answer to a paused `ask_user` question. */
+  onAskUserAnswer?: (pendingId: string, answer: string) => void
+  /** Open the full-screen image viewer for the assistant's output image at index. */
+  onOpenLightbox?: (index: number) => void
+  /** Perform a media action (edit this image, use as reference, delete version). */
+  onImageAction?: (index: number, action: 'edit' | 'reference' | 'delete') => void
+}
+
+export function MessageBubble({ message, streaming, activityGroups, turnSegments, lastEventAt, onViewSubagent, onRegenerate, canRegenerate, onThinkMore, onEditMessage, onContinue, onAskUserAnswer, onOpenLightbox, onImageAction }: MessageBubbleProps) {
+  const [copied, setCopied] = useState(false)
+  const [editing, setEditing] = useState(false)
+  const [draft, setDraft] = useState('')
+  const [saving, setSaving] = useState(false)
+  const [askAnswer, setAskAnswer] = useState('')
+  const copy = () => {
+    navigator.clipboard?.writeText(message.content).then(() => {
+      setCopied(true)
+      setTimeout(() => setCopied(false), 1500)
+    })
+  }
+
+  if (message.role === 'user') {
+    // Images are shown as thumbnails; every other file is a labelled chip. Both
+    // sit ABOVE the message text, matching the composer's preview.
+    const files = (message.attachments ?? []).filter((a) => !a.mime.startsWith('image/'))
+    const imageCount = (message.images ?? []).length
+    return (
+      <div className="group animate-fade-in flex gap-3 px-2">
+        <div className="ml-auto flex max-w-[85%] flex-col items-end gap-1">
+          {(message.images ?? []).length > 0 && (
+            <div className="flex flex-wrap justify-end gap-1.5">
+              {(message.images ?? []).map((src, i) => (
+                <a key={`${i}`} href={src} target="_blank" rel="noopener noreferrer">
+                  <img
+                    src={src}
+                    alt="Attached"
+                    className="h-36 w-36 rounded-xl object-cover border border-white/20 shadow-sm"
+                  />
+                </a>
+              ))}
+            </div>
+          )}
+          {files.length > 0 && (
+            <div className="flex flex-wrap justify-end gap-1.5" data-testid="user-attachments">
+              {files.map((a, i) => (
+                <span
+                  key={`${a.name}-${i}`}
+                  className="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-surface-3 bg-surface-1 px-2 py-1 text-[11px] text-ink-700"
+                  title={`${a.name} (${formatBytes(a.size)})`}
+                >
+                  <FileText size={12} className="shrink-0 text-brand-500" />
+                  <span className="max-w-52 truncate">{a.name}</span>
+                  <span className="shrink-0 text-[10px] text-ink-400">{formatBytes(a.size)}</span>
+                </span>
+              ))}
+            </div>
+          )}
+          {editing ? (
+            <div className="flex w-full flex-col gap-1.5">
+              <textarea
+                value={draft}
+                onChange={(e) => setDraft(e.target.value)}
+                rows={2}
+                autoFocus
+                data-testid="edit-textarea"
+                className="w-full rounded-xl border border-brand-400 bg-surface-0 px-3 py-2 text-[0.95rem] text-ink-900 outline-none"
+              />
+              <div className="flex justify-end gap-2">
+                <button
+                  onClick={() => setEditing(false)}
+                  className="rounded-lg px-2 py-1 text-xs text-ink-500 hover:bg-surface-2"
+                >
+                  Cancel
+                </button>
+                <button
+                  onClick={() => {
+                    const value = draft.trim()
+                    if (!value || saving || !onEditMessage) return
+                    setSaving(true)
+                    void onEditMessage(
+                      (message.conversation_id ?? message.conversationId) as number | string,
+                      message.id,
+                      value,
+                    ).then((ok) => {
+                      setSaving(false)
+                      if (ok) setEditing(false)
+                    })
+                  }}
+                  disabled={saving || !draft.trim()}
+                  className="rounded-lg bg-brand-600 px-3 py-1 text-xs font-medium text-white hover:bg-brand-500 disabled:opacity-50"
+                >
+                  {saving ? 'Saving…' : 'Save'}
+                </button>
+              </div>
+            </div>
+          ) : message.content ? (
+            <div className="rounded-2xl rounded-tr-sm bg-brand-600 px-4 py-2.5 text-[0.95rem] leading-relaxed text-white shadow-sm">
+              {message.content}
+            </div>
+          ) : (
+            <div className="rounded-2xl rounded-tr-sm bg-brand-600 px-3 py-1.5 text-xs text-white/70 shadow-sm">
+              {imageCount > 0
+                ? `Attached ${imageCount} image${imageCount === 1 ? '' : 's'}`
+                : `Attached ${files.length} file${files.length === 1 ? '' : 's'}`}
+            </div>
+          )}
+          {/* Message actions: ALWAYS visible (hover-only buttons were undiscoverable
+              — the user reported never seeing Copy/Edit under sent messages). The
+              previous styling used a very low-contrast icon-only button on the
+              page background, which read as invisible; these are now labelled,
+              bordered controls with a real hover state. */}
+          <div className="flex items-center gap-1 pr-1" data-testid="user-message-actions">
+            <button
+              onClick={() => {
+                setDraft(message.content)
+                setEditing(true)
+              }}
+              className="inline-flex items-center gap-1 rounded-md border border-surface-3 bg-surface-1 px-2 py-1 text-[11px] font-medium text-ink-500 transition-colors hover:border-brand-400 hover:bg-surface-2 hover:text-ink-900"
+              title="Edit message"
+              aria-label="Edit message"
+              data-testid="user-edit-button"
+            >
+              <Pencil size={12} />
+              <span>Edit</span>
+            </button>
+            <button
+              onClick={copy}
+              className="inline-flex items-center gap-1 rounded-md border border-surface-3 bg-surface-1 px-2 py-1 text-[11px] font-medium text-ink-500 transition-colors hover:border-brand-400 hover:bg-surface-2 hover:text-ink-900"
+              title="Copy message"
+              aria-label="Copy message"
+              data-testid="user-copy-button"
+            >
+              {copied ? <Check size={12} className="text-emerald-500" /> : <Copy size={12} />}
+              <span>{copied ? 'Copied' : 'Copy'}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    )
+  }
+
+  // ----- Assistant placeholder / pending (no tokens yet) -----
+  if (message.pending) {
+    return (
+      <div className="animate-fade-in flex gap-3 px-2" role="status" aria-live="polite" data-testid="assistant-loading">
+        <AssistantAvatar variant="generating" />
+        <div className="min-w-0 max-w-[85%]">
+          {turnSegments && turnSegments.length > 0 ? (
+            <TurnTimeline segments={turnSegments} streaming={streaming} lastEventAt={lastEventAt} onViewSubagent={onViewSubagent} />
+          ) : activityGroups && activityGroups.length > 0 ? (
+            <ActivityTimeline groups={activityGroups} streaming={streaming} lastEventAt={lastEventAt} onViewSubagent={onViewSubagent} />
+          ) : (
+            <span className="text-sm text-ink-400">Working…</span>
+          )}
+        </div>
+      </div>
+    )
+  }
+
+  // ----- Empty-completion state (finished but produced no content) -----
+  // A distinct, recoverable terminal: the model finished its turn without writing
+  // any user-facing text, and no tool work was produced. Show a targeted message
+  // rather than a blank success bubble. (Hard generation errors use `failed`.)
+  if (message.emptyResponse) {
+    return (
+      <div className="animate-fade-in flex gap-3 px-2">
+        <AssistantAvatar />
+        <div className="min-w-0 max-w-[85%]">
+          <div className="flex items-center gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-sm text-amber-700 dark:text-amber-400">
+            <AlertTriangle size={15} className="shrink-0" />
+            <span>The assistant finished without generating a response. Please try again.</span>
+          </div>
+          <div className="mt-1 flex items-center gap-1.5">
+            {canRegenerate && onRegenerate && (
+              <button
+                onClick={onRegenerate}
+                className="inline-flex items-center gap-1 rounded p-1 text-[12px] text-ink-400 opacity-0 transition-opacity hover:bg-surface-2 hover:text-ink-500 group-hover:opacity-100"
+                title="Regenerate response"
+              >
+                <RefreshCw size={13} /> Try again
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    )
+  }
+
+  // ----- Assistant failure state -----
+  if (message.failed) {
+    return (
+      <div className="animate-fade-in flex gap-3 px-2">
+        <AssistantAvatar />
+        <div className="min-w-0 max-w-[85%]">
+          <div className="flex items-center gap-2 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-sm text-red-600 dark:text-red-400">
+            <AlertTriangle size={15} className="shrink-0" />
+            {message.content ? (
+              <span>
+                Generation was interrupted. {message.content && <span className="block">{message.content}</span>}
+              </span>
+            ) : (
+              <span>Sorry, something went wrong while generating a response. Please try again.</span>
+            )}
+          </div>
+          <div className="mt-1 flex items-center gap-1.5">
+            <button
+              onClick={copy}
+              className="inline-flex items-center gap-1 rounded p-1 text-[12px] text-ink-400 hover:bg-surface-2 hover:text-ink-500"
+              title="Copy response"
+            >
+              {copied ? <Check size={13} /> : <Copy size={13} />} {copied ? 'Copied' : 'Copy'}
+            </button>
+            {canRegenerate && onRegenerate && (
+              <button
+                onClick={onRegenerate}
+                className="inline-flex items-center gap-1 rounded p-1 text-[12px] text-ink-400 hover:bg-surface-2 hover:text-ink-500"
+                title="Regenerate response"
+              >
+                <RefreshCw size={13} /> Try again
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    )
+  }
+
+  // ----- Completed: normal, empty, or interrupted -----
+  const isEmpty = !message.content.trim()
+
+  return (
+    <div className="group flex gap-3 px-2">
+      <AssistantAvatar />
+      <div className="min-w-0 max-w-[85%]">
+        {turnSegments && turnSegments.length > 0 ? (
+          <TurnTimeline segments={turnSegments} streaming={streaming} lastEventAt={lastEventAt} onViewSubagent={onViewSubagent} />
+        ) : activityGroups && activityGroups.length > 0 ? (
+          <ActivityTimeline groups={activityGroups} streaming={streaming} lastEventAt={lastEventAt} />
+        ) : null}
+        {/* Legacy (server-backed) path has no activity trace: show the same
+            streamlined "Thinking" line the local path renders, never the raw
+            chain-of-thought text. */}
+        {(!activityGroups || activityGroups.length === 0) && message.thinkingActive && (
+          <div className="mb-2 flex items-center gap-2 text-[12px] text-ink-500" data-testid="thinking-line">
+            <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-brand-400" />
+            <span>Thinking</span>
+          </div>
+        )}
+        {message.imaging && (message.outputImages ?? []).length === 0 && (
+          <div className="mb-2 inline-flex items-center gap-1.5 rounded-lg border border-brand-500/20 bg-surface-1 px-3 py-1.5 text-[12px] text-ink-500">
+            <span className="h-1.5 w-1.5 rounded-full animate-pulse bg-brand-400" />
+            Generating image…
+          </div>
+        )}
+        {(message.outputImages ?? []).length > 0 && (
+          <div className="mb-2 flex flex-wrap gap-2">
+            {(message.outputImages ?? []).map((src, i) => {
+              const label = message.imageLabels?.[i]
+              return (
+                <figure key={`${i}`} className="relative group">
+                  <button
+                    onClick={() => onOpenLightbox?.(i)}
+                    title="Open viewer"
+                    className="block rounded-xl border border-surface-3 shadow-sm focus:outline-none focus:ring-2 focus:ring-brand-400"
+                  >
+                    <img
+                      src={src}
+                      alt="Generated"
+                      className="block max-h-64 max-w-full rounded-xl"
+                    />
+                  </button>
+                  {label && (
+                    <figcaption
+                      className={`absolute left-2 top-2 rounded-md px-1.5 py-0.5 text-[10px] font-semibold text-white ${
+                        label.kind === 'edited'
+                          ? 'bg-brand-600/90'
+                          : label.kind === 'generated'
+                            ? 'bg-indigo-500/90'
+                            : 'bg-emerald-600/90'
+                      }`}
+                    >
+                      {label.text}
+                    </figcaption>
+                  )}
+                  <div className="absolute bottom-2 right-2 flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100">
+                    {onImageAction && (
+                      <button
+                        onClick={(e) => {
+                          e.preventDefault()
+                          onImageAction(i, 'edit')
+                        }}
+                        className="rounded-md bg-black/60 px-2 py-1 text-[11px] font-medium text-white hover:bg-black/75"
+                        title="Edit this image"
+                      >
+                        Edit
+                      </button>
+                    )}
+                    <a
+                      href={src}
+                      download={`sing-ai-image-${i + 1}.png`}
+                      onClick={(e) => {
+                        if (!src.startsWith('data:')) {
+                          e.preventDefault()
+                          void downloadRemote(src, `sing-ai-image-${i + 1}.png`)
+                        }
+                      }}
+                      className="rounded-md bg-black/60 px-2 py-1 text-[11px] font-medium text-white hover:bg-black/75"
+                      title="Download"
+                    >
+                      Download
+                    </a>
+                  </div>
+                </figure>
+              )
+            })}
+          </div>
+        )}
+        {turnSegments && turnSegments.length > 0 ? null : isEmpty ? (
+          // Completed but empty: keep the narrative empty once done; never surface
+          // "No response was generated" —
+          // that only belongs to the real-error (failed) branch above.
+          <div className="text-sm text-ink-400 [overflow-wrap:anywhere]">
+            {message.thinkingActive === true ? <span className="text-ink-400">Working…</span> : null}
+          </div>
+        ) : (
+          // Render live Markdown while streaming too (bold, code, lists, math),
+          // so the stream looks styled as it arrives. rehype-katex/remark are
+          // tolerant of partial content; the completed render finalizes it.
+          <div
+            className={`md text-ink-700 dark:text-ink-700 [overflow-wrap:anywhere] ${streaming ? 'streaming-cursor' : ''}`}
+          >
+            <Markdown content={message.content} />
+          </div>
+        )}
+        {message.outputTruncated && !streaming && (
+          <div className="mt-2 flex items-center gap-2 text-[12px] text-amber-600" data-testid="incomplete-banner">
+            <AlertTriangle size={13} />
+            <span>
+              {message.incompleteReason === 'incomplete'
+                ? 'This answer was interrupted and is incomplete.'
+                : 'Output limit reached — this answer is incomplete.'}
+            </span>
+            {onContinue && (
+              <button
+                onClick={onContinue}
+                className="rounded-full border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 font-medium text-amber-700 hover:bg-amber-500/20"
+                title="Continue generating"
+              >
+                Continue generating
+              </button>
+            )}
+          </div>
+        )}
+        {message.pendingQuestion && !streaming && (
+          <div className="mt-2 max-w-sm rounded-xl border border-brand-500/25 bg-surface-1 p-3">
+            <div className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-brand-600">Question</div>
+            <p className="text-sm text-ink-800">{message.pendingQuestion.question}</p>
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {message.pendingQuestion.options.map((opt) => (
+                <button
+                  key={opt}
+                  onClick={() => onAskUserAnswer?.(message.pendingQuestion!.pendingId, opt)}
+                  className="rounded-full border border-brand-400/40 bg-brand-500/10 px-2.5 py-1 text-[12px] font-medium text-brand-700 hover:bg-brand-500/20"
+                >
+                  {opt}
+                </button>
+              ))}
+            </div>
+            {message.pendingQuestion.allowFreeText && (
+              <div className="mt-2 flex items-center gap-1.5">
+                <input
+                  value={askAnswer}
+                  onChange={(e) => setAskAnswer(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      const v = askAnswer.trim()
+                      if (v) onAskUserAnswer?.(message.pendingQuestion!.pendingId, v)
+                    }
+                  }}
+                  placeholder="Type your answer…"
+                  className="w-full rounded-lg border border-surface-3 bg-surface-0 px-2.5 py-1.5 text-[13px] text-ink-900 outline-none focus:border-brand-400"
+                />
+                <button
+                  onClick={() => {
+                    const v = askAnswer.trim()
+                    if (v) onAskUserAnswer?.(message.pendingQuestion!.pendingId, v)
+                  }}
+                  disabled={!askAnswer.trim()}
+                  className="rounded-lg bg-brand-600 px-2.5 py-1.5 text-[12px] font-medium text-white hover:bg-brand-500 disabled:opacity-50"
+                >
+                  Send
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+        <div className="mt-1 flex items-center gap-1.5">
+          {!isEmpty && (
+            <button
+              onClick={copy}
+              className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[11px] font-medium text-ink-400 transition-colors hover:bg-surface-2 hover:text-ink-700"
+              title="Copy message"
+              aria-label="Copy response"
+            >
+              {copied ? <Check size={12} className="text-emerald-500" /> : <Copy size={12} />}
+              <span>{copied ? 'Copied' : 'Copy'}</span>
+            </button>
+          )}
+          {canRegenerate && onRegenerate && (
+            <button
+              onClick={onRegenerate}
+              className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[11px] font-medium text-ink-400 transition-colors hover:bg-surface-2 hover:text-ink-700"
+              title="Regenerate response"
+            >
+              <RefreshCw size={12} /> Regenerate
+            </button>
+          )}
+          {onThinkMore && !streaming && (
+            <button
+              onClick={onThinkMore}
+              className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[11px] font-medium text-ink-400 transition-colors hover:bg-surface-2 hover:text-ink-700"
+              title="Think more before answering"
+            >
+              <BrainCircuit size={12} /> Think
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  )
+}

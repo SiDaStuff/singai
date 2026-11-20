@@ -1,0 +1,94 @@
+import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { render, screen, waitFor, within, fireEvent } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { ThemeProvider } from '../../lib/theme'
+import { ToastProvider } from '../../lib/toast'
+import { ConfirmProvider } from '../../lib/confirm'
+import { Sidebar } from '../Sidebar'
+
+vi.mock('../../lib/auth', () => ({
+  useAuth: () => ({ user: { email: 'me@test.dev', role: 'user' }, logout: vi.fn() }),
+}))
+
+const conversations = [
+  { id: 1, title: 'First chat', created_at: 1, updated_at: 1 },
+  { id: 2, title: 'Second chat', created_at: 2, updated_at: 2 },
+]
+
+function renderSidebar(overrides: Partial<Parameters<typeof Sidebar>[0]> = {}) {
+  return render(
+    <ThemeProvider>
+      <ToastProvider>
+        <ConfirmProvider>
+          <Sidebar
+            open
+            onClose={() => {}}
+            conversations={conversations}
+            activeId={1}
+            onSelect={() => {}}
+            onNew={() => {}}
+          onDeleted={overrides.onDeleted ?? (() => {})}
+          onRenamed={overrides.onRenamed ?? (() => {})}
+          onPin={overrides.onPin ?? (() => {})}
+          onArchive={overrides.onArchive ?? (() => {})}
+          onOpenSettings={() => {}}
+        />
+        </ConfirmProvider>
+      </ToastProvider>
+    </ThemeProvider>,
+  )
+}
+
+beforeEach(() => vi.clearAllMocks())
+
+describe('Sidebar conversation mutations', () => {
+  it('delegates a rename to onRenamed with the confirmed title', async () => {
+    const onRenamed = vi.fn().mockResolvedValue(undefined)
+    const user = userEvent.setup()
+    renderSidebar({ onRenamed })
+
+    await waitFor(() => screen.getByText('First chat'))
+    const renameButtons = screen.getAllByTitle('Rename')
+    await user.click(renameButtons[0])
+    const input = screen.getByDisplayValue('First chat')
+    await user.clear(input)
+    await user.type(input, 'Renamed chat')
+    await user.keyboard('{Enter}')
+
+    await waitFor(() => expect(onRenamed).toHaveBeenCalledWith(1, 'Renamed chat'))
+    // Edit mode exits (the inline rename input is gone).
+    expect(screen.queryByDisplayValue('Renamed chat')).not.toBeInTheDocument()
+  })
+
+  it('delegates a confirmed delete to onDeleted and surfaces its failure', async () => {
+    const onDeleted = vi.fn().mockRejectedValue(new Error('server error'))
+    const user = userEvent.setup()
+    renderSidebar({ onDeleted })
+
+    await waitFor(() => screen.getByText('First chat'))
+    const deleteButtons = screen.getAllByTitle('Delete')
+    await user.click(deleteButtons[0])
+    // Confirm via the custom modal popup.
+    const dialog = await screen.findByRole('dialog')
+    await user.click(within(dialog).getByRole('button', { name: 'Delete' }))
+
+    await waitFor(() => expect(onDeleted).toHaveBeenCalledWith(1))
+    // The parent's rejection is surfaced as an error toast.
+    expect(await screen.findByText('server error')).toBeInTheDocument()
+  })
+
+  it('delegates pin + archive to onPin/onArchive', async () => {
+    const onPin = vi.fn()
+    const onArchive = vi.fn()
+    renderSidebar({ onPin, onArchive })
+
+    await waitFor(() => screen.getByText('First chat'))
+    // The action buttons are only revealed on hover (opacity); fireEvent bypasses
+    // the pointer-events visibility guard to assert the delegation logic.
+    screen.getAllByTitle('Pin')[0] && fireEvent.click(screen.getAllByTitle('Pin')[0])
+    expect(onPin).toHaveBeenCalledWith(1, true)
+
+    fireEvent.click(screen.getAllByTitle('Archive')[0])
+    expect(onArchive).toHaveBeenCalledWith(1, true)
+  })
+})

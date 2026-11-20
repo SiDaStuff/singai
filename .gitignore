@@ -1,0 +1,77 @@
+# ------------------------------------------------------------------------------
+# Sing AI — Rust
+# ------------------------------------------------------------------------------
+backend/target/
+**/target/
+**/*.rs.bk
+
+# ------------------------------------------------------------------------------
+# Environment files — NEVER commit real values. Existing .env files are not to
+# be modified; this only ensures they are never tracked.
+# ------------------------------------------------------------------------------
+**/.env
+**/.env.*
+**/.env.local
+**/.env.development
+**/.env.development.local
+**/.env.test
+**/.env.test.local
+**/.env.production
+**/.env.production.local
+**/.env.qa
+# ...but keep the documented example templates
+!**/.env.example
+!**/.env.local.example
+
+# ------------------------------------------------------------------------------
+# Database & local data
+# ------------------------------------------------------------------------------
+sing-ai/**/data/
+backend/data/
+data/
+**/data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+restore_temp.db*
+*.db-journal
+backend/.test-target*
+
+# ------------------------------------------------------------------------------
+# Node / frontend
+# ------------------------------------------------------------------------------
+node_modules/
+**/node_modules/
+frontend/dist/
+**/dist/
+frontend/.vite/
+**/.vite/
+**/coverage/
+**/.nyc_output/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# ------------------------------------------------------------------------------
+# Logs
+# ------------------------------------------------------------------------------
+*.log
+logs/
+frontend/e2e/run-logs/
+
+# Generated per-run isolated-e2e Vite configs (the runner creates + cleans these).
+frontend/e2e/vite.isolated.*.mjs
+
+# ------------------------------------------------------------------------------
+# Editor / OS
+# ------------------------------------------------------------------------------
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db

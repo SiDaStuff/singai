@@ -1,0 +1,80 @@
+//! Tool-call orchestration.
+//!
+//! Provides a single entry point the chat layer uses to run a model-proposed
+//! tool call: validate arguments, check permissions (global + per-user), bound
+//! the per-turn budget, execute with a timeout, and return a structured result.
+//! The model is never allowed to call an unregistered or unpermitted tool.
+
+use serde_json::Value;
+
+use super::errors::ToolError;
+use super::registry::{ToolContext, ToolRegistry, TurnBudget};
+
+/// Run one model-proposed tool call.
+///
+/// Returns either a completed result, a rejected reason (validation/permission/
+/// timeout), or — when the turn budget is exhausted — a rejection telling the
+/// model to stop proposing tools.
+pub async fn run_tool_call(
+    registry: &ToolRegistry,
+    ctx: &ToolContext,
+    tool_id: &str,
+    args: &Value,
+    budget: &mut TurnBudget,
+) -> Result<Value, ToolError> {
+    if !budget.available() {
+        return Err(ToolError::failure(
+            "Too many tool calls in this turn already. Stop and answer.",
+        ));
+    }
+
+    // Count EVERY attempted call here — this is the single authoritative budget
+    // increment, so calls that fail validation or permission (before reaching
+    // `registry.execute`) still count and the caller's loop always terminates.
+    budget.used += 1;
+
+    // Registration + validation.
+    let validated = registry.validate(tool_id, args)?;
+
+    // Permission: global enabled + per-user access (server-authoritative).
+    let exists = registry.exists(tool_id);
+    let globally_enabled = registry.is_enabled(&ctx.db, tool_id).await?;
+    let permitted =
+        super::permissions::user_may_use(&ctx.db, exists, globally_enabled, ctx.user_id, tool_id)
+            .await?;
+    if !permitted {
+        return Err(ToolError::unavailable(
+            "You don't have permission to use this tool.",
+        ));
+    }
+
+    // Execute (registry.execute honour the budget + timeout + usage accounting).
+    let outcome = registry.execute(ctx, tool_id, &validated, budget).await?;
+
+    match (outcome.result, outcome.rejected) {
+        (Some(v), _) => Ok(v),
+        (None, Some(rej)) => Err(rej),
+        (None, None) => Err(ToolError::failure("tool returned no result")),
+    }
+}
+
+/// The JSON schema map (tool_id -> schema) exposed to models that support function
+/// calling. Only tools the user is permitted to use are included.
+pub async fn permitted_schemas(registry: &ToolRegistry, ctx: &ToolContext) -> Vec<(String, Value)> {
+    let mut out = Vec::new();
+    for def in registry.definitions() {
+        let exists = registry.exists(def.id);
+        let enabled = registry
+            .is_enabled(&ctx.db, def.id)
+            .await
+            .unwrap_or_default();
+        if let Ok(true) =
+            super::permissions::user_may_use(&ctx.db, exists, enabled, ctx.user_id, def.id).await
+        {
+            if let Some(schema) = registry.schema(def.id) {
+                out.push((def.id.to_string(), schema));
+            }
+        }
+    }
+    out
+}

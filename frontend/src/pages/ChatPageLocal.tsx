@@ -1,0 +1,2445 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { Menu, AlertTriangle, FileText } from 'lucide-react'
+import { metaApi, inferChat, convApi, type LimitInfo, type ModelInfo, type ToolActivity, type AttachmentInput } from '../lib/api'
+import { Composer, type PendingAttachment } from '../components/Composer'
+import { MessageBubble } from '../components/MessageBubble'
+import { Sidebar } from '../components/Sidebar'
+import { SettingsModal } from '../components/SettingsModal'
+import { MigrationModal } from '../components/MigrationModal'
+import { ImageLightbox } from '../components/ImageLightbox'
+import { SingAIMark } from '../components/SingAILogo'
+import { useAuth } from '../lib/auth'
+import { useToast } from '../lib/toast'
+import { useConfirm } from '../lib/confirm'
+import { errorMessage } from '../lib/mutation'
+import { useSmartScroll } from '../lib/useSmartScroll'
+import * as convStore from '../lib/storage/conversations'
+import * as msgStore from '../lib/storage/messages'
+import * as attStore from '../lib/storage/attachments'
+import * as pqStore from '../lib/storage/pendingQuestions'
+import * as summaryStore from '../lib/storage/summaries'
+import * as docStore from '../lib/storage/documents'
+import type { LocalDocument } from '../lib/storage/documents'
+import { methodForKind, mimeForExtension, kindLabel } from '../lib/fileKinds'
+import { newId, type LocalConversation, type LocalMessage, type LocalMessageAttachment } from '../lib/storage/interface'
+import { saveMediaContext, selectMediaForTurn, storedToAttachment } from '../lib/mediaContext'
+import { buildStickyAttachments } from '../lib/attachmentContext'
+import { enableLocalToolBridge, disableLocalToolBridge, type ExecutionContract } from '../lib/localTools'
+import { HtmlPreviewModal } from '../components/HtmlPreviewModal'
+import { SubagentDetailModal } from '../components/SubagentDetailModal'
+import { createLatestThrottle, createCoalescedPersist } from '../lib/streaming'
+import * as taskEngine from '../lib/taskEngine'
+import * as taskPlanStore from '../lib/storage/taskPlans'
+import type { TaskPlanRecord } from '../lib/storage/taskPlans'
+import { planStatusFromTasks } from '../lib/taskEngine'
+import { TaskPanel } from '../components/TaskPanel'
+import { DevStatsPanel, type TurnStats } from '../components/DevStatsPanel'
+import { isDevMode } from '../lib/devMode'
+import {
+  groupTrace,
+  emptyTrace,
+  upsertActivity,
+  settleAll,
+  settleItem,
+  collapseDuplicateFailures,
+  humanizeTool,
+  toolNarrative,
+  appendText,
+  appendThinking,
+  settleThinking,
+  pushActivitySegment,
+  settleActivitySegment,
+  settleAllSegments,
+  resetTextSegments,
+  reconcileTextSegments,
+  type ActivityGroup,
+  type ActivityStatus,
+  type ActivityTrace,
+  type TurnSegment,
+} from '../lib/activity'
+import { buildContextForTurn, indicatorEstimate } from '../lib/contextManager'
+import { compactConversation } from '../lib/compaction'
+import { ContextIndicator, type ContextIndicatorData } from '../components/ContextIndicator'
+
+/** Lifecycle kinds that are internal plumbing and never rendered in the transcript. */
+const HIDDEN_ACTIVITY_KINDS = new Set(['context', 'request', 'saving', 'capability'])
+
+/**
+ * A message in the local-first view: the persisted `LocalMessage` plus transient
+ * UI state (streaming, thinking, tool activity, image previews).
+ */
+interface ViewMessage extends LocalMessage {
+  pending?: boolean
+  failed?: boolean
+  streaming?: boolean
+  thinking?: string
+  thinkingActive?: boolean
+  thinkingTitle?: string
+  toolActivity?: ToolActivity[]
+  /** Live per-subagent status keyed by delegate tool-call id (Phase 4D). */
+  subagents?: Record<string, { role: string; status: string; message?: string; retryable?: boolean; output?: string }>
+  /** Image data URLs the user attached (shown above their text). */
+  images?: string[]
+  /** Generated/edited image data URLs produced by image tools. */
+  outputImages?: string[]
+  /** The local media record id for each output image (parallel to outputImages). */
+  outputMediaIds?: string[]
+  /** Version/kind label for each output image (parallel), e.g. "Edited". */
+  imageLabels?: { text: string; kind: 'generated' | 'edited' | 'upload' }[]
+  /** True when the response hit the provider output-token limit (offer Continue). */
+  outputTruncated?: boolean
+  /** Why the response was truncated/interrupted: 'length' | 'incomplete'. */
+  incompleteReason?: 'length' | 'incomplete'
+  /** True when the turn finished normally but produced no user-facing content
+   *  (a distinct recoverable terminal, not a blank success). */
+  emptyResponse?: boolean
+  /** An ask_user pause: the assistant asked the user a question and is waiting. */
+  pendingQuestion?: {
+    pendingId: string
+    question: string
+    options: string[]
+    allowFreeText: boolean
+    conversationId: string
+  }
+  imaging?: boolean
+}
+
+export function ChatPageLocal() {
+  const { user } = useAuth()
+  const toast = useToast()
+  const confirm = useConfirm()
+  const accountId = String(user?.id ?? 'guest')
+  const [sidebarOpen, setSidebarOpen] = useState(false)
+  const [conversations, setConversations] = useState<LocalConversation[]>([])
+  const [activeId, setActiveId] = useState<string | null>(null)
+  const [messages, setMessages] = useState<ViewMessage[]>([])
+  const [models, setModels] = useState<ModelInfo[]>([])
+  const [limits, setLimits] = useState<LimitInfo | null>(null)
+  const [model, setModel] = useState('')
+  /** The friendly display name of the model the backend RESOLVED for this turn,
+   *  when the user's selected model was "auto". Shown briefly as "Auto · using X". */
+  const [autoResolvedModel, setAutoResolvedModel] = useState<string | null>(null)
+  const [streaming, setStreaming] = useState(false)
+  const [showSettings, setShowSettings] = useState(false)
+  const [showMigration, setShowMigration] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  /** The live task plan for the active conversation (re-read on change; undefined = none). */
+  const [taskPlan, setTaskPlan] = useState<TaskPlanRecord | undefined>(undefined)
+  const taskPlanRefresh = useRef<number>(0)
+  /** Full-screen image lightbox state, when a viewer is open. */
+  const [lightbox, setLightbox] = useState<{ images: string[]; index: number } | null>(null)
+  /** An image the user chose to edit/use-as-reference; forwarded on the next send. */
+  const pendingImageRef = useRef<{ name: string; mime: string; dataUrl: string } | null>(null)
+  /** Latest context-usage estimate for the subtle indicator (Part 5). */
+  const [contextInfo, setContextInfo] = useState<ContextIndicatorData | null>(null)
+  /** Epoch ms of the most recent stream event for the live turn. A REF (not
+   *  state) so a token burst never triggers a render; the timeline's own ticker
+   *  reads it to decide whether the turn has gone silent. */
+  const lastEventAtRef = useRef(0)
+  const getLastEventAt = useCallback(() => lastEventAtRef.current, [])
+
+  const activeRef = useRef<string | null>(null)
+  activeRef.current = activeId
+  const stopRef = useRef<(() => void) | null>(null)
+  /** Conversation captured by the currently in-flight turn. Local-tool requests
+   *  must stay bound to this chat even if the user switches chats mid-stream. */
+  const turnConvRef = useRef<string | null>(null)
+  const streamingAssistantId = useRef<string | null>(null)
+  const userCancelledRef = useRef(false)
+  // Unified live-activity trace for the current assistant turn (ephemeral UI state,
+  // never persisted). Built from the same SSE events that drive the other systems.
+  const activityTrace = useRef<ActivityTrace>(emptyTrace())
+  const [activityGroups, setActivityGroups] = useState<ActivityGroup[]>([])
+  /** The interleaved transcript for the live turn: answer text, reasoning phases,
+   *  and tool steps in the order they happened. This is what renders inline in the
+   *  conversation (Copilot-style), instead of a summary block above the answer. */
+  const [turnSegments, setTurnSegments] = useState<TurnSegment[]>([])
+  const turnSegmentsRef = useRef<TurnSegment[]>([])
+  /** The assistant message id this turn's activity timeline belongs to. */
+  const activityOwnerRef = useRef<string | null>(null)
+  /** The id of the CURRENT reasoning phase's activity line. Cleared when the
+   *  phase ends (answer text or a tool call), so a later reasoning phase gets a
+   *  NEW "Thinking" line instead of overwriting the earlier one. */
+  const thinkingPhaseRef = useRef<string | null>(null)
+  /** Monotonic counter for reasoning-phase ids (unique per turn). */
+  const thinkingPhaseSeq = useRef(0)
+  /** Live messages of the conversation that is currently streaming. Switching
+   *  away must not lose them: the persisted snapshot lags the stream, so we keep
+   *  the in-memory list and restore it when the user comes back. */
+  const liveMessagesRef = useRef<{ convId: string; messages: ViewMessage[] } | null>(null)
+  /** Turn-scoped execution contract registered by `begin_task_execution` (if any). */
+  const executionContractRef = useRef<ExecutionContract | null>(null)
+  /** Whether ANY task ACTUALLY advanced this turn — i.e. an `update_task` or
+   *  `complete_task` SUCCESS event moved work forward (NOT `begin_task_execution`,
+   *  which only declares scope). The execution-completion guard uses this to tell
+   *  "the model really executed tasks" from "the model declared then just talked". */
+  const tasksAdvancedRef = useRef(false)
+  // The effort level the user last chose in the composer. Follow-up turns
+  // (continue / regenerate / reconnect-resume / ask_user resume / edit-regen)
+  // inherit it instead of silently dropping to 'medium' — High effort must stay
+  // High across a turn's whole lifecycle, not just its first request.
+  const lastEffortRef = useRef<string>('medium')
+  /** Latest per-turn dev-stats (Developer mode panel). */
+  const [devStats, setDevStats] = useState<TurnStats | null>(null)
+  const devMode = isDevMode()
+  /** Persistent documents for the active conversation (agent/subagent file workspace). */
+  const [documents, setDocuments] = useState<LocalDocument[]>([])
+  /** Document currently open in the sandboxed HTML preview popup. */
+  const [previewingDoc, setPreviewingDoc] = useState<LocalDocument | null>(null)
+  /** Subagent currently open in its detail popup (from a message's subagents map). */
+  const [viewingSubagent, setViewingSubagent] = useState<{
+    callId: string
+    role: string
+    status: string
+    message?: string
+    retryable?: boolean
+    output?: string
+  } | null>(null)
+  /** Document currently being edited inline (name + live content draft). */
+  const [editingDoc, setEditingDoc] = useState<{ name: string; content: string } | null>(null)
+
+  const refreshDocs = useCallback(async (convId: string | null) => {
+    if (!convId) {
+      setDocuments([])
+      return
+    }
+    try {
+      const docs = await docStore.listConversationDocuments(accountId, convId)
+      if (activeRef.current === convId) setDocuments(docs)
+    } catch {
+      /* storage may be unavailable in private mode */
+    }
+  }, [accountId])
+
+  /** Delete a persistent document from the active conversation. */
+  const deleteDoc = useCallback(async (name: string) => {
+    const cid = activeRef.current
+    if (!cid) return
+    await docStore.deleteDocument(accountId, name, cid)
+    if (cid) await refreshDocs(cid)
+    if (previewingDoc?.name === name) setPreviewingDoc(null)
+    if (editingDoc?.name === name) setEditingDoc(null)
+  }, [accountId, editingDoc, previewingDoc, refreshDocs])
+
+  /** Save an inline-edited document's content back to the store, preserving name/kind. */
+  const saveEditedDoc = useCallback(async () => {
+    if (!editingDoc) return
+    const cid = activeRef.current
+    if (!cid) return
+    const doc = await docStore.getDocument(accountId, editingDoc.name, cid)
+    if (doc) {
+      doc.content = editingDoc.content
+      doc.updatedAt = Date.now()
+      await docStore.putDocument(doc)
+    }
+    if (cid) await refreshDocs(cid)
+    setEditingDoc(null)
+  }, [accountId, editingDoc, refreshDocs])
+  /** True if this turn actually called a task-engine/plan-advancing tool. Used as a
+   *  reliable (model-independent) false-completion guard: a plan with outstanding
+   *  work returned from a turn that touched NOTHING is a false completion. */
+  const planToolsTouchedRef = useRef(false)
+  /** Outstanding remaining tasks from the last execution contract (for the UI). */
+  const [incompleteExecution, setIncompleteExecution] = useState<{ remaining: { id: string; title: string; status: string }[] } | null>(null)
+  /** An assistant turn that was STILL STREAMING when the page refreshed (persisted
+   *  `generation.pending`). Set on mount reconcile so a "Continue" affordance can
+   *  resume it in the same bubble after reconnect. */
+  const [reconnectContinue, setReconnectContinue] = useState<{ assistantId: string; content: string } | null>(null)
+
+  /** Update the activity trace and refresh its grouped view (imperative, turn-scoped). */
+  /** Replace the live turn's segments (ref first so the stream never reads stale). */
+  const applySegments = useCallback((fn: (s: TurnSegment[]) => TurnSegment[]) => {
+    turnSegmentsRef.current = fn(turnSegmentsRef.current)
+    setTurnSegments(turnSegmentsRef.current)
+  }, [])
+  const pushActivity = useCallback((a: Parameters<typeof upsertActivity>[1]) => {
+    const t = upsertActivity(activityTrace.current, a)
+    activityTrace.current = collapseDuplicateFailures(t)
+    setActivityGroups(groupTrace(activityTrace.current))
+    // Mirror real work into the interleaved transcript. Reasoning is owned by the
+    // thinking handler (it carries the streamed text), and lifecycle plumbing is
+    // never rendered, so both are skipped here.
+    if (a.kind !== 'thinking' && !HIDDEN_ACTIVITY_KINDS.has(a.kind)) {
+      applySegments((s) =>
+        pushActivitySegment(s, {
+          id: a.id,
+          label: a.label,
+          detail: a.detail,
+          status: a.status ?? 'active',
+          startedAt: a.startedAt,
+        }),
+      )
+    }
+  }, [applySegments])
+  const settleActivity = useCallback((id: string, status: ActivityStatus) => {
+    // No-op when the row is absent or already terminal: this is called on every
+    // streamed token to close the "Continuing the work" stage, and re-rendering
+    // the whole timeline per token would undo the streaming throttle.
+    const existing = activityTrace.current.items.find((a) => a.id === id)
+    if (!existing || (existing.status !== 'active' && existing.status !== 'queued')) return
+    const t = settleItem(activityTrace.current, id, status)
+    activityTrace.current = t
+    setActivityGroups(groupTrace(t))
+    applySegments((s) => settleActivitySegment(s, id, status))
+  }, [applySegments])
+  /** Mark every running activity terminal (done, cancelled, or failed). */
+  const settleCurrentActivity = useCallback((status: ActivityStatus) => {
+    const t = settleAll(activityTrace.current, status)
+    activityTrace.current = t
+    setActivityGroups(groupTrace(t))
+    applySegments((s) => settleAllSegments(s, status))
+  }, [applySegments])
+  /** Per-turn flush of partial assistant content (Stop/cancel durability). */
+  const turnFlushRef = useRef<(() => void) | null>(null)
+
+  const scroll = useSmartScroll<HTMLDivElement>({ follow: streaming, contentKey: messages.length })
+  const scrollRef = scroll.ref
+
+  // Identify the currently streaming assistant message so deltas append only to it.
+  const streamTargetRef = useRef<string | null>(null)
+
+  // Load models + limits + conversations on mount.
+  useEffect(() => {
+    void (async () => {
+      try {
+        const [modelList, lims, convs] = await Promise.all([
+          metaApi.models(),
+          metaApi.limits(),
+          convStore.listConversations(accountId),
+        ])
+        setModels(modelList)
+        setLimits(lims)
+        setConversations(convs)
+        if (modelList.length > 0) setModel(modelList[0].full_id)
+        // Offer migration only when there are NO local conversations but the
+        // server still holds some (a one-time move; never auto-deletes).
+        if (convs.length === 0) {
+          try {
+            const serverConvs = await convApi.list()
+            if (serverConvs.length > 0) setShowMigration(true)
+          } catch {
+            /* server unreachable — skip migration offer */
+          }
+        }
+        // Restore last active conversation if present.
+        const stored = localStorage.getItem(`singai:localactive:${accountId}`)
+        if (stored && convs.some((c) => c.id === stored)) setActiveId(stored)
+      } catch (e) {
+        setError(errorMessage(e))
+      }
+    })()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [accountId])
+
+  // Load messages when switching conversations.
+  useEffect(() => {
+    // Documents are PER CHAT: on any switch (or new chat) the workspace panel,
+    // the open preview popup and the inline editor must all reset so a previous
+    // conversation's documents never leak into the current view.
+    setDocuments([])
+    setPreviewingDoc(null)
+    setEditingDoc(null)
+    if (activeId === null) {
+      setMessages([])
+      setDocuments([])
+      scroll.jumpToLatest()
+      return
+    }
+    localStorage.setItem(`singai:localactive:${accountId}`, activeId)
+    void refreshDocs(activeId)
+    scroll.jumpToLatest()
+    // A turn that is STILL STREAMING in this session owns the live message list.
+    // Reloading from IndexedDB would show a stale snapshot (persistence is
+    // coalesced ~500ms) and drop the in-flight bubble, so keep the live state and
+    // only refresh the document list. This is what makes switching away and back
+    // mid-stream seamless instead of showing a "resume" banner.
+    if (streamingAssistantId.current !== null && turnConvRef.current === activeId) {
+      // Restore the LIVE list captured while streaming (the persisted snapshot
+      // lags by up to ~500ms and would drop the in-flight bubble).
+      const cached = liveMessagesRef.current
+      if (cached && cached.convId === activeId) {
+        setMessages(cached.messages.map((m) =>
+          String(m.id) === streamingAssistantId.current ? { ...m, streaming: true } : m,
+        ))
+      }
+      return
+    }
+    let cancelled = false
+    void (async () => {
+      try {
+        const rows = await msgStore.listMessages(accountId, activeId)
+        if (cancelled) return
+        let view = rows.map((m) => ({ ...m }))
+        // Hydrate generated/edited images back into the visible message on load:
+        // the raw data URLs aren't persisted in the message row (only the media
+        // ids are), so reload them from the attachments store so images survive a
+        // refresh without being re-sent.
+        try {
+          const hydrated = await Promise.all(
+            view.map(async (m) => {
+              const mediaIds = (m as { outputMediaIds?: string[] }).outputMediaIds
+              if (m.role !== 'assistant' || !mediaIds || mediaIds.length === 0) return m
+              const urls: string[] = []
+              for (const mid of mediaIds) {
+                const att = await attStore.getAttachment(accountId, mid)
+                if (att) {
+                  try {
+                    urls.push(await attStore.blobToDataUrl(att))
+                  } catch {
+                    /* skip a missing/corrupt media record */
+                  }
+                }
+              }
+              return { ...m, outputImages: urls }
+            }),
+          )
+          view = hydrated
+        } catch {
+          /* non-fatal: images restore best-effort */
+        }
+        // Restore any paused ask_user question for this conversation (survives
+        // refresh / navigation): attach it to the last assistant message.
+        const pending = await pqStore.listPendingQuestions(accountId)
+        const fresh = pending.find((p) => p.conversationId === activeId && !p.answer)
+        if (fresh) {
+          const lastAssistant = [...view].reverse().find((m) => m.role === 'assistant')
+          if (lastAssistant) {
+            view = view.map((m) =>
+              m.id === lastAssistant.id
+                ? {
+                    ...m,
+                    pendingQuestion: {
+                      pendingId: fresh.id,
+                      question: fresh.question,
+                      options: fresh.options,
+                      allowFreeText: fresh.allowFreeText,
+                      conversationId: activeId,
+                    },
+                  }
+                : m,
+            )
+          }
+        }
+        // RECONNECT-CONTINUE reconcile: if the most recent assistant message has a
+        // PERSISTED in-flight marker (its row was written with `generation.pending`
+        // while a stream was still running, then the page refreshed), surface a
+        // "Continue" affordance so the interrupted generation can be resumed in the
+        // same bubble - matching the ask_user pause that already survives refresh.
+        // Only when it has actual text to continue from; key on the persisted flag,
+        // not retained JS refs (all turn refs are reset on mount / lost on unload).
+        const lastAssistant = [...view].reverse().find((m) => m.role === 'assistant')
+        const lastGen = (lastAssistant as { generation?: { pending?: boolean } } | undefined)?.generation
+        // Derive purely from the currently-loaded view so this stays correct across
+        // conversation switches with no stale-closure dependency on prior state.
+        // Skip when the turn is an ask_user pause (that has its own restore path and
+        // its own question card - the resume banner would double up).
+        //
+        // CRITICAL: a turn that is STILL STREAMING in this session is not an
+        // interrupted turn. Switching chats mid-stream keeps the stream alive, so
+        // the persisted `pending` marker is expected and must NOT be presented as
+        // "your last response was still being written when this page refreshed".
+        // Only a marker left behind by a real page reload qualifies.
+        const liveTurnHere =
+          streamingAssistantId.current !== null &&
+          lastAssistant !== undefined &&
+          String(lastAssistant.id) === streamingAssistantId.current
+        if (
+          !fresh &&
+          !liveTurnHere &&
+          lastAssistant &&
+          lastGen?.pending === true &&
+          (lastAssistant.content ?? '').trim() !== ''
+        ) {
+          setReconnectContinue({ assistantId: String(lastAssistant.id), content: lastAssistant.content })
+        } else {
+          setReconnectContinue(null)
+        }
+        setMessages(view)
+      } catch (e) {
+        if (!cancelled) setError(errorMessage(e))
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeId, accountId])
+
+  // ---- LIVE context stats ------------------------------------------------
+  // Recompute the context indicator as the conversation grows, edits, or compacts
+  // — not just at send time. Debounced so streaming delta bursts (which setMessages
+  // heavily) collapse into one recompute. Reads live IndexedDB history via the
+  // same pure budgeting path the send uses; `sendIn` still sets an accurate value
+  // at send time, this keeps it fresh afterward.
+  useEffect(() => {
+    if (activeId === null) {
+      setContextInfo(null)
+      return
+    }
+    const timer = setTimeout(async () => {
+      const selectedModel = models.find((m) => m.full_id === model) ?? { full_id: model }
+      try {
+        const build = await buildContextForTurn(accountId, activeId, '', selectedModel, { keepRecentWindow: 14 })
+        const est = indicatorEstimate(build)
+        setContextInfo({
+          used: est.used,
+          capacity: est.capacity,
+          reservedOutput: est.reservedOutput,
+          unknown: est.capacity === 0,
+          summarized: !!build.summary,
+          approximate: !est.exact,
+        })
+      } catch {
+        /* storage unavailable in private mode — leave the indicator as-is */
+      }
+    }, 350)
+    return () => clearTimeout(timer)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [messages, activeId, accountId, model])
+
+  // New chat: show the "Welcome, {name} / Start a new conversation" empty state.
+  // We do NOT create a placeholder conversation: activeId is null, so the empty
+  // state renders, and a conversation is created fresh only when the user actually
+  // sends a message (sendMessage handles activeId===null).
+  const newConversation = async () => {
+    setActiveId(null)
+    setMessages([])
+    setIncompleteExecution(null)
+    setDocuments([])
+    setPreviewingDoc(null)
+    setEditingDoc(null)
+    scroll.jumpToLatest()
+  }
+
+  const ensureConv = async (id: string) => {
+    const existing = await convStore.getConversation(accountId, id)
+    if (existing) return
+    const now = Date.now()
+    await convStore.putConversation(accountId, {
+      id,
+      accountId,
+      title: 'New conversation',
+      pinned: false,
+      archived: false,
+      createdAt: now,
+      updatedAt: now,
+    })
+  }
+
+  const refreshList = async () => {
+    setConversations(await convStore.listConversations(accountId))
+  }
+
+  /** Re-read the live task plan for the active conversation from IndexedDB. */
+  const refreshPlan = async (convId: string | null) => {
+    if (!convId) {
+      setTaskPlan(undefined)
+      return
+    }
+    const p = await taskPlanStore.latestPlan(accountId, convId)
+    if (activeRef.current === convId) setTaskPlan(p)
+  }
+
+  // Load the active conversation's task plan on switch; restore after refresh.
+  useEffect(() => {
+    void refreshPlan(activeId)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [accountId, activeId, taskPlanRefresh.current])
+
+  const handleDeleted = async (id: string | number) => {
+    const cid = String(id)
+    // Delete every conversation-scoped local record.
+    await convStore.deleteConversation(accountId, cid)
+    await msgStore.deleteConversationMessages(accountId, cid)
+    await attStore.deleteConversationAttachments(accountId, cid)
+    await docStore.deleteConversationDocuments(accountId, cid)
+    await taskPlanStore.deleteConversationTaskPlans(accountId, cid)
+    await summaryStore.deleteSummary(accountId, cid)
+    for (const pending of await pqStore.listPendingQuestions(accountId)) {
+      if (pending.conversationId === cid) {
+        await pqStore.deletePendingQuestion(accountId, pending.id)
+      }
+    }
+    if (activeRef.current === cid) {
+      setActiveId(null)
+      setMessages([])
+      setDocuments([])
+      setTaskPlan(undefined)
+      setPreviewingDoc(null)
+      setEditingDoc(null)
+    }
+    await refreshList()
+  }
+
+  const handleRenamed = async (id: string | number, title: string) => {
+    const cid = String(id)
+    await convStore.updateTitle(accountId, cid, title)
+    setConversations((p) => p.map((c) => (c.id === cid ? { ...c, title } : c)))
+  }
+
+  const handlePinned = async (id: string | number, pinned: boolean) => {
+    await convStore.setPinned(accountId, String(id), pinned)
+    setConversations((p) => p.map((c) => (c.id === String(id) ? { ...c, pinned } : c)))
+  }
+
+  const handleArchived = async (id: string | number, archived: boolean) => {
+    await convStore.setArchived(accountId, String(id), archived)
+    setConversations((p) => p.map((c) => (c.id === String(id) ? { ...c, archived } : c)))
+  }
+
+  // ----------------------------------------------------------------------
+  // Sending a turn: save user message + media, build context, infer, stream.
+  // ----------------------------------------------------------------------
+  const sendMessage = async (content: string, level: string, attachments?: PendingAttachment[]) => {
+    const text = content.trim() || (attachments && attachments.length > 0 ? '[attachment]' : '')
+    // If the user chose an image to edit / use-as-reference, forward it with this
+    // turn so the media context targets it explicitly (no re-upload).
+    const ref = pendingImageRef.current
+    let combined = attachments
+    if (ref) {
+      const refAtt: PendingAttachment = { name: ref.name, mime: ref.mime, size: 0, dataUrl: ref.dataUrl }
+      combined = combined ? [...combined, refAtt] : [refAtt]
+      pendingImageRef.current = null
+    }
+    let convId = activeRef.current
+    if (convId === null) {
+      convId = newId()
+      setActiveId(convId)
+      await ensureConv(convId)
+      // Show the new conversation in the sidebar IMMEDIATELY (titled from the
+      // first message) instead of only after the turn completes. Otherwise a
+      // user who switches chats mid-stream cannot navigate back to it.
+      const head = text.trim().slice(0, 60) || 'New conversation'
+      const c = await convStore.getConversation(accountId, convId)
+      if (c) {
+        if (!c.title || c.title === 'New conversation') c.title = head
+        await convStore.putConversation(accountId, c)
+      }
+      await refreshList()
+    }
+    lastEffortRef.current = level
+    await sendIn(convId, text, { thinkingLevel: level, attachments: combined })
+  }
+
+  // Persist whatever content was actively streaming when the user navigates away
+  // / refreshes, so a mid-stream refresh does not lose the text already written
+  // and the persisted `generation.pending` marker lets a reconnect offer Continue.
+  // Best-effort: any IndexedDB write that commits before the tab unloads survives;
+  // pagehide/beforeunload are the last chance to force a drain.
+  useEffect(() => {
+    const onHiding = () => {
+      void turnFlushRef.current?.()
+    }
+    window.addEventListener('pagehide', onHiding)
+    window.addEventListener('beforeunload', onHiding)
+    return () => {
+      window.removeEventListener('pagehide', onHiding)
+      window.removeEventListener('beforeunload', onHiding)
+    }
+  }, [])
+
+  const sendIn = async (
+    convId: string,
+    content: string,
+    opts?: {
+      appendUser?: boolean
+      thinkingLevel?: string
+      attachments?: PendingAttachment[]
+      /** Continue an existing partial response: reuse ITS assistant message id and
+       *  pre-seed the accumulated content so this turn EXTENDS the same bubble. */
+      continuePartial?: { assistantId: string; priorContent: string }
+    },
+  ) => {
+    if (streaming) return
+    turnConvRef.current = convId
+    enableLocalToolBridge(
+      accountId,
+      convId,
+      () => {
+        taskPlanRefresh.current += 1
+      },
+      (contract) => {
+        if (streamTargetRef.current !== null) executionContractRef.current = contract
+      },
+    )
+    scroll.jumpToLatest()
+    const appendUser = opts?.appendUser ?? true
+    // Follow-up turns inherit the user's selected effort (never silently Medium).
+    const thinkingLevel = opts?.thinkingLevel ?? lastEffortRef.current
+    const attachments = opts?.attachments
+    const continuePartial = opts?.continuePartial
+
+    setError(null)
+    setStreaming(true)
+    userCancelledRef.current = false
+    lastEventAtRef.current = Date.now()
+
+    // Reset the per-turn activity trace.
+    activityTrace.current = emptyTrace()
+    setActivityGroups([])
+    turnSegmentsRef.current = []
+    setTurnSegments([])
+    thinkingPhaseRef.current = null
+    thinkingPhaseSeq.current = 0
+    // Reset any previous execution contract result from a prior turn.
+    executionContractRef.current = null
+    planToolsTouchedRef.current = false
+    tasksAdvancedRef.current = false
+    setAutoResolvedModel(null)
+    setIncompleteExecution(null)
+
+    // Stable ids: user message + assistant message are distinct.
+    const userMsgId = newId()
+    // Continuation reuses the prior partial assistant message's id/row so the
+    // appended text lands in the same bubble and the same IndexedDB message.
+    const assistantId = continuePartial?.assistantId ?? newId()
+    streamingAssistantId.current = assistantId
+    activityOwnerRef.current = assistantId
+    streamTargetRef.current = assistantId
+
+    // Content-free latency instrumentation (dev-only; no monitoring framework, no
+    // prompts/contents/credentials logged). Captures submit→first-event→delta
+    // timing, SSE tool counts, flush duration, and whether finalization ran more
+    // than once, correlated by a turn-scoped id. Declared early (before context
+    // prep) so it can timestamp submit→context-prep too.
+    const turnId = assistantId
+    const trace = import.meta.env.DEV
+      ? {
+          submitMs: performance.now(),
+          contextEndMs: 0,
+          firstEventMs: 0,
+          firstDeltaMs: 0,
+          toolEvents: 0,
+          flushMs: 0,
+          finalizeRuns: 0,
+          finishReason: '',
+          reasoningTokens: undefined as number | undefined,
+          outputLen: 0,
+          finalStatus: '',
+        }
+      : null
+
+    const userImgs = (attachments ?? [])
+      .filter((a) => a.mime.startsWith('image/'))
+      .map((a) => a.dataUrl)
+    const userImageIds: string[] = []
+    /** Metadata for every file on this message (rendered above the text and kept
+     *  in the conversation's sticky context). */
+    const userFiles: LocalMessageAttachment[] = []
+
+    if (appendUser) {
+      const userMsg: LocalMessage = {
+        id: userMsgId,
+        accountId,
+        conversationId: convId,
+        role: 'user',
+        content,
+        createdAt: Date.now(),
+      }
+      // Persist the user message + its uploaded media locally BEFORE inference.
+      await msgStore.putMessage(accountId, userMsg)
+      if (attachments) {
+        for (const a of attachments) {
+          // EVERY uploaded file is stored (not just images) so it stays in the
+          // conversation's context on later turns without a re-upload.
+          const mid = await saveMediaContext(accountId, convId, userMsgId, {
+            blob: dataUrlToBlob(a.dataUrl, a.mime),
+            name: a.name,
+            mime: a.mime,
+            source: 'upload',
+          })
+          if (a.mime.startsWith('image/')) userImageIds.push(mid)
+          userFiles.push({ name: a.name, mime: a.mime, size: a.size, mediaId: mid })
+        }
+        if (userFiles.length > 0) {
+          await msgStore.putMessage(accountId, { ...userMsg, attachments: userFiles })
+        }
+      }
+      setMessages((prev) => {
+        const next = [
+          ...prev,
+          {
+            ...userMsg,
+            images: userImgs.length ? userImgs : undefined,
+            attachments: userFiles.length ? userFiles : undefined,
+          },
+          { ...blankAssistant(assistantId, convId), pending: true, streaming: true },
+        ]
+        liveMessagesRef.current = { convId, messages: next }
+        return next
+      })
+    } else {
+      // Regenerate or continuation: only an assistant bubble (no new user message).
+      // For continuation, EXTEND the existing partial message in place (same id),
+      // re-seeding its content and clearing the truncated state, so the turn
+      // appears to continue the same answer rather than spawn a duplicate bubble.
+      if (continuePartial) {
+        setMessages((prev) => {
+          const exists = prev.some((m) => String(m.id) === continuePartial.assistantId)
+          if (!exists) {
+            return [
+              ...prev,
+              {
+                ...blankAssistant(assistantId, convId),
+                content: continuePartial.priorContent,
+                pending: true,
+                streaming: true,
+              },
+            ]
+          }
+          return prev.map((m) =>
+            String(m.id) === continuePartial.assistantId
+              ? {
+                  ...m,
+                  content: continuePartial.priorContent,
+                  streaming: true,
+                  pending: true,
+                  thinkingActive: false,
+                  outputTruncated: false,
+                  incompleteReason: undefined,
+                }
+              : m,
+          )
+        })
+      } else {
+        // Regenerate: a fresh assistant bubble.
+        setMessages((prev) => [
+          ...prev,
+          { ...blankAssistant(assistantId, convId), pending: true, streaming: true },
+        ])
+      }
+    }
+
+    // Sticky file context: this message's files PLUS every file uploaded earlier
+    // in this conversation stay available to the model — no re-upload. Images are
+    // additionally selected by the media-context heuristic (edit targets).
+    let forwardedAttachments: AttachmentInput[] = await buildStickyAttachments(
+      accountId,
+      convId,
+      attachments ?? [],
+    )
+    if (!attachments || attachments.filter((a) => a.mime.startsWith('image/')).length === 0) {
+      const sel = await selectMediaForTurn(accountId, convId, content, [])
+      if (sel.media.length > 0) {
+        const seen = new Set(forwardedAttachments.map((a) => `${a.name}\u0000${a.size}`))
+        for (const m of sel.media) {
+          const asAtt = await storedToAttachment(m)
+          const k = `${asAtt.name}\u0000${asAtt.size}`
+          if (seen.has(k)) continue
+          seen.add(k)
+          forwardedAttachments.push(asAtt)
+        }
+      }
+    }
+
+    // Build context from local messages with model-aware budgeting (Parts 1—3).
+    // (Streamlined UI: context prep is real work but NOT displayed as a stage —
+    // no "Preparing context" line; it completes in well under a second.)
+    const selectedModel = models.find((m) => m.full_id === model) ?? { full_id: model }
+    const build = await buildContextForTurn(accountId, convId, content, selectedModel, {
+      keepRecentWindow: 14,
+      excludeMessageId: appendUser ? userMsgId : undefined,
+    })
+    const context = build.context.map((c) => ({ role: c.role, content: c.content }))
+    if (trace) trace.contextEndMs = performance.now()
+    // Surface the approximate usage in the subtle indicator.
+    const est = indicatorEstimate(build)
+    setContextInfo({
+      used: est.used,
+      capacity: est.capacity,
+      reservedOutput: est.reservedOutput,
+      unknown: est.capacity === 0,
+      summarized: !!build.summary,
+      approximate: !est.exact,
+    })
+    // Auto-compaction (configurable + non-blocking): if we're over the compact
+    // threshold and the model window is known, summarize an older range so future
+    // turns fit. Bounded; original messages are never deleted.
+    if (build.needsCompaction && est.capacity > 0) {
+      void (async () => {
+        const total = (await msgStore.listMessages(accountId, convId)).length
+        const toIndex = Math.max(build.coveredRange?.end ?? 0, total - 15)
+        await compactConversation(accountId, convId, model, {
+          fromIndex: Math.max(0, build.coveredRange?.end ?? 0),
+          toIndex,
+          thinkingLevel,
+        }).then((r) => {
+          if (r.ok) {
+            setContextInfo((prev) => (prev ? { ...prev, summarized: true } : prev))
+          }
+        })
+      })()
+    }
+
+    let assistantContent = continuePartial?.priorContent ?? ''
+    let thinkingChars = 0
+    let turnPassCount = 0
+    let hasTurnImage = (forwardedAttachments ?? []).some((a) => a.mime.startsWith('image/'))
+
+    // ---- Streaming optimizations -----------------------------------------
+    // Coalesce React UI updates (—°ˆ50—100ms) and IndexedDB persistence (—°ˆ500ms,
+    // single in-flight, order-preserving) so a burst of deltas doesn't do a full
+    // render + write per token. `assistantContent` (a `let` in this scope) is the
+    // single source of truth; the throttled UI run reads the LATEST value, and
+    // the coalesced writer only ever persists the newest snapshot.
+    // Dev-only, content-free counters (never logs contents).
+    let deltas = 0
+    let uiUpdates = 0
+    let persistWrites = 0
+    let persistMsTotal = 0
+
+    const persist = createCoalescedPersist(
+      async (snapshot) => {
+        const t0 = performance.now()
+        await msgStore.putMessage(accountId, {
+          id: assistantId,
+          accountId,
+          conversationId: convId,
+          role: 'assistant',
+          content: snapshot,
+          createdAt: Date.now(),
+          // Persist an in-flight marker with every streaming write so a refresh
+          // mid-stream can detect the interrupted turn and offer Continue.
+          generation: { pending: true },
+        })
+        if (import.meta.env.DEV) {
+          persistMsTotal += performance.now() - t0
+          persistWrites += 1
+        }
+      },
+      500,
+    )
+    const uiThrottle = createLatestThrottle(64)
+    const patchAssistant = (m: ViewMessage): ViewMessage =>
+      m.id === assistantId
+        ? { ...m, content: assistantContent, streaming: true, pending: false, thinkingActive: false }
+        : m
+    const applyAssistantUI = () => {
+      if (uiUpdates < Infinity && import.meta.env.DEV) uiUpdates += 1
+      // The cached list is the AUTHORITATIVE view of this turn while it streams:
+      // it keeps updating even after the user switches to another chat, so coming
+      // back shows the live answer instead of a stale snapshot. React state is only
+      // touched while this conversation is the one on screen (otherwise `prev`
+      // belongs to a different chat and patching it would corrupt that view).
+      const cached = liveMessagesRef.current
+      if (cached && cached.convId === convId) {
+        liveMessagesRef.current = { convId, messages: cached.messages.map(patchAssistant) }
+      }
+      if (activeRef.current !== convId) return
+      setMessages((prev) => {
+        const next = prev.map(patchAssistant)
+        liveMessagesRef.current = { convId, messages: next }
+        return next
+      })
+    }
+
+    /** Persist the CURRENT content immediately and flush queued writes (drain). */
+    const flushAssistantNow = async () => {
+      const t0 = trace ? performance.now() : 0
+      await persist.flush(assistantContent).catch(() => {})
+      if (trace) {
+        trace.flushMs += performance.now() - t0
+        trace.finalizeRuns += 1
+      }
+    }
+    // Expose the per-turn flush to `stop()` so partial content survives a user
+    // Stop even without the error callback firing.
+    turnFlushRef.current = flushAssistantNow
+
+    // Sending the request to the model. Streamlined UI: no visible "Sending
+    // request" stage — the first real event (thinking/tool/answer) is the signal
+    // the user sees. Keep a trace entry for lifecycle bookkeeping (settled on
+    // first event) but push it invisibly: it's filtered from the timeline render.
+    activityTrace.current = upsertActivity(activityTrace.current, { id: 'req', kind: 'request', label: 'Sending request', status: 'active', startedAt: Date.now() })
+    setActivityGroups(groupTrace(activityTrace.current))
+    // The provider-response phase ends once the first event (thinking/delta/tool)
+    // arrives — handled inline in the event callback below.
+
+    const cancelFn = inferChat(
+      convId,
+      model,
+      content,
+      context,
+      (u) => {
+        if (streamTargetRef.current !== assistantId) return
+        // Any event — including a server heartbeat — proves the turn is alive.
+        lastEventAtRef.current = Date.now()
+        if (trace && trace.firstEventMs === 0) trace.firstEventMs = performance.now() - trace.submitMs
+        // First provider response completes the "sending request" phase.
+        if (activityTrace.current.items.some((a) => a.id === 'req' && a.status === 'active')) {
+          settleActivity('req', 'completed')
+        }
+        if (u.type === 'model') {
+          // Auto mode resolved a concrete model: surface its friendly name (never
+          // an internal provider id) so the user knows what's powering the turn.
+          if (u.display && model === 'auto') {
+            setAutoResolvedModel(u.display)
+          }
+          return
+        }
+        if (u.type === 'heartbeat') {
+          // Keep-alive only: it refreshed `lastEventAt` above. No content, no
+          // state change — the turn is simply still alive.
+          return
+        }
+        if (u.type === 'answer_reset') {
+          // The backend began a new generation pass that will produce the answer,
+          // so everything streamed so far is superseded. Replace, never append ???
+          // otherwise a model that plans, calls a tool, then restates the plan
+          // prints the same text twice.
+          assistantContent = ''
+          applySegments(resetTextSegments)
+          persist.schedule(assistantContent)
+          uiThrottle.schedule(applyAssistantUI)
+          return
+        }
+        if (u.type === 'delta') {
+          if (trace && trace.firstDeltaMs === 0) trace.firstDeltaMs = performance.now() - trace.submitMs
+          // Answer text is streaming: settle the current reasoning phase and end
+          // it, so a later reasoning phase starts a fresh "Thinking" line.
+          if (thinkingPhaseRef.current) {
+            const phase = thinkingPhaseRef.current
+            settleActivity(phase, 'completed')
+            applySegments((s) => settleThinking(s, phase, 'completed'))
+            thinkingPhaseRef.current = null
+          }
+          // Real output resumed: the "Continuing the work" stage is over.
+          settleActivity('progress', 'completed')
+          assistantContent += u.text ?? ''
+          applySegments((s) => appendText(s, u.text ?? ''))
+          if (import.meta.env.DEV) deltas += 1
+          // Streamlined UI: the streamed text itself IS the progress; no separate
+          // "Generating your answer · N chars" line (reads as noise).
+          // Persist coalesced (~500ms, latest-wins) and update UI coalesced
+          // (~64ms) — never a full write + render per token.
+          persist.schedule(assistantContent)
+          uiThrottle.schedule(applyAssistantUI)
+        } else if (u.type === 'thinking') {
+          // Visible reasoning: the "Thinking" line is live (never leak the text).
+          // Each reasoning PHASE gets its own line, so a second thinking phase
+          // after a tool call appears as a new "Thinking" entry instead of
+          // overwriting the first one (Copilot-style narrative).
+          thinkingChars += (u.text ?? '').length
+          // Reasoning resumed: the "Continuing the work" stage is over.
+          settleActivity('progress', 'completed')
+          if (!thinkingPhaseRef.current) {
+            thinkingPhaseRef.current = `thinking-${++thinkingPhaseSeq.current}`
+            pushActivity({
+              id: thinkingPhaseRef.current,
+              kind: 'thinking',
+              label: 'Thinking',
+              status: 'active',
+              startedAt: Date.now(),
+              text: u.text ?? '',
+            })
+          } else {
+            // Accumulate this phase's reasoning so the row can show what the model
+            // is thinking about and expand to the full streamed text.
+            const id = thinkingPhaseRef.current
+            const prev = activityTrace.current.items.find((a) => a.id === id)
+            pushActivity({
+              id,
+              kind: 'thinking',
+              label: 'Thinking',
+              status: 'active',
+              text: (prev?.text ?? '') + (u.text ?? ''),
+            })
+          }
+          applySegments((s) =>
+            appendThinking(s, thinkingPhaseRef.current!, u.text ?? '', Date.now()),
+          )
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === assistantId
+                ? { ...m, thinking: (m.thinking ?? '') + (u.text ?? ''), thinkingActive: true, streaming: true, pending: false }
+                : m,
+            ),
+          )
+        } else if (u.type === 'activity' && u.activity) {
+          // A model-visible phase label. It updates the CURRENT reasoning line's
+          // detail when one is live; it never creates a duplicate "Thinking" row.
+          if (thinkingPhaseRef.current) {
+            pushActivity({
+              id: thinkingPhaseRef.current,
+              kind: 'thinking',
+              label: 'Thinking',
+              detail: u.activity,
+              status: 'active',
+            })
+          }
+          // ULTRA's verification/review stages are real extra work on the answer.
+          // Surface them as their own timeline stage (a static label, never a
+          // reprint of the answer) so the multi-stage pipeline is visible.
+          if (u.activity === 'Verifying the answer' || u.activity === 'Reviewing the answer') {
+            pushActivity({
+              id: 'review',
+              kind: 'review',
+              label: u.activity,
+              status: 'active',
+              startedAt: Date.now(),
+            })
+          } else if (u.activity === 'Continuing the work') {
+            // The backend is starting another internal pass (it nudged the model
+            // to finish or continue). Show it as live progress so the turn never
+            // looks frozen on the last settled row.
+            pushActivity({
+              id: 'progress',
+              kind: 'progress',
+              label: 'Continuing the work',
+              status: 'active',
+              startedAt: Date.now(),
+            })
+          }
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === assistantId ? { ...m, thinkingTitle: u.activity!, streaming: true, pending: false } : m,
+            ),
+          )
+        } else if (u.type === 'tool' && u.tool) {
+          const tool = u.tool
+          // A tool call ends the current reasoning phase: the next reasoning
+          // (if any) is a NEW "Thinking" line, not a continuation of this one.
+          if (thinkingPhaseRef.current) {
+            const phase = thinkingPhaseRef.current
+            settleActivity(phase, 'completed')
+            applySegments((s) => settleThinking(s, phase, 'completed'))
+            thinkingPhaseRef.current = null
+          }
+          if (trace) trace.toolEvents += 1
+          // Capability activation is backend plumbing, not user-facing tool work.
+          // Do not render it as a tool-activity chip (the activated tools surface
+          // on their own when the model uses them).
+          if (tool.name === 'activate_capabilities') {
+            // Capability activation (backend plumbing surfaced as a stage).
+            pushActivity({ id: 'capability', kind: 'capability', label: 'Activating capabilities', status: tool.status === 'start' ? 'active' : 'completed', startedAt: Date.now() })
+            // Keep the streaming indicator alive (the turn is still going).
+            setMessages((prev) => prev.map((m) => (m.id === assistantId ? { ...m, streaming: true, pending: false } : m)))
+            return
+          }
+          const isImageTool = tool.name === 'generate_image' || tool.name === 'image_edit' || tool.name === 'generate_image_variation'
+          if (tool.subagent) {
+            // Subagent work belongs in the same narrative as tools. Keep one
+            // stable line per call so retries and parallel agents remain legible.
+            const sub = tool.subagent!
+            const isTerminal = sub.status === 'completed' || sub.status === 'failed' || sub.status === 'timed_out'
+            pushActivity({
+              id: `subagent-${sub.call_id}`,
+              kind: 'subagent',
+              label: `Delegating to ${humanizeTool(sub.role)}`,
+              detail: sub.message,
+              subagentCallId: sub.call_id,
+              status: isTerminal ? (sub.status === 'completed' ? 'completed' : 'failed') : 'active',
+              startedAt: Date.now(),
+            })
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === assistantId
+                  ? {
+                      ...m,
+                      subagents: {
+                        ...(m.subagents ?? {}),
+                        [tool.subagent!.call_id]: {
+                          role: tool.subagent!.role,
+                          status: tool.subagent!.status,
+                          message: tool.subagent!.message ?? (m.subagents?.[tool.subagent!.call_id]?.message),
+                          retryable: tool.subagent!.retryable,
+                          output: tool.subagent!.output ?? m.subagents?.[tool.subagent!.call_id]?.output,
+                        },
+                      },
+                      streaming: true,
+                      pending: false,
+                    }
+                  : m,
+              ),
+            )
+            return
+          }
+          // General tool: represent it in the unified activity timeline (named). Local-data
+          // tools run in the browser (via the local-tool bridge) → distinct "local" kind.
+          const toolLabel = toolNarrative(tool.name, tool.args)
+          const docTools = ['create_document', 'read_document', 'edit_document']
+          const localDataTools = ['personal_memory', 'conversation_search', 'historical_message_retrieval', 'create_task_plan', 'get_task_plan', 'update_task', 'complete_task', 'revise_task_plan', 'cancel_task_plan', 'begin_task_execution', ...docTools]
+          const kind = localDataTools.includes(tool.name) ? 'local' : 'tool'
+          // A document tool ran → refresh the persistent-document list for this chat.
+          if (docTools.includes(tool.name) && convId) void refreshDocs(convId)
+          // Track whether the turn actually advanced/declared the task engine, so the
+          // false-completion guard can tell "work was done" from "only promised".
+          if (['update_task', 'complete_task', 'begin_task_execution', 'create_task_plan', 'revise_task_plan', 'cancel_task_plan'].includes(tool.name)) {
+            planToolsTouchedRef.current = true
+          }
+          // REAL task progress: an update_task/complete_task SUCCESS event actually
+          // moved a task forward. begin_task_execution only declares scope (it does
+          // not run tasks), so it is deliberately excluded — a declaration alone must
+          // never count as "work done".
+          if (
+            tool.name === 'update_task' ||
+            tool.name === 'complete_task'
+          ) {
+            if (tool.status === 'success') tasksAdvancedRef.current = true
+          }
+          // A successful begin_task_execution tool event declares an execution
+          // contract for the current conversation. Register it here (not only via the
+          // bridge round-trip) so the mid-execution guard reliably sees the declaration.
+          if (tool.name === 'begin_task_execution' && tool.status === 'success' && convId) {
+            executionContractRef.current = executionContractRef.current ?? { id: `exec-tool-${tool.id}`, planId: '' }
+          }
+          pushActivity({
+            id: `tool-${tool.id}`,
+            kind,
+            label: toolLabel,
+            // Surface failures/timeouts with their reason so an unlogged or stalled
+            // tool is visible rather than a silent active entry.
+            detail: tool.status === 'error'
+              ? (tool.display_result || tool.result ? toolErrorDetail(tool.name, tool.display_result || tool.result || '') : 'failed')
+              : undefined,
+            status: tool.status === 'start' ? 'active' : tool.status === 'error' ? 'failed' : 'completed',
+            startedAt: Date.now(),
+          })
+          setMessages((prev) =>
+            prev.map((m) => {
+              if (m.id !== assistantId) return m
+              const activity = m.toolActivity ? [...m.toolActivity] : []
+              const idx = activity.findIndex((t) => t.name === tool.name && t.status === 'start')
+              if (idx !== -1 && tool.status !== 'start') activity[idx] = tool
+              else if (tool.status === 'start') activity.push(tool)
+              return { ...m, toolActivity: activity, imaging: isImageTool && tool.status === 'start', streaming: true, pending: false }
+            }),
+          )
+        } else if (u.type === 'image' && u.image) {
+          // A generated/edited image arrived. Show it now; persist it locally with
+          // the correct source + parent (the current working image of this branch).
+          setMessages((prev) =>
+            prev.map((m) => {
+              if (m.id !== assistantId) return m
+              const outputImages = [...(m.outputImages ?? []), u.image!]
+              // The media id for this image is appended once saved below.
+              void (async () => {
+                const kind: 'generated' | 'edited' = hasTurnImage ? 'edited' : 'generated'
+                const parent = await currentWorkingId(accountId, convId)
+                const dataUrl = u.image!
+                const mime = dataUrl.startsWith('data:') ? dataUrl.split(';')[0].slice(5) : 'image/png'
+                const blob = dataUrlToBlob(dataUrl, mime)
+                const mediaId = await saveMediaContext(accountId, convId, assistantId, {
+                  blob,
+                  name: `${kind}-${Date.now()}.png`,
+                  mime,
+                  source: kind,
+                  parentMediaId: parent,
+                  opPrompt: content,
+                })
+                hasTurnImage = true // subsequent edits/iterations target this new image
+                setMessages((p2) =>
+                  p2.map((m2) =>
+                    m2.id === assistantId
+                      ? { ...m2, outputMediaIds: [...(m2.outputMediaIds ?? []), mediaId], imageLabels: buildLabels(outputImages.length) }
+                      : m2,
+                  ),
+                )
+              })()
+              return {
+                ...m,
+                outputImages,
+                imageLabels: buildLabels(outputImages.length),
+                imaging: false,
+                streaming: true,
+                pending: false,
+              }
+            }),
+          )
+        } else if (u.type === 'ask_user' && u.askUser) {
+          // The assistant asked the user a genuine question. Show it and persist a
+          // PendingQuestion so it survives refresh; do NOT guess an answer.
+          const q = u.askUser
+          // If a task plan is active and a task is in progress, pause it: set the
+          // current task (and plan) to `waiting_user` and remember which task to
+          // resume. Restored on refresh; returned to `in_progress` on answer.
+          void (async () => {
+            let planId: string | undefined
+            let taskId: string | undefined
+            try {
+              const plan = await taskPlanStore.latestPlan(accountId, convId)
+              if (plan && ['draft', 'active'].includes(plan.status)) {
+                const target =
+                  plan.tasks.find((t) => t.status === 'in_progress') ??
+                  plan.tasks.find((t) => t.status === 'ready')
+                if (target) {
+                  const upd = await taskEngine.updateTask(accountId, plan.id, target.id, 'waiting_user')
+                  if (upd.ok) {
+                    planId = upd.plan!.id
+                    taskId = target.id
+                    setTaskPlan(upd.plan)
+                  }
+                }
+              }
+            } catch {
+              /* non-fatal: the question still works without a task association */
+            }
+            await pqStore.putPendingQuestion({
+              id: q.pending_id,
+              accountId,
+              conversationId: convId,
+              question: q.question,
+              options: q.options,
+              allowFreeText: q.allow_free_text,
+              createdAt: Date.now(),
+              model,
+              planId,
+              taskId,
+            })
+          })()
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === assistantId
+                ? {
+                    ...m,
+                    pendingQuestion: {
+                      pendingId: q.pending_id,
+                      question: q.question,
+                      options: q.options,
+                      allowFreeText: q.allow_free_text,
+                      conversationId: convId,
+                    },
+                    content: m.content || 'I need your answer to continue.',
+                    streaming: false,
+                    pending: false,
+                    thinkingActive: false,
+                  }
+                : m,
+            ),
+          )
+        } else if (u.type === 'done') {
+          setStreaming(false)
+          turnConvRef.current = null
+          streamingAssistantId.current = null
+          streamTargetRef.current = null
+          // After any turn, reflect a plan the agent created/updated (live panel).
+          void refreshPlan(convId)
+          // A "paused" status means ask_user: the generation is suspended, not
+          // failed and not finished. Keep the pendingQuestion on the message.
+          if (u.status === 'paused') {
+            // Show the ask-user pause as a terminal "asking you" activity (no stale
+            // spinners; this is a legitimate wait-for-user, not a failure).
+            settleCurrentActivity('completed')
+            pushActivity({ id: 'ask', kind: 'tool', label: 'Asking you', status: 'completed' })
+            uiThrottle.stop()
+            turnFlushRef.current = null
+            void flushAssistantNow()
+            // The paused (ask_user) turn is not "still streaming" — clear the
+            // persisted in-flight marker so a refresh resumes via the pending
+            // question (pbStore), not the reconnect banner.
+            void (async () => {
+              try {
+                const cur = await msgStore.getMessage(accountId, assistantId)
+                await msgStore.putMessage(accountId, {
+                  id: assistantId,
+                  accountId,
+                  conversationId: convId,
+                  role: 'assistant',
+                  content: cur?.content ?? assistantContent,
+                  createdAt: Date.now(),
+                  generation: { pending: false, truncated: false },
+                })
+              } catch {
+                /* best-effort */
+              }
+            })()
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === assistantId
+                  ? { ...m, streaming: false, pending: false, thinkingActive: false }
+                  : m,
+              ),
+            )
+            return
+          }
+          stopRef.current = null
+          const ok = u.status === undefined || u.status === 'success'
+          // An explicit empty completion: the turn finished normally but produced
+          // no user-facing text AND no tool/subagent work. Only show the
+          // "finished without generating a response" recoverable state when the turn
+          // genuinely did nothing — a turn that RAN task/tool/subagent work (e.g.
+          // "test creating tasks" → plan created) is real progress even if the final
+          // pass wrote no text, and must never be mislabeled as empty.
+          const ranToolWork =
+            planToolsTouchedRef.current ||
+            activityTrace.current.items.some(
+              (a) => a.status !== 'failed' && ['tool', 'local', 'subagent', 'capability'].includes(a.kind),
+            )
+          // A turn that reasoned but produced no answer is NOT "empty": the model
+          // thought and then stopped or was cut off. Offer Continue instead of
+          // claiming it "finished without generating a response".
+          if (u.status === 'thinking_only') {
+            settleCurrentActivity('completed')
+            void (async () => {
+              try {
+                await msgStore.putMessage(accountId, {
+                  id: assistantId,
+                  accountId,
+                  conversationId: convId,
+                  role: 'assistant',
+                  content: assistantContent,
+                  createdAt: Date.now(),
+                  generation: { pending: false, truncated: true, incompleteReason: 'incomplete' },
+                })
+              } catch {
+                /* best-effort */
+              }
+            })()
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === assistantId
+                  ? {
+                      ...m,
+                      streaming: false,
+                      pending: false,
+                      thinkingActive: false,
+                      outputTruncated: true,
+                      incompleteReason: 'incomplete',
+                    }
+                  : m,
+              ),
+            )
+            return
+          }
+          if (u.status === 'empty' || (ok && (u.content ?? '').trim().length === 0 && assistantContent.trim().length === 0 && !ranToolWork)) {
+            settleCurrentActivity('completed')
+            void (async () => {
+              try {
+                await msgStore.putMessage(accountId, {
+                  id: assistantId,
+                  accountId,
+                  conversationId: convId,
+                  role: 'assistant',
+                  content: '',
+                  createdAt: Date.now(),
+                  generation: { pending: false, truncated: false },
+                })
+              } catch {
+                /* best-effort */
+              }
+            })()
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === assistantId
+                  ? { ...m, streaming: false, pending: false, thinkingActive: false, emptyResponse: true }
+                  : m,
+              ),
+            )
+            return
+          }
+          if (!ok) {
+            if (u.status === 'cancelled') {
+              settleCurrentActivity('cancelled')
+              settleActivity('req', 'cancelled')
+              void (async () => {
+                try {
+                  await msgStore.putMessage(accountId, {
+                    id: assistantId,
+                    accountId,
+                    conversationId: convId,
+                    role: 'assistant',
+                    content: assistantContent,
+                    createdAt: Date.now(),
+                    generation: { pending: false, truncated: false },
+                  })
+                } catch {
+                  /* best-effort */
+                }
+              })()
+              setMessages((prev) => prev.map((m) =>
+                m.id === assistantId
+                  ? { ...m, streaming: false, pending: false }
+                  : m,
+              ))
+              return
+            }
+            // A genuine failure terminal: mark running activities failed (no stale spinners).
+            settleCurrentActivity('failed')
+            settleActivity('req', 'failed')
+            void (async () => {
+              try {
+                await msgStore.putMessage(accountId, {
+                  id: assistantId,
+                  accountId,
+                  conversationId: convId,
+                  role: 'assistant',
+                  content: assistantContent,
+                  createdAt: Date.now(),
+                  generation: { pending: false, truncated: false },
+                })
+              } catch {
+                /* best-effort */
+              }
+            })()
+            setMessages((prev) => prev.map((m) => (m.id === assistantId ? { ...m, streaming: false, pending: false, failed: true } : m)))
+            return
+          }
+          const finalContent = u.content ?? assistantContent
+          assistantContent = finalContent
+          // The backend's answer is the LAST pass that wrote text, so the live
+          // transcript may hold a superseded restatement. Reconcile it to the final
+          // answer: drop restated text, keep distinct narration, end with the answer.
+          applySegments((s) => reconcileTextSegments(s, finalContent))
+          // The exact text delivered/persisted. May be upgraded below to a
+          // synthesized terminal summary when a tool-work turn produced no text.
+          let deliveredText = finalContent
+          // Compatibility: a provider may stop writing mid-sentence while still
+          // reporting a clean `stop`. If the delivered answer looks CUT (trailing
+          // clause / no terminal punctuation), treat it as incomplete so the
+          // "answer was interrupted — incomplete" banner + Continue appear instead
+          // of silently ending. Computed here so both the final persisted generation
+          // flags AND the UI message can share it (avoids a write-ordering race).
+          const interruptedReason =
+            u.finish_reason === 'incomplete'
+              ? 'incomplete'
+              : u.finish_reason === 'length'
+                ? 'length'
+                : looksInterrupted(finalContent)
+                  ? 'incomplete'
+                  : undefined
+          if (trace) {
+            trace.finalStatus = String(u.status ?? 'success')
+            trace.finishReason = String(u.finish_reason ?? 'stop')
+            trace.reasoningTokens = u.reasoning_tokens
+            trace.outputLen = finalContent.length
+          }
+          // The answer is done; everything else settles to completed.
+          settleActivity('thinking', 'completed')
+          settleCurrentActivity('completed') // any remaining active tool/req → done
+          // Streamlined UI: no "Saving your response" stage — persistence is
+          // instant from the user's point of view and the answer is already on
+          // screen. (The save still happens; it just isn't announced.)
+          // Stop the throttler; the final UI update below is the canonical end state.
+          uiThrottle.stop()
+          turnFlushRef.current = null
+          void (async () => {
+            const now = Date.now()
+            // NEVER SILENTLY END: if the turn did real tool/subagent work but produced
+            // no user-visible text, synthesize an honest terminal summary from the
+            // plan state so the user never gets an empty bubble with no explanation.
+            deliveredText = finalContent
+            const planNowForSummary = ranToolWork
+              ? (executionContractRef.current?.planId
+                  ? await taskPlanStore.getTaskPlan(accountId, executionContractRef.current!.planId)
+                  : undefined) ?? (await taskPlanStore.latestPlan(accountId, convId))
+              : undefined
+            if (deliveredText.trim().length === 0 && ranToolWork && planNowForSummary) {
+              const completed = planNowForSummary.tasks.filter((t) => t.status === 'completed').length
+              const total = planNowForSummary.tasks.length
+              const remaining = planNowForSummary.tasks.filter((t) =>
+                ['ready', 'in_progress', 'queued'].includes(t.status),
+              ).length
+              const blocked = planNowForSummary.tasks.filter((t) => t.status === 'blocked' || t.status === 'failed').length
+              const waiting = planNowForSummary.tasks.filter((t) => t.status === 'waiting_user').length
+              if (remaining === 0 && blocked === 0 && waiting === 0) {
+                deliveredText = total > 0 ? `All tasks complete — ${completed} of ${total} done.` : 'Done.'
+              } else {
+                deliveredText = `Work in progress — ${completed} of ${total} tasks done${remaining > 0 ? `, ${remaining} remaining` : ''}${blocked > 0 ? `, ${blocked} blocked` : ''}${waiting > 0 ? `, ${waiting} waiting on you` : ''}.`
+                setIncompleteExecution({
+                  remaining: planNowForSummary.tasks
+                    .filter((t) => ['ready', 'in_progress', 'queued'].includes(t.status))
+                    .map((t) => ({ id: t.id, title: t.title, status: t.status })),
+                })
+              }
+              assistantContent = deliveredText
+              // The synthesized terminal summary IS the answer now, so the
+              // transcript must end with it (the live text was empty).
+              applySegments((s) => reconcileTextSegments(s, deliveredText))
+            }
+            // Flush the EXACT final content (coalesced, single in-flight). Skip a
+            // redundant write when the newest snapshot already equals it.
+            // flushAssistantNow records its own flush duration/call in the trace.
+            await flushAssistantNow()
+            const lastPersisted = persist.lastPersisted
+            if (lastPersisted !== deliveredText) {
+              const t1 = performance.now()
+              await persist.flush(deliveredText)
+              if (trace) trace.flushMs += performance.now() - t1
+            }
+            // Persist the terminal generation flags (pending:false + truncation)
+            // AFTER the final content flush, so the LAST write for this row is the
+            // finished turn — a refresh then reconciles it as FINISHED (or truncated
+            // Continue-able), never as still-streaming. This ordering (post-flush)
+            // prevents the streaming `pending:true` write from winning a race.
+            try {
+              await msgStore.putMessage(accountId, {
+                id: assistantId,
+                accountId,
+                conversationId: convId,
+                role: 'assistant',
+                content: deliveredText,
+                createdAt: Date.now(),
+                generation: {
+                  pending: false,
+                  truncated: interruptedReason != null,
+                  incompleteReason: interruptedReason,
+                },
+              })
+            } catch {
+              /* best-effort: the streaming writes already persisted the content */
+            }
+            // Update local conversation title/metadata.
+            const head = content.trim().slice(0, 60) || 'New conversation'
+            const c = await convStore.getConversation(accountId, convId)
+            if (c) {
+              if (!c.title || c.title === 'New conversation') c.title = head
+              c.updatedAt = now
+              await convStore.putConversation(accountId, c)
+            }
+            await refreshList()
+            // (Streamlined UI: the "Saving response" stage was removed — nothing to
+            // settle; persistence is silent.)
+            // EXECUTION RELIABILITY enforcement (CHECK 2 — incomplete execution).
+            // Surface the incomplete-execution state when the user asked for
+            // execution, an execution contract was DECLARED (begin_task_execution ran),
+            // the turn finished with a CLEAN stop (length/incomplete already surface
+            // Continue via outputTruncated), the contract's plan STILL has actionable
+            // work, AND NO task actually advanced this turn. The `tasksAdvancedRef`
+            // signal (an update_task/complete_task SUCCESS event) measures REAL task
+            // progress — NOT prose length. A model that declared execution, wrote a
+            // long answer, but never moved a task (announce-without-acting) is always
+            // flagged, whatever it wrote. If tasks DID advance, work is genuinely in
+            // progress and honest in the TaskPanel → never nag. Blocked/waiting_user/
+            // completed/cancelled are never flagged.
+            const outstandingWork = !['completed', 'cancelled'].includes(u.status ?? '')
+            const contract = executionContractRef.current
+            if (outstandingWork && ok) {
+              const planNow = contract
+                ? (await taskPlanStore.getTaskPlan(accountId, contract.planId)) ??
+                  (contract.planId ? undefined : await taskPlanStore.latestPlan(accountId, convId))
+                : await taskPlanStore.latestPlan(accountId, convId)
+              if (planNow) {
+                const remaining = (contract?.requestedTaskIds && contract.requestedTaskIds.length > 0
+                  ? planNow.tasks.filter((t) => contract!.requestedTaskIds!.includes(t.id))
+                  : planNow.tasks
+                )
+                  .filter((t) => ['ready', 'in_progress', 'queued'].includes(t.status))
+                  .map((t) => ({ id: t.id, title: t.title, status: t.status }))
+                const stopNotTruncated =
+                  u.finish_reason !== 'length' && u.finish_reason !== 'incomplete'
+                const declaredExecution = contract != null
+                const stillActionable = remaining.length > 0
+                // True only when a REAL task actually moved this turn. begin_task_execution
+                // alone (declaration) does NOT set this, so a pure announcement is caught.
+                const tasksAdvanced = tasksAdvancedRef.current
+                if (ok && stopNotTruncated && declaredExecution && stillActionable && !tasksAdvanced) {
+                  setIncompleteExecution({ remaining })
+                }
+              }
+            }
+            if (import.meta.env.DEV && trace && deltas > 0) {
+              // Content-free latency trace for this turn (never logs contents).
+              // eslint-disable-next-line no-console
+              console.log(
+                `[sing-ai] turn=${turnId.slice(0, 8)} submit=${Math.round(trace.submitMs)} ` +
+                  `ctx=${Math.round(trace.contextEndMs - trace.submitMs)}ms firstEvent=${Math.round(trace.firstEventMs)}ms ` +
+                  `firstDelta=${Math.round(trace.firstDeltaMs)}ms deltas=${deltas} ui=${uiUpdates} tools=${trace.toolEvents} ` +
+                  `status=${trace.finalStatus} reason=${trace.finishReason} reasoningTok=${trace.reasoningTokens ?? '?'} outLen=${trace.outputLen} ` +
+                  `writes=${persistWrites}(${Math.round(persistMsTotal)}ms) flush=${Math.round(trace.flushMs)}ms ` +
+                  `finalize=${trace.finalizeRuns}x${trace.finalizeRuns > 1 ? ' (re-finalized)' : ''}`,
+              )
+            }
+            // If the terminal text was upgraded to a synthesized summary (empty
+            // tool-work turn), push that into the visible message so the bubble is
+            // never silently blank.
+            if (deliveredText.trim() !== '') {
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === assistantId && (m.content ?? '').trim() === ''
+                    ? { ...m, content: deliveredText }
+                    : m,
+                ),
+              )
+            }
+          })()
+          // A provider may stop writing mid-sentence while reporting a clean `stop`.
+          // If the delivered answer looks CUT (trailing colon / no terminal
+          // punctuation), treat it as incomplete so the "answer was interrupted —
+          // incomplete" banner + Continue appear instead of silently ending.
+          // (`interruptedReason` was computed above so the final persisted row and
+          //  this UI message stay consistent.)
+          if (devMode && trace) {
+            // Content-free dev-stats for the Developer-mode panel (never contents).
+            setDevStats({
+              totalMs: performance.now() - trace.submitMs,
+              firstEventMs: trace.firstEventMs,
+              firstDeltaMs: trace.firstDeltaMs,
+              deltas: deltas,
+              outputChars: finalContent.length,
+              thinkingChars,
+              toolEvents: trace.toolEvents,
+              passes: turnPassCount || Math.max(1, Math.min(5, Math.ceil(trace.toolEvents / 3))),
+              finishReason: trace.finishReason,
+              reasoningTokens: trace.reasoningTokens,
+              looksInterrupted: interruptedReason != null,
+              declaredExecution: executionContractRef.current != null,
+              flushMs: trace.flushMs,
+            })
+          }
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === assistantId
+                ? {
+                    ...m,
+                    content: finalContent,
+                    streaming: false,
+                    pending: false,
+                    thinkingActive: false,
+                    // Length-limit or an interrupted/unexpected-EOF stream is an
+                    // INCOMPLETE response — do NOT present it as a finished answer.
+                    // Offer Continue and keep the partial recoverable.
+                    outputTruncated: interruptedReason != null,
+                    incompleteReason: interruptedReason,
+                  }
+                : m,
+            ),
+          )
+        }
+      },
+      (err) => {
+        setStreaming(false)
+        turnConvRef.current = null
+        streamingAssistantId.current = null
+        streamTargetRef.current = null
+        stopRef.current = null
+        // Persist whatever partial content streamed so an interrupted response
+        // (error/cancel) remains recoverable before marking the turn failed.
+        // When a user Stop already flushed partial content (stop() nulls
+        // turnFlushRef), do not double-finalize; drop the now-stale ref only.
+        uiThrottle.stop()
+        const alreadyFinalized = turnFlushRef.current === null
+        turnFlushRef.current = null
+        if (!alreadyFinalized) {
+          void flushAssistantNow()
+          // Clear the persisted in-flight marker: the turn has ended (partial text
+          // or not), so a refresh must NOT keep offering "Continue streaming".
+          void (async () => {
+            try {
+              await msgStore.putMessage(accountId, {
+                id: assistantId,
+                accountId,
+                conversationId: convId,
+                role: 'assistant',
+                content: assistantContent,
+                createdAt: Date.now(),
+                generation: { pending: false, truncated: false },
+              })
+            } catch {
+              /* best-effort */
+            }
+          })()
+        }
+        if (userCancelledRef.current) {
+          userCancelledRef.current = false
+          // User deliberately stopped → cancel, never failed/truncated.
+          settleCurrentActivity('cancelled')
+          settleActivity('req', 'cancelled')
+          setMessages((prev) => prev.map((m) => (m.id === assistantId ? { ...m, streaming: false, pending: false } : m)))
+          return
+        }
+        // A genuine stream error → clear all actives to failed (no stale spinners).
+        settleCurrentActivity('failed')
+        settleActivity('req', 'failed')
+        const msg = errorMessage(err)
+        setError(msg)
+        toast.error(msg)
+        setMessages((prev) => prev.map((m) => (m.id === assistantId ? { ...m, streaming: false, pending: false, failed: true } : m)))
+      },
+      { thinking_level: thinkingLevel, attachments: forwardedAttachments },
+    )
+
+    stopRef.current = cancelFn
+    scroll.jumpToLatest()
+  }
+
+  const answeringRef = useRef<string | null>(null)
+
+  /** Resume a paused `ask_user` generation with the user's answer (exactly once). */
+  const handleAskUserAnswer = async (
+    pendingId: string,
+    conversationId: string,
+    answerText: string,
+  ) => {
+    const answer = answerText.trim()
+    if (!answer) return
+    // Idempotency: prevent the same pending question from being answered twice
+    // (double-submit / double-resume).
+    if (answeringRef.current === pendingId) return
+    answeringRef.current = pendingId
+    try {
+      // Read the pending question first (may carry the task/plan to resume).
+      const pendingBefore = await pqStore.getPendingQuestion(accountId, pendingId)
+      // Persist the answer as a normal user message (appears exactly once, and the
+      // context manager includes it when we resume). Remove the pending question.
+      await msgStore.putMessage(accountId, {
+        id: `ans-${pendingId}`,
+        accountId,
+        conversationId,
+        role: 'user',
+        content: answer,
+        createdAt: Date.now(),
+      })
+      await pqStore.deletePendingQuestion(accountId, pendingId)
+      // If the question had paused a task, resume it to `in_progress` (exactly
+      // once, guarded by answeringRef). Never restart a cancelled plan or re-open
+      // a completed task; only a waiting_user/hard-stopped task transitions back.
+      if (pendingBefore?.planId && pendingBefore?.taskId) {
+        try {
+          const plan = await taskPlanStore.getTaskPlan(accountId, pendingBefore.planId)
+          const task = plan?.tasks.find((t) => t.id === pendingBefore.taskId)
+          if (plan && task && (task.status === 'waiting_user' || task.status === 'queued')) {
+            const upd = await taskEngine.updateTask(accountId, plan.id, task.id, 'in_progress')
+            if (upd.ok) setTaskPlan(upd.plan)
+          }
+        } catch {
+          /* non-fatal: not a task paused on this question */
+        }
+      }
+      // Resume the original task with the existing context (now including the
+      // answer). Clear the pending flag on the assistant message.
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === `ask-${pendingId}` || String((m as { pendingQuestion?: { pendingId: string } }).pendingQuestion?.pendingId ?? '') === pendingId
+            ? { ...m, pendingQuestion: undefined }
+            : m,
+        ),
+      )
+      await sendIn(conversationId, 'Proceed with the original task using the user—„¢s answer above.', { appendUser: false })
+    } finally {
+      answeringRef.current = null
+    }
+  }
+
+  const stop = () => {
+    turnConvRef.current = null
+    userCancelledRef.current = true
+    const pid = streamingAssistantId.current
+    stopRef.current?.()
+    stopRef.current = null
+    streamingAssistantId.current = null
+    setStreaming(false)
+    // User chose to stop → settle the activity timeline to cancelled (never failed).
+    settleCurrentActivity('cancelled')
+    settleActivity('req', 'cancelled')
+    // Persist whatever partial content streamed so a stopped turn is recoverable.
+    turnFlushRef.current?.()
+    turnFlushRef.current = null
+    if (pid) {
+      setMessages((prev) => prev.map((m) => (m.id === pid ? { ...m, streaming: false, pending: false, imaging: false } : m)))
+    }
+  }
+
+  /** Cancelling a plan: confirm, halt any in-flight generation, then cancel. The
+   *  engine keeps completed tasks and marks the rest cancelled; guarded so a
+   *  completed/cancelled plan can't be cancelled again and late events can't
+   *  restart it. */
+  const handleCancelPlan = async (planId: string) => {
+    const plan = await taskPlanStore.getTaskPlan(accountId, planId)
+    if (!plan) return
+    if (!['draft', 'active', 'waiting_user', 'reviewing', 'failed'].includes(plan.status)) {
+      toast.error('This plan can no longer be cancelled.')
+      return
+    }
+    const ok = await confirm(
+      `Cancel the task plan "${plan.title}"? \n\nIn-progress work never repeats automatically; completed tasks are kept, and the remaining tasks are marked cancelled.`,
+      { danger: true },
+    )
+    if (!ok) return
+    // Halt any active generation first so late tool results can't race the cancel.
+    if (streaming) stop()
+    const res = await taskEngine.cancelPlan(accountId, planId)
+    if (res.ok) {
+      setTaskPlan(res.plan)
+      toast.success('Task plan cancelled — completed work preserved.')
+    } else {
+      toast.error(res.error ?? 'Could not cancel the plan.')
+    }
+  }
+
+  const regenerate = () => {
+    const lastUser = [...messages].reverse().find((m) => m.role === 'user')
+    if (!lastUser || streaming || activeId === null) return
+    void sendIn(activeId, lastUser.content, { appendUser: false })
+  }
+
+  const thinkMore = () => {
+    const lastUser = [...messages].reverse().find((m) => m.role === 'user')
+    if (!lastUser || streaming || activeId === null) return
+    void sendIn(activeId, lastUser.content, { appendUser: false, thinkingLevel: 'high' })
+  }
+
+  const continueGenerating = () => {
+    if (streaming || activeId === null) return
+    // Continue the last partial answer IN THE SAME BUBBLE: reuse its assistant
+    // message id and pre-seed its content, so the continuation appends to the
+    // existing row (no duplicate bubble, no duplicated text). The prior partial is
+    // already in IndexedDB context, so we only send a continuation instruction.
+    const last = [...messages].reverse().find((m) => m.role === 'assistant' && m.outputTruncated)
+    if (!last || !last.id) return
+    void sendIn(activeId, 'Please continue your previous answer from where you left off. Continue it exactly, do not repeat what is already written.', {
+      appendUser: false,
+      continuePartial: { assistantId: String(last.id), priorContent: last.content },
+    })
+  }
+
+  /** Continue executing a partially-completed execution contract (never a silent
+   *  success or a bare retry): re-issue the execution, reusing the same message so
+   *  completed tasks and partial results are preserved. */
+  const continueExecution = () => {
+    if (streaming || activeId === null) return
+    const remaining = incompleteExecution?.remaining
+    if (!remaining) return
+    // Re-attach to the assistant message that owns this turn (or the last assistant
+    // message) so the continuation extends the same bubble.
+    const ownerId = activityOwnerRef.current
+    const last =
+      (ownerId && messages.find((m) => String(m.id) === ownerId)) ??
+      [...messages].reverse().find((m) => m.role === 'assistant')
+    void sendIn(
+      activeId,
+      `Please continue executing the task plan. These tasks are still outstanding and need to be completed (use update_task / complete_task, or report a concrete blocker): ${remaining
+        .map((t) => `${t.title} (${t.status})`)
+        .join('; ')}. Work exactly once — do not redo completed tasks.`,
+      {
+        appendUser: false,
+        continuePartial:
+          last && last.role === 'assistant'
+            ? { assistantId: String(last.id), priorContent: last.content }
+            : undefined,
+      },
+    )
+    setIncompleteExecution(null)
+  }
+
+  /** Continue a RECONNECTED interrupted turn (persisted `generation.pending` from a
+   *  mid-stream refresh) IN THE SAME BUBBLE — reuses the assistant message id + its
+   *  partial content, exactly like continueGenerating, so no duplicate bubble. */
+  const continueReconnect = () => {
+    if (streaming || activeId === null || !reconnectContinue) return
+    const { assistantId, content } = reconnectContinue
+    setReconnectContinue(null)
+    void sendIn(activeId, 'Please continue your previous answer from where you left off. Continue it exactly, do not repeat what is already written.', {
+      appendUser: false,
+      continuePartial: { assistantId, priorContent: content },
+    })
+  }
+
+  const editMessage = async (convId: string | number, messageId: string | number, newContent: string): Promise<boolean> => {
+    const mid = String(messageId)
+    try {
+      // Replace the edited user message, then REVERT the chat thread to it: delete
+      // every later message (IndexedDB + state) so the edited message becomes the
+      // latest user turn. Then regenerate the assistant reply from that edit.
+      await msgStore.replaceMessageContent(accountId, mid, newContent)
+      await msgStore.deleteMessagesAfter(accountId, String(convId), mid)
+      setMessages((prev) => {
+        const idx = prev.findIndex((m) => String(m.id) === mid)
+        if (idx === -1) return prev
+        const edited = { ...prev[idx], content: newContent }
+        return prev.map((m, i) => (i === idx ? edited : m)).slice(0, idx + 1)
+      })
+      // Clear stale per-turn state tied to the discarded tail.
+      activityOwnerRef.current = null
+      turnSegmentsRef.current = []
+      setTurnSegments([])
+      setIncompleteExecution(null)
+      // Regenerate: run a fresh assistant turn in response to the edited user message.
+      void sendIn(String(convId), newContent, { appendUser: false })
+      return true
+    } catch (e) {
+      toast.error(errorMessage(e))
+      return false
+    }
+  }
+
+  const openLightbox = (assistantId: string, index: number) => {
+    const msg = messages.find((m) => m.id === assistantId)
+    const imgs = msg?.outputImages ?? []
+    if (imgs[index]) setLightbox({ images: imgs, index })
+  }
+
+  const handleImageAction = (assistantId: string, index: number, action: 'edit' | 'reference' | 'delete') => {
+    const msg = messages.find((m) => m.id === assistantId)
+    const src = msg?.outputImages?.[index]
+    if (action === 'delete') {
+      const mediaId = msg?.outputMediaIds?.[index]
+      if (mediaId) void attStore.deleteAttachment(accountId, mediaId)
+      setMessages((prev) =>
+        prev.map((m) => {
+          if (m.id !== assistantId) return m
+          const outputImages = (m.outputImages ?? []).filter((_, i) => i !== index)
+          const outputMediaIds = (m.outputMediaIds ?? []).filter((_, i) => i !== index)
+          return { ...m, outputImages, outputMediaIds, imageLabels: outputImages.map((_, i) => buildLabels(outputImages.length)[i]) }
+        }),
+      )
+      return
+    }
+    if (!src) return
+    const mime = src.startsWith('data:') ? src.split(';')[0].slice(5) : 'image/png'
+    pendingImageRef.current = { name: `reference-${index + 1}.png`, mime, dataUrl: src }
+    setError(null)
+    toast.success(action === 'edit' ? 'Image set as edit target — describe the change below.' : 'Image set as reference for the next message.')
+  }
+
+  const showEmpty = activeId === null
+
+  // Keep the local-data tool bridge bound to the active account + conversation.
+  // When a task tool mutates the plan, refresh the TaskPanel from real storage.
+  useEffect(() => {
+    const bridgeConversation = turnConvRef.current ?? activeId
+    enableLocalToolBridge(
+      accountId,
+      bridgeConversation,
+      (_convId) => {
+        taskPlanRefresh.current += 1
+      },
+      (contract) => {
+        // Register the turn-scoped execution contract (only for the CURRENT turn).
+        if (streamTargetRef.current !== null) {
+          executionContractRef.current = contract
+        }
+      },
+    )
+    return () => disableLocalToolBridge()
+  }, [accountId, activeId])
+
+  return (
+    <div className="flex h-full overflow-hidden">
+      <Sidebar
+        open={sidebarOpen}
+        onClose={() => setSidebarOpen(false)}
+        conversations={conversations.map((c) => ({ id: c.id, title: c.title, pinned: c.pinned, archived: c.archived }))}
+        activeId={activeId}
+        onSelect={(id) => setActiveId(String(id))}
+        onNew={() => void newConversation()}
+        onDeleted={(id) => void handleDeleted(id)}
+        onRenamed={(id, title) => void handleRenamed(id, title)}
+        onPin={(id, pinned) => void handlePinned(id, pinned)}
+        onArchive={(id, archived) => void handleArchived(id, archived)}
+        onOpenSettings={() => setShowSettings(true)}
+      />
+
+      <main className="flex h-full min-w-0 flex-1 flex-col bg-surface-0">
+        <header className="flex items-center gap-2 border-b border-surface-2 px-3 py-2 lg:hidden">
+          <button onClick={() => setSidebarOpen(true)} className="rounded-lg p-2 text-ink-500 hover:bg-surface-2">
+            <Menu size={20} />
+          </button>
+          <div className="flex items-center gap-2">
+            <SingAIMark size={22} variant="idle" />
+            <span className="text-sm font-semibold text-ink-900">Sing AI</span>
+          </div>
+          <div className="ml-auto"><ContextIndicator data={contextInfo} /></div>
+        </header>
+
+        {error && (
+          <div className="mx-auto mt-3 w-full max-w-3xl px-6">
+            <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-2 text-sm text-red-600 dark:text-red-400">
+              {error}
+              <button onClick={() => setError(null)} className="float-right font-medium">×</button>
+            </div>
+          </div>
+        )}
+
+        <div className="relative flex-1">
+          <div ref={scrollRef} onScroll={scroll.onScroll} className="absolute inset-0 overflow-y-auto">
+            {showEmpty ? (
+              <LocalEmptyState
+  onNew={() => void newConversation()}
+  displayName={user?.username ?? (user?.email ? user.email.split('@')[0] : '')}
+/>
+            ) : messages.length === 0 ? (
+              <div className="flex h-full items-center justify-center text-sm text-ink-400">
+                Start a conversation below.
+              </div>
+            ) : (
+              <div ref={scroll.contentRef} className="mx-auto flex max-w-3xl flex-col gap-6 px-4 py-6">
+                {messages.map((m) => (
+                  <MessageBubble
+                    key={m.id}
+                    message={m}
+                    streaming={m.streaming}
+                    activityGroups={
+                      activityOwnerRef.current !== null && String(m.id) === activityOwnerRef.current
+                        ? activityGroups
+                        : undefined
+                    }
+                    turnSegments={
+                      activityOwnerRef.current !== null && String(m.id) === activityOwnerRef.current
+                        ? turnSegments
+                        : undefined
+                    }
+                    lastEventAt={
+                      activityOwnerRef.current !== null && String(m.id) === activityOwnerRef.current
+                        ? getLastEventAt
+                        : undefined
+                    }
+                    canRegenerate={m.role === 'assistant' && !streaming}
+                    onRegenerate={regenerate}
+                    onContinue={m.outputTruncated ? continueGenerating : undefined}
+                    onAskUserAnswer={
+                      m.pendingQuestion
+                        ? (pendingId, answer) => void handleAskUserAnswer(pendingId, m.pendingQuestion!.conversationId, answer)
+                        : undefined
+                    }
+                    onThinkMore={m.role === 'assistant' && !streaming ? thinkMore : undefined}
+                    onEditMessage={editMessage}
+                    onOpenLightbox={(i) => openLightbox(m.id, i)}
+                    onImageAction={(i, a) => handleImageAction(m.id, i, a)}
+                    onViewSubagent={(callId) => {
+                      const sub = m.subagents?.[callId]
+                      if (sub) setViewingSubagent({ callId, role: sub.role, status: sub.status, message: sub.message, retryable: sub.retryable, output: sub.output })
+                    }}
+                  />
+                ))}
+              </div>
+            )}
+          </div>
+          {scroll.detached && (
+            <button
+              onClick={scroll.jumpToLatest}
+              title="Jump to latest"
+              className="absolute bottom-4 left-1/2 z-20 -translate-x-1/2 inline-flex items-center gap-1.5 rounded-full border border-surface-3 bg-surface-1/95 px-3.5 py-1.5 text-[12px] font-medium text-ink-700 shadow-lg backdrop-blur transition-colors hover:bg-surface-2 hover:text-ink-900"
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M12 5v14" />
+                <path d="m19 12-7 7-7-7" />
+              </svg>
+              Jump to latest
+            </button>
+          )}
+        </div>
+
+        <div className="hidden px-6 lg:block">
+          <ContextIndicator data={contextInfo} />
+        </div>
+
+        {/* TaskPanel: pinned above the composer, always visible while scrolling.
+            Disappears when there is no plan; a completed/cancelled plan shows
+            collapsed to a compact summary bar. */}
+        {taskPlan && (
+          <div className="shrink-0 border-t border-surface-2">
+            <div className="mx-auto w-full max-w-3xl px-4 py-2 lg:px-6">
+              <TaskPanel
+                plan={taskPlan}
+                onCancelPlan={(id) => void handleCancelPlan(id)}
+                defaultExpanded={['active', 'waiting_user'].includes(planStatusFromTasks(taskPlan))}
+              />
+            </div>
+          </div>
+        )}
+
+        {/* Incomplete-execution banner: the model promised execution via
+            `begin_task_execution` but the turn ended with in-scope work unfinished.
+            Show remaining work + a clear Continue action rather than a silent success. */}
+        {incompleteExecution && incompleteExecution.remaining.length > 0 && (
+          <div className="shrink-0 border-t border-amber-500/30 bg-amber-500/8">
+            <div className="mx-auto w-full max-w-3xl px-4 py-2 lg:px-6">
+              <div
+                className="flex flex-wrap items-center gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[12px] text-amber-700 dark:text-amber-400"
+                data-testid="incomplete-execution"
+              >
+                <AlertTriangle size={14} className="shrink-0" />
+                <span className="min-w-0">
+                  Work was started but not finished — {incompleteExecution.remaining.length} task
+                  {incompleteExecution.remaining.length === 1 ? '' : 's'} still outstanding.
+                </span>
+                <button
+                  type="button"
+                  onClick={continueExecution}
+                  className="ml-auto shrink-0 rounded-full border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 font-medium text-amber-700 hover:bg-amber-500/20 dark:text-amber-300"
+                  title="Keep executing the remaining tasks"
+                >
+                  Continue executing
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Reconnect banner: a mid-stream response survived a page refresh (persisted
+            `generation.pending`). Offer to resume it in place after reconnect. */}
+        {reconnectContinue && (
+          <div className="shrink-0 border-t border-brand-500/30 bg-brand-500/8">
+            <div className="mx-auto w-full max-w-3xl px-4 py-2 lg:px-6">
+              <div
+                className="flex flex-wrap items-center gap-2 rounded-lg border border-brand-500/30 bg-brand-500/10 px-3 py-2 text-[12px] text-brand-700 dark:text-brand-300"
+                data-testid="reconnect-continue"
+              >
+                <AlertTriangle size={14} className="shrink-0" />
+                <span className="min-w-0">
+                  Your last response was still being written when this page refreshed. Resume it here.
+                </span>
+                <button
+                  type="button"
+                  onClick={continueReconnect}
+                  className="ml-auto shrink-0 rounded-full border border-brand-500/40 bg-brand-500/10 px-2.5 py-1 font-medium text-brand-700 hover:bg-brand-500/20 dark:text-brand-300"
+                  title="Resume the interrupted response in the same bubble"
+                  data-testid="reconnect-continue-btn"
+                >
+                  Continue
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Persistent documents (agent/subagent file workspace): inline preview. */}
+        {documents.length > 0 && (
+          <div className="shrink-0 border-t border-surface-2">
+            <div className="mx-auto w-full max-w-3xl px-4 py-2 lg:px-6">
+              <div className="rounded-lg border border-brand-500/20 bg-surface-1 px-3 py-2" data-testid="documents-panel">
+                <div className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-ink-400">Documents</div>
+                <ul className="space-y-1">
+                  {documents.map((d) => (
+                    <li key={d.name} className="flex items-center gap-2">
+                      <FileText size={13} className="shrink-0 text-ink-400" />
+                      <span className="min-w-0 flex-1 truncate text-[12px] text-ink-800">{d.name}</span>
+                      <span className="rounded-full bg-surface-2 px-1.5 py-px text-[9px] uppercase tracking-wide text-ink-400">{kindLabel(d.kind)}</span>
+                      {methodForKind(d.kind) !== 'binary' && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => setPreviewingDoc(d)}
+                            className="rounded border border-surface-3 px-2 py-0.5 text-[11px] text-brand-600 hover:bg-surface-2 dark:text-brand-400"
+                            title="Preview"
+                            data-testid={`preview-${d.name}`}
+                          >
+                            Preview
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEditingDoc({ name: d.name, content: d.content })}
+                            className="rounded border border-surface-3 px-2 py-0.5 text-[11px] text-ink-600 hover:bg-surface-2"
+                            title="Edit contents"
+                          >
+                            Edit
+                          </button>
+                        </>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => downloadDocument(d)}
+                        className="rounded border border-surface-3 px-2 py-0.5 text-[11px] text-ink-600 hover:bg-surface-2"
+                        title="Download file"
+                        data-testid={`download-${d.name}`}
+                      >
+                        Download
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void deleteDoc(d.name)}
+                        className="rounded border border-surface-3 px-2 py-0.5 text-[11px] text-ink-600 hover:bg-red-500/15 hover:text-red-600"
+                        title="Delete document"
+                        data-testid={`delete-${d.name}`}
+                      >
+                        Delete
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+                {editingDoc && (
+                  <div data-testid="doc-editor">
+                    <div className="mt-2 flex items-center gap-2 border-t border-surface-2 pt-2">
+                      <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-ink-800">{editingDoc.name}</span>
+                      <button
+                        type="button"
+                        onClick={() => void saveEditedDoc()}
+                        className="rounded bg-brand-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-brand-700"
+                        data-testid="doc-save"
+                      >
+                        Save
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setEditingDoc(null)}
+                        className="rounded border border-surface-3 px-2.5 py-1 text-[11px] text-ink-600 hover:bg-surface-2"
+                        data-testid="doc-cancel"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                    <textarea
+                      value={editingDoc.content}
+                      onChange={(e) => setEditingDoc({ name: editingDoc.name, content: e.target.value })}
+                      spellCheck={false}
+                      className="mt-2 h-40 w-full resize-y rounded-md border border-surface-3 bg-surface-2 p-2 font-mono text-[12px] text-ink-800 focus:border-brand-500 focus:outline-none"
+                      data-testid="doc-editor-textarea"
+                    />
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Developer-mode debug stats for diagnosing why a response ended. */}
+        {(devMode || isDevMode()) && devStats && (
+          <div className="shrink-0 border-t border-surface-2">
+            <div className="mx-auto w-full max-w-3xl px-4 py-2 lg:px-6">
+              <DevStatsPanel stats={devStats} />
+            </div>
+          </div>
+        )}
+
+        {/* Auto-mode resolved-model indicator: shown while Auto selected a concrete
+            model for this turn. Friendly display name only — never a provider id. */}
+        {model === 'auto' && autoResolvedModel && (
+          <div className="shrink-0 border-t border-surface-2">
+            <div className="mx-auto flex w-full max-w-3xl items-center gap-1.5 px-4 py-1 lg:px-6">
+              <span className="rounded-full bg-brand-500/10 px-2 py-0.5 text-[10px] font-medium text-brand-700 dark:text-brand-300" data-testid="auto-resolved-model">
+                Auto · using {autoResolvedModel}
+              </span>
+            </div>
+          </div>
+        )}
+
+        <Composer
+          models={models}
+          model={model}
+          onModelChange={setModel}
+          onSend={(c, t, a) => void sendMessage(c, t, a)}
+          onStop={stop}
+          streaming={streaming}
+          limits={limits}
+        />
+
+        {showSettings && <SettingsModal onClose={() => setShowSettings(false)} />}
+        {previewingDoc && (
+          <HtmlPreviewModal
+            name={previewingDoc.name}
+            kind={previewingDoc.kind}
+            content={previewingDoc.content}
+            onClose={() => setPreviewingDoc(null)}
+            onDelete={() => void deleteDoc(previewingDoc.name)}
+          />
+        )}
+        {viewingSubagent && (
+          <SubagentDetailModal sub={viewingSubagent} onClose={() => setViewingSubagent(null)} />
+        )}
+        {showMigration && (
+          <MigrationModal
+            accountId={accountId}
+            onDone={() => void refreshList()}
+            onClose={() => setShowMigration(false)}
+          />
+        )}
+        {lightbox && (
+          <ImageLightbox
+            images={lightbox.images}
+            initialIndex={lightbox.index}
+            onClose={() => setLightbox(null)}
+          />
+        )}
+      </main>
+    </div>
+  )
+}
+
+/** Humanize a tool / subagent-role id into a user-facing label (e.g. web_search → Web search). */
+function trimDetail(s: string): string {
+  const t = String(s).replace(/\s+/g, ' ').trim()
+  return t.length > 160 ? `${t.slice(0, 157)}…` : t
+}
+
+function toolErrorDetail(toolName: string, result: string): string {
+  if (toolName === 'web_search') {
+    const lower = result.toLowerCase()
+    if (lower.includes('monthly credit limit')) return 'Monthly credit limit reached for this account'
+    if (lower.includes('global credit budget')) return 'Global web search credit budget reached'
+  }
+  return trimDetail(result)
+}
+
+/** Download a persisted document as a real file with its agent-chosen filename.
+ *  The browser saves the raw content as-is (no server generation). MIME type is
+ *  guessed from a comprehensive extension map (`fileKinds`), defaulting to
+ *  text/plain for unknown text-ish kinds. */
+function downloadDocument(doc: LocalDocument): void {
+  const type = mimeForExtension(doc.name, doc.kind)
+  const blob = new Blob([doc.content], { type })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = doc.name
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+/** Heuristic for an answer that was CUT OFF mid-stream: it ends mid-word (a trailing
+ *  letter/digit) or on a trailing clause (`:`, `,`, `-`, `;`). Everything else —
+ *  sentence punctuation (`. ! ? …`), quotes/parens, and emoji/symbols — is treated
+ *  as COMPLETE, so a finished answer ending in an emoji is never flagged. */
+/** Heuristic for detecting a stream that was cut off mid-utterance (vs. a
+ *  natural completion). Exported for regression testing. Only clause punctuation
+ *  and a trailing letter/digit mark a cut; emoji, symbols, terminal punctuation,
+ *  and closing quotes/parens are treated as deliberate endings. */
+export function looksInterrupted(text: string): boolean {
+  const t = text.trim()
+  if (!t) return false
+  const last = t[t.length - 1]
+  // Trailing clause punctuation → cut.
+  if (last === ':' || last === ',' || last === '-' || last === ';') return true
+  // Ends on a letter/digit → cut mid-word.
+  if (/[A-Za-z0-9]/.test(last)) return true
+  // Otherwise it's terminal punctuation, a closing quote/paren/emoji, etc. → complete.
+  return false
+}
+
+function blankAssistant(id: string, convId: string): ViewMessage {
+  return { id, accountId: '', conversationId: convId, role: 'assistant', content: '', createdAt: Date.now() }
+}
+
+function LocalEmptyState({ onNew, displayName }: { onNew: () => void; displayName: string }) {
+  const firstName = displayName?.trim() || ''
+  return (
+    <div className="flex h-full flex-col items-center justify-center px-6 text-center">
+      <div className="mb-5 flex items-center justify-center">
+        <SingAIMark size={56} variant="idle" />
+      </div>
+      <h1 className="text-2xl font-semibold text-ink-900">Welcome{firstName ? `, ${firstName}` : ''}</h1>
+          <p className="mt-2 max-w-md text-[0.95rem] text-ink-500">Sing AI — one assistant, many capabilities. Start a new conversation to begin.</p>
+      <button onClick={onNew} className="mt-6 inline-flex items-center gap-2 rounded-xl bg-brand-600 px-4 py-2.5 text-sm font-medium text-white transition-colors hover:bg-brand-500">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2Z" />
+          <path d="M12 8v6" /><path d="M9 11h6" />
+        </svg>
+        Start new conversation
+      </button>
+    </div>
+  )
+}
+
+async function currentWorkingId(accountId: string, convId: string): Promise<string | undefined> {
+  const imgs = await attStore.listConversationImages(accountId, convId)
+  return imgs[0]?.id
+}
+
+/** Build a version label for each output image. The last is the "current working"
+ *  version; earlier ones are prior versions. */
+function buildLabels(count: number): { text: string; kind: 'generated' | 'edited' | 'upload' }[] {
+  const out: { text: string; kind: 'generated' | 'edited' | 'upload' }[] = []
+  for (let i = 0; i < count; i++) {
+    const last = i === count - 1
+    out.push({
+      text: last ? 'Current' : `v${i + 1}`,
+      kind: i === 0 ? 'generated' : 'edited',
+    })
+  }
+  return out
+}
+
+/** Convert a base64 data URL back to a Blob. */
+function dataUrlToBlob(dataUrl: string, mime: string): Blob {
+  const comma = dataUrl.indexOf(',')
+  const base64 = comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl
+  try {
+    const bin = atob(base64)
+    const bytes = new Uint8Array(bin.length)
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
+    return new Blob([bytes], { type: mime })
+  } catch {
+    return new Blob([], { type: mime })
+  }
+}

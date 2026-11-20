@@ -1,0 +1,156 @@
+# Sing AI — Local Development Guide
+
+This guide covers running Sing AI fully locally on a Windows machine.
+
+## 1. Toolchain
+
+- **Node.js ≥ 20** installed.
+- **Rust** (stable) with `cargo`, `clippy`, `fmt`:
+  ```
+  winget install --id Rustlang.Rustup -e
+  ```
+  Restart your terminal so `cargo` is available.
+
+## 2. Backend
+
+```
+cd backend
+cargo run --bin sing-ai-backend
+```
+
+- Listens on `http://127.0.0.1:8080`.
+- Creates `./data/sing-ai.db` and applies migrations automatically.
+- Loads `backend/.env` automatically (real env vars override it). Create it from
+  the template and fill in what you need:
+
+```
+copy backend/.env.example backend/.env
+```
+
+Example values:
+
+```
+SING_ENV=development
+SING_DATA_DIR=./data
+SING_TRIAL_TOTAL_LIMIT=10
+SING_TRIAL_DAILY_LIMIT=5
+SING_TRIAL_MAX_OUTPUT_TOKENS=1024
+SING_TRIAL_MAX_CONCURRENT=1
+SING_ALLOWED_ORIGINS=http://localhost:5173,http://127.0.0.1:5173
+SING_ADMIN_EMAIL=you@example.com
+SING_ADMIN_PASSWORD=your-local-admin-password
+```
+
+> Never commit your real `backend/.env`. It is git-ignored.
+
+## 3. Frontend
+
+```
+cd frontend
+npm install
+npm run dev
+```
+
+- Vite serves on `http://localhost:5173`.
+- `/api` and `/health` are proxied to the backend on `:8080` (see `vite.config.ts`).
+
+## 4. Create the first administrator
+
+Setup reads `SING_ADMIN_EMAIL` and `SING_ADMIN_PASSWORD` from `backend/.env`, so
+no command-line secrets are needed:
+
+```
+cd backend
+cargo run --bin admin_cli -- bootstrap-admin
+```
+
+(Or pass `--email` to override the email; if the password is unset the CLI
+prompts on a TTY.)
+
+## 4b. Logfare API-key inference (owner private testing)
+
+By default, development uses the mock provider, so the whole UI is exercisable
+with no credentials. To route the **`auto`** model through Logfare for
+owner-authorized private testing, set a single API key in `backend/.env`:
+
+```
+LOGFARE_API_KEY=sk-...
+LOGFARE_BASE_URL=https://logfare.ai/v1
+LOGFARE_DEFAULT_MODEL=logfare/auto
+```
+
+- The key is read **only** in the Rust backend (never in the frontend, logs, or
+  responses).
+- The model selector still shows **`auto`**; the backend maps it to the internal
+  `logfare/auto` and calls `POST /chat/completions` with streaming, Bearer auth,
+  SSE parsing, cancellation, and Retry-After handling.
+- This is a **single, owner-only** key for development; it is not shared with
+  other users and is refused in production. Multi-user/shared-key inference and
+  live production Logfare remain disabled.
+
+Without `LOGFARE_API_KEY`, development falls back to the mock (no network).
+
+## 5. Smoke-test the API
+
+Register, log in, and chat:
+
+```
+# register
+curl -X POST http://127.0.0.1:8080/api/auth/register \
+  -H 'Content-Type: application/json' \
+  -d '{"email":"you@example.com","password":"password1234"}'
+
+# login (saves the session cookie)
+curl -c cookies.txt -X POST http://127.0.0.1:8080/api/auth/login \
+  -H 'Content-Type: application/json' \
+  -d '{"email":"you@example.com","password":"password1234"}'
+
+# create a conversation
+curl -b cookies.txt -X POST http://127.0.0.1:8080/api/conversations
+
+# stream a chat (SSE)
+curl -b cookies.txt -N -X POST http://127.0.0.1:8080/api/chat/stream \
+  -H 'Content-Type: application/json' \
+  -d '{"conversation_id":1,"model":"logfare/auto","content":"Hello!"}'
+```
+
+In development, `logfare/auto` is backed by the mock provider so the whole flow is exercisable.
+
+## 6. Email verification (development)
+
+In development the email sender writes the verification link to the **console**
+(logs). Open the console output and follow the printed link (or call
+`POST /api/auth/verify-email` with the raw token) to verify an address. This
+development mechanism does not exist in production.
+
+## 7. Tests
+
+Backend (from `backend/`):
+
+```
+cargo fmt --check
+cargo clippy --all-targets
+cargo test
+```
+
+Frontend (from `frontend/`):
+
+```
+npm test
+npm run build
+npm run lint
+```
+
+## 8. Database admin (CLI)
+
+```
+# backup (consistent snapshot via VACUUM INTO)
+cargo run --bin admin_cli -- backup --out backup.db
+
+# restore
+cargo run --bin admin_cli -- restore --input backup.db
+```
+
+Migrations are applied automatically on startup. To inspect applied migrations at
+runtime, the server logs their application; you can also query
+`_sqlx_migrations` in the DB directly.

@@ -1,0 +1,233 @@
+<title>Sing AI Agent Quality</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<style>
+/* Layout concept: header + verdict summary, then stacked evidence sections
+   with a ruled, borderless look; the findings read as a report, not a landing page. */
+:root{
+  --bg:#12161c; --bg-soft:#1a2028; --fg:#e8edf3; --fg-soft:#aab4c2; --fg-dim:#7c8796;
+  --line:#2a3340; --accent:#d9a441; --accent-soft:#8a6d2f;
+  --good:#6fc47f; --bad:#e07a7a; --warn:#e6b45a; --info:#7fa8d9;
+  --code:#0f141b;
+  --font-d:'Space Grotesk',ui-sans-serif,system-ui,sans-serif;
+  --font-b:'Inter',ui-sans-serif,system-ui,sans-serif;
+  --font-m:ui-monospace,'SF Mono',Menlo,Consolas,monospace;
+  color-scheme:dark;
+}
+@media (prefers-color-scheme:light){
+  :root:not([data-theme="dark"]){
+    --bg:#f6f7f9; --bg-soft:#ffffff; --fg:#1a2027; --fg-soft:#4b5663; --fg-dim:#7b8591;
+    --line:#e2e7ee; --accent:#a8791f; --accent-soft:#9a7f3d;
+    --good:#2f7d43; --bad:#b23b3b; --warn:#9a6b17; --info:#2c5f96;
+    --code:#f1f3f6;
+    color-scheme:light;
+  }
+}
+:root[data-theme="dark"]{
+  --bg:#12161c; --bg-soft:#1a2028; --fg:#e8edf3; --fg-soft:#aab4c2; --fg-dim:#7c8796;
+  --line:#2a3340; --accent:#d9a441; --accent-soft:#8a6d2f;
+  --good:#6fc47f; --bad:#e07a7a; --warn:#e6b45a; --info:#7fa8d9;
+  --code:#0f141b; color-scheme:dark;
+}
+:root[data-theme="light"]{
+  --bg:#f6f7f9; --bg-soft:#ffffff; --fg:#1a2027; --fg-soft:#4b5663; --fg-dim:#7b8591;
+  --line:#e2e7ee; --accent:#a8791f; --accent-soft:#9a7f3d;
+  --good:#2f7d43; --bad:#b23b3b; --warn:#9a6b17; --info:#2c5f96;
+  --code:#f1f3f6; color-scheme:light;
+}
+*{box-sizing:border-box}
+html,body{margin:0}
+body{
+  background:var(--bg); color:var(--fg);
+  font-family:var(--font-b); font-size:16px; line-height:1.6;
+  padding:0 max(20px,env(safe-area-inset-left,0px)) 64px max(20px,env(safe-area-inset-right,0px));
+  padding-block:0;
+}
+.wrap{max-width:880px;margin:0 auto;padding-block:48px 0}
+header{border-bottom:1px solid var(--line);padding-block:0 28px;margin-block:0 8px}
+h1{font-family:var(--font-d);font-weight:650;font-size:clamp(28px,5vw,40px);line-height:1.1;letter-spacing:-.01em;margin:0 0 10px;text-wrap:balance}
+.eyebrow{font-family:var(--font-d);font-size:12px;letter-spacing:.16em;text-transform:uppercase;color:var(--accent);margin:0 0 14px}
+.lede{font-size:17px;color:var(--fg-soft);max-width:62ch}
+.tagline{color:var(--fg-dim);margin:14px 0 0;font-size:14px}
+h2{font-family:var(--font-d);font-weight:600;font-size:22px;margin:0 0 6px;text-wrap:balance;letter-spacing:-.01em}
+section{margin-block:34px;scroll-margin-top:20px}
+section>p{max-width:70ch;color:var(--fg-soft)}
+.secnum{color:var(--accent);font-family:var(--font-d);font-size:12px;letter-spacing:.14em;text-transform:uppercase;display:block;margin-block:0 6px}
+.rule{height:1px;background:var(--line);border:0;margin:34px 0 0}
+
+/* Verdict cards */
+.cardsub{font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:var(--fg-dim);margin:0 0 12px}
+.verdict{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}
+.vcard{background:var(--bg-soft);border:1px solid var(--line);border-radius:12px;padding:16px 16px 14px;min-width:0}
+.vcard .k{font-size:12px;letter-spacing:.04em;text-transform:uppercase;color:var(--fg-soft);margin:0 0 6px}
+.vcard .num{font-family:var(--font-d);font-size:30px;font-weight:650;line-height:1;letter-spacing:-.01em;font-variant-numeric:tabular-nums}
+.vcard .u{font-size:13px;color:var(--fg-dim)}
+.vcard .s{font-size:13px;color:var(--fg-soft);margin-top:6px;line-height:1.4}
+@media(max-width:640px){.verdict{grid-template-columns:repeat(2,1fr)}}
+
+/* Metric row */
+.bigrow{display:grid;grid-template-columns:180px 1fr;gap:8px 20px;border-bottom:1px solid var(--line);padding:10px 0;align-items:baseline;min-width:0}
+.bigrow dt{font-size:14px;color:var(--fg-soft)}
+.bigrow dd{margin:0;font-family:var(--font-m);font-size:15px;font-variant-numeric:tabular-nums;min-width:0;overflow-wrap:anywhere}
+@media(max-width:520px){.bigrow{grid-template-columns:1fr;gap:2px;padding:12px 0}.bigrow dd{display:inline}}
+
+/* chips */
+.chip{display:inline-block;padding:2px 9px;border-radius:999px;font-size:12px;font-weight:600;letter-spacing:.02em}
+.chip.good{background:color-mix(in srgb,var(--good) 16%,transparent);color:var(--good);border:1px solid color-mix(in srgb,var(--good) 40%,transparent)}
+.chip.bad{background:color-mix(in srgb,var(--bad) 16%,transparent);color:var(--bad);border:1px solid color-mix(in srgb,var(--bad) 40%,transparent)}
+.chip.warn{background:color-mix(in srgb,var(--warn) 16%,transparent);color:var(--warn);border:1px solid color-mix(in srgb,var(--warn) 40%,transparent)}
+.chip.info{background:color-mix(in srgb,var(--info) 16%,transparent);color:var(--info);border:1px solid color-mix(in srgb,var(--info) 40%,transparent)}
+
+/* findings list */
+.find{display:flex;gap:14px;padding:16px 0;border-bottom:1px solid var(--line);align-items:flex-start}
+.find .m{flex:none;font-family:var(--font-d);color:var(--accent);font-size:14px;font-weight:650;width:26px;text-align:center;padding-top:2px}
+.find h3{font-family:var(--font-d);font-weight:600;font-size:16.5px;margin:0 0 4px;text-wrap:balance}
+.find p{margin:0;color:var(--fg-soft);max-width:72ch}
+.find .badge{margin-bottom:6px}
+
+/* code blocks */
+pre{background:var(--code);border:1px solid var(--line);border-radius:10px;padding:14px 16px;overflow-x:auto;font-family:var(--font-m);font-size:13px;line-height:1.55;color:var(--fg-soft)}
+code{font-family:var(--font-m);font-size:.9em;background:var(--code);border:1px solid var(--line);border-radius:5px;padding:1px 5px}
+pre code{background:none;border:0;padding:0}
+
+/* callout */
+.callout{border-left:3px solid var(--accent);background:var(--bg-soft);padding:14px 18px;border-radius:0 10px 10px 0;margin:18px 0}
+.callout .h{font-family:var(--font-d);font-weight:600;color:var(--fg);margin:0 0 4px}
+.callout p{margin:0;color:var(--fg-soft)}
+
+/* table */
+.tablewrap{overflow-x:auto;border:1px solid var(--line);border-radius:10px}
+table{border-collapse:collapse;width:100%;min-width:480px;font-size:14px}
+th,td{text-align:left;padding:10px 14px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-family:var(--font-d);font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:var(--fg-soft);background:var(--bg-soft)}
+tr:last-child td{border-bottom:0}
+td.k{font-family:var(--font-m);font-size:13px;white-space:nowrap;color:var(--accent)}
+
+/* ordered recs */
+ol.recs{margin:0;padding:0;list-style:none;counter-reset:rec}
+ol.recs>li{counter-increment:rec;padding:16px 0 16px 44px;position:relative;border-top:1px solid var(--line)}
+ol.recs>li::before{content:counter(rec);position:absolute;left:0;top:16px;width:30px;height:30px;border-radius:8px;background:color-mix(in srgb,var(--accent) 14%,transparent);color:var(--accent);font-family:var(--font-d);font-weight:650;display:flex;align-items:center;justify-content:center;font-size:15px}
+ol.recs h3{margin:0 0 4px;font-family:var(--font-d);font-weight:600;font-size:16.5px;text-wrap:balance}
+ol.recs p{margin:0;color:var(--fg-soft);max-width:72ch}
+ol.recs .impact{margin-top:8px;font-size:13px;color:var(--fg-dim)}
+ol.recs .impact b{color:var(--accent-soft);font-weight:600}
+
+.two{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+@media(max-width:640px){.two{grid-template-columns:1fr}}
+.mini{background:var(--bg-soft);border:1px solid var(--line);border-radius:12px;padding:16px;min-width:0}
+.mini h4{margin:0 0 6px;font-family:var(--font-d);font-weight:600;font-size:15px}
+.mini p{margin:0;color:var(--fg-soft);font-size:14.5px}
+.mini .cap{font-family:var(--font-m);font-size:12px;color:var(--fg-dim);display:block;margin-top:6px}
+
+footer{margin-top:48px;border-top:1px solid var(--line);padding-top:18px;color:var(--fg-dim);font-size:13px}
+</style>
+
+<div class="wrap">
+
+<header>
+  <p class="eyebrow">Internal investigation · Sing AI</p>
+  <h1>Why Sing AI botches real tasks</h1>
+  <p class="lede">A live reproduction of the failed “Miriams Bees” website request on the real configured DeepSeek V4 Flash model, to find the smallest changes that make the agent genuinely complete work.</p>
+  <p class="tagline">Request tested: “Build the coolest website ever about my sister's honey business called Miriams Bees.” &nbsp;·&nbsp; Effort&nbsp;High &nbsp;·&nbsp; Model&nbsp;freeinference/deepseek-v4-flash &nbsp;·&nbsp; 2026-11-18</p>
+</header>
+
+<section>
+  <span class="secnum">Bottom line</span>
+  <h2>The tooling cannot do the task. That, not the model, is the failure.</h2>
+  <p>Sing AI has <b>no tool that builds a real website</b> — nothing that produces a hosted, shareable page. The closest it offers is <code>create_document</code>, which stores an HTML <em>file</em> in the user's browser IndexedDB, viewable only in a script-disabled sandbox. So even a perfectly capable model cannot “complete” the request; the best it can produce is a local HTML document. The live run reproduced the exact reported behaviour — the agent reached for Document tools, took ~41&nbsp;s, and delivered an IndexedDB file, not a website. Every other finding follows from this.</p>
+  <div class="callout">
+    <p class="h">The one sentence</p>
+    <p>High effort increases the budget to keep working, but no amount of budget matters when no offered tool produces the deliverable the user asked for.</p>
+  </div>
+</section>
+
+<section>
+  <span class="secnum">Live reproduction</span>
+  <h2>One controlled run on the real model</h2>
+  <p>I ran the exact request once, live, against <code>freeinference/deepseek-v4-flash</code> with the real <code>FREEINFERENCE_API_KEY</code>, through the real tool loop (<code>/api/chat/infer</code>), on an <b>in-memory SQLite</b> (the real database was never touched). Document-tool bridge replies were served the way a browser would. This is one genuine paid inference.</p>
+
+  <p class="cardsub">Measured results</p>
+  <div class="verdict">
+    <div class="vcard"><p class="k">Wall time</p><div class="num">41.4<span class="u">s</span></div><p class="s">reported 52.3&nbsp;s; same order of magnitude</p></div>
+    <div class="vcard"><p class="k">First event (TTFT)</p><div class="num">2.7<span class="u">s</span></div><p class="s">provider time to first delta</p></div>
+    <div class="vcard"><p class="k">Tool events</p><div class="num">14</div><p class="s">2 capability activations, 0 subagents</p></div>
+    <div class="vcard"><p class="k">Output</p><div class="num">2,186</div><p class="s">chars of final answer</p></div>
+  </div>
+  <div class="verdict" style="margin-top:12px">
+    <div class="vcard"><p class="k">Provider passes</p><div class="num">≈6</div><p class="s">sequential reasoning round-trips</p></div>
+    <div class="vcard"><p class="k">Documents made</p><div class="num">1</div><p class="s">miriams-bees.html · IndexedDB only</p></div>
+    <div class="vcard"><p class="k">Images generated</p><div class="num">0</div><p class="s">chose hand-drawn SVG instead</p></div>
+    <div class="vcard"><p class="k">Finish / status</p><div class="num">stop</div><p class="s">clean “success”, nothing deployed</p></div>
+  </div>
+</section>
+
+<section>
+  <span class="secnum">What the model actually did</span>
+  <h2>The trace, in order</h2>
+  <p>The agent did real work — it just aimed at the wrong target because that's all it had. Notable beats from the streamed reasoning and tool calls:</p>
+  <div class="callout">
+    <p>“I'll generate some gorgeous custom imagery (hero shot, honey jar, bees) and then build a polished, animated single-page website around them&nbsp;… No image model is configured in this environment — so I'll go one better and craft all the visuals by hand in SVG/CSS&nbsp;…”</p>
+  </div>
+  <dl class="bigrow"><dt>Plan</dt><dd>Attempted to generate custom imagery (media capability), found no usable image model, pivoted</dd></dl>
+  <dl class="bigrow"><dt>Verify need</dt><dd>Registered that no image/vision model is configured and set the media path aside</dd></dl>
+<dl class="bigrow"><dt>Activate</dt><dd>Activated capability groups; the loop shows 2 <span class="chip info">capability activations</span></dd></dl>
+  <dl class="bigrow"><dt>Execute</dt><dd>Created <code>miriams-bees.html</code> with hero, lineup, testimonials, SVG honey jar, scroll animations</dd></dl>
+  <dl class="bigrow"><dt>Answer</dt><dd>Wrote a 2,186-char final message describing what was built and what to personalize</dd></dl>
+  <dl class="bigrow"><dt>End</dt><dd>Clean <code>status:success</code> / <code>finish:stop</code>; nothing rendered, nothing published, nothing verified</dd></dl>
+  <p style="margin-top:14px">The HTML body it produced is genuinely detailed and on-theme. The failure is structural: <em>it lives in IndexedDB and is shown in a sandbox that disables scripts</em> — the user never gets a usable “coolest website ever.”</p>
+</section>
+
+<section>
+  <span class="secnum">Root cause</span>
+  <h2>Findings</h2>
+  <div class="find"><div class="m">1</div><div><span class="badge"><span class="chip bad">Systemic</span></span><h3>There is no website-building capability at all</h3><p>Searching the whole backend, no tool produces, deploys, hosts, or returns a URL for a website. The only HTML pathway is <code>document_management</code> (<code>create_document</code> / <code>read_document</code> / <code>edit_document</code>), which stores a file in the browser's IndexedDB, account + conversation scoped. The frontend shows it only in <code>HtmlPreviewModal</code>, a sandboxed <code>iframe sandbox=""</code> with scripts disabled. A model physically cannot complete “build a website” — it can only reach the nearest thing, which is exactly what it did.</p></div></div>
+
+  <div class="find"><div class="m">2</div><div><span class="badge"><span class="chip warn">Why the wrong tool</span></span><h3>The model reached for Document tools — correctly, given what's offered</h3><p>The reported “Create/Read/Edit Document: 3 calls” is not a routing mistake. High-effort steering says “use tools, plan, produce deliverables as documents.” With no genuine site capability, <code>create_document</code> is the only tool that can hold an HTML deliverable, so the model chose it. Its description even nudges “prefer this over pasting large content… an HTML page.” The model behaved sensibly; the registry offers no better.</p></div></div>
+
+  <div class="find"><div class="m">3</div><div><span class="badge"><span class="chip info">Effort</span></span><h3>High effort raises budgets but not the ability to finish</h3><p>High/ULTRA genuinely scale the tool budget (60 calls) and subagent budget (40), and inject an approach message (<code>effort_mode_instruction</code>). But effort mostly enlarges <em>capacity</em>, not <em>closing a webpage deliverable</em>. The machinery to keep going exists; it just has nothing productive to keep going on once the doc is written. The model did not misuse its budget — nothing to spend it on.</p></div></div>
+
+  <div class="find"><div class="m">4</div><div><span class="badge"><span class="chip info">Tool descriptions</span></span><h3>Descriptions and delegation guidance are clear</h3><p>Tool schemas carry detailed descriptions, capability groups are described and enum-validated, and the delegation tool tells it when to use subagents. This is not a description-quality problem. Notably, the model used <b>zero subagents</b> here — defensible, since delegating “write an HTML file” is pointless and the doc tools are shared anyway. Clear descriptions cannot compensate for absent capabilities.</p></div></div>
+
+  <div class="find"><div class="m">5</div><div><span class="badge"><span class="chip warn">Latency</span></span><h3>~41&nbsp;s is mostly sequential reasoning passes, not a single bug</h3><p>TTFT was only 2.7&nbsp;s — streaming begins fast. The wall time is dominated by roughly six sequential provider passes with reasoning, plus each <code>create/read/edit</code> document call crossing an 8-second-cap browser bridge (fast in healthy browsers, brief here). This is inherent to the self-directed loop design (each build step = another inference on a growing context). It's not wasted time on a wrong tool — but it's time spent not producing the deliverable.</p></div></div>
+
+  <div class="find"><div class="m">6</div><div><span class="badge"><span class="chip bad">Verification</span></span><h3>No render, no verify, no completion signal</h3><p>Once the HTML document exists, nothing checks it. There's no tool to render/preview/validate HTML, no browser the agent can use, and subagents are text-only. The agent ends on a <em>description</em> (“a few things you may want to personalize…”) — which is exactly the “description rather than a real site” failure the report describes. High-effort ULTRA adds a verify/review pass, but it verifies the <em>text answer</em>, not the site.</p></div></div>
+
+  <div class="find"><div class="m">7</div><div><span class="badge"><span class="chip info">Model catalogue</span></span><h3>A side observation</h3><p>Almost the whole model catalogue (<code>deepseek-v4-flash</code>, the qwen/glm/flux entries) is <b>not created by any migration</b> — it was added ad hoc to the live database. A fresh environment (or the seed you'd expect from <code>0002_seed_models.sql</code>, which creates only <code>logfare/auto</code>) would not reproduce the user's model set. Worth knowing when you reason about what “the configured provider” is.</p></div></div>
+</section>
+
+<section>
+  <span class="secnum">Recommendations</span>
+  <h2>Smallest changes that meaningfully improve real completion</h2>
+  <p>Ranked by leverage-per-effort. These are additive, not a redesign; each one makes “build a website” genuinely completable.</p>
+  <ol class="recs">
+    <li>
+      <h3>Add a real website capability with a URL</h3>
+      <p>The single highest-leverage gap. Add a tool (e.g. <code>build_website</code>) that takes HTML + assets and returns a <b>shareable hosted URL</b> the user can open in a real browser — the natural fit given the project already deploys to Cloudflare Pages under the hood. A website tool with a URL is what makes “the coolest website ever” actually achievable; everything else builds on this.</p>
+      <p class="impact"><b>Impact</b> · Converts the flagship “build me X” class of requests from impossible to completable.</p>
+    </li>
+    <li>
+      <h3>Give the agent a way to verify its own build</h3>
+      <p>A <code>preview_website</code> / render-check step (or reuse the image/vision inspection pattern) so High/ULTRA effort actually validates the page — images load, layout holds, HTML is well-formed — instead of ending on a text description. This closes the reported “no website verification” gap and makes High effort's verify stage target the artifact, not the prose.</p>
+      <p class="impact"><b>Impact</b> · Turns “built” from a claim into a checked result; matches the effort's stated intention.</p>
+    </li>
+    <li>
+      <h3>Surface document-deliverables as first-class output</h3>
+      <p>Even before a hosted tool exists, promote a created HTML document from a sandboxed preview into something the user can open in a new tab / download as a real file (respecting the app's “no server persistence” invariant, so it stays client-side). That makes today's best effort genuinely useful rather than trapped behind <code>sandbox=""</code>.</p>
+      <p class="impact"><b>Impact</b> · Immediate value from the Document path already live today.</p>
+    </li>
+    <li>
+      <h3>Seed the real model catalogue in a migration</h3>
+      <p>Move the ad-hoc <code>deepseek-v4-flash</code> / qwen / glm / flux rows into an additive migration (like 0013) so a fresh DB equals the real one. Otherwise your own test environments can't reproduce the user's model set, and the investigation safeguards are harder to replay.</p>
+      <p class="impact"><b>Impact</b> · Deterministic, reproducible environments; low risk.</p>
+    </li>
+  </ol>
+  <div class="callout">
+    <p class="h">Not recommended</p>
+    <p>Rewriting the agent model, adding more prompt steering, or raising effort budgets further will not fix this — the model already ran a sensible, well-scoped ~41&nbsp;s plan. The fix is capability (a URL-producing tool), not capacity.</p>
+  </div>
+</section>
+
+<footer>
+  Method: static trace of the frontend→backend→tool→provider path, plus one live controlled inference on the real DeepSeek V4 Flash model on an isolated in-memory database. No real database or credentials were exposed, no production data touched, no repeated provider calls, and the one-off harness was removed after the run.
+</footer>
+
+</div>
