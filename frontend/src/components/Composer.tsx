@@ -2,6 +2,7 @@ import { ArrowUp, FileText, Image, Paperclip, Square, X } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import type { LimitInfo, ModelInfo } from '../lib/api'
 import { mimeForExtension } from '../lib/fileKinds'
+import { compressImage } from '../lib/imageCompression'
 import {
   MAX_FILES_PER_MESSAGE,
   MAX_FILE_BYTES,
@@ -26,8 +27,13 @@ interface ComposerProps {
   onSend: (content: string, thinkingLevel: string, attachments?: PendingAttachment[]) => void
   onStop: () => void
   streaming: boolean
+  /** Another conversation is generating. Sending is blocked (one turn at a time),
+   *  but the composer stays usable for typing so the user is never stuck. */
+  busyElsewhere?: boolean
   limits: LimitInfo | null
   disabled?: boolean
+  /** A prompt chosen from the empty-state examples; pre-fills the composer. */
+  initialPrompt?: string
   /** A previously-attached image from this session (browser memory only) that the
    *  user can re-use with one click, so image edits keep context without a
    *  re-upload and without any server-side persistence. */
@@ -129,20 +135,22 @@ export function Composer({
   onSend,
   onStop,
   streaming,
+  busyElsewhere,
   limits,
   disabled,
   reusableImage,
 }: ComposerProps) {
   const [text, setText] = useState('')
-  const [thinkingLevel, setThinkingLevel] = useState('medium')
+  // Default effort is LOW: fast, minimal tool use. The user can raise it per turn.
+  const [thinkingLevel, setThinkingLevel] = useState('low')
   const [attachments, setAttachments] = useState<PendingAttachment[]>([])
   const [fileErr, setFileErr] = useState<string | null>(null)
   const fileRef = useRef<HTMLInputElement>(null)
   const taRef = useRef<HTMLTextAreaElement>(null)
 
   const available = !disabled && !streaming
-  const overTotal =
-    limits && !limits.unlimited && limits.trial_requests_used >= limits.trial_request_limit
+  // Sending is blocked while another chat generates, but typing stays enabled.
+  const canSend = available && !busyElsewhere
 
   // A model is image-capable when its catalog input_modalities include image/video.
   const current = models.find((m) => m.full_id === model)
@@ -170,11 +178,14 @@ export function Composer({
     setFileErr(null)
     const incoming = Array.from(files)
     const current = attachmentsRef.current
-    let count = current.length
-    let bytes = current.reduce((n, a) => n + a.size, 0)
     const errors: string[] = []
     let skipped = 0
-    const accepted: { file: File; mime: string }[] = []
+    // Reserve the same starting slot for each accepted file so async compression
+    // completions still render in the order the user picked them.
+    const base = current.length
+    let count = current.length
+    let bytes = current.reduce((n, a) => n + a.size, 0)
+    const accepted: { file: File; mime: string; slot: number }[] = []
     for (const f of incoming) {
       if (count >= MAX_FILES_PER_MESSAGE) {
         skipped += 1
@@ -185,54 +196,76 @@ export function Composer({
         errors.push(`"${f.name}" has an unsupported type (${mime || 'unknown'}).`)
         continue
       }
-      if (f.size > MAX_FILE_BYTES) {
-        errors.push(`"${f.name}" is ${formatBytes(f.size)} — the limit is ${formatBytes(MAX_FILE_BYTES)}.`)
-        continue
-      }
-      if (bytes + f.size > MAX_TOTAL_BYTES) {
-        errors.push(`Adding "${f.name}" would exceed the ${formatBytes(MAX_TOTAL_BYTES)} total limit.`)
-        continue
-      }
-      bytes += f.size
+      accepted.push({ file: f, mime, slot: base + accepted.length })
       count += 1
-      accepted.push({ file: f, mime })
     }
     if (skipped > 0) {
       errors.push(
         `Only ${MAX_FILES_PER_MESSAGE} files can be sent at a time — ${skipped} file${skipped === 1 ? ' was' : 's were'} not added.`,
       )
     }
-    if (errors.length > 0) setFileErr(errors.join(' '))
-    // Read in parallel but keep the user's selection order: each file records its
-    // slot, and the list is sorted by slot before rendering.
-    const base = current.length
-    accepted.forEach(({ file, mime }) => {
-      const reader = new FileReader()
-      reader.onload = () => {
-        if (typeof reader.result !== 'string') return
-        const item: PendingAttachment = { name: file.name, mime, size: file.size, dataUrl: reader.result }
-        setAttachments((cur) => {
-          if (cur.length >= MAX_FILES_PER_MESSAGE) return cur
-          const next = [...cur, item]
-          // Stable order: the order the files were chosen, not the order their
-          // asynchronous reads happened to finish.
-          const order = new Map<string, number>()
-          accepted.forEach((a, i) => order.set(`${a.file.name}\u0000${a.file.size}`, base + i))
-          return next.sort(
-            (a, b) =>
-              (order.get(`${a.name}\u0000${a.size}`) ?? Number.MAX_SAFE_INTEGER) -
-              (order.get(`${b.name}\u0000${b.size}`) ?? Number.MAX_SAFE_INTEGER),
-          )
-        })
+
+    // Compress images in parallel (native canvas encoder — fast), then enforce the
+    // size caps on the COMPRESSED size so a large photo that shrinks under the
+    // limit is accepted instead of rejected. Reading the final Blob as a data URL
+    // happens only once per file, after compression.
+    void Promise.all(
+      accepted.map(async ({ file, mime, slot }) => {
+        let blob: Blob = file
+        let finalMime = mime
+        try {
+          const c = await compressImage(file, mime)
+          blob = c.blob
+          finalMime = c.mime
+        } catch {
+          /* keep the original on any compression failure */
+        }
+        return { blob, finalMime, name: file.name, slot }
+      }),
+    ).then((results) => {
+      const addErrors: string[] = []
+      for (const r of results) {
+        if (r.blob.size > MAX_FILE_BYTES) {
+          addErrors.push(`"${r.name}" is ${formatBytes(r.blob.size)} — the limit is ${formatBytes(MAX_FILE_BYTES)}.`)
+          continue
+        }
+        if (bytes + r.blob.size > MAX_TOTAL_BYTES) {
+          addErrors.push(`Adding "${r.name}" would exceed the ${formatBytes(MAX_TOTAL_BYTES)} total limit.`)
+          continue
+        }
+        bytes += r.blob.size
+        const reader = new FileReader()
+        reader.onload = () => {
+          if (typeof reader.result !== 'string') return
+          const item: PendingAttachment = {
+            name: r.name,
+            mime: r.finalMime,
+            size: r.blob.size,
+            dataUrl: reader.result,
+          }
+          setAttachments((cur) => {
+            if (cur.length >= MAX_FILES_PER_MESSAGE) return cur
+            const next = [...cur, item]
+            const order = new Map<string, number>()
+            results.forEach((x) => order.set(`${x.name}\u0000${x.blob.size}`, x.slot))
+            return next.sort(
+              (a, b) =>
+                (order.get(`${a.name}\u0000${a.size}`) ?? Number.MAX_SAFE_INTEGER) -
+                (order.get(`${b.name}\u0000${b.size}`) ?? Number.MAX_SAFE_INTEGER),
+            )
+          })
+        }
+        reader.readAsDataURL(r.blob)
       }
-      reader.readAsDataURL(file)
+      const all = [...errors, ...addErrors]
+      if (all.length > 0) setFileErr(all.join(' '))
     })
     if (fileRef.current) fileRef.current.value = ''
   }
 
   const submit = () => {
     const value = text.trim()
-    if ((!value && attachments.length === 0) || !available) return
+    if ((!value && attachments.length === 0) || !canSend) return
     // A re-used image carries no measured size; derive it from the payload so the
     // server's "no usable payload" check never rejects a valid attachment.
     const normalized = attachments.map((a) => ({
@@ -255,11 +288,6 @@ export function Composer({
   return (
     <div className="border-t border-surface-2 bg-surface-0/90 px-3 pb-3 pt-2 backdrop-blur sm:px-6">
       <div className="mx-auto max-w-3xl">
-        {overTotal && !streaming && (
-          <div className="mb-2 rounded-lg bg-amber-500/10 px-3 py-2 text-center text-sm text-amber-700 dark:text-amber-400">
-            You've reached your trial allowance. Ask an administrator for more requests.
-          </div>
-        )}
         <div className="rounded-2xl border border-surface-3 bg-surface-1 shadow-sm transition-colors focus-within:border-brand-400">
           {/* Attachments sit ABOVE the message text, exactly where they will appear
               once sent, so the composer previews the final message layout. */}
@@ -391,8 +419,9 @@ export function Composer({
               )}
               {limits && !limits.unlimited && (
                 <span className="hidden shrink-0 text-[12px] text-ink-400 sm:inline">
-                  {Math.max(0, limits.trial_request_limit - limits.trial_requests_used)}/
-                  {limits.trial_request_limit} tries
+                  {limits.max_concurrent_generations > 0
+                    ? `${limits.max_concurrent_generations} at a time`
+                    : ''}
                 </span>
               )}
             </div>
@@ -407,8 +436,8 @@ export function Composer({
             ) : (
               <button
                 onClick={submit}
-                disabled={(!text.trim() && attachments.length === 0) || !available}
-                title="Send"
+                disabled={(!text.trim() && attachments.length === 0) || !canSend}
+                title={busyElsewhere ? 'Another chat is still generating' : 'Send'}
                 className="inline-flex h-9 w-9 items-center justify-center rounded-full bg-brand-600 text-white transition-colors hover:bg-brand-500 disabled:cursor-not-allowed disabled:bg-surface-3 disabled:text-ink-400"
               >
                 <ArrowUp size={18} />
@@ -506,7 +535,6 @@ function ModelSelect({
                   }`}
                 >
                   {m.display_name}
-                  <span className="mt-0.5 block text-[11px] text-ink-400">{m.full_id}</span>
                 </button>
               ))
             )}

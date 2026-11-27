@@ -26,6 +26,8 @@ pub fn router() -> Router<AppState> {
         .route("/api/auth/me", get(me))
         .route("/api/auth/me", delete(delete_own_account))
         .route("/api/auth/username", patch(update_username))
+        .route("/api/auth/profile", patch(update_profile))
+        .route("/api/auth/onboarding", post(complete_onboarding))
 }
 
 // ---------------------------------------------------------------------------
@@ -65,6 +67,28 @@ struct UsernameReq {
 }
 
 #[derive(Deserialize)]
+struct ProfileReq {
+    /// Human display name (separate from the unique username).
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    personality: Option<String>,
+    #[serde(default)]
+    personalization_enabled: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct OnboardingReq {
+    personality: String,
+    #[serde(default = "default_true")]
+    personalization_enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
 struct ResetReq {
     token: String,
     password: String,
@@ -80,8 +104,14 @@ struct UserDto {
     id: i64,
     email: String,
     username: String,
+    /// Human display name, separate from the unique username.
+    name: String,
     role: String,
     email_verified: bool,
+    /// Whether onboarding (terms, privacy, personality, personalization) is done.
+    onboarding_completed: bool,
+    personality: String,
+    personalization_enabled: bool,
 }
 
 impl From<crate::auth::service::User> for UserDto {
@@ -90,8 +120,12 @@ impl From<crate::auth::service::User> for UserDto {
             id: u.id,
             email: u.email,
             username: u.username,
+            name: u.name,
             role: u.role,
             email_verified: u.email_verified_at.is_some(),
+            onboarding_completed: u.onboarding_completed_at.is_some(),
+            personality: u.personality,
+            personalization_enabled: u.personalization_enabled,
         }
     }
 }
@@ -205,6 +239,45 @@ async fn update_username(
 ) -> Result<Json<AuthResponse>, crate::errors::ApiError> {
     let auth = AuthService::new(state.db, state.config, state.email);
     auth.update_username(user.id, &body.username).await?;
+    let updated = auth.user_for_session_by_id(user.id).await?;
+    Ok(Json(AuthResponse {
+        user: updated.into(),
+    }))
+}
+
+/// Update the display name, agent personality, and/or personalization preference.
+async fn update_profile(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Json(body): Json<ProfileReq>,
+) -> Result<Json<AuthResponse>, crate::errors::ApiError> {
+    let auth = AuthService::new(state.db, state.config, state.email);
+    if let Some(name) = body.name.as_deref() {
+        auth.update_name(user.id, name).await?;
+    }
+    if body.personality.is_some() || body.personalization_enabled.is_some() {
+        auth.update_preferences(
+            user.id,
+            body.personality.as_deref(),
+            body.personalization_enabled,
+        )
+        .await?;
+    }
+    let updated = auth.user_for_session_by_id(user.id).await?;
+    Ok(Json(AuthResponse {
+        user: updated.into(),
+    }))
+}
+
+/// Complete onboarding (terms + privacy acceptance, personality, personalization).
+async fn complete_onboarding(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Json(body): Json<OnboardingReq>,
+) -> Result<Json<AuthResponse>, crate::errors::ApiError> {
+    let auth = AuthService::new(state.db, state.config, state.email);
+    auth.complete_onboarding(user.id, &body.personality, body.personalization_enabled)
+        .await?;
     let updated = auth.user_for_session_by_id(user.id).await?;
     Ok(Json(AuthResponse {
         user: updated.into(),

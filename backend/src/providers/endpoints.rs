@@ -9,7 +9,8 @@
 //!   * reading endpoint rows (with the encrypted key decrypted in memory only),
 //!   * building the provider registry from them,
 //!   * validating/normalizing admin input,
-//!   * the environment-variable fallback used before any row exists.
+//!
+//! Environment variables are never a provider source: keys live in the DB.
 //!
 //! Secrets: the API key is stored encrypted (`encrypted_credentials`) and is
 //! decrypted only to construct a provider. It is never returned by any API, never
@@ -22,7 +23,7 @@ use sqlx::SqlitePool;
 
 use crate::config::{Config, Environment};
 use crate::providers::credentials::{decrypt, encrypt, CredentialCipherkey};
-use crate::providers::logfare::{EndpointConfig, OpenAiCompatProvider};
+use crate::providers::logfare::{ChatProtocol, EndpointConfig, OpenAiCompatProvider};
 use crate::providers::traits::{ProviderBox, ProviderRegistry};
 
 /// One admin-managed endpoint, as stored.
@@ -38,6 +39,10 @@ pub struct EndpointRow {
     pub sort_order: i64,
     pub notes: Option<String>,
     pub extra_headers: Option<String>,
+    /// JSON object mapping an operation name to its request path (see
+    /// [`default_operation_path`]). NULL/empty means "use the defaults".
+    pub operation_paths: Option<String>,
+    pub chat_protocol: String,
     pub encrypted_credentials: Option<String>,
 }
 
@@ -56,14 +61,23 @@ pub struct EndpointDto {
     /// Extra headers as a JSON object string (values are NOT secrets by contract,
     /// but the UI treats them as opaque).
     pub extra_headers: String,
+    /// Per-operation request paths as a JSON object string, e.g.
+    /// `{"chat":"/chat/completions","text_to_image":"/images/generations"}`.
+    /// Empty means the built-in defaults apply.
+    pub operation_paths: String,
+    pub chat_protocol: ChatProtocol,
     /// Whether a key is stored. The key itself is never returned.
     pub api_key_configured: bool,
     /// Whether this endpoint is currently usable (enabled + key present).
     pub configured: bool,
+    /// How many additional rotation keys are stored for this provider (beyond the
+    /// primary key on the endpoint row).
+    #[serde(default)]
+    pub extra_key_count: i64,
 }
 
 /// Admin input for creating/updating an endpoint.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct EndpointInput {
     /// Endpoint key (matches `models.provider`). Immutable after creation.
     #[serde(default)]
@@ -87,6 +101,12 @@ pub struct EndpointInput {
     /// JSON object string of extra headers.
     #[serde(default)]
     pub extra_headers: Option<String>,
+    /// JSON object string of per-operation request paths. An empty string clears
+    /// the override (built-in defaults apply).
+    #[serde(default)]
+    pub operation_paths: Option<String>,
+    #[serde(default)]
+    pub chat_protocol: Option<ChatProtocol>,
     /// A new API key. Empty string clears the stored key; `None` leaves it as-is.
     #[serde(default)]
     pub api_key: Option<String>,
@@ -161,6 +181,94 @@ pub fn validate_extra_headers(raw: &str) -> Result<Option<String>, String> {
     Ok(Some(serde_json::Value::Object(out).to_string()))
 }
 
+/// The canonical operation names an endpoint may route, in display order.
+pub const OPERATIONS: &[&str] = &[
+    "chat",
+    "text_to_image",
+    "image_to_image",
+    "image_variation",
+    "vision",
+];
+
+/// The built-in request path for an operation. Used when an endpoint does not
+/// override it, so existing endpoints keep working unchanged.
+pub fn default_operation_path(op: &str) -> &'static str {
+    match op {
+        "text_to_image" => "/images/generations",
+        "image_to_image" => "/images/edits",
+        "image_variation" => "/images/variations",
+        // Vision is a chat-completions call with an image content part.
+        "vision" | "chat" => "/chat/completions",
+        _ => "/chat/completions",
+    }
+}
+
+/// Validate per-operation paths: a JSON object of operation → path. Only known
+/// operations are accepted; every path must be a rooted, single-line path (no
+/// scheme/host, no CR/LF) so an endpoint cannot be redirected to another origin.
+pub fn validate_operation_paths(raw: &str) -> Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let value: serde_json::Value = serde_json::from_str(trimmed)
+        .map_err(|_| "operation paths must be a JSON object".to_string())?;
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "operation paths must be a JSON object".to_string())?;
+    let mut out = serde_json::Map::new();
+    for (k, v) in obj {
+        let op = k.trim();
+        if !OPERATIONS.contains(&op) {
+            return Err(format!(
+                "unknown operation '{op}' (expected one of: {})",
+                OPERATIONS.join(", ")
+            ));
+        }
+        let path = v
+            .as_str()
+            .ok_or_else(|| "operation paths must be strings".to_string())?
+            .trim();
+        if path.is_empty() {
+            continue;
+        }
+        if !path.starts_with('/') {
+            return Err(format!("path for '{op}' must start with '/'"));
+        }
+        if path.contains(['\r', '\n']) || path.contains("://") {
+            return Err(format!("path for '{op}' must be a relative path"));
+        }
+        out.insert(op.to_string(), serde_json::Value::String(path.to_string()));
+    }
+    if out.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::Value::Object(out).to_string()))
+}
+
+/// Parse stored operation paths into a lookup. Unknown/invalid entries are
+/// ignored so a malformed value can never break inference.
+pub fn parse_operation_paths(raw: Option<&str>) -> HashMap<String, String> {
+    let Some(raw) = raw else {
+        return HashMap::new();
+    };
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return HashMap::new();
+    };
+    map.into_iter()
+        .filter_map(|(k, v)| v.as_str().map(|s| (k, s.to_string())))
+        .collect()
+}
+
+/// Resolve the request path for `op` on an endpoint: the endpoint's override when
+/// present, otherwise the built-in default.
+pub fn operation_path(paths: &HashMap<String, String>, op: &str) -> String {
+    paths
+        .get(op)
+        .cloned()
+        .unwrap_or_else(|| default_operation_path(op).to_string())
+}
+
 /// Parse stored extra headers into a header list.
 fn parse_headers(raw: Option<&str>) -> Vec<(String, String)> {
     let Some(raw) = raw else { return Vec::new() };
@@ -189,12 +297,43 @@ fn default_model(name: &str) -> String {
 pub async fn load_rows(db: &SqlitePool) -> Result<Vec<EndpointRow>, sqlx::Error> {
     sqlx::query_as::<_, EndpointRow>(
         "SELECT provider, label, base_url, default_model, timeout_seconds, retry_count,
-                enabled, sort_order, notes, extra_headers, encrypted_credentials
+                enabled, sort_order, notes, extra_headers, operation_paths, chat_protocol, encrypted_credentials
          FROM provider_connections
          ORDER BY sort_order, provider",
     )
     .fetch_all(db)
     .await
+}
+
+/// Load all keys for one provider, ordered by (priority ASC, created_at ASC).
+/// Returns decrypted plaintext keys (in memory only) paired with an empty second
+/// element reserved for future metadata; the registry uses the key strings.
+pub async fn load_keys(
+    db: &SqlitePool,
+    provider: &str,
+    cipher: &CredentialCipherkey,
+) -> Result<Vec<(String, String)>, sqlx::Error> {
+    #[derive(sqlx::FromRow)]
+    struct KeyRow {
+        encrypted_credentials: String,
+    }
+    let rows: Vec<KeyRow> = sqlx::query_as(
+        "SELECT encrypted_credentials FROM provider_keys
+         WHERE provider = ?
+         ORDER BY priority ASC, created_at ASC",
+    )
+    .bind(provider)
+    .fetch_all(db)
+    .await?;
+    let mut out = Vec::new();
+    for row in rows {
+        if let Ok(key) = decrypt(cipher, &row.encrypted_credentials) {
+            if !key.trim().is_empty() {
+                out.push((key, String::new()));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Convert a stored row into the secret-free admin DTO.
@@ -216,20 +355,23 @@ pub fn to_dto(row: &EndpointRow) -> EndpointDto {
         sort_order: row.sort_order,
         notes: row.notes.clone().unwrap_or_default(),
         extra_headers: row.extra_headers.clone().unwrap_or_default(),
+        operation_paths: row.operation_paths.clone().unwrap_or_default(),
+        chat_protocol: ChatProtocol::from_stored(&row.chat_protocol),
         api_key_configured: row.encrypted_credentials.is_some(),
         configured: row.enabled != 0 && row.encrypted_credentials.is_some(),
+        extra_key_count: 0,
         name,
     }
 }
 
-/// Build the provider registry from the database, falling back to environment
-/// configuration for endpoints that have no row yet (first boot / dev).
+/// Build the provider registry from the database. Admin-managed endpoint rows are
+/// the only source of providers: no environment keys, no hardcoded provider names.
 ///
 /// Rules:
 ///   * The mock provider is registered in development only (deterministic tests).
-///   * Every enabled endpoint row with a decryptable key becomes a provider.
-///   * When NO row exists for `logfare`/`freeinference`, the environment key (if
-///     set) is used, so a fresh checkout works without touching the admin UI.
+///   * Every enabled endpoint row with at least one decryptable key becomes a
+///     rotating provider over all its keys. Auto mode routes through them on
+///     transient failure.
 pub async fn build_registry(config: &Config, db: &SqlitePool) -> ProviderRegistry {
     let mut reg: ProviderRegistry = HashMap::new();
 
@@ -240,33 +382,47 @@ pub async fn build_registry(config: &Config, db: &SqlitePool) -> ProviderRegistr
         );
     }
 
-    let cipher = config
+    let cipher = match config
         .credential_master_key
-        .map(CredentialCipherkey::from_key);
+        .map(CredentialCipherkey::from_key)
+    {
+        Some(c) => c,
+        None => return reg,
+    };
 
     let rows = load_rows(db).await.unwrap_or_default();
-    let mut seen: Vec<String> = Vec::new();
 
     for row in &rows {
-        seen.push(row.provider.clone());
         if row.enabled == 0 {
             continue;
         }
-        let key = match (row.encrypted_credentials.as_deref(), cipher.as_ref()) {
-            (Some(enc), Some(cipher)) => decrypt(cipher, enc).ok(),
-            _ => None,
-        };
-        let Some(key) = key.filter(|k| !k.trim().is_empty()) else {
+        let base_url = row
+            .base_url
+            .clone()
+            .unwrap_or_else(|| default_base_url(&row.provider));
+        // The endpoint's PRIMARY key lives on the endpoint row itself. Additional
+        // keys (for Auto-mode rotation) live in provider_keys. The primary key is
+        // tried FIRST, then the extra keys in their priority order.
+        let mut keys: Vec<String> = Vec::new();
+        if let Some(enc) = row.encrypted_credentials.as_deref() {
+            if let Ok(k) = decrypt(&cipher, enc) {
+                if !k.trim().is_empty() {
+                    keys.push(k);
+                }
+            }
+        }
+        if let Ok(extra) = load_keys(db, &row.provider, &cipher).await {
+            keys.extend(extra.into_iter().map(|(k, _)| k));
+        }
+        let keys: Vec<String> = keys;
+        if keys.is_empty() {
             continue;
-        };
-        let provider = OpenAiCompatProvider::from_endpoint(EndpointConfig {
+        }
+        let endpoint_config = EndpointConfig {
             name: row.provider.clone(),
             label: row.label.clone(),
-            api_key: key,
-            base_url: row
-                .base_url
-                .clone()
-                .unwrap_or_else(|| default_base_url(&row.provider)),
+            api_key: keys[0].clone(),
+            base_url,
             default_model: row
                 .default_model
                 .clone()
@@ -274,49 +430,32 @@ pub async fn build_registry(config: &Config, db: &SqlitePool) -> ProviderRegistr
             timeout: std::time::Duration::from_secs(row.timeout_seconds.max(1) as u64),
             retry_count: row.retry_count.max(1) as usize,
             extra_headers: parse_headers(row.extra_headers.as_deref()),
-        });
-        reg.insert(
-            row.provider.clone(),
-            std::sync::Arc::new(provider) as ProviderBox,
-        );
+            operation_paths: parse_operation_paths(row.operation_paths.as_deref()),
+            chat_protocol: ChatProtocol::from_stored(&row.chat_protocol),
+        };
+        let provider: ProviderBox = if keys.len() == 1 {
+            std::sync::Arc::new(OpenAiCompatProvider::from_endpoint(endpoint_config))
+        } else {
+            std::sync::Arc::new(crate::providers::rotate::RotatingProvider::new(
+                endpoint_config,
+                keys,
+            ))
+        };
+        reg.insert(row.provider.clone(), provider);
     }
 
-    // Environment fallback for the two built-in endpoints when no row exists.
-    if !seen.iter().any(|n| n == "logfare") {
-        if let Some(key) = config.logfare.api_key.as_deref().filter(|k| !k.is_empty()) {
-            let provider = OpenAiCompatProvider::logfare(
-                key.to_string(),
-                config.logfare.base_url.clone(),
-                config.logfare.default_model.clone(),
-            );
-            reg.insert(
-                "logfare".to_string(),
-                std::sync::Arc::new(provider) as ProviderBox,
-            );
-        } else if config.environment == Environment::Development {
-            // No owner key: `logfare/auto` is served by the mock in dev only.
-            reg.insert(
-                "logfare".to_string(),
-                std::sync::Arc::new(crate::providers::mock::MockProvider::new(true)) as ProviderBox,
-            );
-        }
-    }
-    if !seen.iter().any(|n| n == "freeinference") {
-        if let Some(key) = config
-            .freeinference
-            .api_key
-            .as_deref()
-            .filter(|k| !k.is_empty())
-        {
-            let provider = OpenAiCompatProvider::freeinference(
-                key.to_string(),
-                config.freeinference.base_url.clone(),
-                config.freeinference.default_model.clone(),
-            );
-            reg.insert(
-                "freeinference".to_string(),
-                std::sync::Arc::new(provider) as ProviderBox,
-            );
+    // Development only: a seeded model whose endpoint has no row (fresh DB) is
+    // served by the deterministic mock so the dev chat still works offline.
+    if config.environment == Environment::Development {
+        let model_providers: Vec<String> =
+            sqlx::query_scalar("SELECT DISTINCT provider FROM models")
+                .fetch_all(db)
+                .await
+                .unwrap_or_default();
+        for name in model_providers {
+            reg.entry(name).or_insert_with(|| {
+                std::sync::Arc::new(crate::providers::mock::MockProvider::new(true)) as ProviderBox
+            });
         }
     }
 
@@ -352,6 +491,13 @@ pub async fn upsert(
         Some(v) => validate_extra_headers(v)?,
         None => None,
     };
+    let operation_paths = match input.operation_paths.as_deref() {
+        Some(v) => validate_operation_paths(v)?,
+        None => None,
+    };
+    let chat_protocol = input
+        .chat_protocol
+        .map(|protocol| protocol.as_str().to_string());
 
     // Encrypt a new key when one was supplied. An explicit empty string clears it.
     let (encrypted, key_action) = match input.api_key.as_deref() {
@@ -382,8 +528,8 @@ pub async fn upsert(
                 "INSERT INTO provider_connections
                  (user_id, provider, label, authorization_status, encrypted_credentials,
                   base_url, default_model, timeout_seconds, retry_count, enabled,
-                  sort_order, notes, extra_headers, created_at, updated_at)
-                 VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                  sort_order, notes, extra_headers, operation_paths, chat_protocol, created_at, updated_at)
+                 VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(&name)
             .bind(
@@ -413,6 +559,8 @@ pub async fn upsert(
             .bind(input.sort_order.unwrap_or(0))
             .bind(input.notes.as_deref())
             .bind(extra_headers.as_deref())
+            .bind(operation_paths.as_deref())
+            .bind(chat_protocol.as_deref().unwrap_or("chat_completions"))
             .bind(now)
             .bind(now)
             .execute(db)
@@ -431,6 +579,8 @@ pub async fn upsert(
                    sort_order = COALESCE(?, sort_order),
                    notes = COALESCE(?, notes),
                    extra_headers = COALESCE(?, extra_headers),
+                   operation_paths = CASE WHEN ? THEN ? ELSE operation_paths END,
+                   chat_protocol = COALESCE(?, chat_protocol),
                    encrypted_credentials = CASE WHEN ? THEN ? ELSE encrypted_credentials END,
                    authorization_status = CASE WHEN ? THEN
                        (CASE WHEN ? IS NULL THEN 'not_authorized' ELSE 'authorized' END)
@@ -459,6 +609,9 @@ pub async fn upsert(
             .bind(input.sort_order)
             .bind(input.notes.as_deref())
             .bind(extra_headers.as_deref())
+            .bind(input.operation_paths.is_some())
+            .bind(operation_paths.as_deref())
+            .bind(chat_protocol.as_deref())
             .bind(key_action)
             .bind(encrypted.as_deref())
             .bind(key_action)
@@ -473,7 +626,7 @@ pub async fn upsert(
 
     let row = sqlx::query_as::<_, EndpointRow>(
         "SELECT provider, label, base_url, default_model, timeout_seconds, retry_count,
-                enabled, sort_order, notes, extra_headers, encrypted_credentials
+                enabled, sort_order, notes, extra_headers, operation_paths, chat_protocol, encrypted_credentials
          FROM provider_connections WHERE provider = ? LIMIT 1",
     )
     .bind(&name)
@@ -483,21 +636,168 @@ pub async fn upsert(
     Ok(row)
 }
 
-/// Disable an endpoint and clear its stored key (soft delete: models keep their
-/// provider reference so history stays readable).
-pub async fn disable(db: &SqlitePool, name: &str) -> Result<(), String> {
-    let name = normalize_name(name)?;
-    sqlx::query(
-        "UPDATE provider_connections
-         SET enabled = 0, encrypted_credentials = NULL,
-             authorization_status = 'not_authorized', updated_at = ?
-         WHERE provider = ?",
+/// Number of models still routed through an endpoint.
+pub async fn model_count(db: &SqlitePool, name: &str) -> Result<i64, String> {
+    sqlx::query_scalar("SELECT COUNT(*) FROM models WHERE provider = ?")
+        .bind(name)
+        .fetch_one(db)
+        .await
+        .map_err(|_| "database error".to_string())
+}
+
+/// Permanently delete an endpoint row. Returns `false` when no such endpoint exists.
+/// Callers must check [`model_count`] first: models reference endpoints by name only.
+pub async fn delete(db: &SqlitePool, name: &str) -> Result<bool, String> {
+    let res = sqlx::query("DELETE FROM provider_connections WHERE provider = ?")
+        .bind(name)
+        .execute(db)
+        .await
+        .map_err(|_| "database error".to_string())?;
+    let _ = sqlx::query("DELETE FROM provider_keys WHERE provider = ?")
+        .bind(name)
+        .execute(db)
+        .await;
+    Ok(res.rows_affected() > 0)
+}
+
+// ---------------------------------------------------------------------------
+// Multiple API keys per provider
+// ---------------------------------------------------------------------------
+
+/// One stored API key for a provider (secret-free admin view).
+#[derive(Debug, Clone, Serialize)]
+pub struct ProviderKeyDto {
+    pub id: i64,
+    pub provider: String,
+    /// Optional human label for the key (e.g. "primary", "backup").
+    pub label: String,
+    /// Try order (1 = first). Lower numbers are tried first.
+    pub priority: i64,
+    /// Whether a key is stored for this row (always true for stored rows).
+    pub configured: bool,
+    /// Whether this key is the endpoint's primary key (the one stored directly on
+    /// the endpoint row).
+    pub is_primary: bool,
+}
+
+/// Admin input for adding a key to a provider.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ProviderKeyInput {
+    /// The endpoint (provider) name this key belongs to. The admin route also
+    /// overrides this from the URL path segment, so it may be omitted by callers.
+    #[serde(default)]
+    pub provider: String,
+    /// The plaintext key. Stored encrypted; never returned.
+    pub api_key: String,
+    /// Optional human label.
+    #[serde(default)]
+    pub label: Option<String>,
+    /// Try order (lower = tried first).
+    #[serde(default)]
+    pub priority: Option<i64>,
+}
+
+/// List every stored key for a provider (secret-free).
+pub async fn list_keys(db: &SqlitePool, provider: &str) -> Result<Vec<ProviderKeyDto>, String> {
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        id: i64,
+        provider: String,
+        label: Option<String>,
+        priority: i64,
+    }
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT id, provider, label, priority FROM provider_keys
+         WHERE provider = ? ORDER BY priority ASC, created_at ASC",
     )
-    .bind(crate::auth::now_unix())
-    .bind(&name)
-    .execute(db)
+    .bind(provider)
+    .fetch_all(db)
     .await
     .map_err(|_| "database error".to_string())?;
+    Ok(rows
+        .into_iter()
+        .map(|r| ProviderKeyDto {
+            id: r.id,
+            provider: r.provider,
+            label: r.label.unwrap_or_default(),
+            priority: r.priority,
+            configured: true,
+            is_primary: false,
+        })
+        .collect())
+}
+
+/// Add a key to a provider. The key is encrypted before it is stored.
+pub async fn add_key(
+    db: &SqlitePool,
+    cipher: Option<&CredentialCipherkey>,
+    input: &ProviderKeyInput,
+) -> Result<ProviderKeyDto, String> {
+    let provider = normalize_name(&input.provider)?;
+    let key = input.api_key.trim();
+    if key.is_empty() {
+        return Err("API key is required".into());
+    }
+    let cipher = cipher.ok_or_else(|| {
+        "SING_CREDENTIAL_MASTER_KEY is required to store provider keys".to_string()
+    })?;
+    let encrypted = encrypt(cipher, key).map_err(|_| "could not encrypt key".to_string())?;
+    let now = crate::auth::now_unix();
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO provider_keys (provider, label, encrypted_credentials, priority, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
+    )
+    .bind(&provider)
+    .bind(
+        input
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty()),
+    )
+    .bind(&encrypted)
+    .bind(input.priority.unwrap_or(10))
+    .bind(now)
+    .bind(now)
+    .fetch_one(db)
+    .await
+    .map_err(|_| "database error".to_string())?;
+    Ok(ProviderKeyDto {
+        id,
+        provider,
+        label: input
+            .label
+            .clone()
+            .map(|v| v.trim().to_string())
+            .unwrap_or_default(),
+        priority: input.priority.unwrap_or(10),
+        configured: true,
+        is_primary: false,
+    })
+}
+
+/// Delete one stored key by id. Returns `false` when the key does not exist.
+pub async fn delete_key(db: &SqlitePool, id: i64) -> Result<bool, String> {
+    let res = sqlx::query("DELETE FROM provider_keys WHERE id = ?")
+        .bind(id)
+        .execute(db)
+        .await
+        .map_err(|_| "database error".to_string())?;
+    Ok(res.rows_affected() > 0)
+}
+
+/// Reorder a key (its try position). Lower priority = tried first.
+pub async fn set_key_priority(db: &SqlitePool, id: i64, priority: i64) -> Result<(), String> {
+    let res = sqlx::query("UPDATE provider_keys SET priority = ?, updated_at = ? WHERE id = ?")
+        .bind(priority)
+        .bind(crate::auth::now_unix())
+        .bind(id)
+        .execute(db)
+        .await
+        .map_err(|_| "database error".to_string())?;
+    if res.rows_affected() == 0 {
+        return Err("key not found".into());
+    }
     Ok(())
 }
 
@@ -543,5 +843,97 @@ mod tests {
         assert_eq!(h.len(), 2);
         assert!(parse_headers(Some("garbage")).is_empty());
         assert!(parse_headers(None).is_empty());
+    }
+
+    #[test]
+    fn validates_operation_paths() {
+        // Empty clears the override.
+        assert_eq!(validate_operation_paths("").unwrap(), None);
+        // A known operation with a rooted path is accepted.
+        let ok = validate_operation_paths(r#"{"text_to_image":"/v2/images/generate"}"#)
+            .unwrap()
+            .expect("a valid override must be stored");
+        assert!(ok.contains("/v2/images/generate"));
+        // Unknown operations, non-rooted paths and absolute URLs are rejected.
+        assert!(validate_operation_paths(r#"{"nonsense":"/x"}"#).is_err());
+        assert!(validate_operation_paths(r#"{"chat":"chat/completions"}"#).is_err());
+        assert!(validate_operation_paths(r#"{"chat":"https://evil.test/x"}"#).is_err());
+        assert!(validate_operation_paths("not json").is_err());
+    }
+
+    #[test]
+    fn operation_path_falls_back_to_defaults() {
+        let mut paths = HashMap::new();
+        // No override → the built-in default for each operation.
+        assert_eq!(operation_path(&paths, "chat"), "/chat/completions");
+        assert_eq!(
+            operation_path(&paths, "text_to_image"),
+            "/images/generations"
+        );
+        assert_eq!(operation_path(&paths, "image_to_image"), "/images/edits");
+        assert_eq!(
+            operation_path(&paths, "image_variation"),
+            "/images/variations"
+        );
+        assert_eq!(operation_path(&paths, "vision"), "/chat/completions");
+        // An override wins for exactly that operation.
+        paths.insert("text_to_image".to_string(), "/v2/gen".to_string());
+        assert_eq!(operation_path(&paths, "text_to_image"), "/v2/gen");
+        assert_eq!(operation_path(&paths, "image_to_image"), "/images/edits");
+    }
+
+    #[test]
+    fn parses_stored_operation_paths() {
+        let p = parse_operation_paths(Some(r#"{"chat":"/v1/chat"}"#));
+        assert_eq!(p.get("chat").map(String::as_str), Some("/v1/chat"));
+        assert!(parse_operation_paths(Some("garbage")).is_empty());
+        assert!(parse_operation_paths(None).is_empty());
+    }
+
+    #[tokio::test]
+    async fn endpoint_protocol_is_persisted_and_defaults_for_existing_clients() {
+        let db = crate::database::init("sqlite::memory:").await.unwrap();
+        crate::database::run_migrations(&db).await.unwrap();
+        sqlx::query(
+            "INSERT INTO users (email, password_hash) VALUES ('endpoint@test.dev', 'hash')",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+
+        let responses = upsert(
+            &db,
+            None,
+            "responses-test",
+            &EndpointInput {
+                label: Some("Responses".into()),
+                base_url: Some("https://api.example.test/v1".into()),
+                chat_protocol: Some(ChatProtocol::Responses),
+                ..EndpointInput::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(responses.chat_protocol, "responses");
+        assert_eq!(to_dto(&responses).chat_protocol, ChatProtocol::Responses);
+
+        // Existing clients that do not send this field remain Chat Completions.
+        let legacy = upsert(&db, None, "legacy-test", &EndpointInput::default())
+            .await
+            .unwrap();
+        assert_eq!(legacy.chat_protocol, "chat_completions");
+
+        let updated = upsert(
+            &db,
+            None,
+            "responses-test",
+            &EndpointInput {
+                chat_protocol: Some(ChatProtocol::ChatCompletions),
+                ..EndpointInput::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated.chat_protocol, "chat_completions");
     }
 }

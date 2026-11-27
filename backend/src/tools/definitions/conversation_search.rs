@@ -65,15 +65,37 @@ pub fn register(reg: &mut ToolRegistry) {
     });
 }
 
+/// Build a bounded excerpt around the first case-insensitive match of `q`.
+///
+/// All offsets are computed on CHARACTER boundaries, never byte offsets: the
+/// previous byte-slicing panicked (`byte index is not a char boundary`) on any
+/// non-ASCII content (emoji, accents, CJK), and `to_lowercase()` can change the
+/// byte length of the haystack, so byte indices from it were also unsound.
 fn excerpt(content: &str, q: &str) -> String {
-    let idx = content.to_lowercase().find(&q.to_lowercase()).unwrap_or(0);
-    let start = idx.saturating_sub(60);
-    let end = (idx + q.len() + 120).min(content.len());
-    let mut s = content[start..end].to_string();
+    const BEFORE: usize = 60;
+    const AFTER: usize = 120;
+
+    let chars: Vec<char> = content.chars().collect();
+    let lower_chars: Vec<char> = content.to_lowercase().chars().collect();
+    let needle: Vec<char> = q.to_lowercase().chars().collect();
+
+    // Character index of the first match, if any.
+    let match_at = if needle.is_empty() || needle.len() > lower_chars.len() {
+        None
+    } else {
+        (0..=lower_chars.len() - needle.len())
+            .find(|&i| lower_chars[i..i + needle.len()] == needle[..])
+    };
+
+    let idx = match_at.unwrap_or(0);
+    let start = idx.saturating_sub(BEFORE);
+    let end = (idx + needle.len().max(1) + AFTER).min(chars.len());
+
+    let mut s: String = chars[start..end].iter().collect();
     if start > 0 {
         s = format!("…{s}");
     }
-    if end < content.len() {
+    if end < chars.len() {
         s.push('…');
     }
     s
@@ -89,5 +111,23 @@ mod tests {
         let e = excerpt(content, "fox");
         assert!(e.contains("fox"));
         assert!(e.chars().count() <= 140);
+    }
+
+    #[test]
+    fn excerpt_handles_multibyte_content_without_panicking() {
+        // Every one of these used to slice on a non-char-boundary and panic.
+        let cases = [
+            ("日本語のテキストで検索する場合のテストです", "検索"),
+            ("emoji 😀😀😀 padding padding padding fox tail", "fox"),
+            ("Ünïcödé accénts and a needle here", "needle"),
+            ("short", "absent"),
+        ];
+        for (content, q) in cases {
+            let e = excerpt(content, q);
+            assert!(!e.is_empty());
+        }
+        // A match near the end of a multibyte string must still be excerpted.
+        let e = excerpt("😀😀😀😀😀😀😀😀😀😀 needle", "needle");
+        assert!(e.contains("needle"));
     }
 }

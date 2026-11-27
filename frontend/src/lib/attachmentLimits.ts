@@ -11,10 +11,10 @@ export const MAX_FILES_PER_MESSAGE = 10
 export const MAX_CONTEXT_FILES = 10
 
 /** Per-file byte cap (mirrors the server's SING_UPLOAD_MAX_FILE default). */
-export const MAX_FILE_BYTES = 15 * 1024 * 1024
+export const MAX_FILE_BYTES = 50 * 1024 * 1024
 
 /** Total bytes across all files in one message (mirrors SING_UPLOAD_MAX_TOTAL). */
-export const MAX_TOTAL_BYTES = 32 * 1024 * 1024
+export const MAX_TOTAL_BYTES = 200 * 1024 * 1024
 
 /** Human-readable byte size, e.g. "1.4 MB". */
 export function formatBytes(bytes: number): string {

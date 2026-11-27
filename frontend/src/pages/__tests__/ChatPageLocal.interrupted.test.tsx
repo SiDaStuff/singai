@@ -25,6 +25,14 @@ describe('looksInterrupted — stream-cut detection', () => {
   it('flags a real mid-clause / mid-word cut as interrupted', () => {
     expect(looksInterrupted('The result should be computed with')).toBe(true)
     expect(looksInterrupted('Starting backfill of the')).toBe(true)
+    expect(looksInterrupted('The value is')).toBe(true)
+  })
+
+  it('treats a short complete answer ending on a content word as complete', () => {
+    // Reported false positive: a finished identity answer was flagged as cut.
+    expect(looksInterrupted('Kimi K3.1 Pro')).toBe(false)
+    expect(looksInterrupted('Result is 42')).toBe(false)
+    expect(looksInterrupted('Done')).toBe(false)
   })
 
   it('does NOT flag a trailing newline or whitespace as interrupted', () => {

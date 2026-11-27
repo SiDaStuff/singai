@@ -177,6 +177,21 @@ pub struct ChatCompletion {
     pub cached_input_tokens: Option<u64>,
 }
 
+impl ChatCompletion {
+    /// Output tokens per second for this completion, when both the wall-clock
+    /// latency and an output-token count are known. Used by the benchmarker to
+    /// derive a model's measured speed from real, non-streamed calls. Deliberately
+    /// takes latency as an argument rather than storing it on the struct so every
+    /// existing provider constructor stays unchanged.
+    pub fn tokens_per_sec(&self, latency_ms: u128) -> Option<f64> {
+        let out = self.output_tokens? as f64;
+        if latency_ms == 0 {
+            return None;
+        }
+        Some(out / (latency_ms as f64 / 1000.0))
+    }
+}
+
 /// A provider's availability signal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderStatus {
@@ -205,6 +220,29 @@ pub trait Provider: Send + Sync {
 
     /// Whether this provider is currently usable (configured + authorized).
     fn availability(&self) -> ProviderAvailability;
+
+    /// Transient-failure retries performed by the most recent request. Providers
+    /// that retry internally report them so the accounting layer can record each
+    /// retried attempt as a `retry` pass. Defaults to 0 (no internal retries).
+    fn retries_last_call(&self) -> usize {
+        0
+    }
+
+    /// Whether the most recent failed attempt was **confirmed unprocessed** by the
+    /// provider (a 429/503 rejection or a connection that never opened), as
+    /// opposed to an ambiguous failure that may have consumed tokens. Defaults to
+    /// `false` (treat failures as ambiguous, never silently free).
+    fn last_failure_rejected(&self) -> bool {
+        false
+    }
+
+    /// For a failover chain: the concrete `provider/identifier` that served the
+    /// most recent successful call, so callers can attribute the turn (usage,
+    /// measured speed) to the model that actually answered. `None` for ordinary
+    /// single-model providers.
+    fn last_served_ref(&self) -> Option<String> {
+        None
+    }
 
     /// Run a non-streamed chat completion.
     async fn complete(&self, request: ChatRequest) -> anyhow::Result<ChatCompletion>;
@@ -239,6 +277,18 @@ impl Provider for ProviderBox {
 
     fn availability(&self) -> ProviderAvailability {
         (**self).availability()
+    }
+
+    fn retries_last_call(&self) -> usize {
+        (**self).retries_last_call()
+    }
+
+    fn last_failure_rejected(&self) -> bool {
+        (**self).last_failure_rejected()
+    }
+
+    fn last_served_ref(&self) -> Option<String> {
+        (**self).last_served_ref()
     }
 
     async fn complete(&self, request: ChatRequest) -> anyhow::Result<ChatCompletion> {

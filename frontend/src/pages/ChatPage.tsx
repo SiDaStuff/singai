@@ -16,6 +16,7 @@ import { Sidebar } from '../components/Sidebar'
 import { SettingsModal } from '../components/SettingsModal'
 import { SingAIMark } from '../components/SingAILogo'
 import { useAuth } from '../lib/auth'
+import { useChatUi } from '../lib/chatUi'
 import { useToast } from '../lib/toast'
 import { errorMessage } from '../lib/mutation'
 import { useSmartScroll } from '../lib/useSmartScroll'
@@ -25,6 +26,8 @@ interface LocalMessage extends Message {
   pending?: boolean
   /** True when the generation for this assistant message failed. */
   failed?: boolean
+  /** A specific, user-facing failure reason (e.g. a provider error message). */
+  errorMessage?: string
   /** Accumulated reasoning/thinking text streamed live (not persisted as content). */
   thinking?: string
   /** True while thinking deltas are still arriving (page turns off on first content). */
@@ -43,6 +46,7 @@ interface LocalMessage extends Message {
 
 export function ChatPage() {
   const { user } = useAuth()
+  const chatUi = useChatUi()
   const toast = useToast()
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [conversations, setConversations] = useState<Conversation[]>([])
@@ -85,8 +89,8 @@ export function ChatPage() {
    *  optimistic messages are not wiped by the empty server response. */
   const skipNextMessagesLoad = useRef(false)
   // The effort level the user last chose, inherited by follow-up turns
-  // (regenerate/continue) instead of silently dropping to 'medium'.
-  const lastEffortRef = useRef<string>('medium')
+  // (regenerate/continue) instead of silently dropping to the default.
+  const lastEffortRef = useRef<string>('low')
   activeRef.current = activeId
 
   // Load conversations, models, limits on mount.
@@ -332,6 +336,22 @@ export function ChatPage() {
                 : m,
             ),
           )
+        } else if (update.type === 'error') {
+          // A terminal backend error (provider failure, insufficient credit, …).
+          // Surface the backend's explanation instead of a generic failure.
+          setStreaming(false)
+          streamingAssistantId.current = null
+          stopRef.current = null
+          const msg = update.message || 'The assistant could not complete this response. Please try again.'
+          setError(msg)
+          toast.error(msg)
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === assistantLocalId
+                ? { ...m, streaming: false, pending: false, failed: true, errorMessage: msg }
+                : m,
+            ),
+          )
         } else if (update.type === 'done') {
           setStreaming(false)
           streamingAssistantId.current = null
@@ -523,11 +543,11 @@ export function ChatPage() {
               Start a conversation below.
             </div>
           ) : (
-            <div ref={scroll.contentRef} className="mx-auto flex max-w-3xl flex-col gap-6 px-4 py-6">
+            <div ref={scroll.contentRef} className={`mx-auto flex max-w-3xl flex-col ${chatUi.compactMode ? 'gap-3' : 'gap-6'} px-4 py-6`}>
               {messages.map((m) => (
                 <MessageBubble
                   key={m.id}
-                  message={m}
+                  message={{ ...m, createdAt: m.created_at }}
                   streaming={m.streaming}
                   canRegenerate={m.role === 'assistant' && !streaming}
                   onRegenerate={regenerate}

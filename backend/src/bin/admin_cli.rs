@@ -155,13 +155,10 @@ async fn bootstrap_admin(email_arg: Option<&str>) -> anyhow::Result<()> {
         sqlx::query(
             "INSERT INTO user_limits (user_id, trial_request_limit, trial_requests_used, daily_request_limit,
                daily_requests_used, daily_window_date, max_output_tokens, max_concurrent_generations, unlimited)
-             VALUES (?, ?, 0, ?, 0, ?, ?, ?, 1)",
+             VALUES (?, -1, 0, -1, 0, ?, -1, ?, 1)",
         )
         .bind(user_id)
-        .bind(config.trial.total_request_limit)
-        .bind(config.trial.daily_request_limit)
         .bind(now)
-        .bind(config.trial.max_output_tokens)
         .bind(config.trial.max_concurrent_generations)
         .execute(&mut *tx)
         .await?;

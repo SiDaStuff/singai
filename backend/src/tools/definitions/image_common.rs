@@ -18,6 +18,17 @@ pub struct ResolvedMediaModel {
     pub display_name: String,
     pub base_url: String,
     pub api_key: String,
+    /// Per-operation request paths for this endpoint (operation → path). Empty
+    /// means the built-in defaults apply.
+    pub operation_paths: std::collections::HashMap<String, String>,
+}
+
+impl ResolvedMediaModel {
+    /// The full URL for an operation on this endpoint (override or default).
+    pub fn operation_url(&self, op: &str) -> String {
+        let path = crate::providers::endpoints::operation_path(&self.operation_paths, op);
+        format!("{}{}", self.base_url.trim_end_matches('/'), path)
+    }
 }
 
 /// Whether a model row's `endpoint_operations` JSON (or head `endpoint_operation`)
@@ -29,6 +40,13 @@ fn row_supports_operation(operations: &str, head_op: &str, op: &str) -> bool {
     serde_json::from_str::<Vec<String>>(operations)
         .map(|ops| ops.iter().any(|x| x == op))
         .unwrap_or_else(|_| head_op == op)
+}
+
+/// Whether a model's `input_modalities` JSON array lists `image`.
+fn modalities_include_image(modalities: &str) -> bool {
+    serde_json::from_str::<Vec<String>>(modalities)
+        .map(|m| m.iter().any(|x| x == "image"))
+        .unwrap_or(false)
 }
 
 /// Resolve a granted+enabled model for the given operation, preferring the
@@ -59,31 +77,52 @@ pub async fn resolve_model_for(
         None => None,
     };
 
-    let row: Option<(String, String, String, String)> = if let Some(cfg) = configured {
-        if let Some((provider, ident)) = cfg.split_once('/') {
-            sqlx::query_as(
-                "SELECT m.model_identifier, m.provider, m.display_name, COALESCE(m.endpoint_operations,'')
-                 FROM models m
-                 JOIN user_model_access u ON u.model_id = m.id
-                 WHERE m.provider = ? AND m.model_identifier = ? AND m.enabled = 1 AND u.user_id = ?
-                 LIMIT 1",
-            )
-            .bind(provider)
-            .bind(ident)
-            .bind(user_id)
-            .fetch_optional(db)
-            .await
-            .map_err(|_| ToolError::failure("database error"))?
-        } else {
-            None
-        }
-    } else {
-        // Otherwise the first granted+enabled model whose operations include op.
-        let fetched: Vec<(String, String, String, String)> = sqlx::query_as(
+    // The admin override wins only when it resolves to a granted, enabled model.
+    // Otherwise fall through to the capability search, so a stale override (e.g.
+    // a model that is no longer granted) never blocks a usable model.
+    //
+    // The override may be an internal `provider/identifier` ref OR a bare
+    // model identifier / display name — upstream ids routinely contain slashes
+    // themselves (`openai/gpt-oss-120b` on a Groq endpoint), so the whole
+    // string is matched against the catalog before any slash-splitting is
+    // considered.
+    let override_row: Option<(String, String, String, String)> = match configured.as_deref() {
+        Some(cfg) => sqlx::query_as(
             "SELECT m.model_identifier, m.provider, m.display_name, COALESCE(m.endpoint_operations,'')
              FROM models m
-             JOIN user_model_access u ON u.model_id = m.id
-             WHERE m.enabled = 1 AND u.user_id = ?
+             WHERE m.enabled = 1
+               AND (m.is_default = 1
+                    OR EXISTS (SELECT 1 FROM user_model_access u
+                               WHERE u.user_id = ? AND u.model_id = m.id))
+               AND (m.provider || '/' || m.model_identifier = ?
+                    OR m.model_identifier = ?
+                    OR m.display_name = ?)
+             LIMIT 1",
+        )
+        .bind(user_id)
+        .bind(cfg)
+        .bind(cfg)
+        .bind(cfg)
+        .fetch_optional(db)
+        .await
+        .map_err(|_| ToolError::failure("database error"))?,
+        None => None,
+    };
+
+    let row: Option<(String, String, String, String)> = if override_row.is_some() {
+        override_row
+    } else {
+        // Otherwise the first granted+enabled model whose operations include op.
+        // The administrator's default model(s) are always eligible (they are
+        // available to every account, not only explicitly-granted users).
+        let fetched: Vec<(String, String, String, String, String)> = sqlx::query_as(
+            "SELECT m.model_identifier, m.provider, m.display_name,
+                    COALESCE(m.endpoint_operations,''), COALESCE(m.input_modalities,'')
+             FROM models m
+             WHERE m.enabled = 1
+               AND (m.is_default = 1
+                    OR EXISTS (SELECT 1 FROM user_model_access u
+                               WHERE u.user_id = ? AND u.model_id = m.id))
              ORDER BY
                CASE WHEN m.endpoint_operations != '' THEN 0 ELSE 1 END,
                m.sort_order
@@ -93,34 +132,61 @@ pub async fn resolve_model_for(
         .fetch_all(db)
         .await
         .map_err(|_| ToolError::failure("database error"))?;
-        fetched.into_iter().find(|(_, _, _, ops)| {
-            let head = ops.as_str();
-            op_names
-                .iter()
-                .any(|n| row_supports_operation(ops, head, n))
-        })
+        fetched
+            .into_iter()
+            .find(|(_, _, _, ops, modalities)| {
+                let head = ops.as_str();
+                // A granted chat model that accepts image input also serves vision.
+                let chat_vision = op == "vision"
+                    && row_supports_operation(ops, head, "chat")
+                    && modalities_include_image(modalities);
+                chat_vision
+                    || op_names
+                        .iter()
+                        .any(|n| row_supports_operation(ops, head, n))
+            })
+            .map(|(ident, provider, display, ops, _)| (ident, provider, display, ops))
     };
 
     let Some((model_id, provider, display, _ops)) = row else {
         return Err(ToolError::unavailable(format!(
-            "No {op} model is configured/granted for you. Ask an administrator to enable a compatible one."
+            "No {op} model is available. An administrator must enable a model that \
+             supports '{op}' (Models → set its operations) and grant it to this account, \
+             or set it as the default model."
         )));
     };
 
-    // Resolve provider endpoint + key (server-side only; never exposed).
-    let (base_url, api_key) = match provider.as_str() {
-        "logfare" => {
-            let c = &config.logfare;
-            if c.api_key.is_none() || c.api_key.as_deref() == Some("") {
-                return Err(ToolError::unavailable(
-                    "The provider (logfare) has no API key configured.",
-                ));
-            }
-            (c.base_url.clone(), c.api_key.clone().unwrap())
+    // Resolve endpoint + key from the admin-managed endpoint row (never exposed).
+    let endpoint = crate::providers::endpoints::load_rows(db)
+        .await
+        .map_err(|_| ToolError::failure("database error"))?
+        .into_iter()
+        .find(|r| r.provider == provider && r.enabled != 0);
+    let (base_url, api_key, operation_paths) = match endpoint {
+        Some(row) => {
+            let key = match (
+                row.encrypted_credentials.as_deref(),
+                config.credential_master_key,
+            ) {
+                (Some(enc), Some(k)) => crate::providers::credentials::decrypt(
+                    &crate::providers::credentials::CredentialCipherkey::from_key(k),
+                    enc,
+                )
+                .ok(),
+                _ => None,
+            };
+            let key = key.filter(|k| !k.trim().is_empty()).ok_or_else(|| {
+                ToolError::unavailable(format!("The provider ({provider}) has no API key stored."))
+            })?;
+            (
+                row.base_url.unwrap_or_default(),
+                key,
+                crate::providers::endpoints::parse_operation_paths(row.operation_paths.as_deref()),
+            )
         }
-        other => {
+        None => {
             return Err(ToolError::unavailable(format!(
-                "Provider '{other}' is not supported for image operations yet."
+                "The provider ({provider}) is not configured."
             )))
         }
     };
@@ -131,7 +197,32 @@ pub async fn resolve_model_for(
         display_name: display,
         base_url,
         api_key,
+        operation_paths,
     })
+}
+
+/// Test helper: store an enabled `logfare` endpoint row with an encrypted key so
+/// image tools resolve the endpoint from the DB (the production path).
+#[cfg(test)]
+pub async fn seed_test_endpoint(db: &SqlitePool, base_url: &str, key: &str) {
+    let cipher = crate::providers::credentials::CredentialCipherkey::from_key([7u8; 32]);
+    let enc = crate::providers::credentials::encrypt(&cipher, key).unwrap();
+    sqlx::query(
+        "INSERT INTO provider_connections
+           (user_id, provider, label, authorization_status, encrypted_credentials,
+            base_url, default_model, timeout_seconds, retry_count, enabled, sort_order,
+            created_at, updated_at)
+         VALUES (1, 'logfare', 'Logfare', 'authorized', ?, ?, 'logfare/auto', 120, 3, 1, 10, 0, 0)
+         ON CONFLICT(provider) DO UPDATE SET
+           encrypted_credentials = excluded.encrypted_credentials,
+           base_url = excluded.base_url,
+           enabled = 1",
+    )
+    .bind(enc)
+    .bind(base_url)
+    .execute(db)
+    .await
+    .unwrap();
 }
 
 /// Build a short-lived HTTP client with sane timeouts for an image call.
@@ -171,4 +262,59 @@ pub fn provider_error_message(payload: &Value, fallback: &str) -> String {
         .and_then(Value::as_str)
         .map(str::to_string)
         .unwrap_or_else(|| fallback.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_modalities_are_detected() {
+        assert!(modalities_include_image(r#"["text","image"]"#));
+        assert!(!modalities_include_image(r#"["text"]"#));
+        assert!(!modalities_include_image(""));
+        assert!(!modalities_include_image("not json"));
+    }
+
+    #[tokio::test]
+    async fn vision_resolves_a_granted_chat_model_with_image_input() {
+        let db = crate::database::init("sqlite::memory:").await.unwrap();
+        crate::database::run_migrations(&db).await.unwrap();
+        let uid = sqlx::query_scalar::<_, i64>(
+            "INSERT INTO users (email, password_hash) VALUES ('vis@sing.ai','x') RETURNING id",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        // A plain chat model that accepts image input (no explicit vision op).
+        sqlx::query(
+            "INSERT INTO models (provider, model_identifier, display_name, enabled, capabilities,
+                endpoint_operation, endpoint_operations, input_modalities, output_modalities,
+                supports_streaming, supports_tools, is_default, sort_order, created_at, updated_at)
+             VALUES ('logfare','kimi-k3.1-pro','Kimi',1,'chat','chat','[\"chat\"]','[\"text\",\"image\"]','[\"text\"]',1,1,0,1,0,0)",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        let mid: i64 =
+            sqlx::query_scalar("SELECT id FROM models WHERE model_identifier = 'kimi-k3.1-pro'")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        sqlx::query("INSERT INTO user_model_access (user_id, model_id) VALUES (?, ?)")
+            .bind(uid)
+            .bind(mid)
+            .execute(&db)
+            .await
+            .unwrap();
+        seed_test_endpoint(&db, "https://example.test/v1", "sk-test").await;
+
+        let mut cfg = Config::load();
+        cfg.credential_master_key = Some([7u8; 32]);
+        let config = std::sync::Arc::new(cfg);
+
+        let resolved = resolve_model_for(&db, &config, uid, "vision", &["vision"]).await;
+        let model = resolved.expect("a chat model with image input must serve vision");
+        assert_eq!(model.model_id, "kimi-k3.1-pro");
+    }
 }

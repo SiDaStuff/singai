@@ -1,36 +1,66 @@
-import { useEffect, useState } from 'react'
+import { useRef, useState } from 'react'
 import { X } from 'lucide-react'
-import { metaApi, type LimitInfo } from '../lib/api'
 import { useAuth } from '../lib/auth'
 import { useTheme } from '../lib/theme'
-import { isDevMode, setDevMode, notifyDevMode } from '../lib/devMode'
+import { setDevMode, notifyDevMode, useDevMode } from '../lib/devMode'
+import { useChatUi, setChatUi, type ChatUiPreferences } from '../lib/chatUi'
 import { LocalStoragePane } from './LocalStoragePane'
+import { UsageSection } from './UsageSection'
+import { PERSONALITY_OPTIONS } from '../lib/personalities'
 
-export function SettingsModal({ onClose }: { onClose: () => void }) {
-  const { user, updateUsername } = useAuth()
+// Chat appearance toggles offered in Settings (key of ChatUiPreferences).
+const CHAT_UI_OPTIONS: { key: keyof ChatUiPreferences; label: string; hint: string }[] = [
+  { key: 'showTimestamps', label: 'Message timestamps', hint: 'Show when each message was sent.' },
+  { key: 'compactMode', label: 'Compact messages', hint: 'Tighter spacing between messages.' },
+  { key: 'showAvatar', label: 'Assistant avatar', hint: 'Show the Sing AI mark next to responses.' },
+  { key: 'autoOpenThinking', label: 'Auto-open latest thinking', hint: 'Expand the newest thinking block automatically.' },
+]
+
+export function SettingsModal({
+  onClose,
+  onLocalDataCleared,
+}: {
+  onClose: () => void
+  /** Called after the local storage pane finished clearing all local data, so
+   *  live views (chat list, open conversation) update immediately instead of
+   *  waiting for a reload. */
+  onLocalDataCleared?: () => void | Promise<void>
+}) {
+  const { user, updateUsername, updateProfile } = useAuth()
   const { theme, toggle } = useTheme()
-  const [limits, setLimits] = useState<LimitInfo | null>(null)
   const [username, setUsername] = useState(user?.username ?? '')
   const [usernameError, setUsernameError] = useState<string | null>(null)
   const [usernameBusy, setUsernameBusy] = useState(false)
   const [usernameSaved, setUsernameSaved] = useState(false)
 
-  useEffect(() => {
-    void metaApi.limits().then(setLimits).catch(() => setLimits(null))
-  }, [])
+  const [name, setName] = useState(user?.name ?? '')
+  const [nameError, setNameError] = useState<string | null>(null)
+  const [nameBusy, setNameBusy] = useState(false)
+  const [nameSaved, setNameSaved] = useState(false)
+
+  const [prefsBusy, setPrefsBusy] = useState(false)
+  const [prefsError, setPrefsError] = useState<string | null>(null)
+  // Reactive dev-mode + chat UI prefs: the toggle UI updates in place, so the
+  // settings no longer need a close/reopen to reflect a change.
+  const devMode = useDevMode()
+  const chatUi = useChatUi()
+  // True when the mousedown that started the current click began OUTSIDE the
+  // dialog. Only then does a click on the backdrop close it — pressing inside
+  // the dialog and dragging out (text selection, slider drag, …) must not.
+  const backdropPress = useRef(false)
 
   async function handleUsernameSubmit(e: React.FormEvent) {
     e.preventDefault()
-    const name = username.trim()
-    if (!name) {
+    const value = username.trim()
+    if (!value) {
       setUsernameError('Username is required')
       return
     }
-    if (name.length > 32) {
+    if (value.length > 32) {
       setUsernameError('Username must be 32 characters or fewer')
       return
     }
-    if (!/^[A-Za-z0-9_.-]+$/.test(name)) {
+    if (!/^[A-Za-z0-9_.-]+$/.test(value)) {
       setUsernameError('Username may only contain letters, numbers, underscores, hyphens, and dots')
       return
     }
@@ -38,7 +68,7 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
     setUsernameError(null)
     setUsernameSaved(false)
     try {
-      await updateUsername(name)
+      await updateUsername(value)
       setUsernameSaved(true)
     } catch (err) {
       setUsernameError(err instanceof Error ? err.message : 'Unable to change username')
@@ -47,15 +77,54 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
     }
   }
 
-  const pct =
-    limits && limits.trial_request_limit > 0
-      ? Math.round((limits.trial_requests_used / limits.trial_request_limit) * 100)
-      : 0
+  async function handleNameSubmit(e: React.FormEvent) {
+    e.preventDefault()
+    const value = name.trim()
+    if (!value) {
+      setNameError('Name is required')
+      return
+    }
+    if (value.length > 64) {
+      setNameError('Name must be 64 characters or fewer')
+      return
+    }
+    setNameBusy(true)
+    setNameError(null)
+    setNameSaved(false)
+    try {
+      await updateProfile({ name: value })
+      setNameSaved(true)
+    } catch (err) {
+      setNameError(err instanceof Error ? err.message : 'Unable to change name')
+    } finally {
+      setNameBusy(false)
+    }
+  }
+
+  async function savePreference(patch: { personality?: string; personalization_enabled?: boolean }) {
+    setPrefsBusy(true)
+    setPrefsError(null)
+    try {
+      await updateProfile(patch)
+    } catch (err) {
+      setPrefsError(err instanceof Error ? err.message : 'Unable to save preference')
+    } finally {
+      setPrefsBusy(false)
+    }
+  }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4" onClick={onClose}>
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+      onMouseDown={(e) => {
+        backdropPress.current = e.target === e.currentTarget
+      }}
+      onClick={(e) => {
+        if (backdropPress.current && e.target === e.currentTarget) onClose()
+      }}
+    >
       <div
-        className="w-full max-w-md rounded-2xl border border-surface-3 bg-surface-1 p-5 shadow-xl"
+        className="max-h-[90vh] w-full max-w-md overflow-y-auto rounded-2xl border border-surface-3 bg-surface-1 p-5 shadow-xl"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between">
@@ -69,19 +138,47 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
           <div>
             <div className="text-xs font-medium uppercase tracking-wide text-ink-400">Account</div>
             <div className="mt-1 text-ink-900">{user?.email}</div>
-            <form onSubmit={handleUsernameSubmit} className="mt-2 space-y-2">
-              <div className="flex items-center justify-between gap-2 text-xs text-ink-400">
-                <span>
-                  Username: <span className="font-medium text-ink-900">{user?.username || '—'}</span>
-                </span>
-              </div>
+
+            <form onSubmit={handleNameSubmit} className="mt-3 space-y-2">
+              <label className="block text-xs text-ink-400" htmlFor="settings-name">
+                Name (how the assistant addresses you)
+              </label>
               <div className="flex gap-2">
                 <input
+                  id="settings-name"
+                  type="text"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  maxLength={64}
+                  placeholder="Your name"
+                  className="flex-1 rounded-lg border border-surface-3 bg-surface-0 px-3 py-1.5 text-sm text-ink-900 outline-none focus:border-brand-500"
+                />
+                <button
+                  type="submit"
+                  disabled={nameBusy}
+                  className="rounded-lg bg-brand-600 px-3 py-1.5 text-sm font-medium text-white transition-colors hover:bg-brand-500 disabled:opacity-60"
+                >
+                  {nameBusy ? 'Saving…' : 'Save'}
+                </button>
+              </div>
+              {nameSaved && (
+                <div className="text-xs text-emerald-600 dark:text-emerald-400">Name updated.</div>
+              )}
+              {nameError && <div className="text-xs text-red-600 dark:text-red-400">{nameError}</div>}
+            </form>
+
+            <form onSubmit={handleUsernameSubmit} className="mt-3 space-y-2">
+              <label className="block text-xs text-ink-400" htmlFor="settings-username">
+                Username (unique handle)
+              </label>
+              <div className="flex gap-2">
+                <input
+                  id="settings-username"
                   type="text"
                   value={username}
                   onChange={(e) => setUsername(e.target.value)}
                   maxLength={32}
-                  placeholder="New username"
+                  placeholder="Username"
                   className="flex-1 rounded-lg border border-surface-3 bg-surface-0 px-3 py-1.5 text-sm text-ink-900 outline-none focus:border-brand-500"
                 />
                 <button
@@ -93,12 +190,15 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
                 </button>
               </div>
               {usernameSaved && (
-                <div className="text-xs text-emerald-600 dark:text-emerald-400">Username updated.</div>
+                <div className="text-xs text-emerald-600 dark:text-emerald-400">
+                  Username updated.
+                </div>
               )}
               {usernameError && (
                 <div className="text-xs text-red-600 dark:text-red-400">{usernameError}</div>
               )}
             </form>
+
             <div className="mt-2 text-xs text-ink-400">
               Role: <span className="capitalize">{user?.role}</span> ·{' '}
               {user?.email_verified ? 'Email verified' : 'Email not verified'}
@@ -106,33 +206,86 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
           </div>
 
           <div>
-            <div className="text-xs font-medium uppercase tracking-wide text-ink-400">Trial usage</div>
-            {limits ? (
-              <div className="mt-2">
-                <div className="flex justify-between text-ink-700">
-                  <span>Total requests</span>
-                  <span>
-                    {limits.trial_requests_used} / {limits.unlimited ? '∞' : limits.trial_request_limit}
-                  </span>
-                </div>
-                <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-surface-3">
-                  <div
-                    className="h-full rounded-full bg-brand-500"
-                    style={{ width: `${limits.unlimited ? 100 : Math.min(100, pct)}%` }}
+            <div className="text-xs font-medium uppercase tracking-wide text-ink-400">
+              Agent personality
+            </div>
+            <div className="mt-2 space-y-1">
+              {PERSONALITY_OPTIONS.map((o) => (
+                <label
+                  key={o.value}
+                  className="flex cursor-pointer items-start gap-2 rounded-lg px-2 py-1.5 hover:bg-surface-2"
+                >
+                  <input
+                    type="radio"
+                    name="personality"
+                    className="mt-1"
+                    checked={(user?.personality ?? 'balanced') === o.value}
+                    disabled={prefsBusy}
+                    onChange={() => void savePreference({ personality: o.value })}
                   />
-                </div>
-                {!limits.unlimited && (
-                  <div className="mt-2 flex justify-between text-ink-400">
-                    <span>Daily</span>
-                    <span>
-                      {limits.daily_requests_used} / {limits.daily_request_limit}
-                    </span>
-                  </div>
-                )}
+                  <span>
+                    <span className="text-ink-900">{o.label}</span>
+                    <span className="block text-[11px] text-ink-400">{o.hint}</span>
+                  </span>
+                </label>
+              ))}
+            </div>
+          </div>
+
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <span className="text-ink-700">Personalization</span>
+              <div className="text-[11px] text-ink-400">
+                Let the assistant use your name and saved memory. Off means it never sees either.
               </div>
-            ) : (
-              <div className="text-ink-400">Unable to load limits.</div>
-            )}
+            </div>
+            <button
+              onClick={() =>
+                void savePreference({ personalization_enabled: !user?.personalization_enabled })
+              }
+              disabled={prefsBusy}
+              aria-pressed={!!user?.personalization_enabled}
+              className={`shrink-0 rounded-lg border px-3 py-1.5 text-ink-700 hover:bg-surface-2 disabled:opacity-60 ${
+                user?.personalization_enabled ? 'border-brand-500 text-brand-600' : 'border-surface-3'
+              }`}
+            >
+              {user?.personalization_enabled ? 'On' : 'Off'}
+            </button>
+          </div>
+          {prefsError && <div className="text-xs text-red-600 dark:text-red-400">{prefsError}</div>}
+
+          <div>
+            <div className="text-xs font-medium uppercase tracking-wide text-ink-400">
+              Credits &amp; usage
+            </div>
+            <div className="mt-2">
+              <UsageSection />
+            </div>
+          </div>
+
+          <div>
+            <div className="text-xs font-medium uppercase tracking-wide text-ink-400">
+              Chat appearance
+            </div>
+            <div className="mt-2 space-y-1">
+              {CHAT_UI_OPTIONS.map((o) => (
+                <label
+                  key={o.key}
+                  className="flex cursor-pointer items-start justify-between gap-3 rounded-lg px-2 py-1.5 hover:bg-surface-2"
+                >
+                  <span>
+                    <span className="text-ink-700">{o.label}</span>
+                    <span className="block text-[11px] text-ink-400">{o.hint}</span>
+                  </span>
+                  <input
+                    type="checkbox"
+                    className="mt-1 shrink-0"
+                    checked={chatUi[o.key]}
+                    onChange={(e) => setChatUi({ [o.key]: e.target.checked } as Partial<ChatUiPreferences>)}
+                  />
+                </label>
+              ))}
+            </div>
           </div>
 
           <div className="flex items-center justify-between">
@@ -154,20 +307,25 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
             </div>
             <button
               onClick={() => {
-                setDevMode(!isDevMode())
+                setDevMode(!devMode)
                 notifyDevMode()
               }}
-              aria-pressed={isDevMode()}
-              className={`rounded-lg border px-3 py-1.5 text-ink-700 hover:bg-surface-2 ${isDevMode() ? 'border-brand-500 text-brand-600' : 'border-surface-3'}`}
+              aria-pressed={devMode}
+              className={`rounded-lg border px-3 py-1.5 text-ink-700 hover:bg-surface-2 ${devMode ? 'border-brand-500 text-brand-600' : 'border-surface-3'}`}
             >
-              {isDevMode() ? 'On' : 'Off'}
+              {devMode ? 'On' : 'Off'}
             </button>
           </div>
 
           <div>
-            <div className="text-xs font-medium uppercase tracking-wide text-ink-400">Local storage</div>
+            <div className="text-xs font-medium uppercase tracking-wide text-ink-400">
+              Local storage
+            </div>
             <div className="mt-2">
-              <LocalStoragePane accountId={user?.id != null ? String(user.id) : ''} />
+              <LocalStoragePane
+                accountId={user?.id != null ? String(user.id) : ''}
+                onClearAll={onLocalDataCleared}
+              />
             </div>
           </div>
         </div>

@@ -141,6 +141,29 @@ npm run build
 npm run lint
 ```
 
+Chat reliability regressions cover:
+
+- Continuation appends to the same saved assistant message, including after a
+  refresh or an internal answer reset. Terminal content covers only the new
+  request; the browser preserves the earlier text.
+- `create_document` saves the entire supplied file in one call. Reusing a name
+  replaces the whole file. Read pagination limits the returned preview, not the
+  saved document; JSON-encoded pages fit the 128 KiB bridge limit.
+- Task tracking has a separate 64-call allowance so status updates do not use
+  the work-tool budget. Execution checks actual outstanding task states before
+  ending, persists plan status, and offers Continue if actionable work remains.
+
+Focused checks (use an isolated backend target to avoid locking the live binary):
+
+```powershell
+cd frontend
+npx vitest run src\lib\__tests__\localTools.test.ts src\lib\__tests__\taskEngine.test.ts src\pages\__tests__\ChatPageLocal.test.tsx
+cd ..\backend
+$env:CARGO_TARGET_DIR = 'C:\tmp\singai-test-target2'
+cargo test --test api local_tool_bridge
+cargo test --lib chat::stream::tests
+```
+
 ## 8. Database admin (CLI)
 
 ```

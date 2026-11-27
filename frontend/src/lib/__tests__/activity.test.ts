@@ -119,6 +119,21 @@ describe('activity trace reducer', () => {
     expect(failed[0].id).toBe('tool-1')
   })
 
+  it('collapses identical SUCCESSFUL web searches (the "searches twice" bug)', () => {
+    // A model that proposes the same query twice must render ONE row, not two.
+    let t = emptyTrace()
+    t = upsertActivity(t, { id: 's1', kind: 'tool', label: 'Searching the web for "rust"', status: 'completed' })
+    t = upsertActivity(t, { id: 's2', kind: 'tool', label: 'Searching the web for "rust"', status: 'completed' })
+    t = collapseDuplicateFailures(t)
+    expect(t.items.filter((a) => a.label.startsWith('Searching the web'))).toHaveLength(1)
+    // Two DIFFERENT queries are both kept.
+    let t2 = emptyTrace()
+    t2 = upsertActivity(t2, { id: 'a', kind: 'tool', label: 'Searching the web for "rust"', status: 'completed' })
+    t2 = upsertActivity(t2, { id: 'b', kind: 'tool', label: 'Searching the web for "go"', status: 'completed' })
+    t2 = collapseDuplicateFailures(t2)
+    expect(t2.items).toHaveLength(2)
+  })
+
   it('keeps distinct web-search failures but removes non-consecutive duplicates', () => {
     let t = emptyTrace()
     t = upsertActivity(t, { id: 'a', kind: 'tool', label: 'Web search', status: 'failed', detail: 'Monthly credit limit reached for this account' })
@@ -154,6 +169,19 @@ describe('activity narrative labels', () => {
     expect(toolNarrative('read_document', { name: 'index.html' })).toBe('Reading index.html')
     expect(toolNarrative('edit_document', { name: 'index.html' })).toBe('Editing index.html')
     expect(toolNarrative('create_document', { name: 'report.md' })).toBe('Creating report.md')
+  })
+
+  it('names artifact work (whole file + per-section), the renamed surface', () => {
+    expect(toolNarrative('create_artifact', { name: 'site.html' })).toBe('Creating site.html')
+    expect(toolNarrative('edit_artifact', { name: 'site.html' })).toBe('Editing site.html')
+    expect(toolNarrative('read_artifact', { name: 'site.html' })).toBe('Reading site.html')
+    expect(toolNarrative('list_artifact_sections', { name: 'site.html' }))
+      .toBe('Indexing sections of site.html')
+    expect(toolNarrative('view_artifact_section', { name: 'site.html', section: 'Home' }))
+      .toBe('Reading "Home" in site.html')
+    expect(toolNarrative('edit_artifact_section', { name: 'site.html', section: 'Pricing' }))
+      .toBe('Editing "Pricing" in site.html')
+    expect(humanizeTool('view_artifact_section')).toBe('Reading artifact section')
   })
 
   it('names a subagent delegation', () => {

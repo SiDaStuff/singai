@@ -65,7 +65,7 @@ pub fn register(reg: &mut ToolRegistry) {
         id: "create_task_plan",
         display_name: "Create task plan",
         description:
-            "Create a task plan for the current work: break the user's request into small, sequential tasks with dependencies. Returns the created plan with real task ids and statuses.",
+            "Create a task plan with small tasks and real dependencies. Returns real task ids and statuses. Unless the user requested ONLY a plan, creating it is just the first step: call begin_task_execution and keep working, update_task to in_progress before each task, then complete_task with evidence afterwards. Never leave the plan untouched while claiming the work is complete.",
         params: vec![
             params::string("title", "short plan title", true),
             params::string("objective", "what solving this achieves", true),
@@ -105,7 +105,10 @@ pub fn register(reg: &mut ToolRegistry) {
                 true,
             ),
             // optional; a stale version is rejected client-side to avoid clobbering edits.
-            params::integer("expected_version", "the plan version you saw, to avoid clobbering concurrent edits", false, 0),
+            crate::tools::schemas::Param {
+                default: None,
+                ..params::integer("expected_version", "optional actual plan version from the latest result; omit if unknown, never guess zero", false, 0)
+            },
             params::string("result", "short note/evidence (used when transitioning)", false),
         ],
         timeout: std::time::Duration::from_secs(30),
@@ -133,7 +136,10 @@ pub fn register(reg: &mut ToolRegistry) {
             "Adjust the plan after learning something new: add more tasks (optionally depending on existing or added sibling `key`s) and/or update the plan title. Pass the plan version you saw so stale edits are rejected.",
         params: vec![
             params::string("plan_id", "the plan id", true),
-            params::integer("expected_version", "the plan version you saw; stale edits are rejected", true, 0),
+            crate::tools::schemas::Param {
+                default: None,
+                ..params::integer("expected_version", "the actual plan version from the latest result; stale edits are rejected", true, 0)
+            },
             params::json_object(
                 "add_tasks",
                 "new tasks to append (with sibling `key` dependencies)",

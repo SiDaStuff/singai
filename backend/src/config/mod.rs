@@ -43,23 +43,20 @@ impl Environment {
     }
 }
 
-/// The default trial allowance applied to every newly registered account.
+/// Defaults applied to every newly registered account.
+///
+/// Trial/daily request counts and the per-user output cap are retired: credit
+/// balances are the only spend control, so only the concurrency cap and the
+/// default model remain configurable here.
 #[derive(Debug, Clone)]
 pub struct TrialDefaults {
-    pub total_request_limit: i64,
-    pub daily_request_limit: i64,
-    pub max_output_tokens: i64,
     pub max_concurrent_generations: i64,
     pub default_model: String,
 }
 
 impl TrialDefaults {
-    /// Initial configurable defaults per the specification.
     pub fn load() -> Self {
         TrialDefaults {
-            total_request_limit: env_int("SING_TRIAL_TOTAL_LIMIT", 10),
-            daily_request_limit: env_int("SING_TRIAL_DAILY_LIMIT", 5),
-            max_output_tokens: env_int("SING_TRIAL_MAX_OUTPUT_TOKENS", 1024),
             max_concurrent_generations: env_int("SING_TRIAL_MAX_CONCURRENT", 1),
             default_model: env::var("SING_TRIAL_DEFAULT_MODEL")
                 .unwrap_or_else(|_| "logfare/auto".to_string()),
@@ -223,6 +220,14 @@ pub struct Config {
     pub provider_timeout: std::time::Duration,
     /// In-memory upload limits (attachments held in RAM for one turn only).
     pub upload: UploadConfig,
+
+    // ---- Automatic benchmarker (auto routing) ----
+    /// Enable the probe scheduler. Off by default — admins flip this after probing.
+    pub auto_probe_enabled: bool,
+    /// Interval between automatic probe ticks. Each tick sends one rotating probe
+    /// prompt to every enabled chat model, so a model is re-measured every
+    /// `PROBES.len()` intervals without a burst of calls. Default 10 minutes.
+    pub auto_probe_interval_secs: i64,
 }
 
 /// Bounded, in-memory-only upload limits. Nothing here is ever persisted.
@@ -241,10 +246,13 @@ pub struct UploadConfig {
 impl UploadConfig {
     pub fn from_env() -> Self {
         UploadConfig {
-            max_per_file_bytes: env_uint("SING_UPLOAD_MAX_FILE", 15 * 1024 * 1024),
-            // Ten files of up to 15 MB each must fit the total budget, so the
-            // default total is generous while still bounding memory per turn.
-            max_total_bytes: env_uint("SING_UPLOAD_MAX_TOTAL", 32 * 1024 * 1024),
+            // Raised from 15 MB → 50 MB per file so users can attach larger
+            // documents, code files, PDFs and media without hitting the cap.
+            max_per_file_bytes: env_uint("SING_UPLOAD_MAX_FILE", 50 * 1024 * 1024),
+            // Total budget across all attachments in one message. Raised to
+            // 200 MB so ten 20 MB files (or a mix of larger files) can be sent
+            // together while still bounding total per-turn memory.
+            max_total_bytes: env_uint("SING_UPLOAD_MAX_TOTAL", 200 * 1024 * 1024),
             max_files: env_int("SING_UPLOAD_MAX_FILES", 10) as usize,
             max_concurrent_uploads: env_int("SING_UPLOAD_MAX_CONCURRENT", 8) as usize,
         }
@@ -324,9 +332,9 @@ impl Config {
             .and_then(|hex| decode_hex_key(&hex));
 
         // Body limit must fit the base64-expanded form of a full attachment batch
-        // (10 files, 32 MiB decoded → ~43 MiB of base64) plus the conversation
+        // (a 200 MiB decoded total → ~267 MiB of base64) plus the conversation
         // context. The decoded total is still bounded by `SING_UPLOAD_MAX_TOTAL`.
-        let max_body_bytes = env_uint("SING_MAX_BODY_BYTES", 64 * 1024 * 1024);
+        let max_body_bytes = env_uint("SING_MAX_BODY_BYTES", 300 * 1024 * 1024);
 
         // Fail fast on clearly broken values before the server binds.
         if credential_master_key
@@ -364,6 +372,8 @@ impl Config {
                 120,
             )),
             upload: UploadConfig::from_env(),
+            auto_probe_enabled: env_bool("SING_AUTO_PROBE_ENABLED", false),
+            auto_probe_interval_secs: env_int("SING_AUTO_PROBE_INTERVAL_SECS", 10 * 60),
         };
 
         if let Err(e) = config.validate() {

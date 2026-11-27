@@ -4,6 +4,7 @@ import {
   adminApi,
   formatDateTime,
   formatRelativeTime,
+  type AdminEndpoint,
   type AdminLimits,
   type AdminModel,
   type AdminStats,
@@ -16,13 +17,14 @@ import { useAuth } from '../lib/auth'
 import { ThemeToggle } from '../components/AuthShell'
 import { SingAIMark } from '../components/SingAILogo'
 import { EndpointsTab } from '../components/AdminEndpoints'
+import { UsageTab } from '../components/AdminUsage'
 import { AutoTab } from '../components/AdminAuto'
 import { WebSearchSettings } from '../components/AdminWebSearch'
 import { errorMessage, useMutation } from '../lib/mutation'
 import { useToast } from '../lib/toast'
 import { useConfirm } from '../lib/confirm'
 
-type Tab = 'overview' | 'users' | 'models' | 'endpoints' | 'tools' | 'auto' | 'audit'
+type Tab = 'overview' | 'users' | 'models' | 'endpoints' | 'usage' | 'tools' | 'auto' | 'audit'
 
 export function AdminPage() {
   const { user } = useAuth()
@@ -63,6 +65,7 @@ export function AdminPage() {
               ['users', 'Users'],
               ['models', 'Models'],
               ['endpoints', 'Endpoints'],
+              ['usage', 'Usage'],
               ['tools', 'Tools'],
               ['auto', 'Auto'],
               ['audit', 'Audit'],
@@ -85,6 +88,7 @@ export function AdminPage() {
         {tab === 'users' && <UsersTab />}
         {tab === 'models' && <ModelsTab />}
         {tab === 'endpoints' && <EndpointsTab />}
+        {tab === 'usage' && <UsageTab />}
         {tab === 'tools' && <ToolsTab />}
         {tab === 'auto' && <AutoTab />}
         {tab === 'audit' && <AuditTab />}
@@ -419,41 +423,18 @@ function UserDetail({
         {limits && (
           <div className={anyBusy ? 'opacity-70' : ''}>
             <div className="text-xs font-medium uppercase tracking-wide text-ink-400">Usage limits</div>
-            <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-3">
-              <LimitField
-                label="Trial limit"
-                value={limits.trial_request_limit}
-                unit="req"
-                busy={limitsBusy}
-                onInc={() => patchLimits({ grant_extra_requests: 5 }, 'Granted +5 requests')}
-                v="grant"
-              />
-              <LimitField
-                label="Daily limit"
-                value={limits.daily_request_limit}
-                unit="req"
-                busy={limitsBusy}
-                onInc={() => patchLimits({ daily_request_limit: limits.daily_request_limit + 5 }, 'Daily limit updated')}
-                v="inc"
-              />
-              <LimitField
-                label="Max output"
-                value={limits.max_output_tokens}
-                unit="tok"
-                busy={limitsBusy}
-                onInc={() => patchLimits({ max_output_tokens: limits.max_output_tokens + 512 }, 'Output limit updated')}
-                v="inc"
-              />
+            <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4">
               <LimitField
                 label="Concurrent"
                 value={limits.max_concurrent_generations}
                 unit="gen"
                 busy={limitsBusy}
+                onSet={(v) => patchLimits({ max_concurrent_generations: v }, 'Concurrency updated')}
                 onInc={() => patchLimits({ max_concurrent_generations: limits.max_concurrent_generations + 1 }, 'Concurrency updated')}
                 v="inc"
               />
             </div>
-            <div className="mt-3 flex items-center gap-3">
+            <div className="mt-3 flex flex-wrap items-center gap-3">
               <label className="flex items-center gap-2 text-sm text-ink-700">
                 <input
                   type="checkbox"
@@ -464,9 +445,15 @@ function UserDetail({
                 Unlimited quota
               </label>
               {limits.unlimited && (
-                <span className="text-xs text-amber-600">App-level unlimited enabled for this user.</span>
+                <span className="text-xs text-amber-600">
+                  Unlimited: the concurrency cap and credit balances are not enforced for this user.
+                </span>
               )}
             </div>
+            <p className="mt-2 text-[11px] text-ink-400">
+              A limit of -1 means no limit. Credit balances are the only spend control; trial and
+              daily request counts are retired.
+            </p>
           </div>
         )}
 
@@ -476,6 +463,7 @@ function UserDetail({
             {models.map((m) => (
               <span key={m.id} className="inline-flex items-center gap-1.5 rounded-lg bg-surface-2 px-2.5 py-1 text-sm text-ink-700">
                 {m.display_name}
+                <span className="text-[10px] text-ink-400 font-mono">{m.provider}/{m.model_identifier}</span>
                 <button onClick={() => void runRevoke(m.id)} disabled={revoking} className="text-ink-400 hover:text-red-500 disabled:opacity-50" title="Revoke">✕</button>
               </span>
             ))}
@@ -491,7 +479,7 @@ function UserDetail({
           >
             <option value="">{granting ? 'Granting…' : 'Grant a model…'}</option>
             {availableModels.map((m) => (
-              <option key={m.id} value={m.id}>{m.display_name} ({m.provider})</option>
+              <option key={m.id} value={m.id}>{m.display_name} · {m.provider}/{m.model_identifier}</option>
             ))}
           </select>
         </div>
@@ -505,6 +493,7 @@ function LimitField({
   value,
   unit,
   busy,
+  onSet,
   onInc,
   v,
 }: {
@@ -512,14 +501,33 @@ function LimitField({
   value: number
   unit: string
   busy: boolean
+  onSet: (value: number) => void
   onInc: () => void
   v: 'grant' | 'inc'
 }) {
+  const [draft, setDraft] = useState<string | null>(null)
+  const shown = draft ?? String(value)
+  const commit = () => {
+    const n = Number(shown)
+    if (Number.isFinite(n) && Math.trunc(n) !== value) onSet(Math.trunc(n))
+    setDraft(null)
+  }
   return (
     <div className="rounded-lg border border-surface-2 bg-surface-0 p-3">
       <div className="text-xs text-ink-400">{label}</div>
-      <div className="mt-1 text-sm font-semibold text-ink-900">
-        {value} <span className="font-normal text-ink-400">{unit}</span>
+      <div className="mt-1 flex items-center gap-1">
+        <input
+          value={shown}
+          disabled={busy}
+          onChange={(e) => setDraft(e.target.value)}
+          onBlur={commit}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') commit()
+            if (e.key === 'Escape') setDraft(null)
+          }}
+          className="w-20 rounded border border-surface-3 bg-surface-0 px-1.5 py-0.5 text-sm font-semibold text-ink-900 outline-none focus:border-brand-400 disabled:opacity-60"
+        />
+        <span className="text-xs font-normal text-ink-400">{unit}</span>
       </div>
       <button onClick={onInc} disabled={busy} className="mt-1.5 text-xs text-brand-500 hover:underline disabled:opacity-50">
         {v === 'grant' ? '+ Grant requests' : '+ Increase'}
@@ -593,13 +601,14 @@ function ModelsTab() {
               <th className="px-3 py-2">Endpoint</th>
               <th className="px-3 py-2">Input</th>
               <th className="px-3 py-2">Output</th>
+              <th className="px-3 py-2">Strength</th>
               <th className="px-3 py-2">Status</th>
               <th className="px-3 py-2 text-right">Actions</th>
             </tr>
           </thead>
           <tbody>
             {loading ? (
-              <tr><td colSpan={7} className="px-3 py-4 text-sm text-ink-400">Loading…</td></tr>
+              <tr><td colSpan={8} className="px-3 py-4 text-sm text-ink-400">Loading...</td></tr>
             ) : (
               models.map((m) => (
                 <tr key={m.id} className="border-b border-surface-2 last:border-0 hover:bg-surface-1/50">
@@ -610,14 +619,25 @@ function ModelsTab() {
                     </div>
                   </td>
                   <td className="px-3 py-2 text-ink-700">{m.provider}</td>
-                  <td className="px-3 py-2 text-ink-500">
+                  <td className="px-3 py-2 text-ink-500 font-mono text-xs">
                   {(() => {
                     const raw = m.endpoint_operations ? safeList(m.endpoint_operations) : []
                     return (raw.length ? raw : [m.endpoint_operation]).join(', ') || '—'
                   })()}
-                </td>
+                  <div className="text-[10px] text-ink-400">{m.provider}/{m.model_identifier}</div>
+                  </td>
                   <td className="px-3 py-2 text-ink-500">{safeList(m.input_modalities).join(', ') || '—'}</td>
                   <td className="px-3 py-2 text-ink-500">{safeList(m.output_modalities).join(', ') || '—'}</td>
+                  <td className="px-3 py-2">
+                    {m.manual_strength != null ? (
+                      <span title="Owner-set strength (overrides probe-graded strength)">
+                        <span className="font-medium text-ink-900">{m.manual_strength}</span>
+                        <span className="text-ink-400">/100</span>
+                      </span>
+                    ) : (
+                      <span className="text-ink-400" title="No manual score; Auto uses probe-graded strength">auto</span>
+                    )}
+                  </td>
                   <td className="px-3 py-2">
                     <span className={`rounded-full px-2 py-0.5 text-xs font-medium ${
                       m.enabled ? 'bg-green-500/15 text-green-600' : 'bg-surface-3 text-ink-400'
@@ -767,6 +787,14 @@ function safeList(s: string): string[] {
 function ModelEditor({ model, onDone }: { model: AdminModel | 'new'; onDone: () => void }) {
   const isNew = model === 'new'
   const [provider, setProvider] = useState(model === 'new' ? 'logfare' : model.provider)
+  const [endpoints, setEndpoints] = useState<AdminEndpoint[]>([])
+  useEffect(() => {
+    adminApi.endpoints().then(setEndpoints).catch(() => setEndpoints([]))
+  }, [])
+  // Keep the current provider selectable even if it is not in the list yet.
+  const providerOptions = endpoints.some((e) => e.name === provider)
+    ? endpoints
+    : [...endpoints, { name: provider, label: provider } as AdminEndpoint]
   const [identifier, setIdentifier] = useState(model === 'new' ? '' : model.model_identifier)
   const [displayName, setDisplayName] = useState(model === 'new' ? '' : model.display_name)
   const [endpointOp, setEndpointOp] = useState(model === 'new' ? 'chat' : model.endpoint_operation)
@@ -786,20 +814,25 @@ function ModelEditor({ model, onDone }: { model: AdminModel | 'new'; onDone: () 
   const [streaming, setStreaming] = useState(model === 'new' ? true : model.supports_streaming)
   const [tools, setTools] = useState(model === 'new' ? false : model.supports_tools)
   const [sortOrder, setSortOrder] = useState<number>(model === 'new' ? modelsSortNext() : model.sort_order)
+  const [manualStrength, setManualStrength] = useState<string>(
+    model === 'new' ? '' : (model.manual_strength ?? '').toString(),
+  )
   const [err, setErr] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
 
   const submit = async () => {
     const ctxNum = ctx.trim() === '' ? null : Number(ctx)
     const outNum = maxOut.trim() === '' ? null : Number(maxOut)
+    const strengthNum = manualStrength.trim() === '' ? null : Number(manualStrength)
     if (ctx.trim() !== '' && (!Number.isInteger(ctxNum) || (ctxNum as number) <= 0)) { setErr('Context window must be a positive integer'); return }
     if (maxOut.trim() !== '' && (!Number.isInteger(outNum) || (outNum as number) <= 0)) { setErr('Max output tokens must be a positive integer'); return }
+    if (manualStrength.trim() !== '' && (Number.isNaN(strengthNum as number) || (strengthNum as number) < 0 || (strengthNum as number) > 100)) { setErr('Strength must be between 0 and 100 (leave empty for auto)'); return }
     setErr(null); setBusy(true)
     try {
       if (isNew) {
-        await adminApi.createModel({ provider, model_identifier: identifier.trim(), display_name: displayName.trim(), endpoint_operation: endpointOp, endpoint_operations: ops, enabled, input_modalities: inputMods, output_modalities: outputMods, context_window: ctxNum, max_output_tokens: outNum, supports_streaming: streaming, supports_tools: tools, sort_order: sortOrder })
+        await adminApi.createModel({ provider, model_identifier: identifier.trim(), display_name: displayName.trim(), endpoint_operation: endpointOp, endpoint_operations: ops, enabled, input_modalities: inputMods, output_modalities: outputMods, context_window: ctxNum, max_output_tokens: outNum, supports_streaming: streaming, supports_tools: tools, sort_order: sortOrder, manual_strength: strengthNum })
       } else if (typeof model !== 'string') {
-        await adminApi.updateModel(model.id, { display_name: displayName.trim(), endpoint_operation: endpointOp, endpoint_operations: ops, input_modalities: inputMods, output_modalities: outputMods, context_window: ctxNum, max_output_tokens: outNum, supports_streaming: streaming, supports_tools: tools })
+        await adminApi.updateModel(model.id, { display_name: displayName.trim(), endpoint_operation: endpointOp, endpoint_operations: ops, input_modalities: inputMods, output_modalities: outputMods, context_window: ctxNum, max_output_tokens: outNum, supports_streaming: streaming, supports_tools: tools, manual_strength: strengthNum })
       }
       onDone()
     } catch (e) {
@@ -823,8 +856,9 @@ function ModelEditor({ model, onDone }: { model: AdminModel | 'new'; onDone: () 
           <label className="block">
             <span className="mb-1 block text-sm font-medium text-ink-700">Inference provider</span>
             <select value={provider} disabled={!isNew} onChange={(e) => setProvider(e.target.value)} className={`${inputCls} ${!isNew ? 'opacity-60' : ''}`}>
-              <option value="logfare">Logfare</option>
-              <option value="freeinference">FreeInference</option>
+              {providerOptions.map((e) => (
+                <option key={e.name} value={e.name}>{e.label || e.name}</option>
+              ))}
             </select>
           </label>
           <label className="block">
@@ -866,6 +900,16 @@ function ModelEditor({ model, onDone }: { model: AdminModel | 'new'; onDone: () 
 
         <MultiSelect label="Supported input modalities" options={['text', 'image', 'video']} value={inputMods} onChange={setInputMods} />
         <MultiSelect label="Supported output modalities" options={['text', 'image', 'video', 'audio']} value={outputMods} onChange={setOutputMods} />
+
+        <label className="mb-3 block">
+          <span className="mb-1 block text-sm font-medium text-ink-700">Strength score (0–100, optional)</span>
+          <input value={manualStrength} onChange={(e) => setManualStrength(e.target.value)} className={inputCls} placeholder="e.g. 82 (leave empty for auto)" inputMode="decimal" />
+          <span className="mt-1 block text-xs text-ink-400">
+            Your own capability ranking copied from the provider (e.g. OpenRouter). Overrides the
+            probe-graded strength in Auto routing and is trusted without samples. Speed and
+            reliability are always measured, never set here.
+          </span>
+        </label>
 
         <div className="mb-4 grid grid-cols-3 gap-3">
           <Toggle label="Streaming" checked={streaming} onChange={setStreaming} />

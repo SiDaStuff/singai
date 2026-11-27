@@ -35,7 +35,7 @@ vi.mock('../../lib/api', async (importOriginal) => {
     ...actual,
     metaApi: {
       models: vi.fn().mockResolvedValue([{ id: 1, display_name: 'auto', full_id: 'auto', input_modalities: ['text'] }]),
-      limits: vi.fn().mockResolvedValue({ unlimited: true, trial_request_limit: 10, trial_requests_used: 0, daily_request_limit: 5, daily_requests_used: 0, max_output_tokens: 1024, max_concurrent_generations: 1 }),
+      limits: vi.fn().mockResolvedValue({ unlimited: true, max_concurrent_generations: 1 }),
     },
     inferChat: vi.fn((convId: string, model: string, content: string, context: { role: string; content: string }[], onEvent: StreamHandlers['onEvent'], onError: StreamHandlers['onError']): (() => void) => {
       inferCalls.push({ convId, model, content, context })
@@ -474,8 +474,14 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
     // Click Continue → a NEW inference fires with the SAME assistant id.
     await user.click(screen.getByRole('button', { name: /continue generating/i }))
     await waitFor(() => expect(inferCalls.length).toBe(2))
+    act(() => {
+      latest!.onEvent({ type: 'delta', text: ' Superseded draft.' })
+      latest!.onEvent({ type: 'answer_reset' })
+    })
+    expect(screen.getByTestId('md')).toHaveTextContent('The first part of the answer.')
     latest!.onEvent({ type: 'delta', text: ' And the rest.' })
-    latest!.onEvent({ type: 'done', status: 'success', content: 'The first part of the answer. And the rest.', finish_reason: 'stop' })
+    await waitFor(() => expect(screen.getByTestId('md')).toHaveTextContent('The first part of the answer. And the rest.'))
+    act(() => latest!.onEvent({ type: 'done', status: 'success', content: ' And the rest.', finish_reason: 'length' }))
 
     // Still exactly ONE assistant message, with the SAME id and the combined text.
     await waitFor(async () => {
@@ -485,6 +491,29 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
       expect(asst).toHaveLength(1)
       expect(String(asst[0].id)).toBe(originalId)
       expect(asst[0].content).toBe('The first part of the answer. And the rest.')
+    })
+    expect(screen.getByTestId('md')).toHaveTextContent('The first part of the answer. And the rest.')
+
+    // An empty continuation must leave the accumulated answer recoverable.
+    await user.click(screen.getByRole('button', { name: /continue generating/i }))
+    await waitFor(() => expect(inferCalls.length).toBe(3))
+    act(() => latest!.onEvent({ type: 'done', status: 'empty', content: '' }))
+    await waitFor(async () => {
+      const row = await msgs.getMessage(accountId, originalId)
+      expect(row?.content).toBe('The first part of the answer. And the rest.')
+      expect(row?.generation).toMatchObject({ pending: false, truncated: true })
+    })
+
+    // A later continuation may finish without deltas. The terminal payload is
+    // still only this request's addition, never a replacement for earlier turns.
+    await user.click(screen.getByRole('button', { name: /continue generating/i }))
+    await waitFor(() => expect(inferCalls.length).toBe(4))
+    act(() => latest!.onEvent({ type: 'done', status: 'success', content: ' Finally done.', finish_reason: 'stop' }))
+    await waitFor(async () => {
+      const rows = await msgs.listMessages(accountId, inferCalls[0].convId)
+      const asst = rows.filter((m) => m.role === 'assistant')
+      expect(asst).toHaveLength(1)
+      expect(asst[0].content).toBe('The first part of the answer. And the rest. Finally done.')
     })
   })
 
@@ -608,9 +637,25 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
     // state surfaces with a Continue action.
     await waitFor(() => expect(screen.getByTestId('incomplete-execution')).toBeInTheDocument(), { timeout: 4000 })
     expect(screen.getByRole('button', { name: /continue executing/i })).toBeInTheDocument()
+
+    const original = (await msgs.listMessages(accountId, convId)).find((m) => m.role === 'assistant')!
+    await user.click(screen.getByRole('button', { name: /continue executing/i }))
+    await waitFor(() => expect(inferCalls).toHaveLength(2))
+    act(() => {
+      latest!.onEvent({ type: 'answer_reset' })
+      latest!.onEvent({ type: 'delta', text: ' The first task is now complete.' })
+      latest!.onEvent({ type: 'done', status: 'success', content: ' The first task is now complete.', finish_reason: 'stop' })
+    })
+    await waitFor(async () => {
+      const rows = await msgs.listMessages(accountId, convId)
+      const asst = rows.filter((m) => m.role === 'assistant')
+      expect(asst).toHaveLength(1)
+      expect(asst[0].id).toBe(original.id)
+      expect(asst[0].content).toBe(original.content + ' The first task is now complete.')
+    })
   })
 
-  it('does NOT flag a turn that actually ran plan tools (real progress, not a false completion)', async () => {
+  it('keeps Continue available when task execution makes progress but leaves work outstanding', async () => {
     const user = userEvent.setup()
     renderPage()
     const textarea = screen.getByPlaceholderText(/Message Sing AI/)
@@ -620,11 +665,15 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
     const convId = inferCalls[0].convId
     const accountId = '7'
     // Seed a real plan with actionable work (like the user's failing scenario).
-    await executeLocalTool(accountId, convId, {
+    const created = await executeLocalTool(accountId, convId, {
       request_id: 'seed',
       tool_id: 'create_task_plan',
       args: { title: 'Ship', objective: 'do it', tasks: [{ title: 'Task one' }, { title: 'Task two' }] },
-    })
+    }) as { plan: { id: string; tasks: Array<{ id: string }> } }
+    const update = (tool_id: string, args: Record<string, unknown>) => executeLocalTool(accountId, convId, { request_id: 'progress', tool_id, args })
+    await update('update_task', { plan_id: created.plan.id, task_id: created.plan.tasks[0].id, to: 'in_progress' })
+    await update('complete_task', { plan_id: created.plan.id, task_id: created.plan.tasks[0].id, summary: 'Verified first result.' })
+    await update('update_task', { plan_id: created.plan.id, task_id: created.plan.tasks[1].id, to: 'in_progress' })
     // The model genuinely works: it registers the execution contract, runs
     // update_task, and DELIVERS a substantive final answer describing the work done
     // (scenario C — real progress with honest remaining tasks in the TaskPanel).
@@ -642,10 +691,9 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
       content: 'I completed task one and started task two; the remaining queue is reflected in the panel and will continue from here in full detail.',
       finish_reason: 'stop',
     })
-    // The turn advanced the plan with real tool calls → NO false incomplete-execution
-    // banner (real progress is shown via the TaskPanel, not this guard).
-    await waitFor(() => expect(screen.queryByTitle(/Stop generating/i)).toBeNull())
-    expect(screen.queryByTestId('incomplete-execution')).not.toBeInTheDocument()
+    // Partial progress must not hide the remaining task or its recovery action.
+    await waitFor(() => expect(screen.getByTestId('incomplete-execution')).toBeInTheDocument())
+    expect(screen.getByRole('button', { name: /continue executing/i })).toBeInTheDocument()
   })
 
   it('does NOT show "finished without generating a response" when task tools ran (empty final text but real work)', async () => {
@@ -777,6 +825,51 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
     await waitFor(() => expect(inferCalls.length).toBe(3))
     await waitFor(() => expect(screen.queryByText('Second question')).not.toBeInTheDocument())
   })
+
+  it('regenerating sends the last user turn exactly once (no duplicated prompt)', async () => {
+    const user = userEvent.setup()
+    renderPage()
+    const textarea = screen.getByPlaceholderText(/Message Sing AI/)
+    await user.type(textarea, 'Only question')
+    await user.keyboard('{Enter}')
+    await waitFor(() => expect(inferCalls.length).toBe(1))
+    latest!.onEvent({ type: 'delta', text: 'First answer' })
+    latest!.onEvent({ type: 'done', status: 'success', content: 'First answer' })
+    await waitFor(() => expect(screen.queryByTitle(/Stop generating/i)).toBeNull())
+
+    // Regenerate: the same user text is re-sent WITHOUT appending a new user
+    // message, so it must appear exactly once in the context (as the current
+    // turn) rather than twice (stored row + current turn).
+    await user.click(screen.getByTitle(/Regenerate/i))
+    await waitFor(() => expect(inferCalls.length).toBe(2))
+    const occurrences = inferCalls[1].context.filter((c) => c.content === 'Only question').length
+    expect(occurrences).toBe(1)
+    expect(inferCalls[1].content).toBe('Only question')
+  })
+
+  it('switching chats while a turn streams leaves the other chat input usable', async () => {
+    const user = userEvent.setup()
+    renderPage()
+    const textarea = screen.getByPlaceholderText(/Message Sing AI/)
+    await user.type(textarea, 'Streaming question')
+    await user.keyboard('{Enter}')
+    await waitFor(() => expect(inferCalls.length).toBe(1))
+    // The turn is in flight: the composer shows Stop.
+    await waitFor(() => expect(screen.getByTitle(/Stop generating/i)).toBeInTheDocument())
+
+    // Start a new chat while the first is still generating.
+    await user.click(screen.getByRole('button', { name: /New chat/i }))
+
+    // The new chat's composer must be usable (not stuck in the generating state)
+    // even though the original conversation is still streaming in the background.
+    // Typing is enabled; Send is disabled with an explanation because only one
+    // turn may run at a time.
+    await waitFor(() =>
+      expect(screen.getByTitle(/Another chat is still generating/i)).toBeInTheDocument(),
+    )
+    expect(screen.queryByTitle(/Stop generating/i)).toBeNull()
+    expect(screen.getByPlaceholderText(/Message Sing AI/)).not.toBeDisabled()
+  })
 })
 
 describe('ChatPageLocal — LIVE context indicator recomputes from stored history', () => {
@@ -866,6 +959,16 @@ describe('ChatPageLocal — reconnect after a mid-stream refresh (generation.pen
     expect(inferCalls[0].context.some((c) => c.role === 'assistant' && c.content.includes('Partial answer'))).toBe(true)
     // Banner clears once it's resumed.
     await waitFor(() => expect(screen.queryByTestId('reconnect-continue')).not.toBeInTheDocument())
+    act(() => {
+      latest!.onEvent({ type: 'answer_reset' })
+      latest!.onEvent({ type: 'delta', text: ' The rest is here.' })
+      latest!.onEvent({ type: 'done', status: 'success', content: ' The rest is here.', finish_reason: 'stop' })
+    })
+    await waitFor(async () => {
+      const row = await msgs.getMessage('7', 'a-reconnect')
+      expect(row?.content).toBe('Partial answer still streaming... The rest is here.')
+      expect(row?.generation?.pending).toBe(false)
+    })
   })
 
   it('does NOT show the banner when the last assistant turn is finished (pending:false)', async () => {
@@ -1050,8 +1153,8 @@ describe('ChatPageLocal — persistent document workspace (open/edit/delete)', (
   })
 })
 
-describe('ChatPageLocal — Auto mode resolved-model indicator', () => {
-  it('shows "Auto · using {name}" when Auto resolves a model and never a provider id', async () => {
+describe('ChatPageLocal — Auto mode resolved-model secrecy', () => {
+  it('never displays the resolved model name in the frontend', async () => {
     const user = userEvent.setup()
     renderPage()
     const input = screen.getByPlaceholderText(/Message Sing AI/)
@@ -1059,26 +1162,23 @@ describe('ChatPageLocal — Auto mode resolved-model indicator', () => {
     await user.keyboard('{Enter}')
     await waitFor(() => expect(inferCalls.length).toBe(1))
 
-    // The backend emits a `model` event with the resolved FRIENDLY name.
+    // The backend emits a `model` event with the resolved name; the frontend must
+    // drop it — no chip, no friendly name, no provider id anywhere.
     latest!.onEvent({ type: 'model', display: 'my-fast-model' })
-    // The indicator shows the friendly name, not a provider/identifier id.
-    const chip = await screen.findByTestId('auto-resolved-model')
-    expect(chip.textContent).toBe('Auto · using my-fast-model')
-    expect(chip.textContent).not.toMatch(/logfare|freeinference|\//)
+    await waitFor(() => expect(screen.queryByTitle(/Stop generating/i)).not.toBeNull())
+    expect(screen.queryByTestId('auto-resolved-model')).not.toBeInTheDocument()
+    expect(screen.queryByText(/Auto · using/)).not.toBeInTheDocument()
+    expect(screen.queryByText('my-fast-model')).not.toBeInTheDocument()
 
-    // Completing the turn keeps the indicator (it clears on the NEXT send).
+    // Complete the turn cleanly.
     latest!.onEvent({ type: 'delta', text: 'Done.' })
     latest!.onEvent({ type: 'done', status: 'success', content: 'Done.', finish_reason: 'stop' })
     await waitFor(() => expect(screen.queryByTitle(/Stop generating/i)).toBeNull())
   })
 
-  it('does not show the indicator when a manual model is selected', async () => {
+  it('shows no resolved-model indicator at all', async () => {
     const user = userEvent.setup()
     renderPage()
-    // Force a non-auto model id by emitting a model event with a NON-auto display
-    // while the component only renders the chip when `model === 'auto'`. Here the
-    // test harness defaults model to 'auto'; verify the chip respects the guard by
-    // sending a plain turn with NO model event.
     const input = screen.getByPlaceholderText(/Message Sing AI/)
     await user.type(input, 'hello')
     await user.keyboard('{Enter}')

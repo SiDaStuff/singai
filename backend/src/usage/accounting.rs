@@ -206,18 +206,45 @@ pub fn estimate_usage(prompt_chars: u64, output_chars: u64) -> TokenUsage {
     }
 }
 
+/// Whether a failed provider attempt may have consumed upstream tokens.
+///
+/// This is the Phase 2 refinement of Phase 1's retry accounting: a request the
+/// provider **rejected before processing** (a confirmed 429/503 with no body
+/// streamed, or a connection that never opened) must not be charged, while an
+/// **ambiguous** failure (the stream started, then broke) may have consumed
+/// tokens and must not be silently assumed free either.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttemptOutcome {
+    /// The provider confirmed it did not process the request (e.g. 429/503
+    /// rejection, connection refused). Never charged.
+    Rejected,
+    /// Processing may have occurred (stream started then failed, timeout after
+    /// send). Charged as a labeled estimate, never assumed free.
+    Ambiguous,
+}
+
+impl AttemptOutcome {
+    /// Whether this attempt should produce a billable usage record.
+    pub fn is_billable(self) -> bool {
+        matches!(self, AttemptOutcome::Ambiguous)
+    }
+}
+
 /// Resolve the usage for a pass: provider-reported when available, otherwise a
-/// labeled estimate. This is the single entry point callers should use.
+/// labeled estimate.
+///
+/// The distinction that matters: `None` means the provider gave us **no usage
+/// metadata at all** (estimate it), while `Some(zeros)` means the provider
+/// **explicitly reported zero** tokens (a genuine, billable-zero report that must
+/// be preserved, never replaced by an estimate).
 pub fn resolve_usage(
     reported: Option<TokenUsage>,
     prompt_chars: u64,
     output_chars: u64,
 ) -> TokenUsage {
     match reported {
-        Some(u) if !u.is_empty() => u,
-        // A provider that reports zeros for a pass that clearly produced output
-        // is not giving us usable data; fall back to the labeled estimate.
-        _ => estimate_usage(prompt_chars, output_chars),
+        Some(u) => u,
+        None => estimate_usage(prompt_chars, output_chars),
     }
 }
 
@@ -374,6 +401,35 @@ pub struct UsageRecord {
     pub created_at: i64,
 }
 
+impl UsageRecord {
+    /// Convert a database row into a record.
+    pub fn from_row(r: UsageRecordRow) -> Self {
+        UsageRecord {
+            id: r.id,
+            request_id: r.request_id,
+            user_id: r.user_id,
+            model_id: r.model_id,
+            provider: r.provider,
+            model_identifier: r.model_identifier,
+            requested_model: r.requested_model,
+            auto_routed: r.auto_routed != 0,
+            pass_index: r.pass_index,
+            pass_kind: r.pass_kind,
+            input_tokens: r.input_tokens,
+            cached_input_tokens: r.cached_input_tokens,
+            output_tokens: r.output_tokens,
+            reasoning_tokens: r.reasoning_tokens,
+            usage_source: r.usage_source,
+            rate_version: r.rate_version,
+            input_rate: r.input_rate,
+            output_rate: r.output_rate,
+            cached_input_rate: r.cached_input_rate,
+            weighted_credits: r.weighted_credits,
+            created_at: r.created_at,
+        }
+    }
+}
+
 /// Accumulates and persists one record per inference pass for a single turn.
 ///
 /// The recorder owns the turn's identity (request id, user, resolved model,
@@ -488,7 +544,7 @@ impl UsageRecorder {
 /// Row shape for [`records_for_request`] (a struct because a tuple `FromRow`
 /// caps at 16 fields and a usage record has more).
 #[derive(Debug, sqlx::FromRow)]
-struct UsageRecordRow {
+pub struct UsageRecordRow {
     id: i64,
     request_id: String,
     user_id: i64,
@@ -719,16 +775,29 @@ mod tests {
         assert_eq!(u.source, UsageSource::Provider);
         assert_eq!(u.input_tokens, 10);
 
-        // Nothing reported -> labeled estimate.
+        // No usage metadata at all -> labeled estimate.
         let u = resolve_usage(None, 4000, 400);
         assert_eq!(u.source, UsageSource::Estimated);
         assert_eq!(u.input_tokens, 1000);
+    }
 
-        // A provider reporting all zeros for a pass that produced output is not
-        // usable data -> estimate instead of charging zero.
+    #[test]
+    fn explicit_zero_usage_is_preserved_not_estimated() {
+        // A provider that explicitly reports zero tokens is a genuine report and
+        // must NOT be replaced by an estimate (Phase 2 edge case).
         let zeros = normalize_provider_usage(Some(0), Some(0), None, None);
+        assert!(zeros.is_some(), "explicit zeros are still a report");
         let u = resolve_usage(zeros, 4000, 400);
-        assert_eq!(u.source, UsageSource::Estimated);
+        assert_eq!(u.source, UsageSource::Provider);
+        assert_eq!(u.input_tokens, 0);
+        assert_eq!(u.output_tokens, 0);
+        assert!(u.is_empty());
+    }
+
+    #[test]
+    fn rejected_attempts_are_not_billable_but_ambiguous_ones_are() {
+        assert!(!AttemptOutcome::Rejected.is_billable());
+        assert!(AttemptOutcome::Ambiguous.is_billable());
     }
 
     #[test]
@@ -758,5 +827,201 @@ mod tests {
     #[test]
     fn micro_credits_convert_to_credits_for_display() {
         assert!((micro_credits_to_credits(2_500_000) - 2.5).abs() < f64::EPSILON);
+    }
+}
+
+#[cfg(test)]
+mod ledger_tests {
+    use super::*;
+
+    async fn db() -> SqlitePool {
+        let db = crate::database::init("sqlite::memory:").await.unwrap();
+        crate::database::run_migrations(&db).await.unwrap();
+        db
+    }
+
+    async fn user(db: &SqlitePool) -> i64 {
+        sqlx::query_scalar::<_, i64>(
+            "INSERT INTO users (email, password_hash) VALUES ('acct@sing.ai','x') RETURNING id",
+        )
+        .fetch_one(db)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn records_one_row_per_pass_with_sequential_indices() {
+        let db = db().await;
+        let uid = user(&db).await;
+        let mut rec = UsageRecorder::new(
+            db.clone(),
+            uid,
+            "req-multi",
+            None,
+            "logfare",
+            "auto",
+            "auto",
+            true,
+        )
+        .await;
+
+        rec.record(PassKind::Primary, estimate_usage(400, 40)).await;
+        rec.record(PassKind::ToolFollowUp, estimate_usage(800, 80))
+            .await;
+        rec.record(PassKind::Retry, estimate_usage(400, 0)).await;
+        rec.record(PassKind::UltraVerify, estimate_usage(200, 20))
+            .await;
+        rec.record(PassKind::Subagent, estimate_usage(100, 10))
+            .await;
+
+        let rows = records_for_request(&db, "req-multi").await.unwrap();
+        assert_eq!(rows.len(), 5, "every inference pass gets its own record");
+        assert_eq!(
+            rows.iter().map(|r| r.pass_index).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4, 5]
+        );
+        assert_eq!(
+            rows.iter()
+                .map(|r| r.pass_kind.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "primary",
+                "tool_follow_up",
+                "retry",
+                "ultra_verify",
+                "subagent"
+            ]
+        );
+        assert_eq!(rec.passes_recorded(), 5);
+    }
+
+    #[tokio::test]
+    async fn auto_mode_records_the_model_that_actually_served_the_pass() {
+        let db = db().await;
+        let uid = user(&db).await;
+        let mut rec = UsageRecorder::new(
+            db.clone(),
+            uid,
+            "req-auto",
+            None,
+            "logfare",
+            "kimi-k3.1-pro",
+            "auto",
+            true,
+        )
+        .await;
+        rec.record(PassKind::Primary, estimate_usage(400, 40)).await;
+
+        let rows = records_for_request(&db, "req-auto").await.unwrap();
+        assert_eq!(rows[0].requested_model, "auto");
+        assert!(rows[0].auto_routed);
+        assert_eq!(rows[0].provider, "logfare");
+        assert_eq!(rows[0].model_identifier, "kimi-k3.1-pro");
+    }
+
+    #[tokio::test]
+    async fn a_new_rate_version_does_not_change_historical_charges() {
+        let db = db().await;
+        let uid = user(&db).await;
+        // Publish version 1 for this model, then price a pass with it.
+        publish_rate(&db, "logfare/auto", 1_000_000, 2_000_000, 0)
+            .await
+            .unwrap();
+        let mut rec = UsageRecorder::new(
+            db.clone(),
+            uid,
+            "req-rate",
+            None,
+            "logfare",
+            "auto",
+            "auto",
+            false,
+        )
+        .await;
+        let usage = normalize_provider_usage(Some(1000), Some(1000), None, None).unwrap();
+        let first = rec.record(PassKind::Primary, usage).await;
+
+        // Publish a much higher version 2.
+        let v2 = publish_rate(&db, "logfare/auto", 9_000_000, 9_000_000, 0)
+            .await
+            .unwrap();
+        assert_eq!(v2.rate_version, 2);
+
+        let rows = records_for_request(&db, "req-rate").await.unwrap();
+        assert_eq!(rows[0].weighted_credits, first);
+        assert_eq!(rows[0].rate_version, 1, "historical row keeps its snapshot");
+
+        // A NEW recorder picks up version 2.
+        let mut rec2 = UsageRecorder::new(
+            db.clone(),
+            uid,
+            "req-rate-2",
+            None,
+            "logfare",
+            "auto",
+            "auto",
+            false,
+        )
+        .await;
+        let second = rec2.record(PassKind::Primary, usage).await;
+        assert!(second > first, "new charges use the new rate");
+        let rows2 = records_for_request(&db, "req-rate-2").await.unwrap();
+        assert_eq!(rows2[0].rate_version, 2);
+    }
+
+    #[tokio::test]
+    async fn records_never_store_conversation_content() {
+        let db = db().await;
+        let uid = user(&db).await;
+        let mut rec = UsageRecorder::new(
+            db.clone(),
+            uid,
+            "req-content",
+            None,
+            "logfare",
+            "auto",
+            "auto",
+            false,
+        )
+        .await;
+        rec.record(PassKind::Primary, estimate_usage(400, 40)).await;
+
+        let cols: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('inference_usage_records')")
+                .fetch_all(&db)
+                .await
+                .unwrap();
+        for forbidden in ["content", "prompt", "response", "message", "text", "body"] {
+            assert!(
+                !cols.iter().any(|c| c.contains(forbidden)),
+                "ledger must not have a {forbidden} column"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn totals_sum_every_pass_of_a_turn() {
+        let db = db().await;
+        let uid = user(&db).await;
+        let mut rec = UsageRecorder::new(
+            db.clone(),
+            uid,
+            "req-total",
+            None,
+            "logfare",
+            "auto",
+            "auto",
+            false,
+        )
+        .await;
+        let a = rec.record(PassKind::Primary, estimate_usage(400, 40)).await;
+        let b = rec
+            .record(PassKind::ToolFollowUp, estimate_usage(400, 40))
+            .await;
+        assert_eq!(
+            total_credits_for_request(&db, "req-total").await.unwrap(),
+            a + b
+        );
+        assert_eq!(total_credits_for_user(&db, uid).await.unwrap(), a + b);
     }
 }

@@ -20,6 +20,8 @@ pub struct AdminUserRow {
     pub id: i64,
     pub email: String,
     pub username: String,
+    /// Human display name, separate from the unique username.
+    pub name: String,
     pub role: String,
     pub status: String,
     pub email_verified_at: Option<i64>,
@@ -55,17 +57,20 @@ impl AdminService {
         let rows = match query {
             Some(q) if !q.trim().is_empty() => {
                 let like = format!("%{}%", q.trim());
-                sqlx::query_as::<_, (i64, String, String, String, String, Option<i64>, i64, i64)>(
-                    "SELECT id, email, username, role, status, email_verified_at, created_at, updated_at
-                     FROM users WHERE email LIKE ? ORDER BY created_at DESC LIMIT 500",
+                sqlx::query_as::<_, (i64, String, String, String, String, String, Option<i64>, i64, i64)>(
+                    "SELECT id, email, username, COALESCE(name, username), role, status, email_verified_at, created_at, updated_at
+                     FROM users WHERE email LIKE ? OR username LIKE ? OR COALESCE(name, '') LIKE ?
+                     ORDER BY created_at DESC LIMIT 500",
                 )
-                .bind(like)
+                .bind(&like)
+                .bind(&like)
+                .bind(&like)
                 .fetch_all(&self.db)
                 .await
                 .map_err(|_| ApiError::internal())?
             }
-            _ => sqlx::query_as::<_, (i64, String, String, String, String, Option<i64>, i64, i64)>(
-                "SELECT id, email, username, role, status, email_verified_at, created_at, updated_at
+            _ => sqlx::query_as::<_, (i64, String, String, String, String, String, Option<i64>, i64, i64)>(
+                "SELECT id, email, username, COALESCE(name, username), role, status, email_verified_at, created_at, updated_at
                      FROM users ORDER BY created_at DESC LIMIT 500",
             )
             .fetch_all(&self.db)
@@ -76,11 +81,22 @@ impl AdminService {
         Ok(rows
             .into_iter()
             .map(
-                |(id, email, username, role, status, email_verified_at, created_at, updated_at)| {
+                |(
+                    id,
+                    email,
+                    username,
+                    name,
+                    role,
+                    status,
+                    email_verified_at,
+                    created_at,
+                    updated_at,
+                )| {
                     AdminUserRow {
                         id,
                         email,
                         username,
+                        name,
                         role,
                         status,
                         email_verified_at,
@@ -93,8 +109,8 @@ impl AdminService {
     }
 
     pub async fn user_by_id(&self, user_id: i64) -> Result<AdminUserRow, ApiError> {
-        let row = sqlx::query_as::<_, (i64, String, String, String, String, Option<i64>, i64, i64)>(
-            "SELECT id, email, username, role, status, email_verified_at, created_at, updated_at
+        let row = sqlx::query_as::<_, (i64, String, String, String, String, String, Option<i64>, i64, i64)>(
+            "SELECT id, email, username, COALESCE(name, username), role, status, email_verified_at, created_at, updated_at
              FROM users WHERE id = ?",
         )
         .bind(user_id)
@@ -107,11 +123,12 @@ impl AdminService {
             id: row.0,
             email: row.1,
             username: row.2,
-            role: row.3,
-            status: row.4,
-            email_verified_at: row.5,
-            created_at: row.6,
-            updated_at: row.7,
+            name: row.3,
+            role: row.4,
+            status: row.5,
+            email_verified_at: row.6,
+            created_at: row.7,
+            updated_at: row.8,
         })
     }
 
@@ -189,12 +206,41 @@ impl AdminService {
                 "use your account settings to delete your own account",
             ));
         }
-        sqlx::query("DELETE FROM users WHERE id = ?")
+        // Two columns reference users(id) WITHOUT a delete rule
+        // (`user_model_access.granted_by`, `user_tool_access.updated_by`), so a
+        // user who granted access to others cannot be deleted until those
+        // references are cleared. Null them first; the grant rows themselves stay
+        // (they belong to the other users).
+        let mut tx = self.db.begin().await.map_err(|_| ApiError::internal())?;
+        sqlx::query("UPDATE user_model_access SET granted_by = NULL WHERE granted_by = ?")
             .bind(target_id)
-            .execute(&self.db)
+            .execute(&mut *tx)
             .await
             .map_err(|_| ApiError::internal())?;
-        audit::log(&self.db, admin_id, "user.deleted", Some(target_id), None).await?;
+        sqlx::query("UPDATE user_tool_access SET updated_by = NULL WHERE updated_by = ?")
+            .bind(target_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| ApiError::internal())?;
+        let deleted = sqlx::query("DELETE FROM users WHERE id = ?")
+            .bind(target_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| ApiError::internal())?;
+        if deleted.rows_affected() == 0 {
+            return Err(ApiError::not_found("user"));
+        }
+        tx.commit().await.map_err(|_| ApiError::internal())?;
+        // The target row no longer exists, so `target_user_id` must be NULL (it is
+        // a foreign key). The deleted id is preserved in the audit details.
+        audit::log(
+            &self.db,
+            admin_id,
+            "user.deleted",
+            None,
+            Some(&serde_json::json!({ "deleted_user_id": target_id })),
+        )
+        .await?;
         Ok(())
     }
 
@@ -364,6 +410,7 @@ impl AdminService {
         supports_streaming: bool,
         supports_tools: bool,
         sort_order: i64,
+        manual_strength: Option<f64>,
     ) -> Result<i64, ApiError> {
         if display_name.trim().is_empty() {
             return Err(ApiError::bad_request("display name is required"));
@@ -382,6 +429,7 @@ impl AdminService {
                 ));
             }
         }
+        validate_manual_strength(manual_strength)?;
         let now = now_unix();
         // Build the operations array: use the explicit list if given, else a
         // single-element array from endpoint_operation.
@@ -395,8 +443,8 @@ impl AdminService {
             "INSERT INTO models
                (provider, model_identifier, display_name, enabled, capabilities, context_window,
                 max_output_tokens, endpoint_operation, input_modalities, output_modalities,
-                supports_streaming, supports_tools, is_default, sort_order, created_at, updated_at, endpoint_operations)
-             VALUES (?, ?, ?, ?, 'chat', ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)",
+                supports_streaming, supports_tools, is_default, sort_order, created_at, updated_at, endpoint_operations, manual_strength)
+             VALUES (?, ?, ?, ?, 'chat', ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)",
         )
         .bind(provider)
         .bind(model_identifier)
@@ -413,6 +461,7 @@ impl AdminService {
         .bind(now)
         .bind(now)
         .bind(ops_json)
+        .bind(manual_strength)
         .execute(&self.db)
         .await
         .map_err(|_| ApiError::internal())?;
@@ -436,6 +485,7 @@ impl AdminService {
         max_output_tokens: Option<i64>,
         supports_streaming: bool,
         supports_tools: bool,
+        manual_strength: Option<f64>,
     ) -> Result<(), ApiError> {
         if let Some(c) = context_window {
             if c <= 0 {
@@ -451,6 +501,7 @@ impl AdminService {
                 ));
             }
         }
+        validate_manual_strength(manual_strength)?;
         let ops_json = endpoint_operations
             .filter(|v| !v.is_empty())
             .map(|v| {
@@ -460,7 +511,7 @@ impl AdminService {
         sqlx::query(
             "UPDATE models SET display_name = ?, endpoint_operation = ?, endpoint_operations = ?,
                input_modalities = ?, output_modalities = ?, context_window = ?, max_output_tokens = ?,
-               supports_streaming = ?, supports_tools = ?, updated_at = ? WHERE id = ?",
+               supports_streaming = ?, supports_tools = ?, manual_strength = ?, updated_at = ? WHERE id = ?",
         )
         .bind(display_name.trim())
         .bind(endpoint_operation)
@@ -471,6 +522,7 @@ impl AdminService {
         .bind(max_output_tokens)
         .bind(supports_streaming as i64)
         .bind(supports_tools as i64)
+        .bind(manual_strength)
         .bind(now_unix())
         .bind(model_id)
         .execute(&self.db)
@@ -481,7 +533,7 @@ impl AdminService {
             admin_id,
             "model.updated",
             None,
-            Some(&serde_json::json!({ "model_id": model_id })),
+            Some(&serde_json::json!({ "model_id": model_id, "manual_strength": manual_strength })),
         )
         .await?;
         Ok(())
@@ -672,28 +724,7 @@ impl AdminService {
         &self,
         user_id: i64,
     ) -> Result<crate::usage::UserLimits, ApiError> {
-        let row = sqlx::query_as::<_, (i64, i64, i64, i64, i64, i64, i64, i64, i64)>(
-            "SELECT user_id, trial_request_limit, trial_requests_used, daily_request_limit,
-                    daily_requests_used, daily_window_date, max_output_tokens, max_concurrent_generations, unlimited
-             FROM user_limits WHERE user_id = ?",
-        )
-        .bind(user_id)
-        .fetch_optional(&self.db)
-        .await
-        .map_err(|_| ApiError::internal())?
-        .ok_or_else(|| ApiError::not_found("limits for user"))?;
-
-        Ok(crate::usage::UserLimits {
-            user_id: row.0,
-            trial_request_limit: row.1,
-            trial_requests_used: row.2,
-            daily_request_limit: row.3,
-            daily_requests_used: row.4,
-            daily_window_date: row.5,
-            max_output_tokens: row.6,
-            max_concurrent_generations: row.7,
-            unlimited: row.8 != 0,
-        })
+        crate::usage::get_limits(&self.db, user_id).await
     }
 
     pub async fn update_user_limits(
@@ -783,13 +814,24 @@ impl AdminService {
     }
 }
 
+/// Reject a manual strength score outside 0–100 or a non-finite value. `None`
+/// means "no manual score" and always passes.
+fn validate_manual_strength(value: Option<f64>) -> Result<(), ApiError> {
+    match value {
+        None => Ok(()),
+        Some(v) if !v.is_finite() || !(0.0..=100.0).contains(&v) => Err(ApiError::bad_request(
+            "manual strength must be between 0 and 100",
+        )),
+        Some(_) => Ok(()),
+    }
+}
+
 /// Patch structure for admin limit updates. `None` means "leave unchanged".
+///
+/// Trial/daily request limits and the per-user output cap are retired; only the
+/// concurrency cap and `unlimited` remain meaningful.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct LimitPatch {
-    pub total_request_limit: Option<i64>,
-    pub daily_request_limit: Option<i64>,
-    pub max_output_tokens: Option<i64>,
     pub max_concurrent_generations: Option<i64>,
-    pub grant_extra_requests: Option<i64>, // adds to used allowance? No: adds to limit
     pub unlimited: Option<bool>,
 }

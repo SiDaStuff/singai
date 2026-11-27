@@ -202,6 +202,12 @@ export function humanizeTool(id: string): string {
     create_document: 'Creating document',
     read_document: 'Reading document',
     edit_document: 'Editing document',
+    create_artifact: 'Creating artifact',
+    read_artifact: 'Reading artifact',
+    edit_artifact: 'Editing artifact',
+    list_artifact_sections: 'Indexing artifact sections',
+    view_artifact_section: 'Reading artifact section',
+    edit_artifact_section: 'Editing artifact section',
     researcher: 'Researcher',
     coder: 'Coder',
     analyst: 'Analyst',
@@ -245,6 +251,36 @@ export function toolNarrative(id: string, args?: Record<string, unknown>): strin
     case 'create_document': {
       const n = str('name')
       return n ? `Creating ${n}` : 'Creating document'
+    }
+    case 'create_artifact': {
+      const n = str('name')
+      return n ? `Creating ${n}` : 'Creating artifact'
+    }
+    case 'edit_artifact': {
+      const n = str('name')
+      return n ? `Editing ${n}` : 'Editing artifact'
+    }
+    case 'read_artifact': {
+      const n = str('name')
+      return n ? `Reading ${n}` : 'Reading artifact'
+    }
+    case 'list_artifact_sections': {
+      const n = str('name')
+      return n ? `Indexing sections of ${n}` : 'Indexing artifact sections'
+    }
+    case 'view_artifact_section': {
+      const n = str('name')
+      const sec = str('section')
+      if (n && sec) return `Reading "${sec}" in ${n}`
+      if (n) return `Reading a section of ${n}`
+      return 'Reading artifact section'
+    }
+    case 'edit_artifact_section': {
+      const n = str('name')
+      const sec = str('section')
+      if (n && sec) return `Editing "${sec}" in ${n}`
+      if (n) return `Editing a section of ${n}`
+      return 'Editing artifact section'
     }
     case 'file_analysis': {
       const n = str('name') ?? str('filename')
@@ -469,19 +505,34 @@ function truncate(s: string, n: number): string {
 }
 
 /**
- * Collapse duplicate failed web-search/subagent activities that share a label + detail.
+ * Collapse duplicate web-search/subagent activities that share a label + detail.
  * Retries can be separated by thinking/subagent lifecycle events, so limiting
  * this to adjacent rows still leaves duplicate quota errors in the timeline.
  * Other tools retain their normal failure history.
+ *
+ * Identical SUCCESSFUL web searches are collapsed too: a model that proposes the
+ * same query twice (the reported "searches the web twice" bug) must not render
+ * two identical "Searching the web for …" rows.
  */
 export function collapseDuplicateFailures(t: ActivityTrace): ActivityTrace {
   const items: Activity[] = []
   const seenWebSearchFailures = new Set<string>()
+  const seenWebSearchSuccesses = new Set<string>()
+  // A web-search row is labelled either "Web search" (humanized) or
+  // "Searching the web for …" (narrative), depending on whether args were known.
+  const isWebSearch = (a: Activity) =>
+    a.kind === 'tool' && (a.label === 'Web search' || a.label.startsWith('Searching the web'))
   for (const a of t.items) {
-    if (
-      a.status === 'failed' &&
-      (a.kind === 'tool' && a.label === 'Web search' || a.kind === 'subagent')
-    ) {
+    if (isWebSearch(a)) {
+      const key = `${a.label}\u0000${(a.detail ?? '').trim().toLowerCase()}`
+      if (a.status === 'failed') {
+        if (seenWebSearchFailures.has(key)) continue
+        seenWebSearchFailures.add(key)
+      } else if (a.status === 'completed') {
+        if (seenWebSearchSuccesses.has(key)) continue
+        seenWebSearchSuccesses.add(key)
+      }
+    } else if (a.status === 'failed' && a.kind === 'subagent') {
       const key = `${a.kind}\u0000${a.label}\u0000${(a.detail ?? '').trim().toLowerCase()}`
       if (seenWebSearchFailures.has(key)) continue
       seenWebSearchFailures.add(key)

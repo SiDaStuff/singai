@@ -38,6 +38,18 @@ describe('MessageBubble — output-limit (Continue) handling', () => {
     expect(screen.queryByText(/output limit reached/i)).not.toBeInTheDocument()
   })
 
+  it('shows the specific failure reason instead of a generic error', () => {
+    // A provider failure must explain itself (the reported "no error info" bug).
+    renderMsg({ content: '', failed: true, errorMessage: 'Logfare stream error: connection reset' })
+    expect(screen.getByText(/connection reset/i)).toBeInTheDocument()
+    expect(screen.queryByText(/something went wrong while generating/i)).not.toBeInTheDocument()
+  })
+
+  it('shows the empty-completion reason when the backend supplies one', () => {
+    renderMsg({ content: '', emptyResponse: true, errorMessage: 'The provider returned an empty completion.' })
+    expect(screen.getByText(/empty completion/i)).toBeInTheDocument()
+  })
+
   it('renders an ask_user question with choices and submits the answer', () => {
     const onAskUserAnswer = vi.fn()
     renderMsg(

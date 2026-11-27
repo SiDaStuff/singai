@@ -84,7 +84,7 @@ async fn run_edit(
         .mime_str(&image.mime)
         .map_err(|_| ToolError::failure("invalid image payload"))?;
     let mut form = reqwest::multipart::Form::new()
-        .text("model", model.model_id)
+        .text("model", model.model_id.clone())
         .text("prompt", prompt)
         .text("n", "1".to_string())
         .part("image", part);
@@ -93,10 +93,7 @@ async fn run_edit(
     }
 
     let resp = client
-        .post(format!(
-            "{}/images/edits",
-            model.base_url.trim_end_matches('/')
-        ))
+        .post(model.operation_url("image_to_image"))
         .bearer_auth(&model.api_key)
         .multipart(form)
         .send()
@@ -199,9 +196,14 @@ mod test_mocked_http {
             .await
             .unwrap();
 
+        crate::tools::definitions::image_common::seed_test_endpoint(
+            &db,
+            &format!("http://{addr}"),
+            "sk-test",
+        )
+        .await;
         let mut cfg = Config::load();
-        cfg.logfare.api_key = Some("sk-test".into());
-        cfg.logfare.base_url = format!("http://{addr}");
+        cfg.credential_master_key = Some([7u8; 32]);
         let config = std::sync::Arc::new(cfg);
 
         // A 1x1 PNG-ish image attachment in memory.

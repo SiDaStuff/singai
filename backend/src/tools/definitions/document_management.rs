@@ -27,7 +27,7 @@ pub fn register(reg: &mut ToolRegistry) {
         id: "create_document",
         display_name: "Create document",
         description:
-            "Create a persistent document/file for the current work and store it in the workspace. PREFER THIS OVER PASTING LARGE CONTENT INTO THE CHAT: for any substantial deliverable (code, an HTML page, JSON/CSS config, notes, a spec, a script, a report, a CSV/TSV dataset, YAML/TOML, LaTeX, an SQL migration, etc.), put the full content in a document with create_document instead of embedding it as chat text — it stays editable and collaborative. The browser lets the user preview, edit-inline, download, and reuse it. kind may be html, markdown, text, or ANY text-based file extension (json, css, csv, tsv, yaml, toml, xml, svg, js, mjs, ts, tsx, py, rb, go, rs, java, c, cpp, h, php, sh, sql, graphql, vue, svelte, scss, less, rst, tex, org, log, diff, ...) — the browser shows/downloads the raw UTF-8 content as-is. Do NOT emit binary formats (pdf/docx/xlsx/zip/images) as raw text here — those are binary containers and would be unreadable; generate text formats that carry the needed information and name them accordingly. Returns a stable document id + name so you (or subagents) can read and edit it in place; it is NOT regenerated unless you call create_document again — use edit_document for targeted changes.",
+            "Save a COMPLETE persistent text file in ONE call (up to 512K characters). Supply the entire finished content, not a skeleton, placeholder, or chunk to append later. Use this for substantial deliverables (code, HTML, config, notes, spec, script, report, CSV, SQL, etc.). `kind` may be html, markdown, text, or any text extension (json, css, csv, py, ts, yaml, ...). Never emit binary formats (pdf/docx/xlsx/zip/images) as text. Reusing a name REPLACES the entire file; it never appends. A short preview in the result does not mean the saved file is incomplete. Use read_document / edit_document for subsequent inspection or real revisions.",
         params: vec![
             params::string("name", "filename WITH extension (e.g. index.html, data.json, styles.css, report.md)", true),
             params::string("kind", "document type: html | markdown | text, or any text extension (json, css, csv, py, ts, yaml, ...)", true),
@@ -41,8 +41,12 @@ pub fn register(reg: &mut ToolRegistry) {
         id: "read_document",
         display_name: "Read document",
         description:
-            "Read the current content of a document you (or a subagent) created in this conversation, so you can collaborate on it and make targeted edits. Returns the name, kind, and full content.",
-        params: vec![params::string("name", "the document's filename", true)],
+            "Read a saved document for inspection or a targeted revision. Returns content plus `total_chars`/`truncated`; `truncated` describes this READ window only, not the saved file or a tool failure. If true, read again with `offset` = `next_offset`. Do not rewrite or split a complete document because a read is paged.",
+        params: vec![
+            params::string("name", "the document's filename", true),
+            params::integer("offset", "character offset to start reading from (default 0)", false, 0),
+            params::integer("limit", "max characters to return", false, 40000),
+        ],
         timeout: std::time::Duration::from_secs(30),
         run: local_only_run,
     });
@@ -51,11 +55,11 @@ pub fn register(reg: &mut ToolRegistry) {
         id: "edit_document",
         display_name: "Edit document",
         description:
-            "Make a TARGETED edit to a document by replacing one exact piece of text with another. This changes only the matched part — it does NOT regenerate the document. To remove text, pass an empty replace. After editing, returns the new content length so you can verify. Fails clearly if the search text is not found (exactly once).",
+            "Make a TARGETED edit to a document by replacing one exact piece of text with another (it does not regenerate the document). `search` must occur exactly once — copy it verbatim from read_document. `replace` is required: pass the new text, or an explicit empty string \"\" to delete the matched text. Returns the new size so you can verify.",
         params: vec![
             params::string("name", "the document's filename", true),
-            params::string("search", "the exact text to find and replace (must occur once)", true),
-            params::string("replace", "the replacement text (empty removes it)", false),
+            params::string("search", "the exact text to find and replace (must occur exactly once)", true),
+            params::string("replace", "the replacement text; pass \"\" to delete the matched text", true),
         ],
         timeout: std::time::Duration::from_secs(30),
         run: local_only_run,

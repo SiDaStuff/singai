@@ -4,6 +4,8 @@ import { Markdown } from './Markdown'
 import { SingAIMark } from './SingAILogo'
 import { ActivityTimeline, TurnTimeline } from './ActivityTimeline'
 import type { ToolActivity } from '../lib/api'
+import { formatRelativeTime } from '../lib/api'
+import { useChatUi } from '../lib/chatUi'
 import { formatBytes } from '../lib/attachmentLimits'
 
 /** Download a cross-origin remote image by fetching it to a blob + object URL
@@ -54,8 +56,13 @@ interface BubbleMessage {
   conversationId?: number | string
   role: 'user' | 'assistant' | 'system' | 'tool'
   content: string
+  /** When the message was sent. Local path: epoch ms; server path: epoch s.
+   *  Shown only when the "Message timestamps" chat setting is on. */
+  createdAt?: number
   pending?: boolean
   failed?: boolean
+  /** A specific, user-facing failure reason (e.g. a provider error message). */
+  errorMessage?: string
   /** The turn finished normally but produced no user-facing content (a distinct
    *  recoverable terminal, not a blank success and not a hard failure). */
   emptyResponse?: boolean
@@ -119,6 +126,11 @@ export function MessageBubble({ message, streaming, activityGroups, turnSegments
   const [draft, setDraft] = useState('')
   const [saving, setSaving] = useState(false)
   const [askAnswer, setAskAnswer] = useState('')
+  const ui = useChatUi()
+  // Normalized send-time for the (optional) timestamp row.
+  const sentAt = message.createdAt != null && message.createdAt > 0
+    ? (message.createdAt > 1e12 ? message.createdAt / 1000 : message.createdAt)
+    : null
   const copy = () => {
     navigator.clipboard?.writeText(message.content).then(() => {
       setCopied(true)
@@ -126,13 +138,24 @@ export function MessageBubble({ message, streaming, activityGroups, turnSegments
     })
   }
 
+  // Compact mode: tighter bubble spacing; timestamps: an optional send-time on
+  // both roles. All read from the chat-appearance settings (lib/chatUi).
+  const rowGap = ui.compactMode ? 'gap-2' : 'gap-3'
+  const assistantAvatar = ui.showAvatar ? <AssistantAvatar /> : null
+  const assistantAvatarLive = ui.showAvatar ? <AssistantAvatar variant="generating" /> : null
+  const timestamp = ui.showTimestamps && sentAt ? (
+    <span className="text-[10px] text-ink-400" data-testid="message-timestamp">
+      {formatRelativeTime(sentAt)}
+    </span>
+  ) : null
+
   if (message.role === 'user') {
     // Images are shown as thumbnails; every other file is a labelled chip. Both
     // sit ABOVE the message text, matching the composer's preview.
     const files = (message.attachments ?? []).filter((a) => !a.mime.startsWith('image/'))
     const imageCount = (message.images ?? []).length
     return (
-      <div className="group animate-fade-in flex gap-3 px-2">
+      <div className={`group animate-fade-in flex ${rowGap} px-2`}>
         <div className="ml-auto flex max-w-[85%] flex-col items-end gap-1">
           {(message.images ?? []).length > 0 && (
             <div className="flex flex-wrap justify-end gap-1.5">
@@ -217,6 +240,7 @@ export function MessageBubble({ message, streaming, activityGroups, turnSegments
               page background, which read as invisible; these are now labelled,
               bordered controls with a real hover state. */}
           <div className="flex items-center gap-1 pr-1" data-testid="user-message-actions">
+            {timestamp}
             <button
               onClick={() => {
                 setDraft(message.content)
@@ -249,13 +273,13 @@ export function MessageBubble({ message, streaming, activityGroups, turnSegments
   // ----- Assistant placeholder / pending (no tokens yet) -----
   if (message.pending) {
     return (
-      <div className="animate-fade-in flex gap-3 px-2" role="status" aria-live="polite" data-testid="assistant-loading">
-        <AssistantAvatar variant="generating" />
+      <div className={`animate-fade-in flex ${rowGap} px-2`} role="status" aria-live="polite" data-testid="assistant-loading">
+        {assistantAvatarLive}
         <div className="min-w-0 max-w-[85%]">
           {turnSegments && turnSegments.length > 0 ? (
-            <TurnTimeline segments={turnSegments} streaming={streaming} lastEventAt={lastEventAt} onViewSubagent={onViewSubagent} />
+            <TurnTimeline segments={turnSegments} streaming={streaming} lastEventAt={lastEventAt} onViewSubagent={onViewSubagent} autoOpenThinking={ui.autoOpenThinking} />
           ) : activityGroups && activityGroups.length > 0 ? (
-            <ActivityTimeline groups={activityGroups} streaming={streaming} lastEventAt={lastEventAt} onViewSubagent={onViewSubagent} />
+            <ActivityTimeline groups={activityGroups} streaming={streaming} lastEventAt={lastEventAt} onViewSubagent={onViewSubagent} autoOpenThinking={ui.autoOpenThinking} />
           ) : (
             <span className="text-sm text-ink-400">Working…</span>
           )}
@@ -270,12 +294,12 @@ export function MessageBubble({ message, streaming, activityGroups, turnSegments
   // rather than a blank success bubble. (Hard generation errors use `failed`.)
   if (message.emptyResponse) {
     return (
-      <div className="animate-fade-in flex gap-3 px-2">
-        <AssistantAvatar />
+      <div className={`animate-fade-in flex ${rowGap} px-2`}>
+        {assistantAvatar}
         <div className="min-w-0 max-w-[85%]">
           <div className="flex items-center gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-sm text-amber-700 dark:text-amber-400">
             <AlertTriangle size={15} className="shrink-0" />
-            <span>The assistant finished without generating a response. Please try again.</span>
+            <span>{message.errorMessage || 'The assistant finished without generating a response. Please try again.'}</span>
           </div>
           <div className="mt-1 flex items-center gap-1.5">
             {canRegenerate && onRegenerate && (
@@ -296,8 +320,8 @@ export function MessageBubble({ message, streaming, activityGroups, turnSegments
   // ----- Assistant failure state -----
   if (message.failed) {
     return (
-      <div className="animate-fade-in flex gap-3 px-2">
-        <AssistantAvatar />
+      <div className={`animate-fade-in flex ${rowGap} px-2`}>
+        {assistantAvatar}
         <div className="min-w-0 max-w-[85%]">
           <div className="flex items-center gap-2 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-sm text-red-600 dark:text-red-400">
             <AlertTriangle size={15} className="shrink-0" />
@@ -305,6 +329,8 @@ export function MessageBubble({ message, streaming, activityGroups, turnSegments
               <span>
                 Generation was interrupted. {message.content && <span className="block">{message.content}</span>}
               </span>
+            ) : message.errorMessage ? (
+              <span>{message.errorMessage}</span>
             ) : (
               <span>Sorry, something went wrong while generating a response. Please try again.</span>
             )}
@@ -336,13 +362,13 @@ export function MessageBubble({ message, streaming, activityGroups, turnSegments
   const isEmpty = !message.content.trim()
 
   return (
-    <div className="group flex gap-3 px-2">
-      <AssistantAvatar />
+    <div className={`group flex ${rowGap} px-2`}>
+      {assistantAvatar}
       <div className="min-w-0 max-w-[85%]">
         {turnSegments && turnSegments.length > 0 ? (
-          <TurnTimeline segments={turnSegments} streaming={streaming} lastEventAt={lastEventAt} onViewSubagent={onViewSubagent} />
+          <TurnTimeline segments={turnSegments} streaming={streaming} lastEventAt={lastEventAt} onViewSubagent={onViewSubagent} autoOpenThinking={ui.autoOpenThinking} />
         ) : activityGroups && activityGroups.length > 0 ? (
-          <ActivityTimeline groups={activityGroups} streaming={streaming} lastEventAt={lastEventAt} />
+          <ActivityTimeline groups={activityGroups} streaming={streaming} lastEventAt={lastEventAt} autoOpenThinking={ui.autoOpenThinking} />
         ) : null}
         {/* Legacy (server-backed) path has no activity trace: show the same
             streamlined "Thinking" line the local path renders, never the raw
@@ -502,6 +528,7 @@ export function MessageBubble({ message, streaming, activityGroups, turnSegments
           </div>
         )}
         <div className="mt-1 flex items-center gap-1.5">
+          {timestamp}
           {!isEmpty && (
             <button
               onClick={copy}

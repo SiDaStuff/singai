@@ -1,0 +1,1264 @@
+// API client for Sing AI.
+//
+// Functions here talk to the backend. Session auth is carried by an HttpOnly
+// cookie (set by the backend). Desktop (Workspace/Tauri): the WebView origin
+// differs from the API origin, so every request sends `credentials: 'include'`
+// and the backend's CORS allow-list must include the WebView origin. Web: the
+// same-origin Vite proxy keeps the unchanged cookie flow.
+
+export interface User {
+  id: number
+  email: string
+  /** Unique handle used for login/mentions. */
+  username: string
+  /** Human display name, separate from `username` and not unique. */
+  name: string
+  role: string
+  email_verified: boolean
+  /** Whether onboarding (terms, privacy, personality, personalization) is done. */
+  onboarding_completed: boolean
+  personality: string
+  personalization_enabled: boolean
+}
+
+/** A fetch/stream abort raised deliberately after a terminal `done`/`error`
+ *  event (releasing the SSE socket promptly) must not be surfaced as a failure. */
+function isTerminalAbort(e: unknown): boolean {
+  return e instanceof DOMException && e.name === 'AbortError'
+}
+
+export interface Conversation {
+  id: number
+  title: string
+  created_at: number
+  updated_at: number
+}
+
+export interface Message {
+  id: number
+  conversation_id: number
+  role: 'user' | 'assistant' | 'system'
+  content: string
+  model_id?: number | null
+  provider?: string | null
+  input_tokens?: number | null
+  output_tokens?: number | null
+  created_at: number
+}
+
+export interface ModelInfo {
+  id: number
+  /** User-facing name shown in the model selector (e.g. `auto`). */
+  display_name: string
+  /** The name sent back in `/api/chat/stream` (user-facing, e.g. `auto`). */
+  full_id: string
+  /** Input modalities the backend reports the model accepts (`text`, `image`, …). */
+  input_modalities?: string[]
+  /** Whether the model supports tool calling (server-derived from the catalog). */
+  supports_tools?: boolean
+  /** Model context window (tokens), when known (for context budgeting). */
+  context_window?: number | null
+  /** Maximum output tokens, when known. */
+  max_output_tokens?: number | null
+}
+
+export interface LimitInfo {
+  max_concurrent_generations: number
+  unlimited: boolean
+}
+
+export class ApiError extends Error {
+  status: number
+  code: string
+  constructor(status: number, code: string, message: string) {
+    super(message)
+    this.status = status
+    this.code = code
+  }
+}
+
+// Base for API requests.
+//   * Web (unchanged): leave `VITE_API_BASE_URL` unset → same-origin `/api`
+//     (Vite proxies to :8080).
+//   * Desktop (Workspace/Tauri): set `VITE_API_BASE_URL` to the Sing AI API
+//     origin (dev: http://127.0.0.1:8080). The desktop WebView origin differs
+//     from the API origin, so cookies are sent with `credentials: 'include'`
+//     (see below) and the backend's CORS allow-list must include the WebView
+//     origin (tauri://localhost or http://127.0.0.1:1420).
+//
+// Vite only injects `VITE_`-prefixed variables, so this can never leak a
+// non-prefixed secret into the client bundle.
+const API_ORIGIN: string = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/+$/, '') ?? ''
+const BASE = `${API_ORIGIN}/api`
+
+async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
+  const headers = new Headers(options.headers)
+  if (options.body && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json')
+  }
+  const res = await fetch(`${BASE}${path}`, { ...options, headers, credentials: 'include' })
+  if (!res.ok) {
+    let code = 'error'
+    let message = `Request failed (${res.status})`
+    try {
+      const body = await res.json()
+      code = body?.error?.code ?? code
+      message = body?.error?.message ?? message
+    } catch {
+      /* non-JSON error body */
+    }
+    throw new ApiError(res.status, code, message)
+  }
+  if (res.status === 204) return undefined as T
+  // A 2xx response may legitimately have an empty body (e.g. mutations returning
+  // "200 OK" with no payload). Only parse JSON when there is a body.
+  const text = await res.text()
+  if (!text) return undefined as T
+  return JSON.parse(text) as T
+}
+
+// ----------------------------------------------------------------------
+// Auth
+// ----------------------------------------------------------------------
+export const authApi = {
+  async me(): Promise<User> {
+    const r = await request<{ user: User }>('/auth/me')
+    return r.user
+  },
+  async register(username: string, email: string, password: string): Promise<User> {
+    const r = await request<{ user: User }>('/auth/register', {
+      method: 'POST',
+      body: JSON.stringify({ username, email, password }),
+    })
+    return r.user
+  },
+  async login(email: string, password: string): Promise<User> {
+    const r = await request<{ user: User }>('/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ email, password }),
+    })
+    return r.user
+  },
+  async updateUsername(username: string): Promise<User> {
+    const r = await request<{ user: User }>('/auth/username', {
+      method: 'PATCH',
+      body: JSON.stringify({ username }),
+    })
+    return r.user
+  },
+  /** Update the display name, agent personality, and/or personalization. */
+  async updateProfile(patch: {
+    name?: string
+    personality?: string
+    personalization_enabled?: boolean
+  }): Promise<User> {
+    const r = await request<{ user: User }>('/auth/profile', {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    })
+    return r.user
+  },
+  /** Complete onboarding (terms + privacy acceptance, personality, personalization). */
+  async completeOnboarding(personality: string, personalizationEnabled: boolean): Promise<User> {
+    const r = await request<{ user: User }>('/auth/onboarding', {
+      method: 'POST',
+      body: JSON.stringify({
+        personality,
+        personalization_enabled: personalizationEnabled,
+      }),
+    })
+    return r.user
+  },
+  async logout(): Promise<void> {
+    await request('/auth/logout', { method: 'POST' })
+  },
+}
+
+// ----------------------------------------------------------------------
+// Conversations
+// ----------------------------------------------------------------------
+export const convApi = {
+  async list(): Promise<Conversation[]> {
+    return request('/conversations')
+  },
+  async create(): Promise<Conversation> {
+    return request('/conversations', { method: 'POST' })
+  },
+  async get(id: number): Promise<Conversation> {
+    return request(`/conversations/${id}`)
+  },
+  async rename(id: number, title: string): Promise<Conversation> {
+    return request(`/conversations/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ title }),
+    })
+  },
+  async remove(id: number): Promise<void> {
+    await request(`/conversations/${id}`, { method: 'DELETE' })
+  },
+  async messages(id: number): Promise<Message[]> {
+    return request(`/conversations/${id}/messages`)
+  },
+  async editMessage(convId: number, messageId: number, content: string): Promise<Message> {
+    return request(`/conversations/${convId}/messages/${messageId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ content }),
+    })
+  },
+}
+
+// ----------------------------------------------------------------------
+// Legacy-conversation migration (TEMPORARY — Part 2)
+// ----------------------------------------------------------------------
+export interface MigrationMessage {
+  id: number
+  role: string
+  content: string
+  created_at: number
+}
+export interface MigrationConversation {
+  id: number
+  title: string
+  created_at: number
+  updated_at: number
+  messages: MigrationMessage[]
+}
+export interface MigrationExport {
+  schema_version: number
+  user_id: number
+  exported_at: number
+  conversations: MigrationConversation[]
+}
+
+/** One-time export of the authenticated user's legacy server conversations. */
+export const migrateApi = {
+  async export(): Promise<MigrationExport> {
+    return request('/chat/migrate/export')
+  },
+}
+
+// ----------------------------------------------------------------------
+// Models & limits
+// ----------------------------------------------------------------------
+export const metaApi = {
+  async models(): Promise<ModelInfo[]> {
+    return request('/models')
+  },
+  async limits(): Promise<LimitInfo> {
+    return request('/limits')
+  },
+}
+
+// ----------------------------------------------------------------------
+// Admin
+// ----------------------------------------------------------------------
+export interface AdminUserRow {
+  id: number
+  email: string
+  username: string
+  /** Human display name, separate from the unique username. */
+  name: string
+  role: string
+  status: string
+  email_verified: boolean
+  created_at: number
+  updated_at: number
+}
+
+export interface AdminModel {
+  id: number
+  provider: string
+  model_identifier: string
+  display_name: string
+  enabled: boolean
+  capabilities: string
+  context_window?: number | null
+  max_output_tokens?: number | null
+  endpoint_operation: string
+  endpoint_operations?: string
+  input_modalities: string
+  output_modalities: string
+  supports_streaming: boolean
+  supports_tools: boolean
+  is_default: boolean
+  sort_order: number
+  provider_metadata?: string | null
+}
+
+export interface AdminTool {
+  id: string
+  display_name: string
+  description: string
+  enabled: boolean
+  default_enabled_for_user: boolean
+  max_calls_per_turn: number
+  timeout_seconds: number
+  settings?: string | null
+}
+
+export interface AdminStats {
+  total_users: number
+  active_users_30d: number
+  total_requests: number
+  failed_requests: number
+  requests_per_model: [string, number][]
+  requests_per_provider: [string, number][]
+  total_input_tokens: number
+  total_output_tokens: number
+  recent_activity: [string, string, number][]
+}
+
+export interface AdminLimits {
+  user_id: number
+  max_concurrent_generations: number
+  unlimited: boolean
+}
+
+export interface AuditRow {
+  id: number
+  admin_user_id: number
+  action: string
+  target_user_id: number | null
+  details: string | null
+  created_at: number
+}
+
+export interface LimitPatch {
+  max_concurrent_generations?: number
+  unlimited?: boolean
+}
+
+export interface AutoRouterConfig {
+  effort_profile: 'balanced' | 'fast' | 'reasoning'
+  vision_bonus: number
+  tool_supported_bonus: number
+  tool_missing_penalty: number
+  fast_bonus: number
+  reasoning_bonus: number
+  context_window_scale: number
+  context_window_cap: number
+  default_bonus: number
+  sort_order_scale: number
+  sort_order_cap: number
+  default_tiebreak: boolean
+  sort_tiebreak: boolean
+  candidate_count: number
+  failover_enabled: boolean
+  fallback_model: string
+  /** Per-effort profile overrides (replace the global profile for that level). */
+  effort_profiles: {
+    low?: string | null
+    medium?: string | null
+    high?: string | null
+    ultra?: string | null
+  }
+  long_context_bonus: number
+  long_context_threshold: number
+  vision_capable_bonus: number
+  soft_sort_penalty: number
+  max_candidates: number
+  require_configured_provider: boolean
+  allow_text_fallback_for_images: boolean
+  prefer_recent_model: boolean
+  recent_model_bonus: number
+  context_tiebreak: boolean
+  order_tiebreak: boolean
+  /** Exclude models whose window can't fit the turn (prompt + output reserve). */
+  enforce_context_limits: boolean
+  /** Output tokens reserved when checking that a model's window fits the turn. */
+  context_reserve_output: number
+}
+
+/** One admin-managed inference endpoint (secret-free view). */
+export interface AdminEndpoint {
+  name: string
+  label: string
+  base_url: string
+  default_model: string
+  timeout_seconds: number
+  retry_count: number
+  enabled: boolean
+  sort_order: number
+  notes: string
+  extra_headers: string
+  /** Per-operation request paths as a JSON object string (empty = defaults). */
+  operation_paths: string
+  api_key_configured: boolean
+  configured: boolean
+  /** Number of extra rotation keys stored (beyond the primary endpoint key). */
+  extra_key_count?: number
+}
+
+/** One stored API key for a provider (secret-free view). */
+export interface AdminProviderKey {
+  id: number
+  provider: string
+  label: string
+  priority: number
+  configured: boolean
+  is_primary: boolean
+}
+
+/** Admin-tunable web search credit budgets. */
+export interface WebSearchConfig {
+  global_credit_limit: number
+  per_user_credit_limit: number
+  cache_ttl_seconds: number
+  allow_cache_when_exhausted: boolean
+  api_key_configured: boolean
+}
+
+export const adminApi = {
+  async stats(): Promise<AdminStats> {
+    return request('/admin/stats')
+  },
+  async users(q?: string): Promise<AdminUserRow[]> {
+    const qs = q ? `?q=${encodeURIComponent(q)}` : ''
+    return request(`/admin/users${qs}`)
+  },
+  async setRole(id: number, role: string): Promise<void> {
+    await request(`/admin/users/${id}/role`, { method: 'PATCH', body: JSON.stringify({ role }) })
+  },
+  async suspend(id: number): Promise<void> {
+    await request(`/admin/users/${id}/suspend`, { method: 'POST' })
+  },
+  async reactivate(id: number): Promise<void> {
+    await request(`/admin/users/${id}/reactivate`, { method: 'POST' })
+  },
+  async remove(id: number): Promise<void> {
+    await request(`/admin/users/${id}`, { method: 'DELETE' })
+  },
+  async models(): Promise<AdminModel[]> {
+    return request('/admin/models')
+  },
+  async createModel(body: {
+    provider: string
+    model_identifier: string
+    display_name: string
+    endpoint_operation: string
+    endpoint_operations?: string[]
+    enabled: boolean
+    input_modalities: string[]
+    output_modalities: string[]
+    context_window?: number | null
+    max_output_tokens?: number | null
+    supports_streaming: boolean
+    supports_tools: boolean
+    sort_order: number
+  }): Promise<{ id: number }> {
+    return request('/admin/models', { method: 'POST', body: JSON.stringify(body) })
+  },
+  async updateModel(
+    id: number,
+    body: {
+      display_name: string
+      endpoint_operation: string
+      endpoint_operations?: string[]
+      input_modalities: string[]
+      output_modalities: string[]
+      context_window?: number | null
+      max_output_tokens?: number | null
+      supports_streaming: boolean
+      supports_tools: boolean
+    },
+  ): Promise<void> {
+    await request(`/admin/models/${id}`, { method: 'PATCH', body: JSON.stringify(body) })
+  },
+  async retireModel(id: number): Promise<void> {
+    await request(`/admin/models/${id}`, { method: 'DELETE' })
+  },
+  async setModelOrder(id: number, sort_order: number): Promise<void> {
+    await request(`/admin/models/${id}/order`, { method: 'PATCH', body: JSON.stringify({ sort_order }) })
+  },
+  async setModelDefault(id: number): Promise<void> {
+    await request(`/admin/models/${id}/default`, { method: 'PATCH', body: JSON.stringify({}) })
+  },
+  async testModelConnection(id: number): Promise<{ ok: boolean; note?: string }> {
+    return request(`/admin/models/${id}/test`, { method: 'POST' })
+  },
+  async setModelEnabled(id: number, enabled: boolean): Promise<void> {
+    await request(`/admin/models/${id}/enabled`, { method: 'PATCH', body: JSON.stringify({ enabled }) })
+  },
+  async setDefaultModel(model_id: number): Promise<void> {
+    await request('/admin/models/default', { method: 'PATCH', body: JSON.stringify({ model_id }) })
+  },
+  async tools(): Promise<AdminTool[]> {
+    return request('/admin/tools')
+  },
+  async setToolEnabled(tool_id: string, enabled: boolean): Promise<void> {
+    await request(`/admin/tools/${tool_id}/enabled`, { method: 'PATCH', body: JSON.stringify({ enabled }) })
+  },
+  async toolUsage(): Promise<[string, number, number][]> {
+    return request('/admin/tools/usage')
+  },
+  async setUserTool(userId: number, tool_id: string, enabled: boolean): Promise<void> {
+    await request(`/admin/users/${userId}/tools/${tool_id}`, { method: 'PUT', body: JSON.stringify({ enabled }) })
+  },
+  async clearUserTool(userId: number, tool_id: string): Promise<void> {
+    await request(`/admin/users/${userId}/tools/${tool_id}`, { method: 'DELETE' })
+  },
+  async userModels(userId: number): Promise<AdminModel[]> {
+    return request(`/admin/users/${userId}/models`)
+  },
+  async grantModel(userId: number, model_id: number): Promise<void> {
+    await request(`/admin/users/${userId}/models`, { method: 'POST', body: JSON.stringify({ model_id }) })
+  },
+  async revokeModel(userId: number, model_id: number): Promise<void> {
+    await request(`/admin/users/${userId}/models/${model_id}`, { method: 'DELETE' })
+  },
+  async getLimits(userId: number): Promise<AdminLimits> {
+    return request(`/admin/users/${userId}/limits`)
+  },
+  async updateLimits(userId: number, patch: LimitPatch): Promise<void> {
+    await request(`/admin/users/${userId}/limits`, { method: 'PATCH', body: JSON.stringify(patch) })
+  },
+  async audit(): Promise<AuditRow[]> {
+    return request('/admin/audit')
+  },
+  async getSetting(key: string): Promise<{ key: string; value: string }> {
+    return request(`/admin/settings/${key}`)
+  },
+  async setSetting(key: string, value: string): Promise<void> {
+    await request(`/admin/settings/${key}`, { method: 'PATCH', body: JSON.stringify({ value }) })
+  },
+  async getAutoConfig(): Promise<AutoRouterConfig> {
+    return request('/admin/auto')
+  },
+  async setAutoConfig(config: AutoRouterConfig): Promise<AutoRouterConfig> {
+    return request('/admin/auto', { method: 'PATCH', body: JSON.stringify(config) })
+  },
+  /** The administrator-approved Auto candidates, in PICK-PRIORITY order
+   *  (first entry = first choice). The order is preserved on save. */
+  async getAutoModels(): Promise<number[]> {
+    return request('/admin/auto/models')
+  },
+  async setAutoModels(modelIds: number[]): Promise<number[]> {
+    return request('/admin/auto/models', {
+      method: 'PUT',
+      body: JSON.stringify({ model_ids: modelIds }),
+    })
+  },
+  // ---- Inference endpoints (unified provider administration) ----
+  async endpoints(): Promise<AdminEndpoint[]> {
+    return request('/admin/providers')
+  },
+  async createEndpoint(body: Partial<AdminEndpoint> & { name: string; api_key?: string }): Promise<AdminEndpoint> {
+    return request('/admin/providers', { method: 'POST', body: JSON.stringify(body) })
+  },
+  async updateEndpoint(name: string, body: Partial<AdminEndpoint> & { api_key?: string }): Promise<AdminEndpoint> {
+    return request(`/admin/providers/${encodeURIComponent(name)}`, { method: 'PATCH', body: JSON.stringify(body) })
+  },
+  async deleteEndpoint(name: string): Promise<void> {
+    await request(`/admin/providers/${encodeURIComponent(name)}`, { method: 'DELETE' })
+  },
+  async testEndpoint(name: string): Promise<{ ok: boolean; note?: string }> {
+    return request(`/admin/providers/${encodeURIComponent(name)}/test`, { method: 'POST' })
+  },
+  // ---- Multiple API keys per provider (Auto mode rotates through them) ----
+  async providerKeys(name: string): Promise<AdminProviderKey[]> {
+    return request(`/admin/providers/${encodeURIComponent(name)}/keys`)
+  },
+  async addProviderKey(
+    name: string,
+    body: { api_key: string; label?: string; priority?: number },
+  ): Promise<AdminProviderKey> {
+    return request(`/admin/providers/${encodeURIComponent(name)}/keys`, {
+      method: 'POST',
+      body: JSON.stringify({ provider: name, ...body }),
+    })
+  },
+  async deleteProviderKey(name: string, keyId: number): Promise<void> {
+    await request(`/admin/providers/${encodeURIComponent(name)}/keys/${keyId}`, { method: 'DELETE' })
+  },
+  async setProviderKeyPriority(name: string, keyId: number, priority: number): Promise<void> {
+    await request(`/admin/providers/${encodeURIComponent(name)}/keys/${keyId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ priority }),
+    })
+  },
+  // ---- Web search credit budgets ----
+  async getWebSearchConfig(): Promise<WebSearchConfig> {
+    return request('/admin/web-search')
+  },
+  async setWebSearchConfig(config: WebSearchConfig): Promise<WebSearchConfig> {
+    return request('/admin/web-search', { method: 'PATCH', body: JSON.stringify(config) })
+  },
+}
+// ----------------------------------------------------------------------
+// Streaming chat (Server-Sent Events)
+// ----------------------------------------------------------------------
+export interface StreamUpdate {
+  type:
+    | 'delta'
+    | 'answer_reset'
+    | 'thinking'
+    | 'activity'
+    | 'tool'
+    | 'image'
+    | 'done'
+    | 'error'
+    | 'ask_user'
+    | 'model'
+    | 'heartbeat'
+  text?: string
+  status?: string
+  message_id?: number
+  content?: string
+  /** Why the provider ended the stream: 'stop' | 'length' | 'incomplete'. */
+  finish_reason?: string
+  /** A short, user-facing explanation for a non-success terminal (e.g. why the
+   *  turn produced no answer). */
+  reason?: string
+  /** Provider-reported reasoning (thinking) token count, when it reports one.
+   *  Content-free metadata — proves whether an effort level actually reasoned. */
+  reasoning_tokens?: number
+  /** Tool activity event payload (name + lifecycle status). */
+  tool?: ToolActivity
+  /** A generated/edited image (data URL or url) produced by an image tool. */
+  image?: string
+  /** A model-generated "what am I doing" progress title. */
+  activity?: string
+  /** ask_user pause: the assistant asked the user a question and is waiting. */
+  askUser?: {
+    pending_id: string
+    question: string
+    options: string[]
+    allow_free_text: boolean
+    conversation_id?: number
+  }
+  /** Resolved model's friendly display name (Auto mode) emitted before streaming. */
+  display?: string
+  /** Human-readable explanation for a terminal `error` event (provider failure,
+   *  insufficient credit, …). Never rendered raw HTML. */
+  message?: string
+}
+
+/** A tool started / finished during the assistant turn, for the activity UI. */
+export interface ToolActivity {
+  id: string
+  name: string
+  status: 'start' | 'success' | 'error'
+  /** Serialized result text, present on success/error. */
+  result?: string
+  /** Concise user-facing result; `result` may include model-only retry guidance. */
+  display_result?: string
+  /** The arguments the model proposed (used to build a plain-language line, e.g.
+   *  "Searching the web for …"). Never rendered raw. */
+  args?: Record<string, unknown>
+  /** When this is a subagent delegate invocation, its live status (role, state). */
+  subagent?: {
+    call_id: string
+    role: string
+    /** queued | running | completed | failed | timed_out */
+    status: string
+    message?: string
+    retryable?: boolean
+    /** Bounded preview of the completed subagent's output (present on success). */
+    output?: string
+  }
+}
+
+/**
+ * Stream a chat completion. Calls `onEvent` for every SSE event.
+ * Returns a `cancel` function the caller can invoke to abort.
+ */
+export function streamChat(
+  conversationId: number,
+  model: string,
+  content: string,
+  onEvent: (u: StreamUpdate) => void,
+  onError: (e: Error) => void,
+  opts?: { thinking_level?: string; think_more?: boolean; attachments?: AttachmentInput[] },
+): () => void {
+  return streamSse(
+    '/chat/stream',
+    {
+      conversation_id: conversationId,
+      model,
+      content,
+      thinking_level: opts?.thinking_level,
+      think_more: opts?.think_more ?? false,
+      attachments: opts?.attachments?.length ? opts.attachments : undefined,
+    },
+    onEvent,
+    onError,
+  )
+}
+
+export interface AttachmentInput {
+  name: string
+  mime: string
+  size: number
+  dataUrl: string
+}
+
+export interface ContextMsg {
+  role: 'user' | 'assistant' | 'system'
+  content: string
+}
+
+/**
+ * Stateless inference for local-first conversations. The client owns the
+ * conversation (IndexedDB) and supplies its context; the backend runs inference
+ * in memory and persists nothing. Same SSE shape as `streamChat`.
+ */
+export function inferChat(
+  conversationId: string,
+  model: string,
+  content: string,
+  context: ContextMsg[],
+  onEvent: (u: StreamUpdate) => void,
+  onError: (e: Error) => void,
+  opts?: { thinking_level?: string; attachments?: AttachmentInput[] },
+): () => void {
+  return streamSse(
+    '/chat/infer',
+    {
+      conversation_id: conversationId,
+      model,
+      content,
+      thinking_level: opts?.thinking_level,
+      context,
+      attachments: opts?.attachments?.length ? opts.attachments : undefined,
+    },
+    onEvent,
+    onError,
+  )
+}
+
+/**
+ * Shared SSE streaming driver: POST `body` to `${BASE}${path}`, parse the SSE
+ * lines incrementally into `StreamUpdate`s, and abort via the returned cancel fn.
+ */
+function streamSse(
+  path: string,
+  body: Record<string, unknown>,
+  onEvent: (u: StreamUpdate) => void,
+  onError: (e: Error) => void,
+): () => void {
+  const controller = new AbortController()
+  let done = false
+
+  ;(async () => {
+    try {
+      const res = await fetch(`${BASE}${path}`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      })
+
+      if (!res.ok) {
+        let message = `Stream failed (${res.status})`
+        try {
+          const b = await res.json()
+          message = b?.error?.message ?? message
+        } catch {
+          /* ignore */
+        }
+        throw new ApiError(res.status, 'stream', message)
+      }
+
+      const reader = res.body?.getReader()
+      if (!reader) {
+        throw new Error('No response body for stream')
+      }
+      const decoder = new TextDecoder()
+      let buffer = ''
+      let terminalSeen = false
+      const startedAt = import.meta.env.DEV ? performance.now() : 0
+      let firstDeltaAt = 0
+      // Dev-only, content-free diagnostics (Part 9): event counts + terminal state.
+      const diag = { deltas: 0, thinking: 0, done: false, error: false, bytes: 0 }
+
+      // Wrap onEvent so that a backend terminal event (`done`/`error`) stops the
+      // reader loop — a proxy/upstream may otherwise keep the SSE open with
+      // heartbeats after the model has finished, which previously left the UI in
+      // a permanent loading state.
+      const emit: typeof onEvent = (u) => {
+        if (u.type === 'done' || u.type === 'error') {
+          terminalSeen = true
+          diag.done = true
+          diag.error = u.type === 'error'
+        }
+        if (u.type === 'delta') diag.deltas++
+        if (u.type === 'thinking') diag.thinking++
+        onEvent(u)
+      }
+
+      while (!done) {
+        const { value, done: streamDone } = await reader.read()
+        if (streamDone || terminalSeen) break
+        diag.bytes += value.byteLength
+        buffer += decoder.decode(value, { stream: true })
+        // Parse either LF or CRLF frame boundaries in arrival order. A single
+        // scanner avoids leaving a complete CRLF frame buffered when a later LF
+        // boundary is also present in the same network chunk (or vice versa).
+        while (!terminalSeen) {
+          const lfEnd = buffer.indexOf('\n\n')
+          const crlfEnd = buffer.indexOf('\r\n\r\n')
+          if (lfEnd === -1 && crlfEnd === -1) break
+
+          const useCrlf = crlfEnd !== -1 && (lfEnd === -1 || crlfEnd <= lfEnd)
+          const frameEnd = useCrlf ? crlfEnd : lfEnd
+          const delimiterLength = useCrlf ? 4 : 2
+          const frame = buffer.slice(0, frameEnd)
+          buffer = buffer.slice(frameEnd + delimiterLength)
+          const emitted = handleFrame(frame, emit)
+          if (emitted && firstDeltaAt === 0 && import.meta.env.DEV) {
+            firstDeltaAt = performance.now()
+            console.log(
+              `[sing-ai] first content event received at ${Math.round(performance.now() - startedAt)}ms after request sent`,
+            )
+          }
+        }
+      }
+      // Final frame if the stream ended without a trailing blank line.
+      if (!terminalSeen && buffer.trim()) handleFrame(buffer, emit)
+      if (import.meta.env.DEV) {
+        console.log(`[sing-ai] stream done: ${JSON.stringify({ ...diag, bytes: diag.bytes, firstDeltaMs: firstDeltaAt ? Math.round(firstDeltaAt - startedAt) : null, terminalSeen })}`)
+      }
+      // If the backend already sent a terminal event (done/error), don't emit a
+      // competing success-done that could override a failure state.
+      if (!terminalSeen) onEvent({ type: 'done', status: 'success' })
+      // Release the connection immediately at the terminal event. Without this,
+      // the SSE socket stays open on the backend's 30s keep-alive and the turn's
+      // resources are not released promptly (helped keep the generating
+      // indicator / in-flight generation alive after a finished answer). Silent:
+      // we already delivered the terminal to `onEvent`, so suppress the AbortError.
+      if (terminalSeen) {
+        controller.abort()
+      }
+    } catch (e) {
+      // A deliberate terminal abort is not an error; surface only genuine failures.
+      if (!done && !isTerminalAbort(e)) {
+        onError(e instanceof Error ? e : new Error(String(e)))
+      }
+    }
+  })()
+
+  return () => {
+    done = true
+    controller.abort()
+  }
+}
+
+/**
+ * Handler for backend `client_tool_request` events (local-data tool bridge).
+ * Registered by the app; when a client_tool_request arrives over SSE, `handleLine`
+ * invokes it to execute the tool against IndexedDB and post the result back.
+ */
+export interface LocalToolRequest {
+  request_id: string
+  tool_id: string
+  args: Record<string, unknown>
+}
+let localToolHandler: ((req: LocalToolRequest) => void) | null = null
+
+/** Set (or clear) the handler that executes local-data tools on the client. */
+export function setLocalToolHandler(fn: ((req: LocalToolRequest) => void) | null): void {
+  localToolHandler = fn
+}
+
+/** The currently registered local tool handler (Workspace chains its project
+ *  tools in front of it). Additive for the desktop shell; unused on the web. */
+export function getLocalToolHandler(): ((req: LocalToolRequest) => void) | null {
+  return localToolHandler
+}
+
+/** Post a local tool result back to the backend for the pending turn request. */
+export async function postToolResult(requestId: string, result: unknown): Promise<boolean> {
+  try {
+    const res = await fetch(`${BASE}/chat/tool-result`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ request_id: requestId, result }),
+    })
+    return res.ok || res.status === 204
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Process one complete SSE frame (e.g. `event: delta\ndata: Hello\ndata:  world\n\n`).
+ * Accumulates ALL `data:` fields of the frame, joining them with `\n` (per the SSE
+ * spec), so content that legitimately contains line breaks is reconstructed exactly
+ * and never split across separate events. Returns `true` if it emitted a content
+ * update. Never appends raw SSE metadata to content.
+ */
+function handleFrame(frame: string, onEvent: (u: StreamUpdate) => void): boolean {
+  // Normalize trailing CR from CRLF line endings.
+  const lines = frame.split('\n').map((l) => (l.endsWith('\r') ? l.slice(0, -1) : l))
+  let event = 'message'
+  const dataChunks: string[] = []
+  for (const line of lines) {
+    if (line.startsWith('event:')) {
+      event = line.slice(6).trim()
+    } else if (line.startsWith('data:')) {
+      // SSE: a single space after `data:` is a field separator and is dropped;
+      // any additional leading whitespace is part of the data.
+      const raw = line.slice(5)
+      dataChunks.push(raw.startsWith(' ') ? raw.slice(1) : raw)
+    }
+    // `id:`, `retry:`, comments (`:`) are ignored — they are never content.
+  }
+  // SSE spec: multi-line data fields concatenate with a single `\n`.
+  const payload = dataChunks.join('\n')
+  if (payload.length === 0) {
+    // A comment-only frame is the server's keep-alive. It carries no content, but
+    // it proves the connection is alive — the UI uses it to tell "the model is
+    // still working" from "the stream died", instead of looking frozen.
+    if (lines.some((l) => l.startsWith(':'))) onEvent({ type: 'heartbeat' })
+    return false
+  }
+
+  if (event === 'delta') {
+    onEvent({ type: 'delta', text: payload })
+    return true
+  } else if (event === 'answer_reset') {
+    // The backend started a new generation pass that will produce the answer.
+    // Everything streamed so far is superseded, so the client must replace it.
+    onEvent({ type: 'answer_reset' })
+    return false
+  } else if (event === 'thinking') {
+    onEvent({ type: 'thinking', text: payload })
+    return true
+  } else if (event === 'model') {
+    // The backend resolved the model (Auto mode). `payload` is { display } — the
+    // friendly name, never the internal provider id.
+    try {
+      const parsed = JSON.parse(payload)
+      onEvent({ type: 'model', display: String(parsed.display ?? '') })
+    } catch {
+      /* malformed — ignore */
+    }
+    return true
+  } else if (event === 'activity') {
+    onEvent({ type: 'activity', activity: payload })
+    return false
+  } else if (event === 'tool') {
+    try {
+      const parsed = JSON.parse(payload)
+      const subagent = parsed.subagent
+        ? {
+            call_id: String(parsed.subagent.call_id ?? ''),
+            role: String(parsed.subagent.role ?? ''),
+            status: String(parsed.subagent.status ?? ''),
+            message: parsed.subagent.message ? String(parsed.subagent.message) : undefined,
+            retryable: parsed.subagent.retryable ? Boolean(parsed.subagent.retryable) : undefined,
+            output: parsed.subagent.output ? String(parsed.subagent.output) : undefined,
+          }
+        : undefined
+      onEvent({
+        type: 'tool',
+        tool: {
+          id: parsed.id ?? '',
+          name: parsed.name ?? 'tool',
+          status: parsed.status === 'error' ? 'error' : parsed.status === 'success' ? 'success' : 'start',
+          result: parsed.result,
+          display_result: parsed.display_result,
+          // The proposed arguments let the UI name the work in plain language
+          // ("Searching the web for …"). Dropping them made every search render as
+          // a bare "Searching the web", so two different searches looked identical.
+          args: parsed.args && typeof parsed.args === 'object' ? parsed.args : undefined,
+          subagent,
+        },
+      })
+    } catch {
+      /* ignore malformed tool event */
+    }
+    return false
+  } else if (event === 'client_tool_request') {
+    // A local-data tool (personal memory / conversation search) that the browser
+    // must execute against the user's IndexedDB (Part 1 bridge), then post back.
+    try {
+      const parsed = JSON.parse(payload)
+      const reqId = parsed.request_id as string
+      const toolId = parsed.tool_id as string
+      const args = parsed.args ?? {}
+      if (reqId && toolId && typeof localToolHandler === 'function') {
+        void localToolHandler({ request_id: reqId, tool_id: toolId, args })
+      }
+    } catch {
+      /* ignore malformed event */
+    }
+    return false
+  } else if (event === 'image') {
+    // Payload is either a bare URL or {"b64": "<base64>"}.
+    let src = payload
+    if (payload.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(payload)
+        src = `data:image/png;base64,${parsed.b64 ?? ''}`
+      } catch {
+        /* ignore */
+      }
+    }
+    onEvent({ type: 'image', image: src })
+    return false
+  } else if (event === 'ask_user') {
+    try {
+      const p = JSON.parse(payload)
+      onEvent({
+        type: 'ask_user',
+        askUser: {
+          pending_id: String(p.pending_id ?? ''),
+          question: String(p.question ?? ''),
+          options: Array.isArray(p.options) ? p.options.map(String) : [],
+          allow_free_text: p.allow_free_text !== false,
+          conversation_id: p.conversation_id,
+        },
+      })
+    } catch {
+      /* ignore malformed ask_user event */
+    }
+    return false
+  } else if (event === 'done') {
+    try {
+      const parsed = JSON.parse(payload)
+      onEvent({ type: 'done', status: parsed.status ?? 'success', message_id: parsed.message_id, content: parsed.content, finish_reason: parsed.finish_reason, reasoning_tokens: parsed.reasoning_tokens ?? undefined, reason: parsed.reason ?? undefined })
+    } catch {
+      onEvent({ type: 'done', status: 'success' })
+    }
+    return false
+  } else if (event === 'error') {
+    // A terminal backend error (provider failure, insufficient credit, …). The
+    // payload carries a human-readable `message` so the UI can explain what
+    // happened instead of showing a generic failure.
+    let status = 'error'
+    let message: string | undefined
+    try {
+      const parsed = JSON.parse(payload)
+      status = String(parsed.status ?? 'error')
+      message = parsed.message ? String(parsed.message) : undefined
+    } catch {
+      /* non-JSON error payload — keep the generic status */
+    }
+    onEvent({ type: 'error', status, message })
+    return false
+  }
+  return false
+}
+
+// ----------------------------------------------------------------------
+// Formatting helpers
+// ----------------------------------------------------------------------
+export function formatRelativeTime(epochSec: number): string {
+  const now = Date.now() / 1000
+  const diff = Math.max(0, now - epochSec)
+  if (diff < 60) return 'just now'
+  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`
+  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`
+  if (diff < 86400 * 7) return `${Math.floor(diff / 86400)}d ago`
+  return new Date(epochSec * 1000).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
+}
+
+export function formatDateTime(epochSec: number): string {
+  return new Date(epochSec * 1000).toLocaleString(undefined, {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  })
+}
+// ---- Usage & credit (Phase 3) ----
+
+/** Micro-credits per credit (mirrors the backend constant). */
+export const MICRO_CREDITS_PER_CREDIT = 1_000_000
+
+/** Format micro-credits as a credit string with up to 4 decimals. */
+export function formatCredits(micro: number): string {
+  const v = micro / MICRO_CREDITS_PER_CREDIT
+  return v.toLocaleString(undefined, { maximumFractionDigits: 4 })
+}
+
+export interface CreditConfig {
+  default_monthly_allowance: number
+  warning_threshold_pct: number
+}
+
+export interface CreditInitPreview {
+  period_key: string
+  accounts: number
+  amount_per_account: number
+}
+
+export interface CreditInitResult {
+  accounts_initialized: number
+  credits_granted: number
+}
+
+export interface ModelRate {
+  model_key: string
+  rate_version: number
+  input_credits_per_1k: number
+  output_credits_per_1k: number
+  cached_input_credits_per_1k: number
+}
+
+export interface AdminBalance {
+  user_id: number
+  available: number
+  reserved: number
+  credits_used: number
+  input_tokens: number
+  output_tokens: number
+  monthly_allowance: number
+  allowance_enabled: boolean
+  period_key: string
+  period_reset_at: number
+}
+
+export interface UsageRecord {
+  id: number
+  request_id: string
+  user_id: number
+  model_id: number | null
+  provider: string
+  model_identifier: string
+  requested_model: string
+  auto_routed: boolean
+  pass_index: number
+  pass_kind: string
+  input_tokens: number
+  cached_input_tokens: number
+  output_tokens: number
+  reasoning_tokens: number
+  usage_source: string
+  rate_version: number
+  input_rate: number
+  output_rate: number
+  cached_input_rate: number
+  weighted_credits: number
+  created_at: number
+}
+
+export interface LedgerEntry {
+  id: number
+  entry_type: string
+  amount: number
+  lot_id: number | null
+  reservation_id: string | null
+  request_id: string | null
+  details: string | null
+  created_at: number
+}
+
+export interface OverageRow {
+  id: number
+  user_id: number
+  request_id: string
+  reservation_id: string | null
+  amount: number
+  created_at: number
+}
+
+export interface WalletSummary {
+  available: number
+  reserved: number
+  monthly_allowance: number
+  allowance_enabled: boolean
+  period_key: string
+  period_reset_at: number
+  warning_threshold_pct: number
+  input_tokens: number
+  output_tokens: number
+  credits_used: number
+  credits_remaining: number
+  allowance_consumed_pct: number
+}
+
+export interface ModelUsageTotal {
+  /** USER-FACING display name only — the backend never returns the internal
+   *  provider id or model identifier to regular users. */
+  display_name: string
+  input_tokens: number
+  output_tokens: number
+  credits: number
+  passes: number
+  estimated_passes: number
+}
+
+export interface ActiveGrant {
+  id: number
+  source: string
+  remaining: number
+  original_amount: number
+  expires_at: number | null
+  note: string | null
+}
+
+export interface MyUsage {
+  summary: WalletSummary
+  by_model: ModelUsageTotal[]
+  grants: ActiveGrant[]
+}
+
+export const usageApi = {
+  async mine(): Promise<MyUsage> {
+    return request('/usage')
+  },
+}
+
+export const creditAdminApi = {
+  async config(): Promise<CreditConfig> {
+    return request('/admin/credit/config')
+  },
+  async setConfig(patch: Partial<CreditConfig>): Promise<CreditConfig> {
+    return request('/admin/credit/config', { method: 'PATCH', body: JSON.stringify(patch) })
+  },
+  async initPreview(): Promise<CreditInitPreview> {
+    return request('/admin/credit/init/preview')
+  },
+  async runInit(): Promise<CreditInitResult> {
+    return request('/admin/credit/init', { method: 'POST' })
+  },
+  async rates(): Promise<ModelRate[]> {
+    return request('/admin/credit/rates')
+  },
+  async publishRate(body: {
+    model_key: string
+    input_credits_per_1k: number
+    output_credits_per_1k: number
+    cached_input_credits_per_1k?: number
+  }): Promise<ModelRate> {
+    return request('/admin/credit/rates', { method: 'POST', body: JSON.stringify(body) })
+  },
+  async overages(): Promise<OverageRow[]> {
+    return request('/admin/credit/overages')
+  },
+  async balance(userId: number): Promise<AdminBalance> {
+    return request(`/admin/users/${userId}/balance`)
+  },
+  async setAllowance(userId: number, monthly_amount: number, enabled: boolean): Promise<void> {
+    await request(`/admin/users/${userId}/allowance`, {
+      method: 'PUT',
+      body: JSON.stringify({ monthly_amount, enabled }),
+    })
+  },
+  async grant(userId: number, amount: number, expires_at?: number | null, note?: string): Promise<void> {
+    await request(`/admin/users/${userId}/credit/grant`, {
+      method: 'POST',
+      body: JSON.stringify({ amount, expires_at: expires_at ?? null, note }),
+    })
+  },
+  async adjust(userId: number, amount: number, note?: string): Promise<void> {
+    await request(`/admin/users/${userId}/credit/adjust`, {
+      method: 'POST',
+      body: JSON.stringify({ amount, note }),
+    })
+  },
+  async revokeLot(userId: number, lotId: number): Promise<void> {
+    await request(`/admin/users/${userId}/credit/lots/${lotId}`, { method: 'DELETE' })
+  },
+  async usage(userId: number): Promise<UsageRecord[]> {
+    return request(`/admin/users/${userId}/usage`)
+  },
+  async ledger(userId: number): Promise<LedgerEntry[]> {
+    return request(`/admin/users/${userId}/ledger`)
+  },
+}

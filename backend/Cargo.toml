@@ -36,7 +36,7 @@ lettre = { version = "0.11", default-features = false, features = ["smtp-transpo
 # Async
 async-trait = "0.1"
 async-stream = "0.3"
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "charset", "multipart"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "charset", "multipart", "gzip", "deflate"] }
 
 # CLI
 clap = { version = "4", features = ["derive"] }

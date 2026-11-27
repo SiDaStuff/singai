@@ -7,11 +7,13 @@ import { LoginPage } from './pages/LoginPage'
 import { RegisterPage } from './pages/RegisterPage'
 import { ChatPage } from './pages/ChatPage'
 import { ChatPageLocal } from './pages/ChatPageLocal'
+import { HomePage } from './pages/HomePage'
 import { LOCAL_CHAT_ENABLED } from './lib/localFlags'
 import { AdminPage } from './pages/AdminPage'
 import { TermsPage } from './pages/TermsPage'
 import { PrivacyPage } from './pages/PrivacyPage'
 import { UsernamePromptModal } from './components/UsernamePromptModal'
+import { OnboardingFlow } from './components/OnboardingFlow'
 
 function useHashRoute() {
   const [hash, setHash] = useState(() => window.location.hash)
@@ -35,6 +37,7 @@ function Screens() {
     else if (hash.startsWith('#/login')) setRoute('login')
     else if (hash.startsWith('#/terms')) setRoute('terms')
     else if (hash.startsWith('#/privacy')) setRoute('privacy')
+    else if (hash.startsWith('#/home')) setRoute('home')
     else setRoute('chat')
   }, [hash])
 
@@ -55,9 +58,10 @@ function Screens() {
     )
   }
 
-  // Legal pages are public and don't require auth.
+  // Public pages (about / legal) don't require auth.
   if (route === 'terms') return <TermsPage />
   if (route === 'privacy') return <PrivacyPage />
+  if (route === 'home') return <HomePage />
 
   // Authenticated users on auth pages are sent to chat.
   if (!user) {
@@ -68,6 +72,17 @@ function Screens() {
   // Existing accounts created before usernames were introduced may have no
   // username; challenge the user (in a modal) to set one before continuing.
   const needsUsername = !!user && !user.username?.trim()
+
+  // Every account must complete onboarding (terms + privacy, how it works,
+  // personality, personalization) before it can use the app.
+  if (!user.onboarding_completed) {
+    return (
+      <>
+        {needsUsername && <UsernamePromptModal />}
+        <OnboardingFlow />
+      </>
+    )
+  }
 
   if (route === 'admin') return (
     <>

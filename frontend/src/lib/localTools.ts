@@ -9,7 +9,8 @@ import * as mem from './storage/memories'
 import * as msgs from './storage/messages'
 import * as engine from './taskEngine'
 import * as docs from './storage/documents'
-import { newId } from './storage/interface'
+import * as artifacts from './artifactTools'
+import { newId, type LocalMessage } from './storage/interface'
 import { checkArtifact } from './artifactCheck'
 import {
   setLocalToolHandler,
@@ -19,6 +20,37 @@ import {
 
 const MAX_RESULTS = 25
 const MAX_PREVIEW_CHARS = 200
+/** Max characters of document content returned by a single `read_document` call.
+ *  Documents can be up to 512 KB; returning that in one tool message overflows the
+ *  model's context window, so reads are paged via `offset`/`next_offset`. */
+const MAX_DOC_READ_CHARS = 40_000
+const MAX_LOCAL_RESULT_BYTES = 128 * 1024
+
+/** Snap a UTF-16 index forward off a lone low surrogate so a paged document
+ *  window never starts in the middle of an astral character. */
+function snapForward(text: string, index: number): number {
+  if (index <= 0 || index >= text.length) return index
+  const code = text.charCodeAt(index)
+  if (code < 0xdc00 || code > 0xdfff) return index
+  const prev = text.charCodeAt(index - 1)
+  return prev >= 0xd800 && prev <= 0xdbff ? index + 1 : index
+}
+
+/** Snap a UTF-16 end index backward off a high surrogate so the window never ends
+ *  mid-character (which would emit a broken lone surrogate to the model). */
+function snapBackward(text: string, index: number): number {
+  if (index <= 0 || index >= text.length) return index
+  const prev = text.charCodeAt(index - 1)
+  return prev >= 0xd800 && prev <= 0xdbff ? index - 1 : index
+}
+
+/** Recent messages across ALL of this account's conversations (newest first), so
+ *  `conversation_search` / `historical_message_retrieval` actually search past
+ *  conversations instead of only the active one. Reads stay local and
+ *  account-scoped; only bounded matches ever leave the browser. */
+async function collectAccountMessages(accountId: string): Promise<LocalMessage[]> {
+  return msgs.listAccountMessages(accountId)
+}
 
 /** Register the handler for BACKEND-issued client tool requests, scoped to one
  *  account + conversation. Must be (re)called when the account/conversation changes. */
@@ -128,10 +160,9 @@ export async function executeLocalTool(
       case 'conversation_search': {
         const q = String(args['query'] ?? args['q'] ?? '').trim()
         if (!q) return { error: 'query is required' }
-        const rows = await msgs.listMessages(accountId, conversationId ?? accountId)
         const needle = q.toLowerCase()
+        const rows = await collectAccountMessages(accountId)
         const hits = rows
-          .filter((m) => m.content.toLowerCase().includes(needle) || (m.role === 'assistant' || m.role === 'user'))
           .filter((m) => m.content.toLowerCase().includes(needle))
           .slice(0, MAX_RESULTS)
         return hits.map((m) => ({
@@ -144,9 +175,9 @@ export async function executeLocalTool(
       case 'historical_message_retrieval': {
         const q = String(args['query'] ?? args['q'] ?? '').trim()
         const limit = Math.max(1, Math.min(Number(args['limit'] ?? 25) || 25, MAX_RESULTS))
-        // Retrieve the most recent messages in the active conversation (or all,
-        // when no conversation is active) matching the query, newest first.
-        const all = await msgs.listMessages(accountId, conversationId ?? accountId)
+        // Retrieve the most recent messages ACROSS the account's conversations
+        // (the tool is advertised as "retrieve past messages"), newest first.
+        const all = await collectAccountMessages(accountId)
         const needle = q.toLowerCase()
         const matches = (needle
           ? all.filter((m) => m.content.toLowerCase().includes(needle))
@@ -154,6 +185,7 @@ export async function executeLocalTool(
         )
           .slice(-limit)
           .map((m) => ({
+            conversationId: m.conversationId,
             role: m.role,
             content: m.content.slice(0, MAX_PREVIEW_CHARS),
             createdAt: m.createdAt,
@@ -194,7 +226,11 @@ export async function executeLocalTool(
         if (!res.ok && res.plan) return { error: res.error ?? 'plan exists', plan: summarizePlan(res.plan) }
         if (!res.ok || !res.plan) return { error: res.error ?? 'could not create plan' }
         notify(true)
-        return { ok: true, plan: summarizePlan(res.plan) }
+        return {
+          ok: true,
+          plan: summarizePlan(res.plan),
+          instruction: 'Planning is recorded, but no work has run yet. If the user asked you to perform the work, call begin_task_execution, update each task to in_progress before working on it, and complete_task with evidence afterwards. Do not stop at creating the plan. If the user requested only a plan, present it without executing.',
+        }
       }
       case 'update_task': {
         const planId = String(args['plan_id'] ?? '')
@@ -260,10 +296,14 @@ export async function executeLocalTool(
         const planRes = await engine.getPlan(accountId, conversationId)
         if (!planRes.plan) return { error: 'no task plan for this conversation' }
         const plan = planRes.plan
+        if (args['plan_id'] !== plan.id) return { error: 'plan does not belong to the current conversation; call get_task_plan' }
         // Scope: explicit task ids if given, otherwise all not-yet-terminal work.
         const requestedIds = Array.isArray(args['task_ids'])
           ? (args['task_ids'] as unknown[]).filter((v): v is string => typeof v === 'string')
           : []
+        if (requestedIds.some((id) => !plan.tasks.some((t) => t.id === id))) {
+          return { error: 'execution scope contains an unknown task; call get_task_plan' }
+        }
         const inScope = (requestedIds.length === 0)
           ? plan.tasks
           : plan.tasks.filter((t) => requestedIds.includes(t.id))
@@ -288,6 +328,7 @@ export async function executeLocalTool(
         return {
           ok: true,
           execution_contract_id: contractId,
+          plan: summarizePlan(plan),
           plan_status: engine.planStatusFromTasks(plan),
           scope: requestedIds.length > 0 ? requestedIds : 'all_remaining',
           ready: byStatus.ready.map((t) => ({ id: t.id, title: t.title, dependencies: t.dependencies })),
@@ -306,8 +347,9 @@ export async function executeLocalTool(
         // (content is kept in the browser; a bounded preview goes back to the model).
         if (!conversationId) return { error: 'no active conversation for a document' }
         const name = String(args['name'] ?? '').trim()
-        const content = String(args['content'] ?? '')
         if (!name) return { error: 'document name is required' }
+        if (typeof args['content'] !== 'string') return { error: 'create_document requires a string "content" containing the complete document' }
+        const content = args['content']
         // The model picks the file type. `kind` may be html/markdown/text, or any
         // text extension (json, css, csv, py, ts, yaml, ...) — we accept it as-is
         // so the browser can preview/edit/download the raw content; no server
@@ -343,31 +385,399 @@ export async function executeLocalTool(
           created: existing == null,
           preview_html: kind === 'html' ? content.slice(0, 500) : undefined,
           artifact_check: artifact.warning,
-          note: 'Document stored in the workspace. Prefer this over pasting large content into the chat — you and subagents can read_document / edit_document it in place; you do not need to recreate or re-embed it.',
+          note: 'The complete content was saved. A short preview or a paged read does not mean the saved document was truncated. Use edit_document only for actual revisions; create_document with the same name replaces the entire file, it does not append chunks.',
         }
       }
       case 'read_document': {
         if (!conversationId) return { error: 'no active conversation for a document' }
         const name = String(args['name'] ?? '').trim()
         const doc = await docs.getDocument(accountId, name, conversationId)
-        if (!doc) return { error: `document not found: ${name}` }
+        if (!doc) {
+          const available = await docs.listConversationDocuments(accountId, conversationId)
+          const names = available.map((d) => d.name)
+          return {
+            error: `document not found: ${name}`,
+            ...(names.length > 0
+              ? { available_documents: names.slice(0, MAX_RESULTS) }
+              : { hint: 'No documents exist in this conversation yet — call create_document first.' }),
+          }
+        }
+        // Bound what goes back to the model: a document may be up to 512 KB, and
+        // dumping that into one tool message overflows the context window and makes
+        // the whole turn fail. Return a paged window plus explicit paging metadata
+        // so the model can fetch the rest instead of guessing.
+        const total = doc.content.length
+        const rawOffset = Math.max(0, Math.min(Number(args['offset'] ?? 0) || 0, total))
+        const limit = Math.max(
+          1,
+          Math.min(Number(args['limit'] ?? MAX_DOC_READ_CHARS) || MAX_DOC_READ_CHARS, MAX_DOC_READ_CHARS),
+        )
+        const offset = snapForward(doc.content, rawOffset)
+        let end = snapBackward(doc.content, Math.min(offset + limit, total))
+        // Boundary snapping can shrink the window to nothing (e.g. `limit: 1` landing
+        // inside an astral character). Advance exactly one whole code point: an empty
+        // page would make the model loop forever.
+        if (end <= offset) {
+          const cp = doc.content.codePointAt(offset) ?? 0
+          end = Math.min(offset + (cp > 0xffff ? 2 : 1), total)
+        }
         const artifactRead = checkArtifact(doc.kind, doc.content)
-        return { ok: true, name: doc.name, kind: doc.kind, content: doc.content, artifact_check: artifactRead.warning }
+        const page = () => ({
+          ok: true,
+          name: doc.name,
+          kind: doc.kind,
+          content: doc.content.slice(offset, end),
+          total_chars: total,
+          offset,
+          returned_chars: end - offset,
+          truncated: end < total,
+          ...(end < total
+            ? {
+                next_offset: end,
+                hint: 'Only this read is paged; the complete document is stored. Call read_document with next_offset to read more. Do not recreate the file to recover a read preview.',
+              }
+            : {}),
+          artifact_check: artifactRead.warning,
+        })
+        let result = page()
+        const encoder = new TextEncoder()
+        // JSON escapes and UTF-8 can exceed the bridge's byte cap even when
+        // the character window fits. Shrink the read, never the stored file.
+        while (encoder.encode(JSON.stringify(result)).length > MAX_LOCAL_RESULT_BYTES) {
+          if (end - offset <= 2) return { error: 'document metadata exceeds the tool result size limit' }
+          end = snapBackward(doc.content, offset + Math.floor((end - offset) / 2))
+          result = page()
+        }
+        return result
       }
       case 'edit_document': {
         if (!conversationId) return { error: 'no active conversation for a document' }
         // TARGETED edit: replace one exact substring with another (in place).
         const name = String(args['name'] ?? '').trim()
         const search = String(args['search'] ?? '')
-        const replace = String(args['replace'] ?? '')
+        // Deleting text is expressed by an EXPLICIT empty string. A missing
+        // `replace` used to be treated the same as "" — so a model that forgot the
+        // argument silently deleted the matched text. Require the key to be present.
+        if (typeof args['replace'] !== 'string') {
+          return {
+            error:
+              'edit_document requires "replace". Pass the new text, or an explicit empty string "" to delete the matched text.',
+          }
+        }
+        const replace = args['replace']
         const doc = await docs.getDocument(accountId, name, conversationId)
-        if (!doc) return { error: `document not found: ${name}` }
+        if (!doc) {
+          const available = await docs.listConversationDocuments(accountId, conversationId)
+          const names = available.map((d) => d.name)
+          return {
+            error: `document not found: ${name}`,
+            ...(names.length > 0
+              ? { available_documents: names.slice(0, MAX_RESULTS) }
+              : { hint: 'No documents exist in this conversation yet — call create_document first.' }),
+          }
+        }
         if (!search) return { error: 'edit_document requires a non-empty search text' }
         const count = doc.content.split(search).length - 1
         if (count !== 1) {
-          return { error: `"${search.slice(0, 60)}" must appear exactly once (found ${count}) — adjust your search text` }
+          return {
+            error: `"${search.slice(0, 60)}" must appear exactly once (found ${count}) — adjust your search text`,
+            // The usual cause is whitespace: the document was created with different
+            // indentation, or the search spans a line break. Point at it directly
+            // instead of making the model guess.
+            ...(count > 1
+              ? { hint: 'Include more surrounding context so the searched text is unique.' }
+              : { hint: 'Copy the exact text from read_document, including whitespace and line breaks.' }),
+          }
         }
-        doc.content = doc.content.replace(search, replace)
+        doc.content = doc.content.replace(search, () => replace)
+        doc.updatedAt = Date.now()
+        await docs.putDocument(doc)
+        const artifactEdited = checkArtifact(doc.kind, doc.content)
+        return { ok: true, name: doc.name, new_size: doc.content.length, artifact_check: artifactEdited.warning }
+      }
+      // ---------------- ARTIFACTS (renamed + expanded workspace) ----------------
+      // `artifact_*` tools operate on the SAME persistent store and underlying
+      // records as the legacy `*_document` tools (a document IS an artifact; the
+      // two names read/write the same file). They add targeted section tooling:
+      // list_artifact_sections / view_artifact_section / edit_artifact_section.
+      case 'create_artifact': {
+        if (!conversationId) return { error: 'no active conversation for an artifact' }
+        const name = String(args['name'] ?? '').trim()
+        if (!name) return { error: 'artifact name is required' }
+        if (typeof args['content'] !== 'string') return { error: 'create_artifact requires a string "content" containing the complete artifact' }
+        const content = args['content']
+        const rawKind = String(args['kind'] ?? '')
+        const kind = (rawKind || name.split('.').pop() || 'text') as docs.DocumentKind
+        if (content.length > 512 * 1024) return { error: 'artifact too large (max 512 KB)' }
+        const existing = await docs.getDocument(accountId, name, conversationId)
+        const now = Date.now()
+        const doc: docs.LocalDocument = {
+          id: existing?.id ?? newId(),
+          accountId,
+          conversationId,
+          name,
+          kind,
+          content,
+          createdAt: existing?.createdAt ?? now,
+          updatedAt: now,
+        }
+        await docs.putDocument(doc)
+        const artifact = checkArtifact(doc.kind, doc.content)
+        return {
+          ok: true,
+          name: doc.name,
+          kind: doc.kind,
+          id: doc.id,
+          size: content.length,
+          created: existing == null,
+          sections: artifacts.indexArtifactSections(content).slice(0, MAX_RESULTS),
+          preview_text: content.slice(0, 500),
+          artifact_check: artifact.warning,
+          note: 'The complete content was saved. A short preview or a paged read does not mean the saved artifact was truncated. Use edit_artifact for actual revisions; create_artifact with the same name replaces the entire file, it does not append chunks.',
+        }
+      }
+      case 'read_artifact': {
+        if (!conversationId) return { error: 'no active conversation for an artifact' }
+        const name = String(args['name'] ?? '').trim()
+        const doc = await docs.getDocument(accountId, name, conversationId)
+        if (!doc) {
+          const available = await docs.listConversationDocuments(accountId, conversationId)
+          const names = available.map((d) => d.name)
+          return {
+            error: `artifact not found: ${name}`,
+            ...(names.length > 0
+              ? { available_artifacts: names.slice(0, MAX_RESULTS) }
+              : { hint: 'No artifacts exist in this conversation yet — call create_artifact first.' }),
+          }
+        }
+        const total = doc.content.length
+        const rawOffset = Math.max(0, Math.min(Number(args['offset'] ?? 0) || 0, total))
+        const limit = Math.max(
+          1,
+          Math.min(Number(args['limit'] ?? MAX_DOC_READ_CHARS) || MAX_DOC_READ_CHARS, MAX_DOC_READ_CHARS),
+        )
+        const offset = snapForward(doc.content, rawOffset)
+        let end = snapBackward(doc.content, Math.min(offset + limit, total))
+        if (end <= offset) {
+          const cp = doc.content.codePointAt(offset) ?? 0
+          end = Math.min(offset + (cp > 0xffff ? 2 : 1), total)
+        }
+        const artifactRead = checkArtifact(doc.kind, doc.content)
+        const page = () => ({
+          ok: true,
+          name: doc.name,
+          kind: doc.kind,
+          content: doc.content.slice(offset, end),
+          total_chars: total,
+          offset,
+          returned_chars: end - offset,
+          truncated: end < total,
+          ...(end < total
+            ? {
+                next_offset: end,
+                hint: 'Only this read is paged; the complete artifact is stored. Call read_artifact with next_offset to read more. Do not recreate the file to recover a read preview.',
+              }
+            : {}),
+          artifact_check: artifactRead.warning,
+        })
+        let result = page()
+        const encoder = new TextEncoder()
+        while (encoder.encode(JSON.stringify(result)).length > MAX_LOCAL_RESULT_BYTES) {
+          if (end - offset <= 2) return { error: 'artifact metadata exceeds the tool result size limit' }
+          end = snapBackward(doc.content, offset + Math.floor((end - offset) / 2))
+          result = page()
+        }
+        return result
+      }
+      case 'edit_artifact': {
+        if (!conversationId) return { error: 'no active conversation for an artifact' }
+        const name = String(args['name'] ?? '').trim()
+        const search = String(args['search'] ?? '')
+        if (typeof args['replace'] !== 'string') {
+          return {
+            error:
+              'edit_artifact requires "replace". Pass the new text, or an explicit empty string "" to delete the matched text.',
+          }
+        }
+        const replace = args['replace']
+        const doc = await docs.getDocument(accountId, name, conversationId)
+        if (!doc) {
+          const available = await docs.listConversationDocuments(accountId, conversationId)
+          const names = available.map((d) => d.name)
+          return {
+            error: `artifact not found: ${name}`,
+            ...(names.length > 0
+              ? { available_artifacts: names.slice(0, MAX_RESULTS) }
+              : { hint: 'No artifacts exist in this conversation yet — call create_artifact first.' }),
+          }
+        }
+        // Delete text requires an EXPLICIT empty string (a missing replace must not
+        // silently delete). This mirrors the legacy edit_document contract.
+        const count = doc.content.split(search).length - 1
+        if (count !== 1) {
+          return {
+            error: `"${search.slice(0, 60)}" must appear exactly once (found ${count}) — adjust your search text`,
+            ...(count > 1
+              ? { hint: 'Include more surrounding context so the searched text is unique.' }
+              : { hint: 'Copy the exact text from read_artifact or view_artifact_section, including whitespace and line breaks.' }),
+          }
+        }
+        doc.content = doc.content.replace(search, () => replace)
+        doc.updatedAt = Date.now()
+        await docs.putDocument(doc)
+        const artifactEdited = checkArtifact(doc.kind, doc.content)
+        return { ok: true, name: doc.name, new_size: doc.content.length, artifact_check: artifactEdited.warning }
+      }
+      case 'list_artifact_sections': {
+        if (!conversationId) return { error: 'no active conversation for an artifact' }
+        const name = String(args['name'] ?? '').trim()
+        const doc = await docs.getDocument(accountId, name, conversationId)
+        if (!doc) {
+          const available = await docs.listConversationDocuments(accountId, conversationId)
+          const names = available.map((d) => d.name)
+          return {
+            error: `artifact not found: ${name}`,
+            ...(names.length > 0
+              ? { available_artifacts: names.slice(0, MAX_RESULTS) }
+              : { hint: 'No artifacts exist in this conversation yet — call create_artifact first.' }),
+          }
+        }
+        const sections = artifacts.indexArtifactSections(doc.content)
+        return {
+          ok: true,
+          name: doc.name,
+          kind: doc.kind,
+          total_chars: doc.content.length,
+          total_lines: doc.content.split('\n').length,
+          section_count: sections.length,
+          sections: sections.map((s) => ({
+            title: s.title.slice(0, 120),
+            start_line: s.startLine,
+            end_line: s.endLine,
+            start_char: s.startChar,
+            char_count: s.endChar - s.startChar,
+          })),
+        }
+      }
+      case 'view_artifact_section': {
+        if (!conversationId) return { error: 'no active conversation for an artifact' }
+        const name = String(args['name'] ?? '').trim()
+        const doc = await docs.getDocument(accountId, name, conversationId)
+        if (!doc) {
+          const available = await docs.listConversationDocuments(accountId, conversationId)
+          const names = available.map((d) => d.name)
+          return {
+            error: `artifact not found: ${name}`,
+            ...(names.length > 0
+              ? { available_artifacts: names.slice(0, MAX_RESULTS) }
+              : { hint: 'No artifacts exist in this conversation yet — call create_artifact first.' }),
+          }
+        }
+        const section = String(args['section'] ?? '')
+        // A paging cursor: when the previous page set `next_offset`, re-enter with
+        // that cursor to read on; the section restriction still applies.
+        const explicitFrom = Number(args['from_char'] ?? args['offset'] ?? NaN)
+        let start: number
+        let end: number
+        if (section) {
+          const idx = artifacts.indexArtifactSections(doc.content).find((s) => s.title === section)
+          if (idx) {
+            start = idx.startChar
+            end = idx.endChar
+          } else {
+            return {
+              error: `section "${section.slice(0, 80)}" not found. Call list_artifact_sections for the available sections.`,
+            }
+          }
+        } else {
+          const startLine = Math.max(1, Number(args['start_line'] ?? 1) || 1)
+          const rawEnd = Number(args['end_line'] ?? 0) || startLine
+          const range = artifacts.lineRangeChars(doc.content, startLine, rawEnd)
+          start = range.start
+          end = range.end
+        }
+        if (!Number.isNaN(explicitFrom) && explicitFrom > start && explicitFrom < end) {
+          start = Math.floor(explicitFrom)
+        }
+        // Page a long section.
+        const limit = Math.max(1, Math.min(Number(args['limit'] ?? 30_000) || 30_000, 30_000))
+        const sliceStart = snapForward(doc.content, start)
+        let sliceEnd = snapBackward(doc.content, Math.min(sliceStart + limit, end))
+        if (sliceEnd <= sliceStart) {
+          const cp = doc.content.codePointAt(sliceStart) ?? 0
+          sliceEnd = Math.min(sliceStart + (cp > 0xffff ? 2 : 1), end)
+        }
+        const page = () => ({
+          ok: true,
+          name: doc.name,
+          section: section || undefined,
+          start_line: (doc.content.slice(0, sliceStart).match(/\n/g)?.length ?? 0) + 1,
+          content: doc.content.slice(sliceStart, sliceEnd),
+          total_chars: end - start,
+          offset: sliceStart,
+          returned_chars: sliceEnd - sliceStart,
+          truncated: sliceEnd < end,
+          ...(sliceEnd < end ? { next_offset: sliceEnd, hint: 'Call view_artifact_section with the same section and from_char = next_offset to read the rest.' } : {}),
+        })
+        let result = page()
+        const viewEncoder = new TextEncoder()
+        while (viewEncoder.encode(JSON.stringify(result)).length > MAX_LOCAL_RESULT_BYTES) {
+          if (sliceEnd - sliceStart <= 2) break
+          sliceEnd = snapBackward(doc.content, sliceStart + Math.floor((sliceEnd - sliceStart) / 2))
+          result = page()
+        }
+        return result
+      }
+      case 'edit_artifact_section': {
+        if (!conversationId) return { error: 'no active conversation for an artifact' }
+        const name = String(args['name'] ?? '').trim()
+        const section = String(args['section'] ?? '')
+        const search = String(args['search'] ?? '')
+        if (typeof args['replace'] !== 'string') {
+          return {
+            error:
+              'edit_artifact_section requires "replace". Pass the new text, or an explicit empty string "" to delete the matched text.',
+          }
+        }
+        const replace = args['replace']
+        const doc = await docs.getDocument(accountId, name, conversationId)
+        if (!doc) {
+          const available = await docs.listConversationDocuments(accountId, conversationId)
+          const names = available.map((d) => d.name)
+          return {
+            error: `artifact not found: ${name}`,
+            ...(names.length > 0
+              ? { available_artifacts: names.slice(0, MAX_RESULTS) }
+              : { hint: 'No artifacts exist in this conversation yet — call create_artifact first.' }),
+          }
+        }
+        const sections = artifacts.indexArtifactSections(doc.content)
+        const target = sections.find((s) => s.title === section)
+        if (!target) {
+          return {
+            error: `section "${section.slice(0, 80)}" not found. Call list_artifact_sections for the available sections.`,
+          }
+        }
+        const sectionText = doc.content.slice(target.startChar, target.endChar)
+        // Tolerate common whitespace drift by normalizing both sides: collapse
+        // runs of whitespace to single spaces, then do a single-space search. If
+        // the found span sits within the section's raw range, map it back.
+        const norm = (s: string) => s.replace(/\s+/g, ' ')
+        const normSection = norm(sectionText)
+        const normSearch = norm(search.trim())
+        if (!normSearch) return { error: 'edit_artifact_section requires a non-empty search text' }
+        const normCount = normSection.split(normSearch).length - 1
+        if (normCount !== 1) {
+          return {
+            error: `"${search.slice(0, 60)}" must appear exactly once in section "${section.slice(0, 40)}" (found ${normCount}) — copy it from view_artifact_section`,
+          }
+        }
+        // Rewrite the section text with the replacement applied. Section text and
+        // search are both whitespace-normalized to single spaces, so the
+        // replacement is likewise normalized; the surrounding file is untouched.
+        const newSectionText = normSection.replace(normSearch, () => norm(replace))
+        doc.content =
+          doc.content.slice(0, target.startChar) + newSectionText + doc.content.slice(target.endChar)
         doc.updatedAt = Date.now()
         await docs.putDocument(doc)
         const artifactEdited = checkArtifact(doc.kind, doc.content)

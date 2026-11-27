@@ -111,6 +111,40 @@ pub struct AutoRouterConfig {
     /// When true, ties are broken by the model with the lower sort_order.
     #[serde(default = "default_true")]
     pub order_tiebreak: bool,
+
+    // ---- Context limits ----
+    /// When true, models whose context window cannot fit the turn (estimated
+    /// prompt tokens + a reserved-output margin) are excluded from eligibility.
+    /// A model with an unknown window is never excluded (cannot be judged), and
+    /// when no estimate is available the gate is skipped entirely for the turn.
+    #[serde(default = "default_true")]
+    pub enforce_context_limits: bool,
+    /// Output tokens reserved when checking whether a model's context window
+    /// fits the turn. The prompt estimate plus this margin must fit the window.
+    #[serde(default = "default_context_reserve_output")]
+    pub context_reserve_output: i64,
+
+    // ---- Measured (benchmarked) signals ----
+    /// When true, the router adds contributions from `model_scores` — the
+    /// automatic probe results (graded strength, throughput, reliability). The
+    /// static rules above still apply; measured scores are an additional layer, so
+    /// a model with no probe data yet simply ranks by the rules as before.
+    #[serde(default = "default_true")]
+    pub use_measured_scores: bool,
+    /// Weight (points at score 100) for a model's graded strength.
+    #[serde(default = "default_strength_weight")]
+    pub strength_weight: i64,
+    /// Weight (points at score 100) for a model's measured throughput.
+    #[serde(default = "default_speed_weight")]
+    pub speed_weight: i64,
+    /// Weight (points at score 100) for a model's measured reliability.
+    #[serde(default = "default_reliability_weight")]
+    pub reliability_weight: i64,
+    /// Minimum number of probe samples before a measured score is trusted. A
+    /// freshly probed model is not allowed to leapfrog proven ones on one lucky
+    /// run.
+    #[serde(default = "default_min_samples")]
+    pub min_samples_for_measured: i64,
 }
 
 /// Per-effort profile overrides.
@@ -129,8 +163,26 @@ pub struct EffortProfiles {
 fn default_long_context_threshold() -> i64 {
     32_768
 }
+fn default_strength_weight() -> i64 {
+    60
+}
+fn default_speed_weight() -> i64 {
+    30
+}
+fn default_reliability_weight() -> i64 {
+    40
+}
+fn default_min_samples() -> i64 {
+    3
+}
 fn default_true() -> bool {
     true
+}
+/// Output tokens set aside when judging whether a model's window fits the turn.
+/// Mirrors the realistic reservation used by the credit layer (not the model's
+/// full ceiling), so a legitimately-sized turn is never refused.
+fn default_context_reserve_output() -> i64 {
+    4_096
 }
 
 impl Default for AutoRouterConfig {
@@ -164,6 +216,13 @@ impl Default for AutoRouterConfig {
             recent_model_bonus: 0,
             context_tiebreak: true,
             order_tiebreak: true,
+            enforce_context_limits: true,
+            context_reserve_output: default_context_reserve_output(),
+            use_measured_scores: true,
+            strength_weight: default_strength_weight(),
+            speed_weight: default_speed_weight(),
+            reliability_weight: default_reliability_weight(),
+            min_samples_for_measured: default_min_samples(),
         }
     }
 }
@@ -191,6 +250,11 @@ impl AutoRouterConfig {
             ("soft_sort_penalty", self.soft_sort_penalty),
             ("max_candidates", self.max_candidates),
             ("recent_model_bonus", self.recent_model_bonus),
+            ("context_reserve_output", self.context_reserve_output),
+            ("strength_weight", self.strength_weight),
+            ("speed_weight", self.speed_weight),
+            ("reliability_weight", self.reliability_weight),
+            ("min_samples_for_measured", self.min_samples_for_measured),
         ] {
             if !(-10_000..=10_000_000).contains(&value) {
                 return Err(format!("{name} is out of range"));
@@ -203,6 +267,7 @@ impl AutoRouterConfig {
             || self.long_context_threshold < 0
             || self.soft_sort_penalty < 0
             || self.max_candidates < 0
+            || self.context_reserve_output < 0
         {
             return Err("scales, caps and thresholds must be non-negative".into());
         }
@@ -295,13 +360,102 @@ impl AutoRouterConfig {
 }
 
 /// Lightweight per-request context that steers model selection — gathered from the
-/// existing request fields (attachments + effort mode); never from an LLM call.
+/// existing request fields (attachments + effort mode + a light content signal);
+/// never from an LLM call.
 #[derive(Debug, Clone, Default)]
 pub struct AutoContext {
     /// Whether this turn ships image/vision attachments (vision-capable models only).
     pub has_images: bool,
     /// "low" | "medium" | "high" | "ultra"
     pub effort: Option<String>,
+    /// Basic content signal: approximate prompt length in characters. Long inputs
+    /// lean toward larger-context models; this is a cheap heuristic, never a
+    /// classification call.
+    pub prompt_chars: usize,
+    /// Whether the prompt looks technical (code / math / analysis keywords). A
+    /// soft preference for reasoning-class models.
+    pub looks_technical: bool,
+    /// Estimated prompt size in tokens (approximate, ~3.5 chars/token). Used by
+    /// the context-limit eligibility gate; `0`/`None` means "unknown" and never
+    /// excludes a model.
+    pub estimated_prompt_tokens: Option<i64>,
+    /// Measured benchmark scores keyed by `model_id`, loaded once per turn from
+    /// `model_scores`. Empty when benchmarking has not run (the router then
+    /// behaves exactly as before).
+    pub measured: std::collections::HashMap<i64, MeasuredScore>,
+}
+
+/// A model's automatically measured benchmark score (0..100 per axis).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct MeasuredScore {
+    /// Graded-accuracy score: how often the model answered probes correctly.
+    pub strength: f64,
+    /// Throughput score: output tokens per second on probe calls.
+    pub speed: f64,
+    /// Reliability score: how often the model responded without error.
+    pub reliability: f64,
+    /// Number of probe samples behind these numbers.
+    pub samples: i64,
+    /// Owner-set capability score (0..100) copied from the provider's ranking.
+    /// When present it REPLACES `strength` and is trusted without samples — a
+    /// hand-set score is an assertion, not an estimate.
+    pub manual_strength: Option<f64>,
+}
+
+impl MeasuredScore {
+    /// Whether this score has enough samples to be trusted for routing: at
+    /// least one sample, and at least `min_samples` when that is positive. A
+    /// manually set strength is always trusted.
+    pub fn is_trusted(&self, min_samples: i64) -> bool {
+        self.manual_strength.is_some() || (self.samples > 0 && self.samples >= min_samples.max(1))
+    }
+
+    /// The strength to rank with: the manual score when the owner set one,
+    /// otherwise the graded probe score.
+    pub fn effective_strength(&self) -> f64 {
+        self.manual_strength.unwrap_or(self.strength)
+    }
+}
+
+/// Cheap keyword scan to tell a technical prompt from a casual one. Deliberately
+/// simple and deterministic — it only nudges the existing scoring, never decides.
+pub fn looks_technical(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    const SIGNALS: &[&str] = &[
+        "code",
+        "function",
+        "class ",
+        "compile",
+        "debug",
+        "error",
+        "stack trace",
+        "algorithm",
+        "implement",
+        "refactor",
+        "sql",
+        "regex",
+        "api",
+        "json",
+        "prove",
+        "theorem",
+        "integral",
+        "derivative",
+        "matrix",
+        "equation",
+        "analyze",
+        "analysis",
+        "calculate",
+        "derive",
+        "optimize",
+        "complexity",
+        "```",
+        "fn ",
+        "def ",
+        "const ",
+        "import ",
+        "async ",
+    ];
+    SIGNALS.iter().any(|s| lower.contains(s))
 }
 
 fn effort_is_high(effort: Option<&str>) -> bool {
@@ -378,6 +532,41 @@ pub fn rank_with_config<'a>(
         // user has — their provider will reject/handle it) rather than erroring
         // out or exposing a hidden model.
     }
+
+    // Context limits: a model whose window cannot fit the turn (estimated prompt
+    // tokens + a reserved-output margin) is not eligible. A model with an unknown
+    // window is never excluded (it cannot be judged). If every model is too small,
+    // the gate degrades to the largest-window models rather than failing the turn
+    // — a too-small model is better than no model, and the provider will handle
+    // any overflow.
+    if cfg.enforce_context_limits {
+        if let Some(needed) = ctx.estimated_prompt_tokens.filter(|t| *t > 0) {
+            let required = needed + cfg.context_reserve_output;
+            let fits: Vec<&Model> = eligible
+                .iter()
+                .copied()
+                .filter(|m| m.context_window.map_or(true, |w| w >= required))
+                .collect();
+            if !fits.is_empty() {
+                eligible = fits;
+            } else {
+                // Nothing fits: keep the largest-window model(s) so the turn can
+                // still run. Truncate-flagged behavior is handled downstream.
+                if let Some(largest) = eligible.iter().map(|m| m.context_window.unwrap_or(0)).max()
+                {
+                    let best_fit: Vec<&Model> = eligible
+                        .iter()
+                        .copied()
+                        .filter(|m| m.context_window.unwrap_or(0) == largest)
+                        .collect();
+                    if !best_fit.is_empty() {
+                        eligible = best_fit;
+                    }
+                }
+            }
+        }
+    }
+
     if eligible.is_empty() {
         eligible = models.iter().collect();
     }
@@ -431,6 +620,18 @@ fn effective_profile(cfg: &AutoRouterConfig, effort: Option<&str>) -> String {
 /// A comparable readiness score for one candidate under this context.
 fn score_with_config(m: &Model, ctx: &AutoContext, cfg: &AutoRouterConfig) -> i64 {
     let mut s = 0i64;
+    // Measured benchmark contributions (additive over the static rules). A model
+    // with no trusted probe data contributes nothing, so pre-benchmark behaviour
+    // is unchanged.
+    if cfg.use_measured_scores {
+        if let Some(ms) = ctx.measured.get(&m.id) {
+            if ms.is_trusted(cfg.min_samples_for_measured) {
+                s += (ms.effective_strength() / 100.0 * cfg.strength_weight as f64) as i64;
+                s += (ms.speed / 100.0 * cfg.speed_weight as f64) as i64;
+                s += (ms.reliability / 100.0 * cfg.reliability_weight as f64) as i64;
+            }
+        }
+    }
     let effort_high = effort_is_high(ctx.effort.as_deref());
     let profile = effective_profile(cfg, ctx.effort.as_deref());
     let reasoning_profile = profile == "reasoning";
@@ -459,6 +660,17 @@ fn score_with_config(m: &Model, ctx: &AutoContext, cfg: &AutoRouterConfig) -> i6
     }
     if fast_profile && is_fast(m) {
         s += cfg.fast_bonus;
+    }
+    // Basic-content heuristic (never an LLM call): a long or technical prompt is
+    // a soft preference for a reasoning-class / larger-context model, so Auto
+    // makes a sensible pick even on the very first turn with no history.
+    if ctx.looks_technical || ctx.prompt_chars >= 2_000 {
+        if is_reasoning(m) {
+            s += cfg.reasoning_bonus;
+        }
+        if let Some(w) = m.context_window {
+            s += ((w / 1024).max(0) * cfg.context_window_scale).min(cfg.context_window_cap);
+        }
     }
     if reasoning_profile && is_reasoning(m) {
         s += cfg.reasoning_bonus;
@@ -591,6 +803,7 @@ mod tests {
             sort_order: sort,
             provider_metadata: None,
             endpoint_operations: "[\"chat\"]".to_string(),
+            manual_strength: None,
         }
     }
 
@@ -643,6 +856,7 @@ mod tests {
         let ctx = AutoContext {
             has_images: false,
             effort: Some("low".into()),
+            ..Default::default()
         };
         assert_eq!(rank(&models, &ctx)[0].model_identifier, "fast-2");
         // The reasoning model is still a valid fallback.
@@ -655,6 +869,7 @@ mod tests {
         let ctx = AutoContext {
             has_images: false,
             effort: Some("ultra".into()),
+            ..Default::default()
         };
         assert_eq!(rank(&models, &ctx)[0].model_identifier, "deep-2");
     }
@@ -666,6 +881,7 @@ mod tests {
         let ctx = AutoContext {
             has_images: false,
             effort: Some("medium".into()),
+            ..Default::default()
         };
         // Default wins over sort_order here ("a" is default).
         assert_eq!(rank(&[a.clone(), b.clone()], &ctx)[0].model_identifier, "a");
@@ -679,6 +895,7 @@ mod tests {
         let ctx = AutoContext {
             has_images: true,
             effort: Some("medium".into()),
+            ..Default::default()
         };
         let ranked = rank(&models, &ctx);
         // A vision turn REQUIRES an image-capable model: the text-only one is
@@ -695,6 +912,7 @@ mod tests {
         let ctx = AutoContext {
             has_images: false,
             effort: Some("low".into()),
+            ..Default::default()
         };
         let b = best(&models, &ctx, &|p| p != "logfare");
         assert_eq!(b.unwrap().provider, "freeinference");
@@ -713,6 +931,7 @@ mod tests {
         let ctx = AutoContext {
             has_images: false,
             effort: Some("ultra".into()),
+            ..Default::default()
         };
         let refs = candidate_refs(&models, &ctx, 2);
         assert_eq!(refs.first(), Some(&"logfare/deep-2".to_string()));
@@ -725,6 +944,7 @@ mod tests {
         let ctx = AutoContext {
             has_images: false,
             effort: Some("medium".into()),
+            ..Default::default()
         };
         let mut cfg = AutoRouterConfig::default();
         cfg.fast_bonus = 1000;
@@ -749,6 +969,7 @@ mod tests {
         let ultra = AutoContext {
             has_images: false,
             effort: Some("ultra".into()),
+            ..Default::default()
         };
         assert_eq!(
             rank_with_config(&models, &ultra, &cfg)[0].model_identifier,
@@ -758,6 +979,7 @@ mod tests {
         let low = AutoContext {
             has_images: false,
             effort: Some("low".into()),
+            ..Default::default()
         };
         assert_eq!(
             rank_with_config(&models, &low, &cfg)[0].model_identifier,
@@ -802,6 +1024,7 @@ mod tests {
         let ctx = AutoContext {
             has_images: false,
             effort: Some("medium".into()),
+            ..Default::default()
         };
         let mut cfg = AutoRouterConfig::default();
         cfg.long_context_bonus = 500;
@@ -827,6 +1050,7 @@ mod tests {
         let ctx = AutoContext {
             has_images: true,
             effort: Some("medium".into()),
+            ..Default::default()
         };
         let mut cfg = AutoRouterConfig::default();
         cfg.allow_text_fallback_for_images = false;
@@ -846,6 +1070,7 @@ mod tests {
         let ctx = AutoContext {
             has_images: false,
             effort: Some("medium".into()),
+            ..Default::default()
         };
         let mut cfg = AutoRouterConfig::default();
         cfg.vision_capable_bonus = 500;
@@ -886,6 +1111,7 @@ mod tests {
         let ctx = AutoContext {
             has_images: false,
             effort: Some("medium".into()),
+            ..Default::default()
         };
         let mut cfg = AutoRouterConfig::default();
         cfg.default_tiebreak = false;
@@ -893,6 +1119,295 @@ mod tests {
         assert_eq!(
             rank_with_config(&models, &ctx, &cfg)[0].model_identifier,
             "b"
+        );
+    }
+
+    #[test]
+    fn context_limit_excludes_models_that_cannot_fit_the_turn() {
+        // A small-window model and a large-window model. The prompt estimate plus
+        // the output reserve only fits the large one.
+        let small = model(
+            1,
+            "logfare",
+            "small",
+            "Small",
+            "chat",
+            true,
+            false,
+            1,
+            Some(8192),
+            false,
+        );
+        let large = model(
+            2,
+            "logfare",
+            "large",
+            "Large",
+            "chat",
+            true,
+            false,
+            2,
+            Some(131072),
+            false,
+        );
+        let models = vec![small, large];
+        let ctx = AutoContext {
+            has_images: false,
+            effort: Some("medium".into()),
+            estimated_prompt_tokens: Some(10_000), // + 4096 reserve > 8192
+            ..Default::default()
+        };
+        let cfg = AutoRouterConfig::default(); // enforce_context_limits = true
+        let ranked = rank_with_config(&models, &ctx, &cfg);
+        assert_eq!(ranked.len(), 1, "the too-small model must be excluded");
+        assert_eq!(ranked[0].model_identifier, "large");
+    }
+
+    #[test]
+    fn context_limit_degrades_to_largest_window_when_nothing_fits() {
+        // Both models are too small for the estimate: the turn still runs on the
+        // largest-window model rather than erroring.
+        let small = model(
+            1,
+            "logfare",
+            "small",
+            "Small",
+            "chat",
+            true,
+            false,
+            1,
+            Some(4096),
+            false,
+        );
+        let tiny = model(
+            2,
+            "logfare",
+            "tiny",
+            "Tiny",
+            "chat",
+            true,
+            false,
+            2,
+            Some(2048),
+            false,
+        );
+        let models = vec![tiny, small];
+        let ctx = AutoContext {
+            has_images: false,
+            effort: Some("medium".into()),
+            estimated_prompt_tokens: Some(1_000_000),
+            ..Default::default()
+        };
+        let cfg = AutoRouterConfig::default();
+        let ranked = rank_with_config(&models, &ctx, &cfg);
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(ranked[0].model_identifier, "small");
+    }
+
+    #[test]
+    fn unknown_context_window_is_never_excluded() {
+        // A model with an unknown window (None) cannot be judged — it stays
+        // eligible even with a large prompt estimate.
+        let unknown = model(
+            1, "logfare", "unknown", "Unknown", "chat", true, false, 1, None, false,
+        );
+        let models = vec![unknown];
+        let ctx = AutoContext {
+            has_images: false,
+            effort: Some("medium".into()),
+            estimated_prompt_tokens: Some(1_000_000),
+            ..Default::default()
+        };
+        let cfg = AutoRouterConfig::default();
+        assert_eq!(rank_with_config(&models, &ctx, &cfg).len(), 1);
+    }
+
+    #[test]
+    fn context_limits_can_be_disabled() {
+        let small = model(
+            1,
+            "logfare",
+            "small",
+            "Small",
+            "chat",
+            true,
+            false,
+            1,
+            Some(8192),
+            false,
+        );
+        let models = vec![small];
+        let ctx = AutoContext {
+            has_images: false,
+            effort: Some("medium".into()),
+            estimated_prompt_tokens: Some(1_000_000),
+            ..Default::default()
+        };
+        let mut cfg = AutoRouterConfig::default();
+        cfg.enforce_context_limits = false;
+        assert_eq!(rank_with_config(&models, &ctx, &cfg).len(), 1);
+    }
+
+    #[test]
+    fn measured_scores_promote_the_proven_fast_reliable_model() {
+        // Two otherwise-identical models; only their benchmark scores differ.
+        let a = fast(1, 1);
+        let b = fast(2, 2);
+        let models = vec![a, b];
+        let mut measured = std::collections::HashMap::new();
+        measured.insert(
+            1,
+            MeasuredScore {
+                strength: 50.0,
+                speed: 20.0,
+                reliability: 60.0,
+                samples: 10,
+                manual_strength: None,
+            },
+        );
+        measured.insert(
+            2,
+            MeasuredScore {
+                strength: 95.0,
+                speed: 90.0,
+                reliability: 99.0,
+                samples: 10,
+                manual_strength: None,
+            },
+        );
+        let ctx = AutoContext {
+            has_images: false,
+            effort: Some("medium".into()),
+            measured,
+            ..Default::default()
+        };
+        assert_eq!(
+            rank_with_config(&models, &ctx, &AutoRouterConfig::default())[0].model_identifier,
+            "fast-2"
+        );
+    }
+
+    #[test]
+    fn untrusted_scores_are_ignored_until_enough_samples() {
+        let a = fast(1, 1);
+        let b = fast(2, 2);
+        let models = vec![a, b];
+        let mut measured = std::collections::HashMap::new();
+        // Only ONE sample: below min_samples_for_measured (default 3), so ignored.
+        measured.insert(
+            2,
+            MeasuredScore {
+                strength: 100.0,
+                speed: 100.0,
+                reliability: 100.0,
+                samples: 1,
+                manual_strength: None,
+            },
+        );
+        let ctx = AutoContext {
+            measured,
+            ..Default::default()
+        };
+        // With the measured layer ignored, sort_order (lower wins) picks fast-1.
+        assert_eq!(
+            rank_with_config(&models, &ctx, &AutoRouterConfig::default())[0].model_identifier,
+            "fast-1"
+        );
+    }
+
+    #[test]
+    fn manual_strength_is_trusted_without_samples() {
+        // The owner pastes a strength score from the provider ranking; it must
+        // rank immediately, before any probe has run (samples: 0).
+        let a = fast(1, 1);
+        let b = fast(2, 2);
+        let models = vec![a, b];
+        let mut measured = std::collections::HashMap::new();
+        measured.insert(
+            2,
+            MeasuredScore {
+                strength: 0.0,
+                speed: 0.0,
+                reliability: 0.0,
+                samples: 0,
+                manual_strength: Some(95.0),
+            },
+        );
+        let ctx = AutoContext {
+            measured,
+            ..Default::default()
+        };
+        assert_eq!(
+            rank_with_config(&models, &ctx, &AutoRouterConfig::default())[0].model_identifier,
+            "fast-2"
+        );
+    }
+
+    #[test]
+    fn manual_strength_overrides_graded_strength() {
+        let a = fast(1, 1);
+        let b = fast(2, 2);
+        let models = vec![a, b];
+        let mut measured = std::collections::HashMap::new();
+        // Probes graded model 2 poorly, but the owner knows it is the stronger
+        // model and set a manual score. The manual score wins.
+        measured.insert(
+            2,
+            MeasuredScore {
+                strength: 10.0,
+                speed: 20.0,
+                reliability: 30.0,
+                samples: 10,
+                manual_strength: Some(100.0),
+            },
+        );
+        measured.insert(
+            1,
+            MeasuredScore {
+                strength: 40.0,
+                speed: 20.0,
+                reliability: 30.0,
+                samples: 10,
+                manual_strength: None,
+            },
+        );
+        let ctx = AutoContext {
+            measured,
+            ..Default::default()
+        };
+        let ms = ctx.measured.get(&2).copied().expect("score");
+        assert_eq!(ms.effective_strength(), 100.0);
+        assert_eq!(
+            rank_with_config(&models, &ctx, &AutoRouterConfig::default())[0].model_identifier,
+            "fast-2"
+        );
+    }
+
+    #[test]
+    fn measured_scores_can_be_disabled() {
+        let a = fast(1, 1);
+        let b = fast(2, 2);
+        let models = vec![a, b];
+        let mut measured = std::collections::HashMap::new();
+        measured.insert(
+            2,
+            MeasuredScore {
+                strength: 100.0,
+                speed: 100.0,
+                reliability: 100.0,
+                samples: 50,
+                manual_strength: None,
+            },
+        );
+        let ctx = AutoContext {
+            measured,
+            ..Default::default()
+        };
+        let mut cfg = AutoRouterConfig::default();
+        cfg.use_measured_scores = false;
+        assert_eq!(
+            rank_with_config(&models, &ctx, &cfg)[0].model_identifier,
+            "fast-1"
         );
     }
 }

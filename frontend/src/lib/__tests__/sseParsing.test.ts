@@ -132,6 +132,14 @@ describe('SSE frame parsing — exact text reconstruction', () => {
     expect(cc.all).toBe('one\n two' + 'three')
   })
 
+  it('handles mixed LF and CRLF frame terminators in one network chunk', async () => {
+    const raw = 'event: delta\ndata: first\n\nevent: delta\r\ndata: second\r\n\r\n'
+    mockStream(raw, () => Infinity)
+    const cc = collect()
+    await flush()
+    expect(cc.all).toBe('firstsecond')
+  })
+
   it('surfaces a server keep-alive comment as a heartbeat (never as content)', async () => {
     // axum's SSE keep-alive is a comment frame (: keep-alive). It carries no
     // content, but the UI uses it to prove the turn is still alive instead of
@@ -147,5 +155,21 @@ describe('SSE frame parsing — exact text reconstruction', () => {
     const cc = collect()
     await flush()
     expect(cc.all).toBe('hi')
+  })
+
+  it('surfaces a terminal error event with its message (never a silent failure)', async () => {
+    // A provider failure / insufficient-credit stop arrives as `event: error` with
+    // a JSON payload. The UI must receive the human-readable message so it can
+    // explain what happened instead of showing a generic failure.
+    const raw =
+      'event: error\ndata: {"status":"provider_error","message":"Logfare stream error: connection reset"}\n\n'
+    mockStream(raw, (_b, i) => i + 5)
+    const events: { type: string; status?: string; message?: string }[] = []
+    inferChat('c', 'auto', 'hi', [], (u) => events.push(u as never), () => {})
+    await flush()
+    const err = events.find((e) => e.type === 'error')
+    expect(err).toBeTruthy()
+    expect(err!.status).toBe('provider_error')
+    expect(err!.message).toContain('connection reset')
   })
 })

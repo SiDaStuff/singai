@@ -5,6 +5,7 @@
 //! (e.g. an isolated Python sandbox, media generation models) are registered but
 //! report "unavailable" at execution time and default to disabled.
 
+pub mod artifact_management;
 pub mod ask_user;
 pub mod calculator;
 pub mod conversation_search;
@@ -48,6 +49,7 @@ pub fn build_registry() -> ToolRegistry {
     conversation_search::register(&mut reg);
     task_management::register(&mut reg);
     document_management::register(&mut reg);
+    artifact_management::register(&mut reg);
     delegate_to_agent::register(&mut reg);
     file_analysis::register(&mut reg);
     ask_user::register(&mut reg);
@@ -58,19 +60,20 @@ pub fn build_registry() -> ToolRegistry {
     python_sandbox::register(&mut reg);
 
     // ---- Tools gated on unavailable infrastructure (registered, disabled) ----
+    // Kept visible to the admin dashboard so the capability is discoverable, but
+    // never offered to a model: its closure always returns "not available".
+    //
+    // `document_creation` (a PDF/DOCX/XLSX stub) is deliberately NOT registered.
+    // It always reported "not available yet" while the working text-document
+    // tools (`create_document`/`read_document`/`edit_document`) sat beside it
+    // under a near-identical name, so the model kept picking the broken one. The
+    // real document path is `document_management`.
     reg.register(disabled_stub(
         "generate_video",
         "Generate video",
         "Generate a video with a configured video-generation model and authorized endpoint.",
         2,
         600,
-    ));
-    reg.register(disabled_stub(
-        "document_creation",
-        "Create document",
-        "Generate a PDF/DOCX/XLSX/CSV/TXT document attachment.",
-        3,
-        120,
     ));
 
     reg

@@ -36,6 +36,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/conversations/:id/messages/:mid", patch(edit_message))
         .route("/api/models", get(list_user_models))
         .route("/api/limits", get(get_my_limits))
+        .route("/api/usage", get(get_my_usage))
         .route("/api/chat/stream", post(stream_chat))
         .route("/api/chat/infer", post(infer_chat))
         // Local-data tool bridge result (Part 1): the browser posts back the result
@@ -126,19 +127,12 @@ struct ModelDto {
 
 impl From<models::Model> for ModelDto {
     fn from(m: models::Model) -> Self {
-        // The internal provider token is deliberately not exposed to the user
-        // frontend. ONLY the canonical default `logfare/auto` shows as a bare
-        // user-facing `auto`; every other model shows its real display name and a
-        // resolvable `provider/identifier` id, so the selector lists distinct
-        // models instead of collapsing everything to "auto".
-        let (display_name, full_id) = if m.provider == "logfare" && m.model_identifier == "auto" {
-            ("auto".to_string(), "auto".to_string())
-        } else {
-            (
-                m.display_name,
-                format!("{}/{}", m.provider, m.model_identifier),
-            )
-        };
+        // The internal provider token is deliberately never exposed to the user
+        // frontend. The user-facing id is the model's display name (the canonical
+        // Auto model keeps the bare name `auto`), so the selector lists distinct
+        // models without ever showing a provider id such as `logfare` or `fasfas`.
+        let full_id = models::user_model_id(&m);
+        let display_name = m.display_name.clone();
         // Parse the stored JSON array of input modalities, defaulting to text-only
         // when unset or unparseable.
         let input_modalities: Vec<&'static str> =
@@ -581,17 +575,87 @@ async fn list_user_models(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
 ) -> Result<Json<Vec<ModelDto>>, ApiError> {
+    // The chat selector lists only chat models. Image generation/edit/variation
+    // models stay granted for the image tools but are never offered here.
     let rows = models::models_for_user(&state.db, user.id).await?;
-    Ok(Json(rows.into_iter().map(Into::into).collect()))
+    // Capture the granted ids BEFORE `rows` is consumed below (the Auto gate
+    // needs them to check access to the administrator-approved list).
+    let granted_ids: std::collections::HashSet<i64> = rows.iter().map(|m| m.id).collect();
+    let mut out: Vec<ModelDto> = rows
+        .into_iter()
+        .filter(|m| m.supports_operation("chat"))
+        .map(Into::into)
+        .collect();
+
+    // Check if the admin has configured an approved Auto model list.
+    // If so, only offer Auto when the user has access to at least one model
+    // from that list. If no list is configured (empty), Auto is always available
+    // and will route through any granted+enabled model.
+    let approved = models::auto_model_ids(&state.db).await?;
+    let should_offer_auto = if approved.is_empty() {
+        // No restriction: Auto can use any granted model.
+        true
+    } else {
+        // Restriction active: only offer Auto if the user has access to at least
+        // one approved model.
+        approved.iter().any(|id| granted_ids.contains(id))
+    };
+
+    if should_offer_auto && !out.iter().any(|m| m.full_id == "auto") {
+        if let Some(auto) = models::find_model(&state.db, "logfare", "auto")
+            .await?
+            .filter(|m| m.enabled)
+        {
+            out.insert(0, auto.into());
+        } else {
+            out.insert(
+                0,
+                ModelDto {
+                    id: 0,
+                    display_name: "Auto".to_string(),
+                    full_id: "auto".to_string(),
+                    supports_tools: true,
+                    input_modalities: vec!["text", "image"],
+                    context_window: None,
+                    max_output_tokens: None,
+                },
+            );
+        }
+    }
+    Ok(Json(out))
+}
+
+/// The signed-in user's own usage and credit summary (account page).
+#[derive(Serialize)]
+struct MyUsageDto {
+    summary: crate::usage::wallet::WalletSummary,
+    by_model: Vec<crate::usage::wallet::ModelUsageTotal>,
+    grants: Vec<crate::usage::wallet::ActiveGrant>,
+}
+
+async fn get_my_usage(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+) -> Result<Json<MyUsageDto>, ApiError> {
+    let now = crate::auth::now_unix();
+    let summary = crate::usage::wallet::summary(&state.db, user.id, now)
+        .await
+        .map_err(|_| ApiError::internal())?;
+    let by_model = crate::usage::wallet::usage_by_model(&state.db, user.id, 20)
+        .await
+        .map_err(|_| ApiError::internal())?;
+    let grants = crate::usage::wallet::active_grants(&state.db, user.id)
+        .await
+        .map_err(|_| ApiError::internal())?;
+    Ok(Json(MyUsageDto {
+        summary,
+        by_model,
+        grants,
+    }))
 }
 
 #[derive(Serialize)]
 struct LimitsDto {
-    trial_request_limit: i64,
-    trial_requests_used: i64,
-    daily_request_limit: i64,
-    daily_requests_used: i64,
-    max_output_tokens: i64,
     max_concurrent_generations: i64,
     unlimited: bool,
 }
@@ -602,11 +666,6 @@ async fn get_my_limits(
 ) -> Result<Json<LimitsDto>, ApiError> {
     let limits = crate::usage::get_limits(&state.db, user.id).await?;
     Ok(Json(LimitsDto {
-        trial_request_limit: limits.trial_request_limit,
-        trial_requests_used: limits.trial_requests_used,
-        daily_request_limit: limits.daily_request_limit,
-        daily_requests_used: limits.daily_requests_used,
-        max_output_tokens: limits.max_output_tokens,
         max_concurrent_generations: limits.max_concurrent_generations,
         unlimited: limits.unlimited,
     }))
@@ -615,74 +674,199 @@ async fn get_my_limits(
 // ---------------------------------------------------------------------------
 // Handler
 // ---------------------------------------------------------------------------
-/// Resolve the "auto" model for a turn to a concrete, user-authorized, enabled,
-/// provider-available model — chosen deterministically (see `auto_router`). Returns
-/// the internal `provider/identifier` ref the generator needs, plus the friendly
-/// display name for any UI. Never exposes a provider id. If no candidate is usable,
-/// falls back to the user's fixed default model (today's behavior) vs. erroring.
-async fn resolve_auto_model(
+/// Approximate prompt-token estimate for the context-limit gate. `chars` is the
+/// total character count of the turn prompt (system + history + current message);
+/// a small fixed allowance covers the base system prompt and tool guidance.
+fn estimate_prompt_tokens(chars: usize) -> i64 {
+    // ~4 chars/token plus a ~1.5k-token allowance for the base system prompt and
+    // effort-mode/tool guidance that the generator injects.
+    const SYSTEM_ALLOWANCE_TOKENS: i64 = 1_500;
+    (chars as u64).div_ceil(4) as i64 + SYSTEM_ALLOWANCE_TOKENS
+}
+
+/// The full Auto resolution: the primary model ref/display, plus a ranked list of
+/// every usable candidate `(provider/identifier, provider box)` that forms the
+/// silent failover chain. The candidates are ordered best-first so the generator
+/// can try each in turn if the top one's upstream fails before streaming.
+pub struct AutoResolution {
+    pub primary_ref: String,
+    pub primary_display: String,
+    pub candidates: Vec<(String, crate::providers::ProviderBox)>,
+}
+
+/// Resolve the full ranked Auto candidate chain for this turn.
+///
+/// * Administrator-approved list configured → that priority order is the chain.
+/// * No list → deterministic scoring order over every granted+enabled model.
+/// * An explicit fallback model and the canonical Auto default are appended as
+///   last-resort candidates so a single failing upstream never hard-errors.
+pub async fn resolve_auto_candidates(
     state: &AppState,
+    providers: &crate::providers::ProviderRegistry,
     user_id: i64,
     has_images: bool,
     effort: Option<&str>,
-) -> Result<(String, String), ApiError> {
+    prompt: &str,
+    prompt_tokens_estimate: Option<i64>,
+) -> Result<AutoResolution, ApiError> {
     use crate::providers::traits::ProviderStatus;
 
-    let granted = models::models_for_user(&state.db, user_id).await?;
+    // Only chat-capable models may serve a chat turn. Image-generation/edit/
+    // variation models are granted to users (for the image tools) but cannot
+    // answer a chat request, so including them would route a text turn to a
+    // model that can only return an image — a hard failure.
+    let granted: Vec<models::Model> = models::models_for_user(&state.db, user_id)
+        .await?
+        .into_iter()
+        .filter(|m| m.supports_operation("chat"))
+        .collect();
+    // Restrict Auto to the administrator-approved set when one is configured. An
+    // empty set means "no restriction" (every granted model is eligible). The
+    // ids come back in the administrator's priority order. The list is
+    // intersected with the chat-capable grants above, so an image model added to
+    // the approved list is still never routed a chat turn.
+    let approved = models::auto_model_ids(&state.db).await?;
+    let candidates: Vec<models::Model> = if approved.is_empty() {
+        granted.clone()
+    } else {
+        approved
+            .iter()
+            .filter_map(|id| granted.iter().find(|m| m.id == *id).cloned())
+            .collect()
+    };
     let ctx = crate::auto_router::AutoContext {
         has_images,
         effort: effort.map(str::to_string),
+        prompt_chars: prompt.chars().count(),
+        looks_technical: crate::auto_router::looks_technical(prompt),
+        // Token estimate for the context-limit eligibility gate. Callers pass the
+        // best estimate they have of the LLM's real prompt size (history +
+        // current message + a system-prompt allowance). `None` disables the gate
+        // for this turn (never over-exclude on an unknown prompt).
+        estimated_prompt_tokens: prompt_tokens_estimate,
+        // Measured benchmark scores (strength/speed/reliability) loaded once per
+        // turn; empty when benchmarking hasn't run yet, in which case the router
+        // falls back to its static rules unchanged.
+        measured: crate::auto_probe::load_measured_scores(&state.db).await,
     };
     let auto_cfg = crate::auto_router::AutoRouterConfig::load(&state.db).await;
-    let _candidate_count = auto_cfg.candidate_count as usize;
-    let failover_enabled = auto_cfg.failover_enabled;
     // Availability check: a candidate's provider must be Configured to be usable.
     let avail = |provider: &str| -> bool {
-        state
-            .providers
+        providers
             .get(provider)
             .map(|p| p.availability().status == ProviderStatus::Configured)
             .unwrap_or(false)
     };
-    if let Some(best) = crate::auto_router::best_with_config(&granted, &ctx, &avail, &auto_cfg) {
-        let display = crate::auto_router::friendly_name(best);
+
+    // Build the ranked candidate list (best first). This is the failover chain.
+    let ranked: Vec<&models::Model> = if approved.is_empty() {
+        crate::auto_router::rank_with_config(&candidates, &ctx, &auto_cfg)
+    } else {
+        // Administrator priority list: the enumeration order IS the chain.
+        priority_order(&candidates, &ctx, &auto_cfg)
+    };
+
+    // Materialize the provider-backed candidates (skip providers not configured).
+    let mut chain: Vec<(String, crate::providers::ProviderBox)> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut primary_model: Option<models::Model> = None;
+    for m in &ranked {
+        let model_ref = format!("{}/{}", m.provider, m.model_identifier);
+        if !seen.insert(model_ref.clone()) {
+            continue;
+        }
+        if let Some(boxed) = providers.get(&m.provider) {
+            if avail(&m.provider) {
+                if primary_model.is_none() {
+                    primary_model = Some((*m).clone());
+                }
+                chain.push((model_ref, boxed.clone()));
+            }
+        }
+    }
+
+    // An explicit fallback model may extend service when no routed candidate
+    // provider is usable. Only accepted in provider/identifier form.
+    if !auto_cfg.fallback_model.is_empty() && primary_model.is_none() {
+        if let Some((provider, ident)) = auto_cfg.fallback_model.split_once('/') {
+            if let Some(provider_box) = providers.get(provider) {
+                if avail(provider) {
+                    let m = granted
+                        .iter()
+                        .find(|m| m.provider == provider && m.model_identifier == ident);
+                    if let Some(m) = m {
+                        primary_model = Some(m.clone());
+                    }
+                    chain.push((auto_cfg.fallback_model.clone(), provider_box.clone()));
+                }
+            }
+        }
+    }
+
+    if let Some(best) = primary_model {
+        let display = crate::auto_router::friendly_name(&best);
         let internal = format!("{}/{}", best.provider, best.model_identifier);
-        return Ok((internal, display));
+        tracing::info!(
+            user_id,
+            auto = true,
+            provider = %best.provider,
+            model = %best.model_identifier,
+            candidates = chain.len(),
+            "auto mode resolved model"
+        );
+        return Ok(AutoResolution {
+            primary_ref: internal,
+            primary_display: display,
+            candidates: chain,
+        });
     }
-    // An explicit fallback may preserve service even when no routed candidate
-    // provider is currently usable.  It is only accepted in provider/identifier form.
-    if !failover_enabled && !auto_cfg.fallback_model.is_empty() {
-        let (provider, ident) = auto_cfg.fallback_model.split_once('/').unwrap();
-        if let Some(m) = granted
+
+    // No usable Auto candidate → fall back to the canonical Auto model, which is
+    // always available to every account (see `list_user_models`).
+    let (internal, m) = models::resolve_user_model(&state.db, user_id, "auto").await?;
+    tracing::info!(
+        user_id,
+        auto = true,
+        fallback_default = true,
+        "auto mode fell back to the user's default model"
+    );
+    // Include the default model's provider in the chain so the turn can still run.
+    let mut chain = chain;
+    if let Some(provider_box) = providers.get(&m.provider) {
+        chain.push((internal.clone(), provider_box.clone()));
+    }
+    Ok(AutoResolution {
+        primary_ref: internal,
+        primary_display: models::user_facing_name(&m),
+        candidates: chain,
+    })
+}
+
+/// The administrator-priority ordering as a ranked slice (highest priority
+/// first), respecting image eligibility. Returns the FULL ordered set (not just
+/// the first), so it can seed the failover chain.
+fn priority_order<'a>(
+    candidates: &'a [models::Model],
+    ctx: &crate::auto_router::AutoContext,
+    cfg: &crate::auto_router::AutoRouterConfig,
+) -> Vec<&'a models::Model> {
+    let mut eligible: Vec<&models::Model> = candidates.iter().collect();
+    if ctx.has_images {
+        let vision: Vec<&models::Model> = eligible
             .iter()
-            .find(|m| m.provider == provider && m.model_identifier == ident)
-        {
-            if avail(provider) {
-                return Ok((
-                    auto_cfg.fallback_model.clone(),
-                    crate::auto_router::friendly_name(m),
-                ));
-            }
+            .copied()
+            .filter(|m| m.accepts_image_input())
+            .collect();
+        if !vision.is_empty() {
+            eligible = vision;
+        } else if !cfg.allow_text_fallback_for_images {
+            return Vec::new();
         }
     }
-    if !auto_cfg.fallback_model.is_empty() {
-        let (provider, ident) = auto_cfg.fallback_model.split_once('/').unwrap();
-        if let Some(m) = granted
-            .iter()
-            .find(|m| m.provider == provider && m.model_identifier == ident)
-        {
-            if avail(provider) {
-                return Ok((
-                    auto_cfg.fallback_model.clone(),
-                    crate::auto_router::friendly_name(m),
-                ));
-            }
-        }
+    if !cfg.failover_enabled {
+        eligible.truncate(1);
     }
-    // No usable Auto candidate → fall back to the user's fixed default model. The
-    // default is guaranteed granted to every user at signup (auth/service.rs).
-    let (internal, _m) = models::resolve_user_model(&state.db, user_id, "auto").await?;
-    Ok((internal, "auto".to_string()))
+    eligible
 }
 
 /// The streaming chat endpoint (SSE).
@@ -695,20 +879,46 @@ async fn stream_chat(
     // the internal provider/identifier and enforce access before streaming.
     // "auto" is a REAL model router now (not a fixed alias): pick the best
     // available granted+enabled model for this turn (effort + modality aware).
+    // The provider registry is built ONCE and shared with the generator below —
+    // building it is the most expensive per-request step (DB reads + client
+    // construction), so resolve + generate must not do it twice.
     let auto_routed = body.model == "auto";
-    let internal_model = if auto_routed {
+    let providers = Arc::new(crate::providers::build_registry_db(&state.config, &state.db).await);
+    let (internal_model, failover_provider) = if auto_routed {
         let has_images = body
             .attachments
             .iter()
             .any(|a| a.mime.starts_with("image/"));
-        resolve_auto_model(&state, user.id, has_images, body.thinking_level.as_deref())
-            .await?
-            .0
+        let resolution = resolve_auto_candidates(
+            &state,
+            &providers,
+            user.id,
+            has_images,
+            body.thinking_level.as_deref(),
+            &body.content,
+            Some(estimate_prompt_tokens(body.content.chars().count())),
+        )
+        .await?;
+        // Build the silent failover chain: when one candidate's upstream fails
+        // before streaming, the next is tried transparently — the user never sees
+        // a hard error for a single bad model.
+        let failover = if resolution.candidates.len() > 1 {
+            Some(Arc::new(
+                crate::providers::rotate::FailoverProvider::new(
+                    "auto",
+                    resolution.candidates.clone(),
+                )
+                .with_db(state.db.clone()),
+            ) as crate::providers::ProviderBox)
+        } else {
+            None
+        };
+        (resolution.primary_ref, failover)
     } else {
         // Manual selection preserved: resolve the named model normally.
         let (internal_ref, _model) =
             models::resolve_user_model(&state.db, user.id, &body.model).await?;
-        internal_ref
+        (internal_ref, None)
     };
 
     // Channel attachments through server-side validation (MIME allowlist + size
@@ -725,17 +935,9 @@ async fn stream_chat(
     }
 
     let upload = state.config.upload;
-    let attachments = decode_attachments(
-        &body.attachments,
-        upload.max_per_file_bytes,
-        upload.max_total_bytes,
-        upload.max_files,
-    )
-    .map_err(ApiError::bad_request)?;
-
-    // Bound concurrent in-memory uploads. Acquire a permit before holding the
-    // decoded buffers; it is released when the request (and its stream) drops.
-    let upload_permit = if !attachments.is_empty() {
+    let upload_permit = if body.attachments.is_empty() {
+        None
+    } else {
         match state.uploads.clone().acquire_owned().await {
             Ok(p) => Some(p),
             Err(_) => {
@@ -746,9 +948,14 @@ async fn stream_chat(
                 ))
             }
         }
-    } else {
-        None
     };
+    let attachments = decode_attachments(
+        &body.attachments,
+        upload.max_per_file_bytes,
+        upload.max_total_bytes,
+        upload.max_files,
+    )
+    .map_err(ApiError::bad_request)?;
 
     // Ensure a conversation exists (create on the fly if none given).
     let conversation_id = match body.conversation_id {
@@ -772,12 +979,13 @@ async fn stream_chat(
         reasoning_effort: thinking_effort(body.thinking_level.as_deref()),
         attachments,
         upload_permit,
+        failover_provider,
     };
 
     let generator = Generator::new(
         state.db,
         state.config,
-        state.providers,
+        providers,
         state.tools,
         state.local_tools.clone(),
     );
@@ -874,18 +1082,49 @@ async fn infer_chat(
     // Resolve the model (server-authoritative; never trust client-supplied access).
     // "auto" is a real router: pick the best available granted+enabled model for
     // this turn (effort + modality aware). Manual selection is preserved.
+    // The registry is built once and shared with the generator (see stream_chat).
     let auto_routed = body.model == "auto";
-    let internal_model = if auto_routed {
+    let providers = Arc::new(crate::providers::build_registry_db(&state.config, &state.db).await);
+    let (internal_model, failover_provider) = if auto_routed {
         let has_images = body
             .attachments
             .iter()
             .any(|a| a.mime.starts_with("image/"));
-        resolve_auto_model(&state, user.id, has_images, body.thinking_level.as_deref())
-            .await?
-            .0
+        // The stateless path knows the full turn prompt (client-supplied history +
+        // the current message), so the context-limit gate can judge accurately.
+        let full_prompt_chars: usize = body.content.chars().count()
+            + context
+                .iter()
+                .map(|m| m.content.chars().count())
+                .sum::<usize>();
+        let resolution = resolve_auto_candidates(
+            &state,
+            &providers,
+            user.id,
+            has_images,
+            body.thinking_level.as_deref(),
+            &body.content,
+            Some(estimate_prompt_tokens(full_prompt_chars)),
+        )
+        .await?;
+        // Build the silent failover chain: when one candidate's upstream fails
+        // before streaming, the next is tried transparently — the user never sees
+        // a hard error for a single bad model.
+        let failover = if resolution.candidates.len() > 1 {
+            Some(Arc::new(
+                crate::providers::rotate::FailoverProvider::new(
+                    "auto",
+                    resolution.candidates.clone(),
+                )
+                .with_db(state.db.clone()),
+            ) as crate::providers::ProviderBox)
+        } else {
+            None
+        };
+        (resolution.primary_ref, failover)
     } else {
         let (internal_ref, _) = models::resolve_user_model(&state.db, user.id, &body.model).await?;
-        internal_ref
+        (internal_ref, None)
     };
 
     // Validate + decode attachments (in-memory only).
@@ -899,14 +1138,9 @@ async fn infer_chat(
         ));
     }
     let upload = state.config.upload;
-    let attachments = decode_attachments(
-        &body.attachments,
-        upload.max_per_file_bytes,
-        upload.max_total_bytes,
-        upload.max_files,
-    )
-    .map_err(ApiError::bad_request)?;
-    let upload_permit = if !attachments.is_empty() {
+    let upload_permit = if body.attachments.is_empty() {
+        None
+    } else {
         match state.uploads.clone().acquire_owned().await {
             Ok(p) => Some(p),
             Err(_) => {
@@ -917,9 +1151,14 @@ async fn infer_chat(
                 ))
             }
         }
-    } else {
-        None
     };
+    let attachments = decode_attachments(
+        &body.attachments,
+        upload.max_per_file_bytes,
+        upload.max_total_bytes,
+        upload.max_files,
+    )
+    .map_err(ApiError::bad_request)?;
 
     let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
 
@@ -939,11 +1178,12 @@ async fn infer_chat(
         reasoning_effort: thinking_effort(body.thinking_level.as_deref()),
         attachments,
         upload_permit,
+        failover_provider,
     };
     let generator = Generator::new(
         state.db.clone(),
         state.config.clone(),
-        state.providers.clone(),
+        providers,
         state.tools.clone(),
         state.local_tools.clone(),
     );

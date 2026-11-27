@@ -4,23 +4,140 @@
 // granted and enabled for, then picks the best one. Nothing here calls a model.
 // Every weight, tie-break and eligibility rule the router uses is editable here,
 // plus per-effort profiles so Low can prefer speed while Ultra prefers reasoning.
-import { useEffect, useState } from 'react'
-import { adminApi, type AutoRouterConfig } from '../lib/api'
+import { useEffect, useRef, useState } from 'react'
+import {
+  adminApi,
+  type AdminModel,
+  type AutoRouterConfig,
+  type BenchmarkRunSummary,
+  type BenchmarkScoreEntry,
+} from '../lib/api'
 import { errorMessage } from '../lib/mutation'
 import { useToast } from '../lib/toast'
 
 const inputCls =
   'w-full rounded-lg border border-surface-3 bg-surface-0 px-2.5 py-1.5 text-sm text-ink-900 outline-none focus:border-brand-400'
 
+/** A thin 0..100 score bar (labeled with the numeric value). */
+function ScoreBar({ label, value, title }: { label: string; value: number; title: string }) {
+  const pct = Math.max(0, Math.min(100, value))
+  return (
+    <div className="min-w-0" title={title}>
+      <div className="mb-0.5 flex items-baseline justify-between gap-2">
+        <span className="text-[11px] font-medium text-ink-500">{label}</span>
+        <span className="text-[11px] tabular-nums text-ink-700">{pct.toFixed(0)}</span>
+      </div>
+      <div className="h-1.5 overflow-hidden rounded-full bg-surface-3">
+        <div className="h-full rounded-full bg-brand-500" style={{ width: `${pct}%` }} />
+      </div>
+    </div>
+  )
+}
+
 export function AutoTab() {
   const [config, setConfig] = useState<AutoRouterConfig | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
+  const [models, setModels] = useState<AdminModel[]>([])
+  const [approved, setApproved] = useState<number[]>([])
+  const [approvedSaving, setApprovedSaving] = useState(false)
+  const [scores, setScores] = useState<BenchmarkScoreEntry[]>([])
+  const [probing, setProbing] = useState(false)
+  const [probeSummary, setProbeSummary] = useState<BenchmarkRunSummary | null>(null)
+  /** Live per-model benchmark progress (model_id → ticks while probing). */
+  const [probeProgress, setProbeProgress] = useState<
+    { model_id: number; passed: number; wrong: number; noReply: number; done: boolean }[]
+  >([])
+  /** The ranked, per-model result from the most recent streaming sweep. */
+  const [ranking, setRanking] = useState<
+    Array<{ model_id: number; strength: number; speed: number; reliability: number; samples: number; avg_latency_ms: number | null; avg_tokens_per_sec: number | null }>
+  >([])
+  const cancelRef = useRef<(() => void) | null>(null)
   const toast = useToast()
+
+  const refreshScores = () => {
+    void adminApi.getBenchmarkScores().then(setScores).catch(() => setScores([]))
+  }
 
   useEffect(() => {
     void adminApi.getAutoConfig().then(setConfig).catch((e) => setError(errorMessage(e)))
+    void adminApi.models().then(setModels).catch(() => setModels([]))
+    void adminApi.getAutoModels().then(setApproved).catch(() => setApproved([]))
+    refreshScores()
   }, [])
+
+  /** Run a full benchmark sweep right now (real, cheap probe calls) with LIVE
+ *  progress streamed back: which model is being measured, pass/fail per probe,
+ *  and — on completion — the ranked per-model scores. */
+  const runProbes = () => {
+    setProbing(true)
+    setProbeSummary(null)
+    setRanking([])
+    setProbeProgress([])
+    cancelRef.current?.()
+    cancelRef.current = adminApi.streamBenchmarkNow({
+      onStart: (models) =>
+        setProbeProgress(models.map((m) => ({ model_id: m.model_id, passed: 0, wrong: 0, noReply: 0, done: false }))),
+      onProbe: (p) =>
+        setProbeProgress((cur) => {
+          // Map a model_ref (provider/identifier) back to its model id via `models`.
+          const m = models.find((x) => `${x.provider}/${x.model_identifier}` === p.model_ref)
+          const match = cur.find((row) => m ? row.model_id === m.id : false)
+          if (!match) return cur
+          const next = { ...match }
+          if (p.passed) next.passed += 1
+          else if (p.responded) next.wrong += 1
+          else next.noReply += 1
+          return cur.map((row) => (row.model_id === match.model_id ? next : row))
+        }),
+      onComplete: (r) => {
+        setProbeSummary(r.summary)
+        setRanking(r.ranking)
+        refreshScores()
+        toast.success('Benchmark complete')
+        setProbing(false)
+      },
+      onError: (e) => {
+        setError(errorMessage(e))
+        setProbing(false)
+      },
+    })
+  }
+
+  useEffect(() => () => cancelRef.current?.(), [])
+
+  /** Add a model at the end of the priority list (lowest priority). */
+  const addApproved = (id: number) => {
+    setApproved((cur) => (cur.includes(id) ? cur : [...cur, id]))
+  }
+
+  /** Remove a model from the approved/priority list. */
+  const removeApproved = (id: number) => {
+    setApproved((cur) => cur.filter((x) => x !== id))
+  }
+
+  /** Swap a model with its neighbour, giving it higher (-1) or lower (+1) priority. */
+  const moveApproved = (idx: number, dir: -1 | 1) => {
+    setApproved((cur) => {
+      const next = [...cur]
+      const j = idx + dir
+      if (j < 0 || j >= next.length) return cur
+      ;[next[idx], next[j]] = [next[j], next[idx]]
+      return next
+    })
+  }
+
+  const saveApproved = async () => {
+    setApprovedSaving(true)
+    try {
+      setApproved(await adminApi.setAutoModels(approved))
+      toast.success('Auto model list saved')
+    } catch (e) {
+      setError(errorMessage(e))
+    } finally {
+      setApprovedSaving(false)
+    }
+  }
 
   const num = (key: keyof AutoRouterConfig, label: string, hint?: string) => (
     <label className="block text-sm">
@@ -95,6 +212,95 @@ export function AutoTab() {
       </p>
 
       <section className="space-y-3">
+        <h3 className="text-sm font-semibold text-ink-900">Approved Auto models</h3>
+        <p className="text-[12px] text-ink-400">
+          Pick a model from the catalog to add it to Auto's candidate list. The list
+          order IS the pick priority: the first entry is Auto's first choice, the next
+          one is used when the first is unavailable (failover), and so on. Use the
+          arrows to rearrange. An empty list means Auto may use any model the account
+          is granted.
+        </p>
+
+        {approved.length > 0 && (
+          <div className="rounded-lg border border-surface-2">
+            {approved.map((id, idx) => {
+              const m = models.find((x) => x.id === id)
+              if (!m) return null
+              return (
+                <div
+                  key={id}
+                  className="flex items-center gap-2 border-b border-surface-2 px-3 py-2 text-sm last:border-0"
+                >
+                  <span className="w-6 shrink-0 text-center text-[11px] tabular-nums text-ink-400">{idx + 1}</span>
+                  <span className="min-w-0 flex-1 truncate text-ink-700">{m.display_name}</span>
+                  <span className="text-[10px] text-ink-400 font-mono">{m.provider}/{m.model_identifier}</span>
+                  {!m.enabled && <span className="text-[11px] text-ink-400">disabled</span>}
+                  <button
+                    onClick={() => moveApproved(idx, -1)}
+                    disabled={idx === 0 || approvedSaving}
+                    className="rounded p-1 text-ink-400 hover:bg-surface-3 hover:text-ink-700 disabled:opacity-30"
+                    title="Move up (higher priority)"
+                    aria-label={`Raise priority of ${m.display_name}`}
+                  >
+                    ↑
+                  </button>
+                  <button
+                    onClick={() => moveApproved(idx, 1)}
+                    disabled={idx === approved.length - 1 || approvedSaving}
+                    className="rounded p-1 text-ink-400 hover:bg-surface-3 hover:text-ink-700 disabled:opacity-30"
+                    title="Move down (lower priority)"
+                    aria-label={`Lower priority of ${m.display_name}`}
+                  >
+                    ↓
+                  </button>
+                  <button
+                    onClick={() => removeApproved(id)}
+                    disabled={approvedSaving}
+                    className="rounded p-1 text-ink-400 hover:bg-red-500/10 hover:text-red-500 disabled:opacity-30"
+                    title="Remove from Auto"
+                    aria-label={`Remove ${m.display_name} from Auto`}
+                  >
+                    ×
+                  </button>
+                </div>
+              )
+            })}
+          </div>
+        )}
+
+        <div className="max-h-64 overflow-y-auto rounded-lg border border-surface-2">
+          {models.length === 0 ? (
+            <div className="px-3 py-3 text-sm text-ink-400">No models in the catalog.</div>
+          ) : (
+            models
+              .filter((m) => !approved.includes(m.id))
+              .map((m) => (
+                <button
+                  key={m.id}
+                  onClick={() => addApproved(m.id)}
+                  disabled={approvedSaving}
+                  className="flex w-full cursor-pointer items-center gap-2 border-b border-surface-2 px-3 py-2 text-left text-sm last:border-0 hover:bg-surface-2 disabled:opacity-50"
+                >
+                  <span className="inline-flex h-4 w-4 items-center justify-center rounded-full border border-brand-400 text-[10px] font-bold text-brand-600">
+                    +
+                  </span>
+                  <span className="min-w-0 flex-1 truncate text-ink-700">{m.display_name}</span>
+                  <span className="text-[10px] text-ink-400 font-mono">{m.provider}/{m.model_identifier}</span>
+                  {!m.enabled && <span className="text-[11px] text-ink-400">disabled</span>}
+                </button>
+              ))
+          )}
+        </div>
+        <button
+          onClick={() => void saveApproved()}
+          disabled={approvedSaving}
+          className="rounded-lg bg-brand-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-brand-500 disabled:opacity-50"
+        >
+          {approvedSaving ? 'Saving…' : 'Save Auto model list'}
+        </button>
+      </section>
+
+      <section className="space-y-3">
         <h3 className="text-sm font-semibold text-ink-900">Global profile</h3>
         <div className="grid gap-4 sm:grid-cols-2">
           <label className="block text-sm">
@@ -162,12 +368,184 @@ export function AutoTab() {
         </div>
       </section>
 
+      <section className="space-y-3">
+        <h3 className="text-sm font-semibold text-ink-900">Context limits</h3>
+        <p className="text-[12px] text-ink-400">
+          Auto estimates the turn's input size and skips models whose context window
+          cannot fit the prompt plus the output reserve. Models without a known window
+          remain eligible; if none fit, Auto picks the largest available window.
+        </p>
+        <div className="grid gap-4 sm:grid-cols-2">
+          {check('enforce_context_limits', 'Enforce model context limits', 'Avoids sending a turn to a model whose context window is too small.')}
+          {num('context_reserve_output', 'Output reserve (tokens)', 'Space kept for the model’s response when checking the context window.')}
+        </div>
+      </section>
+
+      <section className="space-y-3">
+        <h3 className="text-sm font-semibold text-ink-900">Measured benchmark scores</h3>
+        <p className="text-[12px] text-ink-400">
+          Auto periodically sends short, graded probe prompts to every enabled model
+          and measures how often it answers correctly (strength), how fast it replies
+          (speed, tokens/sec) and how often it responds without an error (reliability).
+          The scores below are added to the static weights when ranking; a model with
+          too few samples is ignored until it has enough.
+        </p>
+
+        <div className="rounded-lg border border-surface-2">
+          {scores.length === 0 ? (
+            <div className="px-3 py-3 text-sm text-ink-400">
+              No benchmark data yet — run a sweep below to measure the enabled models.
+            </div>
+          ) : (
+            scores.map((s) => {
+              const m = models.find((x) => x.id === s.model_id)
+              return (
+                <div
+                  key={s.model_id}
+                  className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b border-surface-2 px-3 py-2 text-sm last:border-0"
+                >
+                  <span className="min-w-0 flex-1 truncate text-ink-700">
+                    {m ? m.display_name : `model #${s.model_id}`}
+                    {m && (
+                      <span className="ml-2 text-[10px] font-mono text-ink-400">
+                        {m.provider}/{m.model_identifier}
+                      </span>
+                    )}
+                  </span>
+                  <span className="w-40">
+                    <ScoreBar label="Strength" value={s.strength} title="Graded-answer accuracy" />
+                  </span>
+                  <span className="w-36">
+                    <ScoreBar label="Speed" value={s.speed} title="Throughput (tokens/sec)" />
+                  </span>
+                  <span className="w-36">
+                    <ScoreBar label="Reliability" value={s.reliability} title="Responded without error" />
+                  </span>
+                  <span className="w-28 text-right text-[11px] tabular-nums text-ink-400">
+                    {s.samples} samples
+                    {s.avg_latency_ms != null && (
+                      <span className="block">{(s.avg_latency_ms / 1000).toFixed(1)}s avg</span>
+                    )}
+                  </span>
+                </div>
+              )
+            })
+          )}
+        </div>
+
+        <div className="flex items-center gap-3">
+          <button
+            onClick={() => void runProbes()}
+            disabled={probing}
+            className="rounded-lg bg-brand-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-brand-500 disabled:opacity-50"
+          >
+            {probing ? 'Running probes…' : 'Run benchmark now'}
+          </button>
+          {probing && (
+            <button
+              onClick={() => cancelRef.current?.()}
+              className="rounded-lg border border-surface-3 px-3 py-1.5 text-sm text-ink-600 hover:bg-surface-2"
+            >
+              Stop
+            </button>
+          )}
+          {probeSummary && (
+            <span className="text-[12px] text-ink-500" data-testid="benchmark-summary">
+              {probeSummary.models} models · {probeSummary.probes} probes ·{' '}
+              {probeSummary.passed} passed · {probeSummary.failures} failed
+            </span>
+          )}
+        </div>
+
+        {/* Live per-model progress while probing (streamed from the sweep). */}
+        {probing && probeProgress.length > 0 && (
+          <div className="rounded-lg border border-surface-2" data-testid="benchmark-progress">
+            {probeProgress.map((row, i) => {
+              const m = models.find((x) => x.id === row.model_id)
+              return (
+                <div
+                  key={row.model_id}
+                  className="flex items-center gap-2 border-b border-surface-2 px-3 py-1.5 text-sm last:border-0"
+                >
+                  <span className="w-6 shrink-0 text-center text-[11px] tabular-nums text-ink-400">{i + 1}</span>
+                  <span className="min-w-0 flex-1 truncate text-ink-700">
+                    {m ? m.display_name : `model #${row.model_id}`}
+                  </span>
+                  <span className="text-[11px] tabular-nums text-ink-500" data-testid={`probe-tick-${row.model_id}`}>
+                    ✓ {row.passed} passed · ✗ {row.wrong} wrong · — {row.noReply} no reply
+                  </span>
+                </div>
+              )
+            })}
+          </div>
+        )}
+
+        {/* Ranked result: which model Auto will pick and how each scored. */}
+        {ranking.length > 0 && (
+          <div className="rounded-lg border border-surface-2" data-testid="benchmark-ranking">
+            <div className="border-b border-surface-2 px-3 py-2 text-sm font-semibold text-ink-900">
+              Auto's measured ranking
+            </div>
+            {ranking.map((r, i) => {
+              const m = models.find((x) => x.id === r.model_id)
+              const total = r.strength + r.speed + r.reliability
+              return (
+                <div
+                  key={r.model_id}
+                  className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b border-surface-2 px-3 py-2 text-sm last:border-0"
+                >
+                  <span className="w-6 shrink-0 text-center text-[11px] tabular-nums text-ink-400">
+                    {i === 0 ? '★' : i + 1}
+                  </span>
+                  <span className="min-w-0 flex-1 truncate text-ink-700">
+                    {m ? m.display_name : `model #${r.model_id}`}
+                    {i === 0 && (
+                      <span className="ml-2 rounded-full bg-brand-500/15 px-2 py-px text-[10px] font-semibold text-brand-600">
+                        Auto pick
+                      </span>
+                    )}
+                  </span>
+                  <span className="w-28">
+                    <ScoreBar label="Strength" value={r.strength} title="Graded-answer accuracy" />
+                  </span>
+                  <span className="w-24">
+                    <ScoreBar label="Speed" value={r.speed} title="Throughput (tokens/sec)" />
+                  </span>
+                  <span className="w-24">
+                    <ScoreBar label="Reliability" value={r.reliability} title="Responded without error" />
+                  </span>
+                  <span className="w-28 text-right text-[11px] tabular-nums text-ink-400" title="Combined measured score">
+                    {total.toFixed(0)}/300 · {r.samples} samples
+                  </span>
+                </div>
+              )
+            })}
+          </div>
+        )}
+
+        <p className="text-[11px] text-ink-400">
+          Probing makes small real inference calls to each enabled model. The automatic
+          schedule sends one rotating probe per model every 10 minutes
+          (config: <code>SING_AUTO_PROBE_ENABLED</code>, default off);
+          this button runs a full sweep once immediately. Real user turns also feed the
+          speed and reliability scores, so the numbers improve without probing.
+        </p>
+
+        <div className="grid gap-4 sm:grid-cols-2">
+          {check('use_measured_scores', 'Use measured scores in ranking', 'Adds strength/speed/reliability to the static weights below.')}
+          {num('min_samples_for_measured', 'Min samples to trust', 'A model needs at least this many probe samples before its scores count.')}
+          {num('strength_weight', 'Strength weight', 'Points added at score 100 for graded accuracy.')}
+          {num('speed_weight', 'Speed weight', 'Points added at score 100 for tokens/sec.')}
+          {num('reliability_weight', 'Reliability weight', 'Points added at score 100 for responding without error.')}
+        </div>
+      </section>
+
       <label className="block text-sm">
         <span className="mb-1 block font-medium text-ink-700">Fallback model (provider/identifier)</span>
         <input
           value={config.fallback_model}
           onChange={(e) => setConfig({ ...config, fallback_model: e.target.value })}
-          placeholder="logfare/auto"
+          placeholder="provider/model"
           className={`${inputCls} font-mono`}
         />
       </label>

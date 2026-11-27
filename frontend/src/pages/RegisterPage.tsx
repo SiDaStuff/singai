@@ -102,7 +102,7 @@ export function RegisterPage({ onDone }: { onDone: () => void }) {
           {busy ? 'Creating account…' : 'Create account'}
         </button>
         <p className="text-center text-xs text-ink-400">
-          New accounts start with a limited trial allowance.
+          You'll finish setup (terms, privacy and preferences) right after creating your account.
         </p>
       </form>
     </AuthShell>

@@ -5,11 +5,13 @@ import 'fake-indexeddb/auto'
 import { describe, it, expect, beforeEach, vi } from 'vitest'
 import { openDB, closeDB, DB_NAME } from '../storage/database'
 import * as msgs from '../storage/messages'
+import * as convs from '../storage/conversations'
 import * as mem from '../storage/memories'
 import { newId } from '../storage/interface'
 import type { LocalToolRequest } from '../api'
 import { executeLocalTool } from '../localTools'
 import * as tp from '../storage/taskPlans'
+import * as docs from '../storage/documents'
 
 // The executor closure isn't exported; expose it via a small internal seam.
 vi.mock('../api', async (importOriginal) => {
@@ -32,14 +34,33 @@ beforeEach(async () => {
   vi.clearAllMocks()
 })
 
-async function seedMsg(aid: string, cid: string, content: string, role: 'user' | 'assistant') {
+async function seedMsg(
+  aid: string,
+  cid: string,
+  content: string,
+  role: 'user' | 'assistant',
+  createdAt?: number,
+) {
   await msgs.putMessage(aid, {
     id: newId(),
     accountId: aid,
     conversationId: cid,
     role,
     content,
-    createdAt: Date.now(),
+    createdAt: createdAt ?? Date.now(),
+  })
+}
+
+async function seedConversation(aid: string, cid: string, updatedAt?: number) {
+  const now = updatedAt ?? Date.now()
+  await convs.putConversation(aid, {
+    id: cid,
+    accountId: aid,
+    title: cid,
+    pinned: false,
+    archived: false,
+    createdAt: now,
+    updatedAt: now,
   })
 }
 
@@ -83,6 +104,7 @@ describe('local tool bridge executor', () => {
   it('conversation_search finds matching local messages and bounds results', async () => {
     const aid = 'acct-1'
     const cid = newId()
+    await seedConversation(aid, cid)
     await seedMsg(aid, cid, 'The cat sat on the mat', 'user')
     await seedMsg(aid, cid, 'I like cats', 'assistant')
     await seedMsg(aid, cid, 'unrelated weather', 'user')
@@ -90,6 +112,36 @@ describe('local tool bridge executor', () => {
     const res = await executeLocalTool(aid, cid, req) as Array<{ preview: string }>
     expect(res.length).toBe(2)
     expect(res.every((x) => typeof x.preview === 'string')).toBe(true)
+  })
+
+  it('conversation_search and historical_message_retrieval span ALL conversations', async () => {
+    const aid = 'acct-multi'
+    const older = newId()
+    const active = newId()
+    await seedConversation(aid, older, 1_000)
+    await seedConversation(aid, active, 2_000)
+    await seedMsg(aid, older, 'my bike lock code is 4321', 'user', 1_000)
+    await seedMsg(aid, active, 'nothing relevant here', 'user', 2_000)
+
+    // A search issued from the ACTIVE conversation must still find the older one.
+    const found = await executeLocalTool(aid, active, {
+      request_id: 'r', tool_id: 'conversation_search', args: { query: 'bike lock' },
+    }) as Array<{ conversationId: string; preview: string }>
+    expect(found.length).toBe(1)
+    expect(found[0]!.conversationId).toBe(older)
+
+    // Historical retrieval is also account-wide, not conversation-bound.
+    const hist = await executeLocalTool(aid, active, {
+      request_id: 'r', tool_id: 'historical_message_retrieval', args: { query: 'bike lock' },
+    }) as Array<{ conversationId: string; content: string }>
+    expect(hist.length).toBe(1)
+    expect(hist[0]!.conversationId).toBe(older)
+
+    // Without a query it returns recent messages across conversations, newest first.
+    const recent = await executeLocalTool(aid, active, {
+      request_id: 'r', tool_id: 'historical_message_retrieval', args: { limit: 2 },
+    }) as Array<{ conversationId: string }>
+    expect(recent.map((m) => m.conversationId)).toEqual([active, older])
   })
 
   it('wrong tool id returns an error, not a crash', async () => {
@@ -290,6 +342,33 @@ describe('local tool bridge: persistent documents', () => {
     expect(after.content).not.toContain('First draft.')
   })
 
+  it('stores a complete large document in one call and preserves literal replacement text', async () => {
+    const content = '<html><body><pre>' + 'Complete source line.\n'.repeat(5_000) + '</pre><p>REPLACE_ME</p></body></html>'
+    const created = await executeLocalTool(aid, cid, req('create_document', {
+      name: 'complete.html', kind: 'html', content,
+    })) as { ok?: boolean; size?: number }
+    expect(created.ok).toBe(true)
+    expect(created.size).toBe(content.length)
+    expect((await docs.getDocument(aid, 'complete.html', cid))?.content).toBe(content)
+
+    // JavaScript replacement patterns are ordinary document text, especially
+    // in generated code. They must not duplicate the match or surrounding file.
+    const replacement = "$& $$ $` $' ${price}"
+    const edited = await executeLocalTool(aid, cid, req('edit_document', {
+      name: 'complete.html', search: 'REPLACE_ME', replace: replacement,
+    })) as { ok?: boolean }
+    expect(edited.ok).toBe(true)
+    expect((await docs.getDocument(aid, 'complete.html', cid))?.content)
+      .toBe(content.split('REPLACE_ME').join(replacement))
+  })
+
+  it('rejects missing document content without overwriting a saved file', async () => {
+    await executeLocalTool(aid, cid, req('create_document', { name: 'safe.txt', kind: 'text', content: 'Keep this.' }))
+    const missing = await executeLocalTool(aid, cid, req('create_document', { name: 'safe.txt', kind: 'text' })) as { error?: string }
+    expect(missing.error).toContain('content')
+    expect((await docs.getDocument(aid, 'safe.txt', cid))?.content).toBe('Keep this.')
+  })
+
   it('rejects a targeted edit when the search text is ambiguous or missing', async () => {
     await executeLocalTool(aid, cid, req('create_document', { name: 'amb.txt', kind: 'text', content: 'apples and oranges and apples' }))
     // "apples" appears twice → must refuse (would be an ambiguous, guessy edit).
@@ -298,5 +377,251 @@ describe('local tool bridge: persistent documents', () => {
     // Missing document.
     const missing = await executeLocalTool(aid, cid, req('read_document', { name: 'nope.txt' }))
     expect((missing as { error?: string })?.error).toContain('not found')
+  })
+
+  it('never silently deletes text when `replace` is omitted', async () => {
+    await executeLocalTool(aid, cid, req('create_document', {
+      name: 'safe.txt', kind: 'text', content: 'keep this sentence intact',
+    }))
+    // The model forgot `replace`. Treating that as "" would delete the match.
+    const res = await executeLocalTool(aid, cid, req('edit_document', {
+      name: 'safe.txt', search: 'keep this',
+    })) as { error?: string }
+    expect(res.error).toContain('requires "replace"')
+    const after = await executeLocalTool(aid, cid, req('read_document', { name: 'safe.txt' })) as { content?: string }
+    expect(after.content).toBe('keep this sentence intact')
+
+    // An EXPLICIT empty string still deletes, as documented.
+    const del = await executeLocalTool(aid, cid, req('edit_document', {
+      name: 'safe.txt', search: 'sentence ', replace: '',
+    })) as { ok?: boolean }
+    expect(del.ok).toBe(true)
+    const deleted = await executeLocalTool(aid, cid, req('read_document', { name: 'safe.txt' })) as { content?: string }
+    expect(deleted.content).toBe('keep this intact')
+  })
+
+  it('lists available documents when an edit targets a name that does not exist', async () => {
+    await executeLocalTool(aid, cid, req('create_document', {
+      name: 'exists.md', kind: 'markdown', content: '# hi',
+    }))
+    const res = await executeLocalTool(aid, cid, req('edit_document', {
+      name: 'missing.md', search: 'x', replace: 'y',
+    })) as { error?: string; available_documents?: string[] }
+    expect(res.error).toContain('not found')
+    expect(res.available_documents).toContain('exists.md')
+  })
+
+  it('pages large documents instead of returning everything at once', async () => {
+    // A 512 KB document returned in one tool message would overflow the model's
+    // context window and fail the turn.
+    const body = 'x'.repeat(120_000)
+    await executeLocalTool(aid, cid, req('create_document', {
+      name: 'big.txt', kind: 'text', content: body,
+    }))
+
+    const first = await executeLocalTool(aid, cid, req('read_document', { name: 'big.txt' })) as {
+      content?: string; total_chars?: number; truncated?: boolean; next_offset?: number
+    }
+    expect(first.total_chars).toBe(120_000)
+    expect(first.truncated).toBe(true)
+    expect(first.content!.length).toBeLessThan(120_000)
+    expect(first.next_offset).toBe(first.content!.length)
+
+    // Following the cursor reaches the end and reports completion.
+    const second = await executeLocalTool(aid, cid, req('read_document', {
+      name: 'big.txt', offset: first.next_offset,
+    })) as { content?: string; truncated?: boolean; next_offset?: number }
+    expect(second.truncated).toBe(true)
+    expect(second.next_offset).toBe(first.content!.length + second.content!.length)
+
+    const last = await executeLocalTool(aid, cid, req('read_document', {
+      name: 'big.txt', offset: second.next_offset,
+    })) as { truncated?: boolean; returned_chars?: number }
+    expect(last.truncated).toBe(false)
+    expect(last.returned_chars).toBe(120_000 - second.next_offset!)
+
+    // A small document is returned whole with no paging metadata.
+    await executeLocalTool(aid, cid, req('create_document', { name: 'small.txt', kind: 'text', content: 'hi' }))
+    const small = await executeLocalTool(aid, cid, req('read_document', { name: 'small.txt' })) as {
+      content?: string; truncated?: boolean; next_offset?: number
+    }
+    expect(small.content).toBe('hi')
+    expect(small.truncated).toBe(false)
+    expect(small.next_offset).toBeUndefined()
+  })
+
+  it('never splits a surrogate pair at a page boundary', async () => {
+    // Astral characters are 2 UTF-16 units, so a fixed-size window can land in the
+    // middle of one and emit a lone surrogate to the model.
+    const body = 'a' + '😀'.repeat(20_001)
+    await executeLocalTool(aid, cid, req('create_document', {
+      name: 'emoji.txt', kind: 'text', content: body,
+    }))
+
+    const pages: string[] = []
+    let offset: number | undefined
+    for (let i = 0; i < 5; i += 1) {
+      const page = (await executeLocalTool(aid, cid, req('read_document', {
+        name: 'emoji.txt', ...(offset === undefined ? {} : { offset }),
+      }))) as { content?: string; truncated?: boolean; next_offset?: number }
+      const chunk = page.content ?? ''
+      expect(chunk).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/)
+      expect(chunk).not.toMatch(/(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/)
+      pages.push(chunk)
+      if (!page.truncated) break
+      expect(page.next_offset).toBeGreaterThan(offset ?? 0)
+      offset = page.next_offset
+    }
+
+    // Paging with the reported cursors reconstructs the document exactly.
+    expect(pages.join('')).toBe(body)
+  })
+
+  it('keeps escaped document reads within the bridge byte limit and reconstructs the whole file', async () => {
+    const body = '\u0000'.repeat(40_000)
+    await executeLocalTool(aid, cid, req('create_document', { name: 'escaped.txt', kind: 'text', content: body }))
+    let offset = 0
+    let restored = ''
+    for (let i = 0; i < 5; i += 1) {
+      const page = await executeLocalTool(aid, cid, req('read_document', { name: 'escaped.txt', offset })) as {
+        content: string; truncated: boolean; next_offset?: number
+      }
+      expect(new TextEncoder().encode(JSON.stringify(page)).length).toBeLessThanOrEqual(128 * 1024)
+      restored += page.content
+      if (!page.truncated) break
+      expect(page.next_offset).toBeGreaterThan(offset)
+      offset = page.next_offset!
+    }
+    expect(restored).toBe(body)
+  })
+
+  it('advances at least one code point even with a tiny limit', async () => {
+    // limit:1 inside an astral character would otherwise snap to an empty page and
+    // the model would loop forever.
+    const body = '😀😀😀'
+    await executeLocalTool(aid, cid, req('create_document', {
+      name: 'tiny.txt', kind: 'text', content: body,
+    }))
+
+    const seen: string[] = []
+    let offset = 0
+    for (let i = 0; i < 10; i += 1) {
+      const page = (await executeLocalTool(aid, cid, req('read_document', {
+        name: 'tiny.txt', offset, limit: 1,
+      }))) as { content?: string; truncated?: boolean; next_offset?: number }
+      expect(page.content!.length).toBeGreaterThan(0)
+      seen.push(page.content!)
+      if (!page.truncated) break
+      offset = page.next_offset!
+    }
+    expect(seen.join('')).toBe(body)
+  })
+})
+
+// ---- ARTIFACT tools (renamed + expanded workspace) ----------------------
+describe('artifact tools', () => {
+  const aid = 'acct-artifact'
+  const cid = 'conv-artifact'
+  const req = (tool_id: string, args: Record<string, unknown>): LocalToolRequest => ({ request_id: 'r', tool_id, args })
+
+  async function seedArtifact(name: string, kind: string, content: string) {
+    await executeLocalTool(aid, cid, req('create_artifact', { name, kind, content }))
+  }
+
+  it('create_artifact stores the file and reports its sections', async () => {
+    const content = '# Home\nIntro\n\n## Pricing\n$9'
+    const created = await executeLocalTool(aid, cid, req('create_artifact', {
+      name: 'site.html', kind: 'html', content,
+    })) as { ok?: boolean; sections?: { title: string }[]; size?: number }
+    expect(created.ok).toBe(true)
+    expect(created.size).toBe(content.length)
+    expect(created.sections!.map((s) => s.title)).toContain('Home')
+    // It lands in the same persistent store as the legacy document tools.
+    expect((await docs.getDocument(aid, 'site.html', cid))?.content).toBe(content)
+  })
+
+  it('read_artifact returns a paged window with a cursor', async () => {
+    const body = 'y'.repeat(60_000)
+    await seedArtifact('big.html', 'text', body)
+    const first = await executeLocalTool(aid, cid, req('read_artifact', { name: 'big.html' })) as {
+      content?: string; truncated?: boolean; next_offset?: number
+    }
+    expect(first.truncated).toBe(true)
+    expect(first.content!.length).toBeGreaterThan(0)
+    const second = await executeLocalTool(aid, cid, req('read_artifact', {
+      name: 'big.html', offset: first.next_offset,
+    })) as { content?: string; truncated?: boolean }
+    expect(second.content!.length).toBeGreaterThan(0)
+  })
+
+  it('edit_artifact makes a targeted replacement', async () => {
+    await seedArtifact('edit.html', 'text', 'before MIDDLE after')
+    const res = await executeLocalTool(aid, cid, req('edit_artifact', {
+      name: 'edit.html', search: 'MIDDLE', replace: 'REPLACED',
+    })) as { ok?: boolean; new_size?: number }
+    expect(res.ok).toBe(true)
+    expect((await docs.getDocument(aid, 'edit.html', cid))?.content)
+      .toBe('before REPLACED after')
+  })
+
+  it('list_artifact_sections returns a compact index', async () => {
+    const content = '# One\nbody\n\n## Two\nmore'
+    await seedArtifact('idx.md', 'markdown', content)
+    const res = await executeLocalTool(aid, cid, req('list_artifact_sections', { name: 'idx.md' })) as {
+      ok?: boolean; sections?: { title: string; start_line: number; end_line: number }[]
+    }
+    expect(res.ok).toBe(true)
+    expect(res.sections!.map((s) => s.title)).toEqual(['One', 'Two'])
+  })
+
+  it('view_artifact_section returns exactly the named section', async () => {
+    const content = '# One\nalpha\n\n## Two\nbeta\n\ngamma'
+    await seedArtifact('view.md', 'markdown', content)
+    const res = await executeLocalTool(aid, cid, req('view_artifact_section', {
+      name: 'view.md', section: 'Two',
+    })) as { ok?: boolean; content?: string; total_chars?: number }
+    expect(res.ok).toBe(true)
+    // The section spans its heading through the content before the next heading.
+    expect(res.content).toBe('## Two\nbeta\n\ngamma')
+    expect(res.total_chars).toBe('## Two\nbeta\n\ngamma'.length)
+  })
+
+  it('view_artifact_section also works by line range', async () => {
+    const content = 'l1\nl2\nl3\nl4'
+    await seedArtifact('lines.txt', 'text', content)
+    const res = await executeLocalTool(aid, cid, req('view_artifact_section', {
+      name: 'lines.txt', start_line: 2, end_line: 3,
+    })) as { content?: string }
+    expect(res.content).toBe('l2\nl3')
+  })
+
+  it('edit_artifact_section edits only the named section (whitespace-tolerant)', async () => {
+    const content = '# Header\n\nIntro text  here.\n\n## Footer\n\nKeep\nthis.'
+    await seedArtifact('sp.html', 'html', content)
+    const res = await executeLocalTool(aid, cid, req('edit_artifact_section', {
+      name: 'sp.html', section: 'Header', search: 'Intro  text here.', replace: 'Revised intro.',
+    })) as { ok?: boolean }
+    expect(res.ok).toBe(true)
+    const edited = (await docs.getDocument(aid, 'sp.html', cid))!.content
+    expect(edited).toContain('Revised intro.')
+    // The Footer section + everything outside Header is untouched.
+    expect(edited).toContain('Keep\nthis.')
+  })
+
+  it('edit_artifact_section refuses a section that does not exist', async () => {
+    await seedArtifact('sec.html', 'text', '# Real\nbody')
+    const res = await executeLocalTool(aid, cid, req('edit_artifact_section', {
+      name: 'sec.html', section: 'Nope', search: 'x', replace: 'y',
+    })) as { error?: string }
+    expect(res.error).toContain('section')
+  })
+
+  it('list_artifact_sections lists available artifacts when a name is missing', async () => {
+    await seedArtifact('exists.md', 'markdown', '# hi')
+    const res = await executeLocalTool(aid, cid, req('list_artifact_sections', { name: 'missing' })) as {
+      error?: string; available_artifacts?: string[]
+    }
+    expect(res.error).toContain('not found')
+    expect(res.available_artifacts).toContain('exists.md')
   })
 })

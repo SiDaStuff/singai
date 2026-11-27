@@ -13,6 +13,7 @@ import {
   PinOff,
   Archive,
   ArchiveRestore,
+  Home,
   X,
 } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
@@ -139,6 +140,16 @@ export function Sidebar({
             <Plus size={16} />
             New chat
           </button>
+          <button
+            onClick={() => {
+              window.location.hash = '#/home'
+              if (window.innerWidth < 1024) onClose()
+            }}
+            className="mt-1.5 inline-flex w-full items-center justify-center gap-2 rounded-lg border border-surface-3 px-3 py-2 text-sm font-medium text-ink-600 transition-colors hover:bg-surface-2"
+          >
+            <Home size={15} />
+            About Sing AI
+          </button>
         </div>
 
         <div className="px-3 py-2">
@@ -260,34 +271,53 @@ export function Sidebar({
           <div className="relative">
             <button
               onClick={() => setMenuOpen((o) => !o)}
+              aria-haspopup="menu"
+              aria-expanded={menuOpen}
               className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm text-ink-700 hover:bg-surface-2"
             >
               <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-brand-500 text-[11px] font-semibold uppercase text-white">
-                {(user?.email ?? '?').charAt(0)}
+                {(user?.name || user?.username || user?.email || '?').charAt(0)}
               </div>
-              <span className="flex-1 truncate text-left">{user?.email}</span>
+              <span className="flex-1 truncate text-left">
+                {user?.name || user?.username || user?.email}
+              </span>
             </button>
             {menuOpen && (
-              <div className="absolute inset-x-2 bottom-full z-20 mb-1 overflow-hidden rounded-xl border border-surface-3 bg-surface-1 py-1 shadow-lg">
-                <button
-                  onClick={() => {
-                    setMenuOpen(false)
-                    onOpenSettings()
-                  }}
-                  className="flex w-full items-center gap-2 px-3 py-2 text-sm text-ink-700 hover:bg-surface-2"
+              <>
+                {/* Click-away layer: the popup must close on any outside click. */}
+                <div className="fixed inset-0 z-10" onClick={() => setMenuOpen(false)} />
+                <div
+                  role="menu"
+                  className="absolute inset-x-2 bottom-full z-20 mb-1 overflow-hidden rounded-xl border border-surface-3 bg-surface-1 py-1 shadow-lg"
                 >
-                  <Settings size={15} /> Settings
-                </button>
-                <button
-                  onClick={() => {
-                    setMenuOpen(false)
-                    void logout()
-                  }}
-                  className="flex w-full items-center gap-2 px-3 py-2 text-sm text-red-500 hover:bg-red-500/10"
-                >
-                  <LogOut size={15} /> Sign out
-                </button>
-              </div>
+                  <div className="border-b border-surface-2 px-3 py-2">
+                    <div className="truncate text-sm font-medium text-ink-900">
+                      {user?.name || user?.username}
+                    </div>
+                    <div className="truncate text-[11px] text-ink-400">{user?.email}</div>
+                  </div>
+                  <button
+                    role="menuitem"
+                    onClick={() => {
+                      setMenuOpen(false)
+                      onOpenSettings()
+                    }}
+                    className="flex w-full items-center gap-2 px-3 py-2 text-sm text-ink-700 hover:bg-surface-2"
+                  >
+                    <Settings size={15} /> Settings
+                  </button>
+                  <button
+                    role="menuitem"
+                    onClick={() => {
+                      setMenuOpen(false)
+                      void logout()
+                    }}
+                    className="flex w-full items-center gap-2 px-3 py-2 text-sm text-red-500 hover:bg-red-500/10"
+                  >
+                    <LogOut size={15} /> Sign out
+                  </button>
+                </div>
+              </>
             )}
           </div>
           <div className="border-t border-surface-2 px-3 py-2 text-[11px] text-ink-400">

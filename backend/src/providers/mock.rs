@@ -404,6 +404,37 @@ fn decide_tool_calls(request: &ChatRequest) -> Vec<ProviderToolCall> {
         .find(|m| m.role == ChatRole::User)
         .map(|m| m.content.to_lowercase());
 
+    let task_stall = last_user
+        .as_deref()
+        .is_some_and(|text| text.contains("taskstalltest"));
+    let creation_stall = last_user
+        .as_deref()
+        .is_some_and(|text| text.contains("taskcreatestalltest"));
+    if last.role == ChatRole::Tool
+        && ((task_stall && last.name.as_deref() == Some("begin_task_execution"))
+            || (creation_stall && last.name.as_deref() == Some("create_task_plan")))
+    {
+        return Vec::new();
+    }
+    let last = if (task_stall || creation_stall)
+        && last.role == ChatRole::System
+        && (last
+            .content
+            .starts_with("Task execution is still incomplete.")
+            || last
+                .content
+                .starts_with("Task execution decision required."))
+    {
+        request
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == ChatRole::Tool)
+            .unwrap_or(last)
+    } else {
+        last
+    };
+
     // Pathological-model test sentinel ("actloop"): keep requesting a NEW
     // capability group on every pass, never running a real tool. Exercises the
     // activation-budget hard-stop so the turn terminates instead of looping.
@@ -466,25 +497,40 @@ fn decide_tool_calls(request: &ChatRequest) -> Vec<ProviderToolCall> {
 
     // Deterministic task-plan execution sequence. It proves dependency promotion
     // and requires real task states/evidence rather than merely creating a plan.
+    //
+    // The decision is driven by the ACTUAL task statuses in the tool result, not by
+    // substring presence: a plan JSON always contains BOTH task ids, so matching on
+    // "contains task-design" jumped straight to completing design and skipped the
+    // research step entirely.
     if last.role == ChatRole::Tool {
         let tool_name = last.name.as_deref().unwrap_or_default();
-        let text = last.content.to_lowercase();
         if last_user
             .as_deref()
             .map(|t| t.contains("trailtask") || t.contains("plantest"))
             .unwrap_or(false)
         {
-            if tool_name == "update_task"
-                && text.contains("task-design")
-                && text.contains("in_progress")
-            {
-                return vec![ProviderToolCall {
-                    id: "call_mock_design_complete".into(),
-                    name: "complete_task".into(),
-                    arguments: r#"{"plan_id":"benchmark-plan","task_id":"task-design","summary":"Design completed after research dependency passed"}"#.into(),
-                }];
-            }
-            if tool_name == "create_task_plan" && text.contains("task-research") {
+            let status_of = |task_id: &str| -> Option<String> {
+                let parsed: serde_json::Value = serde_json::from_str(&last.content).ok()?;
+                parsed
+                    .pointer("/plan/tasks")
+                    .and_then(|t| t.as_array())
+                    .and_then(|tasks| {
+                        tasks
+                            .iter()
+                            .find(|t| t.get("id").and_then(|v| v.as_str()) == Some(task_id))
+                    })
+                    .and_then(|t| t.get("status"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+            };
+            let research = status_of("task-research");
+            let design = status_of("task-design");
+            // Only drive the benchmark's dependency-ordered plan. A different plan
+            // (e.g. a test fixture with its own task ids) must not be forced through
+            // this sequence.
+            let is_benchmark_plan = research.is_some() && design.is_some();
+
+            if tool_name == "create_task_plan" && is_benchmark_plan {
                 return vec![ProviderToolCall {
                     id: "call_mock_begin_plan".into(),
                     name: "begin_task_execution".into(),
@@ -494,26 +540,27 @@ fn decide_tool_calls(request: &ChatRequest) -> Vec<ProviderToolCall> {
                 }];
             }
             if tool_name == "begin_task_execution" {
+                // Only this branch proposes begin_task_execution (for the benchmark
+                // plan), and its result carries no plan.tasks — so continue the
+                // sequence unconditionally here.
                 return vec![ProviderToolCall {
                     id: "call_mock_research_in_progress".into(),
                     name: "update_task".into(),
                     arguments: r#"{"plan_id":"benchmark-plan","task_id":"task-research","to":"in_progress","result":"Starting research"}"#.into(),
                 }];
             }
-            if tool_name == "update_task"
-                && text.contains("task-research")
-                && text.contains("in_progress")
-            {
+            // Research is in progress → complete it (evidence required).
+            if tool_name == "update_task" && research.as_deref() == Some("in_progress") {
                 return vec![ProviderToolCall {
                     id: "call_mock_research_complete".into(),
                     name: "complete_task".into(),
                     arguments: r#"{"plan_id":"benchmark-plan","task_id":"task-research","summary":"Research evidence gathered and reviewed"}"#.into(),
                 }];
             }
+            // Research completed and design is now ready → start design.
             if tool_name == "complete_task"
-                && text.contains("task-research")
-                && text.contains("completed")
-                && text.contains("\"status\":\"ready\"")
+                && research.as_deref() == Some("completed")
+                && design.as_deref() == Some("ready")
             {
                 return vec![ProviderToolCall {
                     id: "call_mock_design_in_progress".into(),
@@ -521,10 +568,8 @@ fn decide_tool_calls(request: &ChatRequest) -> Vec<ProviderToolCall> {
                     arguments: r#"{"plan_id":"benchmark-plan","task_id":"task-design","to":"in_progress","result":"Dependency met; starting design"}"#.into(),
                 }];
             }
-            if tool_name == "update_task"
-                && text.contains("task-design")
-                && text.contains("in_progress")
-            {
+            // Design is in progress → complete it.
+            if tool_name == "update_task" && design.as_deref() == Some("in_progress") {
                 return vec![ProviderToolCall {
                     id: "call_mock_design_complete".into(),
                     name: "complete_task".into(),

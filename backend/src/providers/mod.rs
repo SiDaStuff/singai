@@ -7,6 +7,7 @@ pub mod endpoints;
 pub mod freeinference;
 pub mod logfare;
 pub mod mock;
+pub mod rotate;
 pub mod traits;
 
 use std::collections::HashMap;

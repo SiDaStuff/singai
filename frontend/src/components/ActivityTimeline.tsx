@@ -99,20 +99,26 @@ export function ActivityLine({ label, detail, status, startedAt, endedAt, onClic
  * live/frozen duration, and clicking reveals the reasoning that was streamed for
  * that phase. Each phase is its own row, so a second reasoning phase after a
  * tool call never overwrites the first.
+ *
+ * When `autoOpen` is true the row starts expanded: the turn's LATEST thinking
+ * phase opens itself (live while it streams and once settled) unless the user
+ * explicitly collapses it. Earlier phases stay collapsed.
  */
-export function ThinkingLine({ activity }: { activity: Activity }) {
-  const [open, setOpen] = useState(false)
+export function ThinkingLine({ activity, autoOpen }: { activity: Activity; autoOpen?: boolean }) {
+  const [manual, setManual] = useState<boolean | null>(null)
   const running = activity.status === 'active' || activity.status === 'queued'
   const elapsed = fmtElapsed(activity.startedAt, activity.endedAt)
   const topic = thinkingTopic(activity.text)
   const hasText = Boolean(activity.text && activity.text.trim())
+  // The user's explicit choice wins; otherwise follow the auto-open flag.
+  const open = manual ?? Boolean(autoOpen && hasText)
   return (
     <li className="py-0.5 text-[12px] leading-relaxed" data-testid="thinking-row">
       <div className="flex items-start gap-2">
         <span className="mt-0.5 shrink-0 text-ink-400"><StatusMark status={activity.status} /></span>
         <button
           type="button"
-          onClick={() => hasText && setOpen((v) => !v)}
+          onClick={() => hasText && setManual(!open)}
           aria-expanded={hasText ? open : undefined}
           disabled={!hasText}
           className={`flex min-w-0 flex-1 items-start gap-1 text-left ${
@@ -236,6 +242,7 @@ export function TurnTimeline({
   streaming,
   lastEventAt,
   onViewSubagent,
+  autoOpenThinking,
 }: {
   segments: TurnSegment[]
   /** True while the turn is still running (drives the trailing "Working…" row). */
@@ -243,9 +250,20 @@ export function TurnTimeline({
   /** Getter for the most recent stream event timestamp (silence detection). */
   lastEventAt?: () => number
   onViewSubagent?: (callId: string) => void
+  /** When true (the default user preference), the turn's newest thinking row
+   *  expands automatically. */
+  autoOpenThinking?: boolean
 }) {
   useTicker(streaming)
   const silent = useSilence(streaming, lastEventAt)
+
+  // The index of the LAST thinking segment: that row auto-opens (when its text
+  // exists), so the newest reasoning — including the live phase — is visible
+  // without a click, while earlier phases remain collapsed.
+  const latestThinking = segments.reduce(
+    (acc, s, i) => (s.kind === 'thinking' ? i : acc),
+    -1,
+  )
 
   if (segments.length === 0) {
     return streaming ? <WorkingLine since={lastEventAt?.()} /> : null
@@ -267,6 +285,7 @@ export function TurnTimeline({
           return (
             <ul key={s.id} className="my-1 space-y-0.5">
               <ThinkingLine
+                autoOpen={autoOpenThinking && i === latestThinking}
                 activity={{
                   id: s.id,
                   kind: 'thinking',
@@ -311,6 +330,7 @@ export function ActivityTimeline({
   streaming,
   lastEventAt,
   onViewSubagent,
+  autoOpenThinking,
 }: {
   groups: ActivityGroup[]
   /** True while the turn is still running (drives the trailing "Working…" row). */
@@ -318,12 +338,19 @@ export function ActivityTimeline({
   /** Getter for the most recent stream event timestamp (silence detection). */
   lastEventAt?: () => number
   onViewSubagent?: (callId: string) => void
+  /** When true (default user preference), the newest thinking row auto-expands. */
+  autoOpenThinking?: boolean
 }) {
   // Flatten groups → entries (groups are only a grouping aid from the reducer).
   const entries = groups.flatMap((g) => g.entries)
   const work = entries.filter((e) => !HIDDEN_KINDS.has(e.kind))
   useTicker(streaming)
   const silent = useSilence(streaming, lastEventAt)
+  // Index of the last thinking entry within `work` (for the auto-open rule).
+  let lastThinking = -1
+  work.forEach((e, i) => {
+    if (e.kind === 'thinking') lastThinking = i
+  })
 
   if (work.length === 0) {
     return streaming ? <WorkingLine since={lastEventAt?.()} /> : null
@@ -334,9 +361,9 @@ export function ActivityTimeline({
   return (
     <>
       <ul className="mb-2 space-y-0.5" data-testid="activity-timeline">
-        {work.map((e) =>
+        {work.map((e, i) =>
           e.kind === 'thinking' ? (
-            <ThinkingLine key={e.id} activity={e} />
+            <ThinkingLine key={e.id} autoOpen={autoOpenThinking && i === lastThinking} activity={e} />
           ) : (
             <ActivityLine
               key={e.id}

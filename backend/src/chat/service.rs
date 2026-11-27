@@ -170,7 +170,7 @@ impl ChatService {
         }
         let rows = sqlx::query_as::<_, (i64, i64, String, String, Option<i64>, Option<String>, Option<i64>, Option<i64>, i64)>(
             "SELECT id, conversation_id, role, content, model_id, provider, input_tokens, output_tokens, created_at
-             FROM messages WHERE conversation_id = ? ORDER BY created_at",
+             FROM messages WHERE conversation_id = ? ORDER BY created_at, id",
         )
         .bind(conv_id)
         .fetch_all(&self.db)
@@ -265,7 +265,7 @@ impl ChatService {
     pub async fn list_messages_for_prompt(&self, conv_id: i64) -> Result<Vec<Message>, ApiError> {
         let rows = sqlx::query_as::<_, (String, String)>(
             // role, content
-            "SELECT role, content FROM messages WHERE conversation_id = ? ORDER BY created_at",
+            "SELECT role, content FROM messages WHERE conversation_id = ? ORDER BY created_at, id",
         )
         .bind(conv_id)
         .fetch_all(&self.db)
@@ -301,8 +301,8 @@ impl ChatService {
         if !self.conversation_owned(user_id, conv_id).await? {
             return Err(ApiError::not_found("conversation"));
         }
-        sqlx::query(
-            "UPDATE messages SET content = ?, input_tokens = ?, output_tokens = ? WHERE id = ? AND conversation_id = ?",
+        let updated = sqlx::query(
+            "UPDATE messages SET content = ?, input_tokens = ?, output_tokens = ? WHERE id = ? AND conversation_id = ? AND role = 'assistant'",
         )
         .bind(content)
         .bind(input_tokens)
@@ -312,6 +312,9 @@ impl ChatService {
         .execute(&self.db)
         .await
         .map_err(|_| ApiError::internal())?;
+        if updated.rows_affected() == 0 {
+            return Err(ApiError::not_found("assistant message"));
+        }
         Ok(())
     }
 

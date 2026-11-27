@@ -61,3 +61,13 @@ export async function latestPlan(
   const list = await listPlans(accountId, conversationId)
   return list[list.length - 1]
 }
+
+/** Remove EVERY task plan for an account (used by "Clear local data"). */
+export async function clearAccountTaskPlans(accountId: string | number): Promise<void> {
+  const db = await openDB()
+  const all = (await db.getAll('taskPlans')) as TaskPlanRecord[]
+  const aid = String(accountId)
+  for (const p of all.filter((x) => x.accountId === aid)) {
+    await db.delete('taskPlans', pk(accountId, p.id))
+  }
+}

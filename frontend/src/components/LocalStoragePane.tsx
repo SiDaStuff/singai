@@ -5,10 +5,27 @@ import { useEffect, useState } from 'react'
 import { storageReport, exportLocalData, validateImport, type LocalStorageReport } from '../lib/storage'
 import * as convStore from '../lib/storage/conversations'
 import { clearMemories } from '../lib/storage/memories'
+import * as docStore from '../lib/storage/documents'
+import * as summaryStore from '../lib/storage/summaries'
+import * as taskPlanStore from '../lib/storage/taskPlans'
+import * as pqStore from '../lib/storage/pendingQuestions'
 import type { LocalBackupManifest } from '../lib/storage/interface'
 import { useToast } from '../lib/toast'
 import { useConfirm } from '../lib/confirm'
 import { errorMessage } from '../lib/mutation'
+
+/** Wipe the conversation-scoped stores not covered by `clearConversations`
+ *  (documents, summaries, task plans, pending ask-user questions). */
+async function clearStoresStandalone(accountId: string): Promise<void> {
+  await docStore.clearDocuments(accountId)
+  for (const s of await summaryStore.listSummaries(accountId)) {
+    await summaryStore.deleteSummary(accountId, s.conversationId)
+  }
+  await taskPlanStore.clearAccountTaskPlans(accountId)
+  for (const q of await pqStore.listPendingQuestions(accountId)) {
+    await pqStore.deletePendingQuestion(accountId, q.id)
+  }
+}
 
 export function LocalStoragePane({
   accountId,
@@ -100,6 +117,10 @@ export function LocalStoragePane({
     setBusy(true)
     try {
       await convStore.clearConversations(accountId)
+      // Conversation-scoped stores beyond conversations/messages/attachments are
+      // wiped too, matching what the confirmation text promises ("ALL local
+      // conversations, messages and images").
+      await clearStoresStandalone(accountId)
       await clearMemories(accountId)
       setReport(null)
       await onClearAll?.()

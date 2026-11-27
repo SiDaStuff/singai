@@ -3,6 +3,8 @@
 // stats (latency, tokens/sec, finish reason, why it ended) to help diagnose
 // streaming/execution issues. Never persisted to the backend; never sent anywhere.
 
+import { useSyncExternalStore } from 'react'
+
 const KEY = 'singai:devmode'
 
 export function isDevMode(): boolean {
@@ -32,4 +34,15 @@ export function onDevModeChange(cb: (on: boolean) => void): () => void {
 /** Notify subscribers after toggling (used by the settings toggle). */
 export function notifyDevMode(): void {
   window.dispatchEvent(new Event('singai:devmode'))
+}
+
+const subscribe = (cb: () => void) => onDevModeChange(() => cb())
+
+/** Reactively read the dev-mode flag. Re-renders when the toggle changes,
+ *  so a settings toggle built on this updates immediately (previously the
+ *  toggle only refreshed after closing and re-opening the window). */
+export function useDevMode(): boolean {
+  // getSnapshot must be stable for a given value; `isDevMode` reads
+  // localStorage which changes exactly when the event fires.
+  return useSyncExternalStore(subscribe, isDevMode)
 }

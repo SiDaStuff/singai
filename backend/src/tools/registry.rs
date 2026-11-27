@@ -142,7 +142,12 @@ impl ToolRegistry {
         }
         super::support::load_tool_states(db, &self.enabled_loaded, &self.enabled).await;
         let enabled = self.enabled.lock().unwrap().get(id).copied();
-        Ok(enabled.unwrap_or(true))
+        // A tool with NO `tools` row is treated as DISABLED, not enabled. Defaulting
+        // to "on" meant any newly registered tool was silently offered to every
+        // model before an admin had reviewed it — which is how the always-failing
+        // stubs (`document_creation`, `python_sandbox`) reached the model. Every
+        // registered tool now ships an explicit seed row (see migration 0026).
+        Ok(enabled.unwrap_or(false))
     }
 
     /// Execute a validated tool with a timeout, honoring the per-turn budget.

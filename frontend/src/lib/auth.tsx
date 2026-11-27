@@ -15,6 +15,12 @@ type AuthState = {
   login: (email: string, password: string) => Promise<User>
   register: (username: string, email: string, password: string) => Promise<User>
   updateUsername: (username: string) => Promise<User>
+  updateProfile: (patch: {
+    name?: string
+    personality?: string
+    personalization_enabled?: boolean
+  }) => Promise<User>
+  completeOnboarding: (personality: string, personalizationEnabled: boolean) => Promise<User>
   logout: () => Promise<void>
   refresh: () => Promise<void>
 }
@@ -58,6 +64,24 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return u
   }, [])
 
+  const updateProfile = useCallback(
+    async (patch: { name?: string; personality?: string; personalization_enabled?: boolean }) => {
+      const u = await authApi.updateProfile(patch)
+      setUser(u)
+      return u
+    },
+    [],
+  )
+
+  const completeOnboarding = useCallback(
+    async (personality: string, personalizationEnabled: boolean) => {
+      const u = await authApi.completeOnboarding(personality, personalizationEnabled)
+      setUser(u)
+      return u
+    },
+    [],
+  )
+
   const logout = useCallback(async () => {
     try {
       await authApi.logout()
@@ -67,8 +91,28 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const value = useMemo(
-    () => ({ user, loading, login, register, updateUsername, logout, refresh }),
-    [user, loading, login, register, updateUsername, logout, refresh],
+    () => ({
+      user,
+      loading,
+      login,
+      register,
+      updateUsername,
+      updateProfile,
+      completeOnboarding,
+      logout,
+      refresh,
+    }),
+    [
+      user,
+      loading,
+      login,
+      register,
+      updateUsername,
+      updateProfile,
+      completeOnboarding,
+      logout,
+      refresh,
+    ],
   )
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>

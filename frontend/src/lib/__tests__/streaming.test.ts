@@ -255,18 +255,31 @@ describe('createCoalescedPersist', () => {
     // Newer content arrives while 'boom' is still in flight and rejects.
     releaseRef.fn?.() // reject 'boom'
     const flushP = p.flush('after-boom')
-    await flushP // must settle despite the rejection
+    await expect(flushP).resolves.toBeUndefined()
     expect(calls).toContain('after-boom') // queue kept draining, no stuck
     expect(p.lastPersisted).toBe('after-boom')
     expect(p.dirty()).toBe(false)
   })
 
-  it('a rejected write resolves an in-flight flush without hanging', async () => {
+  it('a failed scheduled write rejects its flush but a later write can recover', async () => {
+    const attempts: string[] = []
+    const p = createCoalescedPersist(async (content) => {
+      attempts.push(content)
+      if (content === 'failure') throw new Error('quota exceeded')
+    }, 500)
+
+    await expect(p.flush('failure')).rejects.toThrow('quota exceeded')
+    await expect(p.flush('recovered')).resolves.toBeUndefined()
+    expect(attempts).toEqual(['failure', 'recovered'])
+    expect(p.lastPersisted).toBe('recovered')
+  })
+
+  it('a rejected write does not permanently stick the queue', async () => {
     const p = createCoalescedPersist(async () => {
       throw new Error('db closed')
     }, 500)
-    const flushP = p.flush('failme')
-    await flushP // must resolve, not hang, despite the rejected write
+    await expect(p.flush('failme')).rejects.toThrow('db closed')
     expect(p.dirty()).toBe(false)
   })
+
 })

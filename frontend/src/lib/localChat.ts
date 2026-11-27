@@ -95,7 +95,9 @@ export function startLocalTurn(
   let activeCancel: (() => void) | null = null
   let cancelled = false
 
-  // Save the user message locally (non-blocking best-effort).
+  // Save the user message locally before context assembly so the send cannot race
+  // its own IndexedDB write. A failure is surfaced and inference is not started;
+  // otherwise the assistant response could succeed while the prompt is lost.
   void (async () => {
     try {
       await ensureConversation(accountId, convId)
@@ -119,63 +121,62 @@ export function startLocalTurn(
           })
         }
       }
-    } catch {
-      /* best-effort; the stream still runs */
-    }
-  })()
+      if (cancelled) return
 
-  // Assemble context from IndexedDB (excluding the message we just added).
-  void buildContext(accountId, convId, userMsgId).then((context) => {
-    if (cancelled) return
-    let assistantContent = ''
-    const assistantTokens = { input: 0, output: 0 }
+      const context = await buildContext(accountId, convId, userMsgId)
+      if (cancelled) return
 
-    activeCancel = inferChat(
-      convId,
-      input.model,
-      input.message,
-      context,
-      (u) => {
-        if (u.type === 'delta') {
-          assistantContent += u.text ?? ''
-          void msgs.putMessage(accountId, {
-            id: assistantId,
-            accountId,
-            conversationId: convId,
-            role: 'assistant',
-            content: assistantContent,
-            createdAt: Date.now(),
-          })
-        } else if (u.type === 'done' && u.content !== undefined) {
-          assistantContent = u.content || assistantContent
-          void (async () => {
-            const now = Date.now()
-            await msgs.putMessage(accountId, {
+      let assistantContent = ''
+      const assistantTokens = { input: 0, output: 0 }
+      activeCancel = inferChat(
+        convId,
+        input.model,
+        input.message,
+        context,
+        (u) => {
+          if (u.type === 'delta') {
+            assistantContent += u.text ?? ''
+            void msgs.putMessage(accountId, {
               id: assistantId,
               accountId,
               conversationId: convId,
               role: 'assistant',
               content: assistantContent,
-              inputTokens: assistantTokens.input || undefined,
-              outputTokens: assistantTokens.output || undefined,
-              createdAt: now,
+              createdAt: Date.now(),
             })
-            const head = input.message.trim().slice(0, 60) || 'New conversation'
-            const c = await conv.getConversation(accountId, convId)
-            if (c) {
-              if (!c.title || c.title === 'New conversation') c.title = head
-              c.updatedAt = now
-              await conv.putConversation(accountId, c)
-            }
-          })()
-          onCommitDone?.(assistantId, assistantContent)
-        }
-        onEvent(u)
-      },
-      onError,
-      { thinking_level: input.thinkingLevel, attachments: input.attachments },
-    )
-  })
+          } else if (u.type === 'done' && u.content !== undefined) {
+            assistantContent = u.content || assistantContent
+            void (async () => {
+              const now = Date.now()
+              await msgs.putMessage(accountId, {
+                id: assistantId,
+                accountId,
+                conversationId: convId,
+                role: 'assistant',
+                content: assistantContent,
+                inputTokens: assistantTokens.input || undefined,
+                outputTokens: assistantTokens.output || undefined,
+                createdAt: now,
+              })
+              const head = input.message.trim().slice(0, 60) || 'New conversation'
+              const c = await conv.getConversation(accountId, convId)
+              if (c) {
+                if (!c.title || c.title === 'New conversation') c.title = head
+                c.updatedAt = now
+                await conv.putConversation(accountId, c)
+              }
+            })()
+            onCommitDone?.(assistantId, assistantContent)
+          }
+          onEvent(u)
+        },
+        onError,
+        { thinking_level: input.thinkingLevel, attachments: input.attachments },
+      )
+    } catch (e) {
+      if (!cancelled) onError(e instanceof Error ? e : new Error(String(e)))
+    }
+  })()
 
   return {
     cancel: () => {

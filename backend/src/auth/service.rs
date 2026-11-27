@@ -23,12 +23,95 @@ use time::OffsetDateTime;
 pub struct User {
     pub id: i64,
     pub email: String,
+    /// Unique handle used for login/mentions.
     pub username: String,
+    /// Human display name, separate from `username` and not unique.
+    pub name: String,
     pub role: String,
     pub status: String,
     pub email_verified_at: Option<i64>,
+    /// When the account finished onboarding (terms + privacy + personality +
+    /// personalization). `None` means onboarding is still required.
+    pub onboarding_completed_at: Option<i64>,
+    pub personality: String,
+    pub personalization_enabled: bool,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+/// The columns every `User` query selects, in the order [`user_from_row`] expects.
+/// Qualified with `u.` so a join (e.g. with `sessions`) can never make a column
+/// ambiguous.
+const USER_COLS: &str = "u.id, u.email, u.username, COALESCE(u.name, u.username), u.role, \
+u.status, u.email_verified_at, u.onboarding_completed_at, u.personality, \
+u.personalization_enabled, u.created_at, u.updated_at";
+
+/// Row shape for [`USER_COLS`].
+type UserRow = (
+    i64,
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<i64>,
+    Option<i64>,
+    String,
+    i64,
+    i64,
+    i64,
+);
+
+fn user_from_row(r: UserRow) -> User {
+    User {
+        id: r.0,
+        email: r.1,
+        username: r.2,
+        name: r.3,
+        role: r.4,
+        status: r.5,
+        email_verified_at: r.6,
+        onboarding_completed_at: r.7,
+        personality: r.8,
+        personalization_enabled: r.9 != 0,
+        created_at: r.10,
+        updated_at: r.11,
+    }
+}
+
+/// Agent personalities an account may choose during onboarding.
+pub const PERSONALITIES: &[&str] = &[
+    "balanced",
+    "concise",
+    "friendly",
+    "professional",
+    "creative",
+];
+
+/// Validate a display name: 1–64 characters, trimmed. Unlike `username` it may
+/// contain spaces and punctuation, since it is only ever displayed.
+pub fn validate_name(name: &str) -> Result<String, ApiError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::unprocessable("name is required"));
+    }
+    if trimmed.chars().count() > 64 {
+        return Err(ApiError::unprocessable(
+            "name must be 64 characters or fewer",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validate a personality choice against the allowlist.
+pub fn validate_personality(personality: &str) -> Result<String, ApiError> {
+    let p = personality.trim().to_lowercase();
+    if !PERSONALITIES.contains(&p.as_str()) {
+        return Err(ApiError::unprocessable(
+            "personality must be one of: balanced, concise, friendly, professional, creative",
+        ));
+    }
+    Ok(p)
 }
 
 pub struct AuthService {
@@ -78,9 +161,10 @@ impl AuthService {
         let status = "active";
 
         let row = sqlx::query(
-            "INSERT INTO users (username, email, password_hash, role, status, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO users (username, name, email, password_hash, role, status, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         )
+        .bind(&username)
         .bind(&username)
         .bind(&email)
         .bind(&password_hash)
@@ -106,18 +190,17 @@ impl AuthService {
             Err(_) => return Err(ApiError::internal()),
         };
 
-        // Create default limits from configurable trial defaults.
+        // Create default limits. Trial/daily request counts and the per-user
+        // output cap are retired (-1 = unlimited); credit balances are the only
+        // spend control.
         sqlx::query(
             "INSERT INTO user_limits
                (user_id, trial_request_limit, trial_requests_used, daily_request_limit,
                 daily_requests_used, daily_window_date, max_output_tokens, max_concurrent_generations, unlimited)
-             VALUES (?, ?, 0, ?, 0, ?, ?, ?, 0)",
+             VALUES (?, -1, 0, -1, 0, ?, -1, ?, 0)",
         )
         .bind(user_id)
-        .bind(self.config.trial.total_request_limit)
-        .bind(self.config.trial.daily_request_limit)
         .bind(now)
-        .bind(self.config.trial.max_output_tokens)
         .bind(self.config.trial.max_concurrent_generations)
         .execute(&mut *tx)
         .await
@@ -131,13 +214,25 @@ impl AuthService {
 
         tx.commit().await.map_err(|_| ApiError::internal())?;
 
+        // Apply the configured default monthly credit allowance to the new
+        // account. Idempotent per period; a no-op when no default is configured.
+        // A wallet failure must not fail registration (the account still exists
+        // and an admin can initialize it later).
+        if let Err(e) = crate::usage::wallet::initialize_new_account(&self.db, user_id, now).await {
+            tracing::warn!(error = %e, user_id, "could not apply default credit allowance");
+        }
+
         let user = User {
             id: user_id,
+            name: username.clone(),
             username,
             email,
             role: "user".into(),
             status: "active".into(),
             email_verified_at: None,
+            onboarding_completed_at: None,
+            personality: "balanced".into(),
+            personalization_enabled: true,
             created_at: now,
             updated_at: now,
         };
@@ -164,9 +259,14 @@ impl AuthService {
     ) -> Result<(), ApiError> {
         // model_id_str is like "logfare/auto"; look up provider + identifier.
         if let Some((provider, identifier)) = model_id_str.split_once('/') {
+            // Only chat models are granted at signup. Image generation/editing
+            // models are tools and require an explicit admin grant.
             let model_row = sqlx::query_as::<_, (i64,)>(
-                // first column = model id
-                "SELECT id FROM models WHERE provider = ? AND model_identifier = ? AND enabled = 1",
+                "SELECT id FROM models
+                 WHERE provider = ? AND model_identifier = ? AND enabled = 1
+                   AND (COALESCE(endpoint_operations, '') LIKE '%\"chat\"%'
+                        OR (COALESCE(endpoint_operations, '') = ''
+                            AND endpoint_operation = 'chat'))",
             )
             .bind(provider)
             .bind(identifier)
@@ -260,16 +360,91 @@ impl AuthService {
         }
     }
 
+    /// Update the human display name (separate from the unique username).
+    pub async fn update_name(&self, user_id: i64, name: &str) -> Result<(), ApiError> {
+        let name = validate_name(name)?;
+        sqlx::query("UPDATE users SET name = ?, updated_at = ? WHERE id = ?")
+            .bind(&name)
+            .bind(now_unix())
+            .bind(user_id)
+            .execute(&self.db)
+            .await
+            .map_err(|_| ApiError::internal())?;
+        Ok(())
+    }
+
+    /// Update the agent personality and personalization preference.
+    pub async fn update_preferences(
+        &self,
+        user_id: i64,
+        personality: Option<&str>,
+        personalization_enabled: Option<bool>,
+    ) -> Result<(), ApiError> {
+        let personality = match personality {
+            Some(p) => Some(validate_personality(p)?),
+            None => None,
+        };
+        sqlx::query(
+            "UPDATE users
+             SET personality = COALESCE(?, personality),
+                 personalization_enabled = COALESCE(?, personalization_enabled),
+                 updated_at = ?
+             WHERE id = ?",
+        )
+        .bind(personality)
+        .bind(personalization_enabled.map(|v| v as i64))
+        .bind(now_unix())
+        .bind(user_id)
+        .execute(&self.db)
+        .await
+        .map_err(|_| ApiError::internal())?;
+        Ok(())
+    }
+
+    /// Complete onboarding: record the terms/privacy acceptance, the chosen
+    /// personality and personalization preference, and mark the account onboarded.
+    /// Idempotent — re-running only refreshes the stored preferences.
+    pub async fn complete_onboarding(
+        &self,
+        user_id: i64,
+        personality: &str,
+        personalization_enabled: bool,
+    ) -> Result<(), ApiError> {
+        let personality = validate_personality(personality)?;
+        let now = now_unix();
+        sqlx::query(
+            "UPDATE users
+             SET terms_accepted_at = COALESCE(terms_accepted_at, ?),
+                 privacy_accepted_at = COALESCE(privacy_accepted_at, ?),
+                 personality = ?,
+                 personalization_enabled = ?,
+                 onboarding_completed_at = COALESCE(onboarding_completed_at, ?),
+                 updated_at = ?
+             WHERE id = ?",
+        )
+        .bind(now)
+        .bind(now)
+        .bind(&personality)
+        .bind(personalization_enabled as i64)
+        .bind(now)
+        .bind(now)
+        .bind(user_id)
+        .execute(&self.db)
+        .await
+        .map_err(|_| ApiError::internal())?;
+        Ok(())
+    }
+
     /// Look up a user by a raw session token; returns `Err(Unauthorized)` if the
     /// token is invalid, expired, or the user is suspended.
     pub async fn user_for_session(&self, token: &str) -> Result<User, ApiError> {
         let hash = tokens::hash_token(token);
         let now = now_unix();
-        let row = sqlx::query_as::<_, (i64, i64, String, String, String, Option<i64>, i64)>(
-            "SELECT u.id, u.created_at, u.email, u.username, u.role, u.email_verified_at, u.updated_at
-             FROM sessions s JOIN users u ON u.id = s.user_id
-             WHERE s.token_hash = ? AND s.expires_at > ?",
-        )
+        let row = sqlx::query_as::<_, UserRow>(&format!(
+            "SELECT {USER_COLS} FROM users u
+             JOIN sessions s ON s.user_id = u.id
+             WHERE s.token_hash = ? AND s.expires_at > ?"
+        ))
         .bind(&hash)
         .bind(now)
         .fetch_optional(&self.db)
@@ -277,31 +452,11 @@ impl AuthService {
         .map_err(|_| ApiError::internal())?
         .ok_or_else(|| ApiError::unauthorized("session is invalid or expired"))?;
 
-        let (id, created, email, username, role, verified, updated) = row;
-        let status = self.status_for(id).await?;
-        if status == "suspended" {
+        let user = user_from_row(row);
+        if user.status == "suspended" {
             return Err(ApiError::forbidden("account is suspended"));
         }
-
-        Ok(User {
-            id,
-            email,
-            username,
-            role,
-            status,
-            email_verified_at: verified,
-            created_at: created,
-            updated_at: updated,
-        })
-    }
-
-    async fn status_for(&self, user_id: i64) -> Result<String, ApiError> {
-        sqlx::query_scalar::<_, String>("SELECT status FROM users WHERE id = ?")
-            .bind(user_id)
-            .fetch_optional(&self.db)
-            .await
-            .map_err(|_| ApiError::internal())?
-            .ok_or_else(|| ApiError::not_found("user"))
+        Ok(user)
     }
 
     // ---------------------------------------------------------------------
@@ -471,50 +626,29 @@ impl AuthService {
     // Helpers
     // ---------------------------------------------------------------------
     async fn user_by_email(&self, email: &str) -> Result<User, ApiError> {
-        let row = sqlx::query_as::<_, (i64, String, String, String, String, Option<i64>, i64, i64)>(
-            "SELECT id, email, username, role, status, email_verified_at, created_at, updated_at
-             FROM users WHERE lower(email) = lower(?)",
-        )
+        let row = sqlx::query_as::<_, UserRow>(&format!(
+            "SELECT {USER_COLS} FROM users u WHERE lower(u.email) = lower(?)"
+        ))
         .bind(email)
         .fetch_optional(&self.db)
         .await
         .map_err(|_| ApiError::internal())?
         .ok_or_else(|| ApiError::unauthorized("invalid credentials"))?;
 
-        let (id, email, username, role, status, verified, created, updated) = row;
-        Ok(User {
-            id,
-            email,
-            username,
-            role,
-            status,
-            email_verified_at: verified,
-            created_at: created,
-            updated_at: updated,
-        })
+        Ok(user_from_row(row))
     }
 
     async fn user_by_id(&self, user_id: i64) -> Result<User, ApiError> {
-        let row = sqlx::query_as::<_, (String, String, String, String, Option<i64>, i64, i64)>(
-            "SELECT email, username, role, status, email_verified_at, created_at, updated_at FROM users WHERE id = ?",
-        )
+        let row = sqlx::query_as::<_, UserRow>(&format!(
+            "SELECT {USER_COLS} FROM users u WHERE u.id = ?"
+        ))
         .bind(user_id)
         .fetch_optional(&self.db)
         .await
         .map_err(|_| ApiError::internal())?
         .ok_or_else(|| ApiError::not_found("user"))?;
 
-        let (email, username, role, status, verified, created, updated) = row;
-        Ok(User {
-            id: user_id,
-            email,
-            username,
-            role,
-            status,
-            email_verified_at: verified,
-            created_at: created,
-            updated_at: updated,
-        })
+        Ok(user_from_row(row))
     }
 
     /// Fetch a user by id (public: used by auth routes to list a session's user).

@@ -78,7 +78,7 @@ async fn run_variation(
         .mime_str(&image.mime)
         .map_err(|_| ToolError::failure("invalid image payload"))?;
     let mut form = reqwest::multipart::Form::new()
-        .text("model", model.model_id)
+        .text("model", model.model_id.clone())
         .text("n", count.to_string())
         .part("image", part);
     if !prompt.is_empty() {
@@ -86,10 +86,7 @@ async fn run_variation(
     }
 
     let resp = client
-        .post(format!(
-            "{}/images/variations",
-            model.base_url.trim_end_matches('/')
-        ))
+        .post(model.operation_url("image_variation"))
         .bearer_auth(&model.api_key)
         .multipart(form)
         .send()
@@ -165,9 +162,14 @@ mod test_mocked_http {
             .await
             .unwrap();
 
+        crate::tools::definitions::image_common::seed_test_endpoint(
+            &db,
+            &format!("http://{addr}"),
+            "sk-test",
+        )
+        .await;
         let mut cfg = Config::load();
-        cfg.logfare.api_key = Some("sk-test".into());
-        cfg.logfare.base_url = format!("http://{addr}");
+        cfg.credential_master_key = Some([7u8; 32]);
         let config = std::sync::Arc::new(cfg);
 
         let img = crate::chat::stream::GenerateAttachment {

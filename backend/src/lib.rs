@@ -5,6 +5,7 @@
 
 pub mod admin;
 pub mod auth;
+pub mod auto_probe;
 pub mod auto_router;
 pub mod capabilities;
 pub mod chat;
@@ -35,7 +36,6 @@ pub struct AppState {
     pub config: Arc<Config>,
     pub db: database::DbPool,
     pub email: Arc<dyn auth::email::EmailSender + Send + Sync>,
-    pub providers: Arc<providers::ProviderRegistry>,
     pub tools: Arc<tools::registry::ToolRegistry>,
     /// Bounds the number of simultaneous in-memory attachment decodes/uploads,
     /// so aggregate request-buffer memory stays bounded on the VM.
@@ -58,7 +58,6 @@ pub async fn run() -> anyhow::Result<()> {
     let _ = database::run_maintenance(&db).await;
 
     let email = auth::email::build_sender(&config);
-    let providers = Arc::new(providers::build_registry_db(&config, &db).await);
     let tools = Arc::new(tools::definitions::build_registry());
     let uploads = Arc::new(tokio::sync::Semaphore::new(
         config.upload.max_concurrent_uploads,
@@ -68,7 +67,6 @@ pub async fn run() -> anyhow::Result<()> {
         config: Arc::new(config),
         db,
         email,
-        providers,
         tools,
         uploads,
         local_tools: Arc::new(chat::local_tool::LocalToolState::default()),
@@ -81,6 +79,10 @@ pub async fn run() -> anyhow::Result<()> {
     // governed by axum's built-in 2 MB default and `max_body_bytes` would be dead
     // config. This bounds upload payloads and JSON bodies together.
     let body_limit_bytes = state.config.max_body_bytes as usize;
+    // Captured before `state` is moved into the router below: the probe
+    // scheduler needs its own handles.
+    let probe_db = state.db.clone();
+    let probe_config = state.config.clone();
 
     let app = Router::new()
         .merge(routes::api_router())
@@ -95,6 +97,16 @@ pub async fn run() -> anyhow::Result<()> {
         .with_state(state);
 
     tracing::info!(%addr, env, "Sing AI backend starting");
+
+    // Background benchmarker: periodically probe every enabled model so Auto
+    // routing can rank by measured strength/speed/reliability. Opt-in via
+    // SING_AUTO_PROBE_ENABLED so it never costs credits unless the owner asks.
+    if probe_config.auto_probe_enabled {
+        let interval =
+            std::time::Duration::from_secs(probe_config.auto_probe_interval_secs.max(60) as u64);
+        tracing::info!(secs = interval.as_secs(), "auto probe scheduler enabled");
+        auto_probe::spawn_scheduler(probe_db, probe_config.clone(), interval);
+    }
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, app)

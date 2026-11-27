@@ -9,11 +9,12 @@ use std::time::{Duration, Instant};
 use futures::StreamExt;
 use reqwest::StatusCode;
 use sing_ai_backend::config::{Config, Environment};
-use sing_ai_backend::{auth, database, providers, routes, tools, AppState};
+use sing_ai_backend::{auth, database, routes, tools, AppState};
 
 struct Server {
     client: reqwest::Client,
     base: String,
+    db: sing_ai_backend::database::DbPool,
 }
 
 impl Server {
@@ -40,8 +41,6 @@ impl Server {
                 "Live benchmark requested but no configured authorized live provider key is available"
             );
         }
-        config.trial.total_request_limit = 100;
-        config.trial.daily_request_limit = 100;
         config.trial.max_concurrent_generations = 8;
 
         let db = database::init("sqlite::memory:")
@@ -56,7 +55,6 @@ impl Server {
             config: Arc::new(config.clone()),
             db,
             email,
-            providers: Arc::new(providers::build_registry(&config)),
             tools: Arc::new(tools::definitions::build_registry()),
             uploads: Arc::new(tokio::sync::Semaphore::new(8)),
             local_tools: Arc::new(sing_ai_backend::chat::local_tool::LocalToolState::default()),
@@ -72,6 +70,7 @@ impl Server {
         Server {
             client: reqwest::Client::new(),
             base: format!("http://{addr}"),
+            db: state.db.clone(),
         }
     }
 
@@ -89,6 +88,27 @@ impl Server {
             )
             .await;
         assert_eq!(status, StatusCode::OK);
+
+        // Fund the account's credit wallet so inference passes can be reserved.
+        // Credit enforcement is exercised by the wallet tests; the benchmark needs
+        // a working balance to reach the model at all.
+        let uid: i64 =
+            sqlx::query_scalar("SELECT id FROM users WHERE email = 'benchmark@test.dev'")
+                .fetch_one(&self.db)
+                .await
+                .unwrap();
+        sing_ai_backend::usage::wallet::add_credit(
+            &self.db,
+            uid,
+            1_000_000_000,
+            sing_ai_backend::usage::wallet::source::ADMIN_GRANT,
+            None,
+            None,
+            Some("benchmark funding"),
+            None,
+        )
+        .await
+        .unwrap();
 
         let resp = self
             .client
@@ -165,6 +185,27 @@ struct Result {
     passed: bool,
     reason: String,
     metrics: Metrics,
+}
+
+impl Result {
+    /// A scenario that cannot apply under the current tool policy (e.g. subagent
+    /// delegation is disabled) is reported as skipped, not as a failure.
+    fn skipped(&self) -> bool {
+        self.reason.starts_with("Policy:")
+    }
+}
+
+/// Whether subagent delegation is enabled by policy. Migration 0026 deliberately
+/// disables `delegate_to_agent` (all work goes through the main agent), so the
+/// subagent scenarios are inapplicable rather than broken.
+async fn subagent_tool_enabled(srv: &Server) -> bool {
+    sqlx::query_scalar::<_, i64>("SELECT enabled FROM tools WHERE tool_id = 'delegate_to_agent'")
+        .fetch_optional(&srv.db)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(0)
+        != 0
 }
 
 async fn run_infer(
@@ -396,6 +437,8 @@ async fn run_infer(
 fn report_row(r: &Result) -> String {
     let status = if r.reason.starts_with("Live mode:") {
         "LIVE/MANUAL"
+    } else if r.skipped() {
+        "SKIP (POLICY)"
     } else if r.passed {
         "PASS"
     } else {
@@ -424,6 +467,7 @@ async fn agent_quality_benchmark() {
         .unwrap_or(false);
     let srv = Server::new(live).await;
     let token = srv.register_and_login().await;
+    let subagents_enabled = subagent_tool_enabled(&srv).await;
     let mut results = Vec::<Result>::new();
 
     let simple = run_infer(
@@ -488,10 +532,14 @@ async fn agent_quality_benchmark() {
     .await;
     results.push(Result {
         name: "3. Parallel subagent delegation".into(),
-        passed: parallel.saw_done
-            && (live || (parallel.subagents >= 2 && parallel.subagent_output_chars > 0))
-            && parallel.integrity_ok,
-        reason: if parallel.saw_done && (!live && parallel.subagents < 2) {
+        passed: !subagents_enabled
+            || (parallel.saw_done
+                && (live || (parallel.subagents >= 2 && parallel.subagent_output_chars > 0))
+                && parallel.integrity_ok),
+        reason: if !subagents_enabled {
+            "Policy: delegate_to_agent is disabled, so parallel subagent delegation is not applicable"
+                .into()
+        } else if parallel.saw_done && (!live && parallel.subagents < 2) {
             format!(
                 "Expected 2 subagent terminal events, observed {}",
                 parallel.subagents
@@ -690,8 +738,12 @@ async fn agent_quality_benchmark() {
     .await;
     results.push(Result {
         name: "10. Subagent failure honesty".into(),
-        passed: live || (subagent_failure.failed_subagents >= 1 && subagent_failure.saw_done),
-        reason: if live {
+        passed: !subagents_enabled
+            || (live || (subagent_failure.failed_subagents >= 1 && subagent_failure.saw_done)),
+        reason: if !subagents_enabled {
+            "Policy: delegate_to_agent is disabled, so subagent failure handling is not applicable"
+                .into()
+        } else if live {
             "Live mode: subagent failure/result preservation requires manual/live verification"
                 .into()
         } else if subagent_failure.failed_subagents >= 1 {

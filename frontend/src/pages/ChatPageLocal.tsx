@@ -9,6 +9,7 @@ import { MigrationModal } from '../components/MigrationModal'
 import { ImageLightbox } from '../components/ImageLightbox'
 import { SingAIMark } from '../components/SingAILogo'
 import { useAuth } from '../lib/auth'
+import { useChatUi } from '../lib/chatUi'
 import { useToast } from '../lib/toast'
 import { useConfirm } from '../lib/confirm'
 import { errorMessage } from '../lib/mutation'
@@ -24,6 +25,7 @@ import { methodForKind, mimeForExtension, kindLabel } from '../lib/fileKinds'
 import { newId, type LocalConversation, type LocalMessage, type LocalMessageAttachment } from '../lib/storage/interface'
 import { saveMediaContext, selectMediaForTurn, storedToAttachment } from '../lib/mediaContext'
 import { buildStickyAttachments } from '../lib/attachmentContext'
+import { messageViewCache } from '../lib/chatViewCache'
 import { enableLocalToolBridge, disableLocalToolBridge, type ExecutionContract } from '../lib/localTools'
 import { HtmlPreviewModal } from '../components/HtmlPreviewModal'
 import { SubagentDetailModal } from '../components/SubagentDetailModal'
@@ -34,7 +36,7 @@ import type { TaskPlanRecord } from '../lib/storage/taskPlans'
 import { planStatusFromTasks } from '../lib/taskEngine'
 import { TaskPanel } from '../components/TaskPanel'
 import { DevStatsPanel, type TurnStats } from '../components/DevStatsPanel'
-import { isDevMode } from '../lib/devMode'
+import { useDevMode } from '../lib/devMode'
 import {
   groupTrace,
   emptyTrace,
@@ -65,12 +67,24 @@ import { ContextIndicator, type ContextIndicatorData } from '../components/Conte
 const HIDDEN_ACTIVITY_KINDS = new Set(['context', 'request', 'saving', 'capability'])
 
 /**
+ * Cap on how many assistant messages have their generated images eagerly
+ * base64-encoded on a cold load. Re-encoding a full-resolution image is
+ * main-thread work, so a very large chat must not block the first paint. Older
+ * images beyond this bound keep their media ids (still cached in the LRU list)
+ * and are interpolated lazily; the newest N are always eager so the visible tail
+ * of the conversation renders immediately.
+ */
+const MAX_EAGER_IMAGE_MESSAGES = 12
+
+/**
  * A message in the local-first view: the persisted `LocalMessage` plus transient
  * UI state (streaming, thinking, tool activity, image previews).
  */
 interface ViewMessage extends LocalMessage {
   pending?: boolean
   failed?: boolean
+  /** A specific, user-facing failure reason (e.g. a provider error message). */
+  errorMessage?: string
   streaming?: boolean
   thinking?: string
   thinkingActive?: boolean
@@ -106,6 +120,7 @@ interface ViewMessage extends LocalMessage {
 
 export function ChatPageLocal() {
   const { user } = useAuth()
+  const chatUi = useChatUi()
   const toast = useToast()
   const confirm = useConfirm()
   const accountId = String(user?.id ?? 'guest')
@@ -116,10 +131,12 @@ export function ChatPageLocal() {
   const [models, setModels] = useState<ModelInfo[]>([])
   const [limits, setLimits] = useState<LimitInfo | null>(null)
   const [model, setModel] = useState('')
-  /** The friendly display name of the model the backend RESOLVED for this turn,
-   *  when the user's selected model was "auto". Shown briefly as "Auto · using X". */
-  const [autoResolvedModel, setAutoResolvedModel] = useState<string | null>(null)
+  const [draftPrompt, setDraftPrompt] = useState('')
   const [streaming, setStreaming] = useState(false)
+  /** The conversation that owns the in-flight turn. Lets the composer show the
+   *  correct state per chat: switching to another chat must not leave its input
+   *  stuck in the generating state. */
+  const [streamingConv, setStreamingConv] = useState<string | null>(null)
   const [showSettings, setShowSettings] = useState(false)
   const [showMigration, setShowMigration] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -169,19 +186,14 @@ export function ChatPageLocal() {
   const liveMessagesRef = useRef<{ convId: string; messages: ViewMessage[] } | null>(null)
   /** Turn-scoped execution contract registered by `begin_task_execution` (if any). */
   const executionContractRef = useRef<ExecutionContract | null>(null)
-  /** Whether ANY task ACTUALLY advanced this turn — i.e. an `update_task` or
-   *  `complete_task` SUCCESS event moved work forward (NOT `begin_task_execution`,
-   *  which only declares scope). The execution-completion guard uses this to tell
-   *  "the model really executed tasks" from "the model declared then just talked". */
-  const tasksAdvancedRef = useRef(false)
   // The effort level the user last chose in the composer. Follow-up turns
   // (continue / regenerate / reconnect-resume / ask_user resume / edit-regen)
-  // inherit it instead of silently dropping to 'medium' — High effort must stay
+  // inherit it instead of silently dropping to the default — High effort must stay
   // High across a turn's whole lifecycle, not just its first request.
-  const lastEffortRef = useRef<string>('medium')
+  const lastEffortRef = useRef<string>('low')
   /** Latest per-turn dev-stats (Developer mode panel). */
   const [devStats, setDevStats] = useState<TurnStats | null>(null)
-  const devMode = isDevMode()
+  const devMode = useDevMode()
   /** Persistent documents for the active conversation (agent/subagent file workspace). */
   const [documents, setDocuments] = useState<LocalDocument[]>([])
   /** Document currently open in the sandboxed HTML preview popup. */
@@ -292,7 +304,10 @@ export function ChatPageLocal() {
   /** Per-turn flush of partial assistant content (Stop/cancel durability). */
   const turnFlushRef = useRef<(() => void) | null>(null)
 
-  const scroll = useSmartScroll<HTMLDivElement>({ follow: streaming, contentKey: messages.length })
+  const scroll = useSmartScroll<HTMLDivElement>({
+    follow: streaming && streamingConv === activeId,
+    contentKey: messages.length,
+  })
   const scrollRef = scroll.ref
 
   // Identify the currently streaming assistant message so deltas append only to it.
@@ -321,9 +336,23 @@ export function ChatPageLocal() {
             /* server unreachable — skip migration offer */
           }
         }
-        // Restore last active conversation if present.
-        const stored = localStorage.getItem(`singai:localactive:${accountId}`)
-        if (stored && convs.some((c) => c.id === stored)) setActiveId(stored)
+        // Home-page / deep-link handoff: `#/?conv=<id>` opens that conversation,
+        // `#/?prompt=<text>` pre-fills the composer for a new chat. Consumed once,
+        // then the query is cleared so a refresh doesn't re-trigger it.
+        const q = window.location.hash.includes('?')
+          ? new URLSearchParams(window.location.hash.split('?')[1])
+          : null
+        const deepConv = q?.get('conv')
+        const deepPrompt = q?.get('prompt')
+        if (deepConv && convs.some((c) => c.id === deepConv)) {
+          setActiveId(deepConv)
+        } else {
+          // Restore last active conversation if present.
+          const stored = localStorage.getItem(`singai:localactive:${accountId}`)
+          if (stored && convs.some((c) => c.id === stored)) setActiveId(stored)
+        }
+        if (deepPrompt) setDraftPrompt(deepPrompt)
+        if (q) window.history.replaceState(null, '', '#/')
       } catch (e) {
         setError(errorMessage(e))
       }
@@ -364,6 +393,16 @@ export function ChatPageLocal() {
       }
       return
     }
+    // Fast path: this conversation's fully-loaded (hydrated) list is already in
+    // memory from an earlier switch this session. Re-open it in O(1) — no
+    // IndexedDB read, no image re-encode — so switching back to a large chat is
+    // instant instead of re-hydrating every generated image on the main thread.
+    const cachedView = messageViewCache.get(accountId, activeId)
+    if (cachedView && cachedView.length > 0) {
+      setMessages(cachedView as ViewMessage[])
+      scroll.jumpToLatest()
+      return
+    }
     let cancelled = false
     void (async () => {
       try {
@@ -373,12 +412,21 @@ export function ChatPageLocal() {
         // Hydrate generated/edited images back into the visible message on load:
         // the raw data URLs aren't persisted in the message row (only the media
         // ids are), so reload them from the attachments store so images survive a
-        // refresh without being re-sent.
+        // refresh without being re-sent. Bounded to the newest assistant messages
+        // so a huge chat never blocks first paint; older ids stay in the list and
+        // interpolate lazily.
         try {
+          const assistantIdx: number[] = []
+          view.forEach((m, i) => {
+            if (m.role === 'assistant') assistantIdx.push(i)
+          })
+          // Only the last MAX_EAGER_IMAGE_MESSAGES assistant rows get eager images.
+          const eager = new Set(assistantIdx.slice(-MAX_EAGER_IMAGE_MESSAGES))
           const hydrated = await Promise.all(
-            view.map(async (m) => {
+            view.map(async (m, i) => {
               const mediaIds = (m as { outputMediaIds?: string[] }).outputMediaIds
               if (m.role !== 'assistant' || !mediaIds || mediaIds.length === 0) return m
+              if (!eager.has(i)) return m // keep ids; lazy display interpolates later
               const urls: string[] = []
               for (const mid of mediaIds) {
                 const att = await attStore.getAttachment(accountId, mid)
@@ -454,6 +502,8 @@ export function ChatPageLocal() {
         } else {
           setReconnectContinue(null)
         }
+        // Cache the fully-loaded list so a switch away and back is O(1).
+        messageViewCache.set(accountId, activeId, view)
         setMessages(view)
       } catch (e) {
         if (!cancelled) setError(errorMessage(e))
@@ -529,6 +579,26 @@ export function ChatPageLocal() {
   const refreshList = async () => {
     setConversations(await convStore.listConversations(accountId))
   }
+
+  /** Called after Settings → Clear local data wiped this account's IndexedDB
+   *  stores. Resets the in-memory chat state so the sidebar and open message
+   *  list clear INSTANTLY — previously they stayed until a page reload. */
+  const handleLocalDataCleared = useCallback(async () => {
+    try {
+      localStorage.removeItem(`singai:localactive:${accountId}`)
+    } catch {
+      /* storage unavailable */
+    }
+    setConversations([])
+    setActiveId(null)
+    setMessages([])
+    setDocuments([])
+    setPreviewingDoc(null)
+    setEditingDoc(null)
+    setTaskPlan(undefined)
+    setLightbox(null)
+    messageViewCache.clear(accountId)
+  }, [accountId])
 
   /** Re-read the live task plan for the active conversation from IndexedDB. */
   const refreshPlan = async (convId: string | null) => {
@@ -652,6 +722,9 @@ export function ChatPageLocal() {
   ) => {
     if (streaming) return
     turnConvRef.current = convId
+    // This turn will write to the conversation; drop any stale cached list so a
+    // later switch-back reloads the real (newer) state instead of the snapshot.
+    messageViewCache.invalidate(accountId, convId)
     enableLocalToolBridge(
       accountId,
       convId,
@@ -671,21 +744,21 @@ export function ChatPageLocal() {
 
     setError(null)
     setStreaming(true)
+    setStreamingConv(convId)
     userCancelledRef.current = false
     lastEventAtRef.current = Date.now()
 
     // Reset the per-turn activity trace.
     activityTrace.current = emptyTrace()
     setActivityGroups([])
-    turnSegmentsRef.current = []
-    setTurnSegments([])
+    const initialSegments = appendText([], continuePartial?.priorContent ?? '')
+    turnSegmentsRef.current = initialSegments
+    setTurnSegments(initialSegments)
     thinkingPhaseRef.current = null
     thinkingPhaseSeq.current = 0
     // Reset any previous execution contract result from a prior turn.
     executionContractRef.current = null
     planToolsTouchedRef.current = false
-    tasksAdvancedRef.current = false
-    setAutoResolvedModel(null)
     setIncompleteExecution(null)
 
     // Stable ids: user message + assistant message are distinct.
@@ -836,9 +909,20 @@ export function ChatPageLocal() {
     // (Streamlined UI: context prep is real work but NOT displayed as a stage —
     // no "Preparing context" line; it completes in well under a second.)
     const selectedModel = models.find((m) => m.full_id === model) ?? { full_id: model }
+    // The current turn's text is appended to the context exactly once, as
+    // `currentMessage`. When this turn does NOT append a new user message
+    // (regenerate / think-more / continue), the same text is already stored as the
+    // last user message — so exclude that row, otherwise the model receives the
+    // message twice and appears to answer a duplicated prompt.
+    let excludeId: string | undefined = appendUser ? userMsgId : undefined
+    if (!appendUser) {
+      const stored = await msgStore.listMessages(accountId, convId)
+      const lastUser = [...stored].reverse().find((m) => m.role === 'user')
+      if (lastUser && lastUser.content.trim() === content.trim()) excludeId = lastUser.id
+    }
     const build = await buildContextForTurn(accountId, convId, content, selectedModel, {
       keepRecentWindow: 14,
-      excludeMessageId: appendUser ? userMsgId : undefined,
+      excludeMessageId: excludeId,
     })
     const context = build.context.map((c) => ({ role: c.role, content: c.content }))
     if (trace) trace.contextEndMs = performance.now()
@@ -871,7 +955,8 @@ export function ChatPageLocal() {
       })()
     }
 
-    let assistantContent = continuePartial?.priorContent ?? ''
+    const priorContent = continuePartial?.priorContent ?? ''
+    let assistantContent = priorContent
     let thinkingChars = 0
     let turnPassCount = 0
     let hasTurnImage = (forwardedAttachments ?? []).some((a) => a.mime.startsWith('image/'))
@@ -936,7 +1021,11 @@ export function ChatPageLocal() {
     /** Persist the CURRENT content immediately and flush queued writes (drain). */
     const flushAssistantNow = async () => {
       const t0 = trace ? performance.now() : 0
-      await persist.flush(assistantContent).catch(() => {})
+      try {
+        await persist.flush(assistantContent)
+      } catch (error) {
+        toast.error(`Could not save the response locally: ${errorMessage(error)}`)
+      }
       if (trace) {
         trace.flushMs += performance.now() - t0
         trace.finalizeRuns += 1
@@ -970,11 +1059,9 @@ export function ChatPageLocal() {
           settleActivity('req', 'completed')
         }
         if (u.type === 'model') {
-          // Auto mode resolved a concrete model: surface its friendly name (never
-          // an internal provider id) so the user knows what's powering the turn.
-          if (u.display && model === 'auto') {
-            setAutoResolvedModel(u.display)
-          }
+          // Auto mode resolved a concrete model. The resolved model is NEVER shown
+          // in the frontend (it would leak the internal model/provider identity);
+          // the backend records the choice in its own logs. Acknowledge and drop.
           return
         }
         if (u.type === 'heartbeat') {
@@ -983,12 +1070,12 @@ export function ChatPageLocal() {
           return
         }
         if (u.type === 'answer_reset') {
-          // The backend began a new generation pass that will produce the answer,
-          // so everything streamed so far is superseded. Replace, never append ???
-          // otherwise a model that plans, calls a tool, then restates the plan
-          // prints the same text twice.
-          assistantContent = ''
-          applySegments(resetTextSegments)
+          // A reset supersedes this request's output, never the saved answer
+          // that a continuation is extending.
+          assistantContent = priorContent
+          applySegments((s) => continuePartial
+            ? [...appendText([], priorContent), ...s.filter((segment) => segment.kind !== 'text')]
+            : resetTextSegments(s))
           persist.schedule(assistantContent)
           uiThrottle.schedule(applyAssistantUI)
           return
@@ -1157,7 +1244,7 @@ export function ChatPageLocal() {
           // General tool: represent it in the unified activity timeline (named). Local-data
           // tools run in the browser (via the local-tool bridge) → distinct "local" kind.
           const toolLabel = toolNarrative(tool.name, tool.args)
-          const docTools = ['create_document', 'read_document', 'edit_document']
+          const docTools = ['create_document', 'read_document', 'edit_document', 'create_artifact', 'read_artifact', 'edit_artifact', 'list_artifact_sections', 'view_artifact_section', 'edit_artifact_section']
           const localDataTools = ['personal_memory', 'conversation_search', 'historical_message_retrieval', 'create_task_plan', 'get_task_plan', 'update_task', 'complete_task', 'revise_task_plan', 'cancel_task_plan', 'begin_task_execution', ...docTools]
           const kind = localDataTools.includes(tool.name) ? 'local' : 'tool'
           // A document tool ran → refresh the persistent-document list for this chat.
@@ -1167,15 +1254,8 @@ export function ChatPageLocal() {
           if (['update_task', 'complete_task', 'begin_task_execution', 'create_task_plan', 'revise_task_plan', 'cancel_task_plan'].includes(tool.name)) {
             planToolsTouchedRef.current = true
           }
-          // REAL task progress: an update_task/complete_task SUCCESS event actually
-          // moved a task forward. begin_task_execution only declares scope (it does
-          // not run tasks), so it is deliberately excluded — a declaration alone must
-          // never count as "work done".
-          if (
-            tool.name === 'update_task' ||
-            tool.name === 'complete_task'
-          ) {
-            if (tool.status === 'success') tasksAdvancedRef.current = true
+          if (['update_task', 'complete_task'].includes(tool.name) && tool.status === 'success') {
+            executionContractRef.current ??= { id: `exec-tool-${tool.id}`, planId: '' }
           }
           // A successful begin_task_execution tool event declares an execution
           // contract for the current conversation. Register it here (not only via the
@@ -1307,8 +1387,34 @@ export function ChatPageLocal() {
                 : m,
             ),
           )
+        } else if (u.type === 'error') {
+          // A terminal backend error (provider failure, insufficient credit, …).
+          // Surface the backend's explanation instead of a generic failure, and
+          // settle the turn so no spinner is left running.
+          setStreaming(false)
+          setStreamingConv(null)
+          turnConvRef.current = null
+          streamingAssistantId.current = null
+          streamTargetRef.current = null
+          stopRef.current = null
+          uiThrottle.stop()
+          turnFlushRef.current = null
+          settleCurrentActivity('failed')
+          settleActivity('req', 'failed')
+          const msg = u.message || 'The assistant could not complete this response. Please try again.'
+          setError(msg)
+          toast.error(msg)
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === assistantId
+                ? { ...m, streaming: false, pending: false, failed: true, errorMessage: msg }
+                : m,
+            ),
+          )
+          return
         } else if (u.type === 'done') {
           setStreaming(false)
+          setStreamingConv(null)
           turnConvRef.current = null
           streamingAssistantId.current = null
           streamTargetRef.current = null
@@ -1403,25 +1509,37 @@ export function ChatPageLocal() {
           }
           if (u.status === 'empty' || (ok && (u.content ?? '').trim().length === 0 && assistantContent.trim().length === 0 && !ranToolWork)) {
             settleCurrentActivity('completed')
+            uiThrottle.stop()
+            turnFlushRef.current = null
             void (async () => {
               try {
+                await flushAssistantNow()
                 await msgStore.putMessage(accountId, {
                   id: assistantId,
                   accountId,
                   conversationId: convId,
                   role: 'assistant',
-                  content: '',
+                  content: assistantContent,
                   createdAt: Date.now(),
-                  generation: { pending: false, truncated: false },
+                  generation: { pending: false, truncated: !!continuePartial, incompleteReason: continuePartial ? 'incomplete' : undefined },
                 })
-              } catch {
-                /* best-effort */
+              } catch (error) {
+                toast.error(`Could not save the response locally: ${errorMessage(error)}`)
               }
             })()
             setMessages((prev) =>
               prev.map((m) =>
                 m.id === assistantId
-                  ? { ...m, streaming: false, pending: false, thinkingActive: false, emptyResponse: true }
+                  ? {
+                      ...m,
+                      streaming: false,
+                      pending: false,
+                      thinkingActive: false,
+                      emptyResponse: assistantContent.trim().length === 0,
+                      outputTruncated: !!continuePartial,
+                      incompleteReason: continuePartial ? 'incomplete' : undefined,
+                      errorMessage: u.reason,
+                    }
                   : m,
               ),
             )
@@ -1474,7 +1592,8 @@ export function ChatPageLocal() {
             setMessages((prev) => prev.map((m) => (m.id === assistantId ? { ...m, streaming: false, pending: false, failed: true } : m)))
             return
           }
-          const finalContent = u.content ?? assistantContent
+          // `done.content` contains only this inference request's output.
+          const finalContent = u.content === undefined ? assistantContent : priorContent + u.content
           assistantContent = finalContent
           // The backend's answer is the LAST pass that wrote text, so the live
           // transcript may hold a superseded restatement. Reconcile it to the final
@@ -1553,7 +1672,9 @@ export function ChatPageLocal() {
             const lastPersisted = persist.lastPersisted
             if (lastPersisted !== deliveredText) {
               const t1 = performance.now()
-              await persist.flush(deliveredText)
+              await persist.flush(deliveredText).catch((error) => {
+                toast.error(`Could not save the response locally: ${errorMessage(error)}`)
+              })
               if (trace) trace.flushMs += performance.now() - t1
             }
             // Persist the terminal generation flags (pending:false + truncation)
@@ -1589,18 +1710,8 @@ export function ChatPageLocal() {
             await refreshList()
             // (Streamlined UI: the "Saving response" stage was removed — nothing to
             // settle; persistence is silent.)
-            // EXECUTION RELIABILITY enforcement (CHECK 2 — incomplete execution).
-            // Surface the incomplete-execution state when the user asked for
-            // execution, an execution contract was DECLARED (begin_task_execution ran),
-            // the turn finished with a CLEAN stop (length/incomplete already surface
-            // Continue via outputTruncated), the contract's plan STILL has actionable
-            // work, AND NO task actually advanced this turn. The `tasksAdvancedRef`
-            // signal (an update_task/complete_task SUCCESS event) measures REAL task
-            // progress — NOT prose length. A model that declared execution, wrote a
-            // long answer, but never moved a task (announce-without-acting) is always
-            // flagged, whatever it wrote. If tasks DID advance, work is genuinely in
-            // progress and honest in the TaskPanel → never nag. Blocked/waiting_user/
-            // completed/cancelled are never flagged.
+            // An execution can make progress and still stop with actionable work.
+            // Keep Continue available until its actual scope is complete or paused.
             const outstandingWork = !['completed', 'cancelled'].includes(u.status ?? '')
             const contract = executionContractRef.current
             if (outstandingWork && ok) {
@@ -1613,16 +1724,13 @@ export function ChatPageLocal() {
                   ? planNow.tasks.filter((t) => contract!.requestedTaskIds!.includes(t.id))
                   : planNow.tasks
                 )
-                  .filter((t) => ['ready', 'in_progress', 'queued'].includes(t.status))
+                  .filter((t) => ['ready', 'in_progress', 'queued', 'reviewing'].includes(t.status))
                   .map((t) => ({ id: t.id, title: t.title, status: t.status }))
                 const stopNotTruncated =
                   u.finish_reason !== 'length' && u.finish_reason !== 'incomplete'
                 const declaredExecution = contract != null
                 const stillActionable = remaining.length > 0
-                // True only when a REAL task actually moved this turn. begin_task_execution
-                // alone (declaration) does NOT set this, so a pure announcement is caught.
-                const tasksAdvanced = tasksAdvancedRef.current
-                if (ok && stopNotTruncated && declaredExecution && stillActionable && !tasksAdvanced) {
+                if (ok && stopNotTruncated && declaredExecution && stillActionable) {
                   setIncompleteExecution({ remaining })
                 }
               }
@@ -1698,6 +1806,7 @@ export function ChatPageLocal() {
       },
       (err) => {
         setStreaming(false)
+        setStreamingConv(null)
         turnConvRef.current = null
         streamingAssistantId.current = null
         streamTargetRef.current = null
@@ -1818,6 +1927,7 @@ export function ChatPageLocal() {
     stopRef.current = null
     streamingAssistantId.current = null
     setStreaming(false)
+    setStreamingConv(null)
     // User chose to stop → settle the activity timeline to cancelled (never failed).
     settleCurrentActivity('cancelled')
     settleActivity('req', 'cancelled')
@@ -1856,16 +1966,58 @@ export function ChatPageLocal() {
     }
   }
 
-  const regenerate = () => {
-    const lastUser = [...messages].reverse().find((m) => m.role === 'user')
-    if (!lastUser || streaming || activeId === null) return
-    void sendIn(activeId, lastUser.content, { appendUser: false })
+  const regenerate = (assistantMessageId?: number | string) => {
+    if (streaming || activeId === null) return
+    const targetIndex = assistantMessageId == null
+      ? messages.length - 1
+      : messages.findIndex((m) => String(m.id) === String(assistantMessageId))
+    if (targetIndex < 0 || messages[targetIndex]?.role !== 'assistant') return
+    const lastUser = [...messages.slice(0, targetIndex)].reverse().find((m) => m.role === 'user')
+    if (!lastUser) return
+    void (async () => {
+      try {
+        await msgStore.deleteMessagesAfter(accountId, String(activeId), String(lastUser.id))
+        setMessages((prev) => {
+          const idx = prev.findIndex((m) => String(m.id) === String(lastUser.id))
+          const next = idx < 0 ? prev : prev.slice(0, idx + 1)
+          liveMessagesRef.current = { convId: String(activeId), messages: next }
+          return next
+        })
+        activityOwnerRef.current = null
+        turnSegmentsRef.current = []
+        setTurnSegments([])
+        void sendIn(activeId, lastUser.content, { appendUser: false })
+      } catch (e) {
+        toast.error(errorMessage(e))
+      }
+    })()
   }
 
-  const thinkMore = () => {
-    const lastUser = [...messages].reverse().find((m) => m.role === 'user')
-    if (!lastUser || streaming || activeId === null) return
-    void sendIn(activeId, lastUser.content, { appendUser: false, thinkingLevel: 'high' })
+  const thinkMore = (assistantMessageId?: number | string) => {
+    if (streaming || activeId === null) return
+    const targetIndex = assistantMessageId == null
+      ? messages.length - 1
+      : messages.findIndex((m) => String(m.id) === String(assistantMessageId))
+    if (targetIndex < 0 || messages[targetIndex]?.role !== 'assistant') return
+    const lastUser = [...messages.slice(0, targetIndex)].reverse().find((m) => m.role === 'user')
+    if (!lastUser) return
+    void (async () => {
+      try {
+        await msgStore.deleteMessagesAfter(accountId, String(activeId), String(lastUser.id))
+        setMessages((prev) => {
+          const idx = prev.findIndex((m) => String(m.id) === String(lastUser.id))
+          const next = idx < 0 ? prev : prev.slice(0, idx + 1)
+          liveMessagesRef.current = { convId: String(activeId), messages: next }
+          return next
+        })
+        activityOwnerRef.current = null
+        turnSegmentsRef.current = []
+        setTurnSegments([])
+        void sendIn(activeId, lastUser.content, { appendUser: false, thinkingLevel: 'high' })
+      } catch (e) {
+        toast.error(errorMessage(e))
+      }
+    })()
   }
 
   const continueGenerating = () => {
@@ -1932,6 +2084,7 @@ export function ChatPageLocal() {
       // latest user turn. Then regenerate the assistant reply from that edit.
       await msgStore.replaceMessageContent(accountId, mid, newContent)
       await msgStore.deleteMessagesAfter(accountId, String(convId), mid)
+      messageViewCache.invalidate(accountId, String(convId))
       setMessages((prev) => {
         const idx = prev.findIndex((m) => String(m.id) === mid)
         if (idx === -1) return prev
@@ -2044,15 +2197,18 @@ export function ChatPageLocal() {
           <div ref={scrollRef} onScroll={scroll.onScroll} className="absolute inset-0 overflow-y-auto">
             {showEmpty ? (
               <LocalEmptyState
-  onNew={() => void newConversation()}
-  displayName={user?.username ?? (user?.email ? user.email.split('@')[0] : '')}
-/>
+                onNew={() => void newConversation()}
+                displayName={user?.username ?? (user?.email ? user.email.split('@')[0] : '')}
+                onExample={(prompt) => {
+                  void newConversation().then(() => setDraftPrompt(prompt))
+                }}
+              />
             ) : messages.length === 0 ? (
               <div className="flex h-full items-center justify-center text-sm text-ink-400">
                 Start a conversation below.
               </div>
             ) : (
-              <div ref={scroll.contentRef} className="mx-auto flex max-w-3xl flex-col gap-6 px-4 py-6">
+              <div ref={scroll.contentRef} className={`mx-auto flex max-w-3xl flex-col ${chatUi.compactMode ? 'gap-3' : 'gap-6'} px-4 py-6`}>
                 {messages.map((m) => (
                   <MessageBubble
                     key={m.id}
@@ -2074,14 +2230,14 @@ export function ChatPageLocal() {
                         : undefined
                     }
                     canRegenerate={m.role === 'assistant' && !streaming}
-                    onRegenerate={regenerate}
+                    onRegenerate={() => regenerate(m.id)}
                     onContinue={m.outputTruncated ? continueGenerating : undefined}
                     onAskUserAnswer={
                       m.pendingQuestion
                         ? (pendingId, answer) => void handleAskUserAnswer(pendingId, m.pendingQuestion!.conversationId, answer)
                         : undefined
                     }
-                    onThinkMore={m.role === 'assistant' && !streaming ? thinkMore : undefined}
+                    onThinkMore={m.role === 'assistant' && !streaming ? () => thinkMore(m.id) : undefined}
                     onEditMessage={editMessage}
                     onOpenLightbox={(i) => openLightbox(m.id, i)}
                     onImageAction={(i, a) => handleImageAction(m.id, i, a)}
@@ -2183,12 +2339,12 @@ export function ChatPageLocal() {
           </div>
         )}
 
-        {/* Persistent documents (agent/subagent file workspace): inline preview. */}
+        {/* Persistent artifacts (agent/subagent file workspace): inline preview. */}
         {documents.length > 0 && (
           <div className="shrink-0 border-t border-surface-2">
             <div className="mx-auto w-full max-w-3xl px-4 py-2 lg:px-6">
               <div className="rounded-lg border border-brand-500/20 bg-surface-1 px-3 py-2" data-testid="documents-panel">
-                <div className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-ink-400">Documents</div>
+                <div className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-ink-400">Artifacts</div>
                 <ul className="space-y-1">
                   {documents.map((d) => (
                     <li key={d.name} className="flex items-center gap-2">
@@ -2273,22 +2429,10 @@ export function ChatPageLocal() {
         )}
 
         {/* Developer-mode debug stats for diagnosing why a response ended. */}
-        {(devMode || isDevMode()) && devStats && (
+        {devMode && devStats && (
           <div className="shrink-0 border-t border-surface-2">
             <div className="mx-auto w-full max-w-3xl px-4 py-2 lg:px-6">
               <DevStatsPanel stats={devStats} />
-            </div>
-          </div>
-        )}
-
-        {/* Auto-mode resolved-model indicator: shown while Auto selected a concrete
-            model for this turn. Friendly display name only — never a provider id. */}
-        {model === 'auto' && autoResolvedModel && (
-          <div className="shrink-0 border-t border-surface-2">
-            <div className="mx-auto flex w-full max-w-3xl items-center gap-1.5 px-4 py-1 lg:px-6">
-              <span className="rounded-full bg-brand-500/10 px-2 py-0.5 text-[10px] font-medium text-brand-700 dark:text-brand-300" data-testid="auto-resolved-model">
-                Auto · using {autoResolvedModel}
-              </span>
             </div>
           </div>
         )}
@@ -2297,13 +2441,23 @@ export function ChatPageLocal() {
           models={models}
           model={model}
           onModelChange={setModel}
-          onSend={(c, t, a) => void sendMessage(c, t, a)}
+          onSend={(c, t, a) => {
+            setDraftPrompt('')
+            void sendMessage(c, t, a)
+          }}
           onStop={stop}
-          streaming={streaming}
+          streaming={streaming && streamingConv === activeId}
+          busyElsewhere={streaming && streamingConv !== activeId}
           limits={limits}
+          initialPrompt={draftPrompt}
         />
 
-        {showSettings && <SettingsModal onClose={() => setShowSettings(false)} />}
+        {showSettings && (
+          <SettingsModal
+            onClose={() => setShowSettings(false)}
+            onLocalDataCleared={handleLocalDataCleared}
+          />
+        )}
         {previewingDoc && (
           <HtmlPreviewModal
             name={previewingDoc.name}
@@ -2381,26 +2535,56 @@ export function looksInterrupted(text: string): boolean {
   const last = t[t.length - 1]
   // Trailing clause punctuation → cut.
   if (last === ':' || last === ',' || last === '-' || last === ';') return true
-  // Ends on a letter/digit → cut mid-word.
-  if (/[A-Za-z0-9]/.test(last)) return true
-  // Otherwise it's terminal punctuation, a closing quote/paren/emoji, etc. → complete.
-  return false
+  // A trailing connective/preposition is a strong cut signal ("...computed with").
+  // A trailing content word is NOT: short complete answers end on one
+  // ("Kimi K3.1 Pro", "Result is 42"), so flagging those is a false positive.
+  const lastWord = (t.match(/[A-Za-z]+$/) ?? [''])[0].toLowerCase()
+  const dangling = new Set([
+    'a', 'an', 'the', 'and', 'or', 'but', 'of', 'to', 'in', 'on', 'at', 'by',
+    'for', 'from', 'with', 'without', 'into', 'onto', 'about', 'as', 'than',
+    'that', 'which', 'who', 'whose', 'is', 'are', 'was', 'were', 'be', 'been',
+    'will', 'would', 'can', 'could', 'should', 'if', 'when', 'while', 'because',
+  ])
+  return dangling.has(lastWord)
 }
 
 function blankAssistant(id: string, convId: string): ViewMessage {
   return { id, accountId: '', conversationId: convId, role: 'assistant', content: '', createdAt: Date.now() }
 }
 
-function LocalEmptyState({ onNew, displayName }: { onNew: () => void; displayName: string }) {
+interface LocalEmptyStateProps {
+  onNew: () => void
+  displayName: string
+  onExample: (prompt: string) => void
+}
+
+function LocalEmptyState({ onNew, displayName, onExample }: LocalEmptyStateProps) {
   const firstName = displayName?.trim() || ''
+  const examples = [
+    'Explain a difficult idea simply',
+    'Help me write something',
+    'Brainstorm a few creative ideas',
+    'Analyze a file or image',
+  ]
   return (
     <div className="flex h-full flex-col items-center justify-center px-6 text-center">
       <div className="mb-5 flex items-center justify-center">
         <SingAIMark size={56} variant="idle" />
       </div>
       <h1 className="text-2xl font-semibold text-ink-900">Welcome{firstName ? `, ${firstName}` : ''}</h1>
-          <p className="mt-2 max-w-md text-[0.95rem] text-ink-500">Sing AI — one assistant, many capabilities. Start a new conversation to begin.</p>
-      <button onClick={onNew} className="mt-6 inline-flex items-center gap-2 rounded-xl bg-brand-600 px-4 py-2.5 text-sm font-medium text-white transition-colors hover:bg-brand-500">
+      <p className="mt-2 max-w-md text-[0.95rem] text-ink-500">What would you like to work on?</p>
+      <div className="mt-6 grid w-full max-w-xl grid-cols-1 gap-2 sm:grid-cols-2">
+        {examples.map((example) => (
+          <button
+            key={example}
+            onClick={() => onExample(example)}
+            className="rounded-xl border border-surface-3 bg-surface-1 px-4 py-3 text-left text-sm text-ink-700 transition-colors hover:border-brand-400 hover:bg-surface-2"
+          >
+            {example}
+          </button>
+        ))}
+      </div>
+      <button onClick={onNew} className="mt-5 inline-flex items-center gap-2 rounded-xl bg-brand-600 px-4 py-2.5 text-sm font-medium text-white transition-colors hover:bg-brand-500">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
           <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2Z" />
           <path d="M12 8v6" /><path d="M9 11h6" />

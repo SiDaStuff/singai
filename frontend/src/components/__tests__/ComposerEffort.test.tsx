@@ -44,12 +44,12 @@ describe('Composer effort selector', () => {
     ).toBeInTheDocument()
   })
 
-  it('defaults to medium and passes the selected mode through on send', async () => {
+  it('defaults to low and passes the selected mode through on send', async () => {
     const onSend = vi.fn()
     renderComposer(onSend)
     await typeAndSubmit('hello')
-    // Default medium.
-    expect(onSend).toHaveBeenCalledWith('hello', 'medium', undefined)
+    // Default effort is Low (fast, minimal tool use).
+    expect(onSend).toHaveBeenCalledWith('hello', 'low', undefined)
   })
 
   it('passes low and ultra effort through when selected', async () => {

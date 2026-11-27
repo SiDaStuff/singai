@@ -19,6 +19,11 @@ struct TestServer {
 
 impl TestServer {
     async fn new() -> Self {
+        Self::with_config(|_| {}).await
+    }
+
+    /// Build a server after mutating the loaded config (for limit-boundary tests).
+    async fn with_config(tune: impl FnOnce(&mut Config)) -> Self {
         let mut config = Config::load();
         config.database.url = "sqlite::memory:".to_string();
         config.environment = Environment::Development;
@@ -31,6 +36,7 @@ impl TestServer {
         // Use a large, fixed body limit in tests so per-file upload-limit checks
         // (not the body limit) govern the attachment tests deterministically.
         config.max_body_bytes = 64 * 1024 * 1024;
+        tune(&mut config);
         let body_limit_bytes = config.max_body_bytes as usize;
 
         let db = database::init("sqlite::memory:")
@@ -40,13 +46,10 @@ impl TestServer {
 
         let email: Arc<dyn auth::email::EmailSender + Send + Sync> =
             Arc::new(auth::email::NullEmailSender);
-        let providers_registry = Arc::new(providers::build_registry(&config));
-
         let state = AppState {
             config: Arc::new(config),
             db,
             email,
-            providers: providers_registry,
             tools: Arc::new(tools::definitions::build_registry()),
             uploads: Arc::new(tokio::sync::Semaphore::new(8)),
             local_tools: Arc::new(sing_ai_backend::chat::local_tool::LocalToolState::default()),
@@ -118,6 +121,27 @@ impl TestServer {
             )
             .await;
         assert_eq!(status, StatusCode::OK, "registration should succeed");
+
+        // Fund the new account's credit wallet so inference passes can be
+        // reserved. Credit enforcement is exercised explicitly by the wallet
+        // tests; the rest of the suite needs a working balance.
+        let uid: i64 = sqlx::query_scalar("SELECT id FROM users WHERE email = ?")
+            .bind(&email)
+            .fetch_one(&self.state.db)
+            .await
+            .unwrap();
+        sing_ai_backend::usage::wallet::add_credit(
+            &self.state.db,
+            uid,
+            1_000_000_000,
+            sing_ai_backend::usage::wallet::source::ADMIN_GRANT,
+            None,
+            None,
+            Some("test funding"),
+            None,
+        )
+        .await
+        .unwrap();
 
         let resp = self
             .client
@@ -334,6 +358,449 @@ async fn logout_revokes_session() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
+/// A new account starts un-onboarded; completing onboarding records the
+/// acceptance and the chosen preferences, and the name is separate from the
+/// unique username.
+#[tokio::test]
+async fn onboarding_and_profile_are_separate_from_username() {
+    let srv = TestServer::new().await;
+    let token = srv.register_and_login("onboard").await;
+
+    let (status, me) = srv
+        .json(reqwest::Method::GET, "/api/auth/me", Some(&token), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(me["user"]["onboarding_completed"], false);
+    assert_eq!(me["user"]["username"], "useronboard");
+    assert_eq!(me["user"]["name"], "useronboard");
+
+    // The display name is independent of the unique username.
+    let (status, body) = srv
+        .json(
+            reqwest::Method::PATCH,
+            "/api/auth/profile",
+            Some(&token),
+            Some(serde_json::json!({ "name": "Ada Lovelace" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["user"]["name"], "Ada Lovelace");
+    assert_eq!(body["user"]["username"], "useronboard");
+
+    // An invalid personality is rejected.
+    let (status, _) = srv
+        .json(
+            reqwest::Method::PATCH,
+            "/api/auth/profile",
+            Some(&token),
+            Some(serde_json::json!({ "personality": "chaotic" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Completing onboarding marks the account onboarded and stores preferences.
+    let (status, body) = srv
+        .json(
+            reqwest::Method::POST,
+            "/api/auth/onboarding",
+            Some(&token),
+            Some(serde_json::json!({
+                "personality": "concise",
+                "personalization_enabled": false
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["user"]["onboarding_completed"], true);
+    assert_eq!(body["user"]["personality"], "concise");
+    assert_eq!(body["user"]["personalization_enabled"], false);
+}
+
+/// Auto is always offered, even when the account has no other enabled chat model.
+#[tokio::test]
+async fn auto_is_always_available_in_the_model_selector() {
+    let srv = TestServer::new().await;
+    let token = srv.register_and_login("autolist").await;
+    let uid: i64 = sqlx::query_scalar("SELECT id FROM users WHERE email = 'userautolist@test.dev'")
+        .fetch_one(&srv.state.db)
+        .await
+        .unwrap();
+    // Remove every grant: the account now has no explicitly granted model.
+    sqlx::query("DELETE FROM user_model_access WHERE user_id = ?")
+        .bind(uid)
+        .execute(&srv.state.db)
+        .await
+        .unwrap();
+
+    let (status, models) = srv
+        .json(reqwest::Method::GET, "/api/models", Some(&token), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let list = models.as_array().expect("model list");
+    assert!(
+        list.iter().any(|m| m["full_id"] == "auto"),
+        "Auto must always be selectable: {models}"
+    );
+    // No provider id is ever exposed to the user.
+    for m in list {
+        let id = m["full_id"].as_str().unwrap_or("");
+        assert!(
+            !id.contains('/'),
+            "user-facing model id must not contain a provider token: {id}"
+        );
+    }
+}
+
+/// An account with NO granted models can still chat: Auto is the working default.
+#[tokio::test]
+async fn account_with_no_grants_can_still_chat_via_auto() {
+    let srv = TestServer::new().await;
+    let token = srv.register_and_login("nograntchat").await;
+    let uid: i64 =
+        sqlx::query_scalar("SELECT id FROM users WHERE email = 'usernograntchat@test.dev'")
+            .fetch_one(&srv.state.db)
+            .await
+            .unwrap();
+    sqlx::query("DELETE FROM user_model_access WHERE user_id = ?")
+        .bind(uid)
+        .execute(&srv.state.db)
+        .await
+        .unwrap();
+
+    let resp = srv
+        .client
+        .post(format!("{}/api/chat/infer", srv.base))
+        .header("Authorization", format!("Bearer {token}"))
+        .json(&serde_json::json!({
+            "conversation_id": "no-grant-chat",
+            "model": "auto",
+            "content": "Hello with no grants",
+            "thinking_level": "low",
+            "context": []
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "Auto must work without an explicit grant"
+    );
+    let text = String::from_utf8_lossy(&resp.bytes().await.unwrap()).to_string();
+    assert!(
+        text.contains("event:done") || text.contains("event: done"),
+        "expected a terminal done event; got: {text}"
+    );
+}
+
+/// The admin-approved Auto model list restricts Auto candidates and is
+/// admin-only.
+#[tokio::test]
+async fn admin_controls_the_approved_auto_model_list() {
+    let srv = TestServer::new().await;
+    let (token, _admin) = make_admin(&srv, "automodels").await;
+
+    let (status, models) = srv
+        .json(
+            reqwest::Method::GET,
+            "/api/admin/models",
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let first_id = models
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(|m| m["id"].as_i64())
+        .expect("a catalog model");
+
+    let (status, saved) = srv
+        .json(
+            reqwest::Method::PUT,
+            "/api/admin/auto/models",
+            Some(&token),
+            Some(serde_json::json!({ "model_ids": [first_id] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(saved, serde_json::json!([first_id]));
+
+    let (status, listed) = srv
+        .json(
+            reqwest::Method::GET,
+            "/api/admin/auto/models",
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listed, serde_json::json!([first_id]));
+
+    // A normal user cannot read or change the list.
+    let user_token = srv.register_and_login("autonormal").await;
+    let (status, _) = srv
+        .json(
+            reqwest::Method::GET,
+            "/api/admin/auto/models",
+            Some(&user_token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+// --------------------------------------------------------------------------
+// Capability gating: an image-generation model is a valid catalog row but can
+// never answer a chat turn, so neither Auto routing nor the benchmark sweeper
+// may pick it. Regression tests for a real mis-routing bug.
+// --------------------------------------------------------------------------
+async fn grant_image_model(srv: &TestServer, uid: i64) -> i64 {
+    // `logfare/flux-2-dev` is seeded by migration 0009 with
+    // endpoint_operations = ["image_generation"] and no `chat`.
+    let mid: i64 =
+        sqlx::query_scalar("SELECT id FROM models WHERE model_identifier = 'flux-2-dev'")
+            .fetch_one(&srv.state.db)
+            .await
+            .unwrap();
+    sqlx::query("INSERT OR IGNORE INTO user_model_access (user_id, model_id) VALUES (?, ?)")
+        .bind(uid)
+        .bind(mid)
+        .execute(&srv.state.db)
+        .await
+        .unwrap();
+    mid
+}
+
+#[tokio::test]
+async fn auto_routing_never_selects_an_image_generation_model() {
+    let srv = TestServer::new().await;
+    let _token = srv.register_and_login("autoimg").await;
+    let uid: i64 = sqlx::query_scalar("SELECT id FROM users WHERE email = 'userautoimg@test.dev'")
+        .fetch_one(&srv.state.db)
+        .await
+        .unwrap();
+    grant_image_model(&srv, uid).await;
+
+    let registry = providers::build_registry(&srv.state.config);
+    let resolved = routes::chat::resolve_auto_candidates(
+        &srv.state,
+        &registry,
+        uid,
+        false,
+        Some("low"),
+        "hello there",
+        None,
+    )
+    .await
+    .expect("auto resolution");
+
+    assert!(
+        !resolved.primary_ref.contains("flux-2-dev"),
+        "an image-generation model must never be the Auto primary: {}",
+        resolved.primary_ref
+    );
+    for (model_ref, _) in &resolved.candidates {
+        assert!(
+            !model_ref.contains("flux-2-dev"),
+            "image-generation model leaked into the Auto failover chain: {model_ref}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn benchmark_sweep_skips_models_that_cannot_chat() {
+    let srv = TestServer::new().await;
+    let _token = srv.register_and_login("sweepimg").await;
+    let uid: i64 = sqlx::query_scalar("SELECT id FROM users WHERE email = 'usersweepimg@test.dev'")
+        .fetch_one(&srv.state.db)
+        .await
+        .unwrap();
+    let image_model_id = grant_image_model(&srv, uid).await;
+
+    let registry = providers::build_registry(&srv.state.config);
+    let summary = sing_ai_backend::auto_probe::run_probe_sweep(&srv.state.db, &registry)
+        .await
+        .expect("sweep");
+
+    assert!(
+        summary.probes > 0,
+        "the chat-capable default model should still be probed"
+    );
+    let image_probes: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM model_probe_results WHERE model_id = ?")
+            .bind(image_model_id)
+            .fetch_one(&srv.state.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        image_probes, 0,
+        "probing an image model would record a bogus reliability failure"
+    );
+    // Sanity: a chat model DID get probed, so the assertion above isn't vacuous.
+    let chat_probes: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM model_probe_results WHERE model_id != ?")
+            .bind(image_model_id)
+            .fetch_one(&srv.state.db)
+            .await
+            .unwrap();
+    assert!(chat_probes > 0, "expected the chat model to be probed");
+}
+
+/// The owner-set manual strength score round-trips through the admin API and is
+/// used by Auto ranking. It is written on create, updated on edit, cleared by an
+/// explicit `null`, and rejected outside 0–100.
+#[tokio::test]
+async fn admin_manual_strength_round_trips_and_validates() {
+    let srv = TestServer::new().await;
+    let (token, _admin) = make_admin(&srv, "strength").await;
+
+    // Create a chat model with a manual strength.
+    let (status, created) = srv
+        .json(
+            reqwest::Method::POST,
+            "/api/admin/models",
+            Some(&token),
+            Some(serde_json::json!({
+                "provider": "mock",
+                "model_identifier": "manual-strong",
+                "display_name": "Manual Strong",
+                "endpoint_operation": "chat",
+                "endpoint_operations": ["chat"],
+                "enabled": true,
+                "input_modalities": ["text"],
+                "output_modalities": ["text"],
+                "supports_streaming": true,
+                "supports_tools": false,
+                "sort_order": 0,
+                "manual_strength": 82.5
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "create: {created:?}");
+    let id = created["id"].as_i64().expect("new model id");
+
+    // The catalog row exposes it back to the admin.
+    let (status, models) = srv
+        .json(
+            reqwest::Method::GET,
+            "/api/admin/models",
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let row = models
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"].as_i64() == Some(id))
+        .expect("created model listed");
+    assert_eq!(row["manual_strength"].as_f64(), Some(82.5));
+
+    // Out-of-range values are rejected with 400 (never silently clamped).
+    let (status, _) = srv
+        .json(
+            reqwest::Method::PATCH,
+            &format!("/api/admin/models/{id}"),
+            Some(&token),
+            Some(serde_json::json!({
+                "display_name": "Manual Strong",
+                "endpoint_operation": "chat",
+                "endpoint_operations": ["chat"],
+                "input_modalities": ["text"],
+                "output_modalities": ["text"],
+                "supports_streaming": true,
+                "supports_tools": false,
+                "manual_strength": 150
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // An explicit null clears it back to "no manual score".
+    let (status, _) = srv
+        .json(
+            reqwest::Method::PATCH,
+            &format!("/api/admin/models/{id}"),
+            Some(&token),
+            Some(serde_json::json!({
+                "display_name": "Manual Strong",
+                "endpoint_operation": "chat",
+                "endpoint_operations": ["chat"],
+                "input_modalities": ["text"],
+                "output_modalities": ["text"],
+                "supports_streaming": true,
+                "supports_tools": false,
+                "manual_strength": null
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, models) = srv
+        .json(
+            reqwest::Method::GET,
+            "/api/admin/models",
+            Some(&token),
+            None,
+        )
+        .await;
+    let row = models
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"].as_i64() == Some(id))
+        .expect("created model still listed");
+    assert!(
+        row["manual_strength"].is_null(),
+        "an explicit null must clear the manual score"
+    );
+}
+
+/// A manual strength score ranks a model in Auto even before any probe samples
+/// exist: `load_measured_scores` synthesizes the row so the hand-set score is
+/// trusted immediately.
+#[tokio::test]
+async fn manual_strength_is_trusted_by_auto_without_samples() {
+    let srv = TestServer::new().await;
+    let (token, _admin) = make_admin(&srv, "strengthtrust").await;
+
+    let (status, created) = srv
+        .json(
+            reqwest::Method::POST,
+            "/api/admin/models",
+            Some(&token),
+            Some(serde_json::json!({
+                "provider": "mock",
+                "model_identifier": "manual-only",
+                "display_name": "Manual Only",
+                "endpoint_operation": "chat",
+                "endpoint_operations": ["chat"],
+                "enabled": true,
+                "input_modalities": ["text"],
+                "output_modalities": ["text"],
+                "supports_streaming": true,
+                "supports_tools": false,
+                "sort_order": 0,
+                "manual_strength": 91
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "create: {created:?}");
+    let id = created["id"].as_i64().expect("new model id");
+
+    let measured = sing_ai_backend::auto_probe::load_measured_scores(&srv.state.db).await;
+    let score = measured
+        .get(&id)
+        .expect("a manual-strength model must be present without probe samples");
+    assert_eq!(score.manual_strength, Some(91.0));
+    assert!(
+        score.is_trusted(5),
+        "a hand-set score needs no samples to be trusted"
+    );
+    assert_eq!(score.effective_strength(), 91.0);
+}
+
 #[tokio::test]
 async fn expired_session_rejected() {
     let srv = TestServer::new().await;
@@ -532,6 +999,9 @@ async fn user_cannot_use_ungranted_model() {
         .await
         .unwrap();
 
+    // A concrete model the user was NOT granted must be refused. (Auto is
+    // deliberately exempt: it is the always-available router, covered by
+    // `account_with_no_grants_can_still_chat_via_auto`.)
     let (_, conv) = srv
         .json(
             reqwest::Method::POST,
@@ -548,11 +1018,11 @@ async fn user_cannot_use_ungranted_model() {
             "/api/chat/stream",
             Some(&token),
             Some(serde_json::json!({
-                "conversation_id": conv_id, "model": "logfare/auto", "content": "hi"
+                "conversation_id": conv_id, "model": "logfare/secret-model", "content": "hi"
             })),
         )
         .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -691,7 +1161,7 @@ async fn stateless_infer_does_not_persist_conversations_or_messages() {
 // model's FRIENDLY name is surfaced (never an internal provider id).
 // --------------------------------------------------------------------------
 #[tokio::test]
-async fn auto_mode_resolves_and_emits_a_friendly_model_event() {
+async fn auto_mode_resolves_without_leaking_the_picked_model() {
     let srv = TestServer::new().await;
     let token = srv.register_and_login("auto").await;
 
@@ -708,23 +1178,22 @@ async fn auto_mode_resolves_and_emits_a_friendly_model_event() {
     )
     .await;
 
-    // The turn completes and emits a `model` event with the resolved FRIENDLY name.
+    // The turn completes and NEVER reveals which model/provider was picked
+    // (the choice is logged server-side only; the frontend shows just "Auto").
     assert!(frames.iter().any(|(e, _)| e == "done"), "must reach done");
-    let model_frame = frames
-        .iter()
-        .find(|(e, _)| e == "model")
-        .expect("auto mode must emit a model event");
-    let display: serde_json::Value = serde_json::from_str(&model_frame.1).unwrap();
-    let name = display["display"].as_str().unwrap_or("");
-    assert!(!name.is_empty(), "model event must carry a display name");
-    // NEVER an internal provider id (no slash, not the raw provider key).
     assert!(
-        !name.contains('/'),
-        "must not expose internal provider id: {name}"
+        !frames.iter().any(|(e, _)| e == "model"),
+        "no model event may reach the frontend"
     );
+    // No provider id or raw model identifier may appear in any SSE frame.
+    let joined = frames
+        .iter()
+        .map(|(_, d)| d.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(
-        name != "logfare" && name != "freeinference",
-        "not a provider key"
+        !joined.contains("logfare/") && !joined.contains("mock/"),
+        "stream must not expose provider-qualified model ids"
     );
 }
 
@@ -813,6 +1282,11 @@ async fn auto_respects_permissions_and_never_reaches_an_ungranted_model() {
 async fn local_tool_bridge_stateless_round_trip_resumes_inference() {
     let srv = TestServer::new().await;
     let token = srv.register_and_login("bridge").await;
+    let result_value = "Quoted \"code\" and backslash \\\n".repeat(3_000);
+    let expected_result =
+        serde_json::json!({ "found": true, "key": "color", "value": result_value });
+    assert!(expected_result.to_string().len() > 64 * 1024);
+    assert!(expected_result.to_string().len() < 128 * 1024);
 
     let url = format!("{}/api/chat/infer", srv.base);
     let resp = srv
@@ -836,6 +1310,7 @@ async fn local_tool_bridge_stateless_round_trip_resumes_inference() {
     let mut stream = resp.bytes_stream();
     let mut resolved = false;
     let mut saw_done = false;
+    let mut preserved_result = false;
     let mut buffer = String::new();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     let mut stream_text = String::new();
@@ -865,11 +1340,25 @@ async fn local_tool_bridge_stateless_round_trip_resumes_inference() {
                             reqwest::Method::POST,
                             "/api/chat/tool-result",
                             Some(&token),
-                            Some(serde_json::json!({ "request_id": rid, "result": { "found": true, "key": "color", "value": "blue" } })),
+                            Some(
+                                serde_json::json!({ "request_id": rid, "result": expected_result }),
+                            ),
                         )
                         .await;
                     assert_eq!(st, StatusCode::NO_CONTENT, "tool-result should resolve");
                     resolved = true;
+                }
+            }
+            if event == "tool" {
+                let tool: serde_json::Value = serde_json::from_str(&data).unwrap();
+                if tool["name"] == "personal_memory" && tool["status"] == "success" {
+                    let result: serde_json::Value =
+                        serde_json::from_str(tool["result"].as_str().unwrap()).unwrap();
+                    assert_eq!(
+                        result, expected_result,
+                        "a valid large result must never become null"
+                    );
+                    preserved_result = true;
                 }
             }
             if event == "done" {
@@ -897,6 +1386,131 @@ async fn local_tool_bridge_stateless_round_trip_resumes_inference() {
         saw_done,
         "inference must resume and complete after the bridge result"
     );
+    assert!(
+        preserved_result,
+        "the full structured result must reach the tool outcome"
+    );
+}
+
+#[tokio::test]
+async fn local_tool_bridge_executes_all_tasks_at_low_effort() {
+    for prompt in [
+        "plantest execute the plan",
+        "plantest taskstalltest execute the plan",
+        "plantest taskcreatestalltest execute the plan",
+    ] {
+        let srv = TestServer::new().await;
+        let token = srv.register_and_login("task-lifecycle").await;
+        let response = srv
+            .client
+            .post(format!("{}/api/chat/infer", srv.base))
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({
+                "conversation_id": "task-lifecycle", "model": "logfare/auto",
+                "content": prompt, "thinking_level": "low", "context": [],
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut stream = response.bytes_stream();
+        let mut buffer = String::new();
+        let mut plan = serde_json::json!({
+            "id": "benchmark-plan", "status": "draft", "version": 1,
+            "tasks": [
+                { "id": "task-research", "title": "Research", "status": "ready", "dependencies": [] },
+                { "id": "task-design", "title": "Design", "status": "queued", "dependencies": ["task-research"] },
+            ],
+        });
+        let mut calls = Vec::new();
+        let mut saw_done = false;
+        let mut saw_recovery = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while let Ok(Some(chunk)) = tokio::time::timeout_at(deadline.into(), stream.next()).await {
+            buffer.push_str(&String::from_utf8_lossy(&chunk.unwrap()));
+            while let Some(end) = buffer.find("\n\n") {
+                let frame = buffer[..end].to_string();
+                buffer.drain(..end + 2);
+                let event = frame
+                    .lines()
+                    .find_map(|line| line.strip_prefix("event:"))
+                    .unwrap_or("")
+                    .trim();
+                let data = frame
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("data:"))
+                    .map(str::trim_start)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if event == "activity" && data == "Continuing the work" {
+                    saw_recovery = true;
+                }
+                if event == "client_tool_request" {
+                    let request: serde_json::Value = serde_json::from_str(&data).unwrap();
+                    let tool = request["tool_id"].as_str().unwrap();
+                    let args = &request["args"];
+                    calls.push(tool.to_string());
+                    if tool == "update_task" || tool == "complete_task" {
+                        let index = plan["tasks"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .position(|task| task["id"] == args["task_id"])
+                            .unwrap();
+                        if tool == "update_task" {
+                            assert_eq!(plan["tasks"][index]["status"], "ready");
+                            assert_eq!(args["to"], "in_progress");
+                            plan["tasks"][index]["status"] = serde_json::json!("in_progress");
+                        } else {
+                            assert_eq!(plan["tasks"][index]["status"], "in_progress");
+                            assert!(!args["summary"].as_str().unwrap().trim().is_empty());
+                            plan["tasks"][index]["status"] = serde_json::json!("completed");
+                            plan["tasks"][index]["result"] = args["summary"].clone();
+                            if index == 0 {
+                                plan["tasks"][1]["status"] = serde_json::json!("ready");
+                            }
+                        }
+                        plan["version"] = serde_json::json!(plan["version"].as_u64().unwrap() + 1);
+                    }
+                    let (status, _) = srv.json(reqwest::Method::POST, "/api/chat/tool-result", Some(&token), Some(serde_json::json!({
+                        "request_id": request["request_id"],
+                        "result": { "ok": true, "plan": plan, "execution_contract_id": "contract" },
+                    }))).await;
+                    assert_eq!(status, StatusCode::NO_CONTENT);
+                }
+                if event == "done" {
+                    saw_done = true;
+                    break;
+                }
+            }
+            if saw_done {
+                break;
+            }
+        }
+        assert!(saw_done, "task execution must terminate");
+        assert_eq!(
+            calls,
+            [
+                "create_task_plan",
+                "begin_task_execution",
+                "update_task",
+                "complete_task",
+                "update_task",
+                "complete_task"
+            ]
+        );
+        assert!(plan["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|task| task["status"] == "completed"));
+        if prompt.contains("taskstalltest") || prompt.contains("taskcreatestalltest") {
+            assert!(
+                saw_recovery,
+                "outstanding task state must recover a long progress-only answer"
+            );
+        }
+    }
 }
 
 /// Lazy capability activation: a plain greeting must complete WITHOUT emitting any
@@ -1089,6 +1703,14 @@ async fn activation_loop_is_bounded_and_terminates() {
 async fn subagent_delegation_runs_and_completes_to_done() {
     let srv = TestServer::new().await;
     let token = srv.register_and_login("delegate").await;
+
+    // Migration 0026 disables `delegate_to_agent` by policy (all work goes through
+    // the main agent). This test still guards the delegation MECHANISM, so enable
+    // the tool explicitly instead of asserting a disabled tool gets offered.
+    sqlx::query("UPDATE tools SET enabled = 1 WHERE tool_id = 'delegate_to_agent'")
+        .execute(&srv.state.db)
+        .await
+        .unwrap();
 
     let resp = srv
         .client
@@ -2405,7 +3027,9 @@ async fn text_attachment_content_is_folded_into_model_context() {
 }
 #[tokio::test]
 async fn oversized_upload_is_rejected_safely() {
-    let srv = TestServer::new().await;
+    // Shrink the per-file cap instead of allocating a 50 MB payload: the rejection
+    // path is identical and the test stays fast and deterministic.
+    let srv = TestServer::with_config(|c| c.upload.max_per_file_bytes = 1024).await;
     let token = srv.register_and_login("big").await;
     let (_, conv) = srv
         .json(
@@ -2417,9 +3041,10 @@ async fn oversized_upload_is_rejected_safely() {
         .await;
     let conv_id = conv["id"].as_i64().unwrap();
 
-    // Build a payload larger than BOTH the per-file cap (15 MiB) and realistically
-    // the body limit once base64-expanded, so the server MUST reject it safely.
-    let big = vec![b'a'; 16 * 1024 * 1024];
+    // Build a payload one byte larger than the configured per-file cap so the
+    // server MUST reject it safely.
+    let cap = srv.state.config.upload.max_per_file_bytes as usize;
+    let big = vec![b'a'; cap + 1];
     let b64 = base64_encode_manual(&big);
     let resp = srv
         .client
@@ -2641,7 +3266,7 @@ async fn sqlite_passes_integrity_check() {
     );
 }
 #[tokio::test]
-async fn trial_and_daily_limits_are_enforced() {
+async fn trial_and_daily_limits_are_retired() {
     let srv = TestServer::new().await;
     let svc = auth::service::AuthService::new(
         srv.state.db.clone(),
@@ -2654,18 +3279,24 @@ async fn trial_and_daily_limits_are_enforced() {
         .unwrap();
     let uid = user.id;
 
-    sqlx::query("UPDATE user_limits SET trial_request_limit = 1, trial_requests_used = 0, daily_request_limit = 5, daily_requests_used = 0 WHERE user_id = ?")
-        .bind(uid).execute(&srv.state.db).await.unwrap();
-
-    usage::begin_generation(&srv.state.db, uid)
+    // Trial/daily request counts are retired: many sequential generations must all
+    // be allowed (only the concurrency cap gates a turn).
+    for _ in 0..5 {
+        let r = usage::begin_generation(&srv.state.db, uid).await;
+        assert!(r.is_ok(), "request counts must not limit generations");
+        usage::settle_generation(
+            &srv.state.db,
+            uid,
+            &r.unwrap().request_id,
+            usage::Outcome::Completed,
+        )
         .await
-        .expect("first reservation ok");
-    let r2 = usage::begin_generation(&srv.state.db, uid).await;
-    assert!(r2.is_err(), "second generation must exceed the trial limit");
+        .unwrap();
+    }
 }
 
 #[tokio::test]
-async fn failed_upstream_refunds_trial() {
+async fn failed_upstream_settles_without_refund_bookkeeping() {
     let srv = TestServer::new().await;
     let svc = auth::service::AuthService::new(
         srv.state.db.clone(),
@@ -2677,13 +3308,9 @@ async fn failed_upstream_refunds_trial() {
         .await
         .unwrap();
 
-    let before = usage::get_limits(&srv.state.db, user.id).await.unwrap();
-    assert_eq!(before.trial_requests_used, 0);
-
     let res = usage::begin_generation(&srv.state.db, user.id)
         .await
         .expect("reserve ok");
-    assert!(res.consumed);
 
     usage::settle_generation(
         &srv.state.db,
@@ -2694,11 +3321,15 @@ async fn failed_upstream_refunds_trial() {
     .await
     .unwrap();
 
-    let after = usage::get_limits(&srv.state.db, user.id).await.unwrap();
-    assert_eq!(
-        after.trial_requests_used, 0,
-        "failed upstream must be refunded"
-    );
+    // Settling is idempotent and leaves no active reservation behind.
+    let active: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM usage_reservations WHERE user_id = ? AND status = 'active'",
+    )
+    .bind(user.id)
+    .fetch_one(&srv.state.db)
+    .await
+    .unwrap();
+    assert_eq!(active, 0);
 }
 
 #[tokio::test]
@@ -2896,7 +3527,7 @@ async fn admin_usage_limits_patch_and_analytics() {
         .await
         .unwrap();
 
-    // Grant extra requests to a target user.
+    // Concurrency is the only remaining per-user limit.
     let target = srv.register_and_login("target").await;
     let target_id: i64 =
         sqlx::query_scalar("SELECT id FROM users WHERE email = 'usertarget@test.dev'")
@@ -2909,7 +3540,7 @@ async fn admin_usage_limits_patch_and_analytics() {
             reqwest::Method::PATCH,
             &format!("/api/admin/users/{target_id}/limits"),
             Some(&token),
-            Some(serde_json::json!({ "grant_extra_requests": 5 })),
+            Some(serde_json::json!({ "max_concurrent_generations": 3 })),
         )
         .await;
     assert_eq!(status, StatusCode::OK);
@@ -2924,8 +3555,8 @@ async fn admin_usage_limits_patch_and_analytics() {
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
-        limits["trial_request_limit"], 15,
-        "grant should add to the total limit"
+        limits["max_concurrent_generations"], 3,
+        "concurrency patch should apply"
     );
     let _ = target;
 
@@ -2986,4 +3617,699 @@ async fn tool_execution_denied_without_permission() {
         StatusCode::FORBIDDEN,
         "disabled tool must be denied server-side"
     );
+}
+
+#[tokio::test]
+async fn admin_can_delete_endpoint_only_when_no_models_use_it() {
+    let srv = TestServer::new().await;
+    let token = srv.register_and_login("epdelete").await;
+    let uid: i64 = sqlx::query_scalar("SELECT id FROM users WHERE email = 'userepdelete@test.dev'")
+        .fetch_one(&srv.state.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE users SET role = 'admin' WHERE id = ?")
+        .bind(uid)
+        .execute(&srv.state.db)
+        .await
+        .unwrap();
+
+    let (status, _) = srv
+        .json(
+            reqwest::Method::POST,
+            "/api/admin/providers",
+            Some(&token),
+            Some(serde_json::json!({ "name": "my-ep", "base_url": "https://ep.test/v1" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    sqlx::query(
+        "INSERT INTO models (provider, model_identifier, display_name, enabled, capabilities,
+            endpoint_operation, input_modalities, output_modalities, supports_streaming,
+            supports_tools, is_default, sort_order, created_at, updated_at, endpoint_operations)
+         VALUES ('my-ep', 'm1', 'M1', 1, 'chat', 'chat', '[]', '[]', 1, 0, 0, 0, 0, 0, '[\"chat\"]')",
+    )
+    .execute(&srv.state.db)
+    .await
+    .unwrap();
+
+    let (status, _) = srv
+        .json(
+            reqwest::Method::DELETE,
+            "/api/admin/providers/my-ep",
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    sqlx::query("DELETE FROM models WHERE provider = 'my-ep'")
+        .execute(&srv.state.db)
+        .await
+        .unwrap();
+
+    let (status, _) = srv
+        .json(
+            reqwest::Method::DELETE,
+            "/api/admin/providers/my-ep",
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (status, _) = srv
+        .json(
+            reqwest::Method::GET,
+            "/api/admin/providers/my-ep",
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn model_on_admin_endpoint_resolves_without_restart() {
+    let srv = TestServer::new().await;
+    let token = srv.register_and_login("epchat").await;
+    let uid: i64 = sqlx::query_scalar("SELECT id FROM users WHERE email = 'userepchat@test.dev'")
+        .fetch_one(&srv.state.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE users SET role = 'admin' WHERE id = ?")
+        .bind(uid)
+        .execute(&srv.state.db)
+        .await
+        .unwrap();
+
+    // Admin adds an endpoint with a key, after the server has already started.
+    let (status, _) = srv
+        .json(
+            reqwest::Method::POST,
+            "/api/admin/providers",
+            Some(&token),
+            Some(serde_json::json!({
+                "name": "custom-ep",
+                "base_url": "https://custom.test/v1",
+                "api_key": "sk-custom"
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let registry = providers::build_registry_db(&srv.state.config, &srv.state.db).await;
+    assert!(
+        registry.contains_key("custom-ep"),
+        "endpoint with a stored key must be routable without restart"
+    );
+    assert!(!registry.contains_key("freeinference"));
+}
+
+#[tokio::test]
+async fn chat_selector_hides_image_models_but_keeps_them_granted() {
+    let srv = TestServer::new().await;
+    let token = srv.register_and_login("selector").await;
+    let uid: i64 = sqlx::query_scalar("SELECT id FROM users WHERE email = 'userselector@test.dev'")
+        .fetch_one(&srv.state.db)
+        .await
+        .unwrap();
+
+    // Grant an image-only model to the user.
+    let img_id: i64 = sqlx::query_scalar(
+        "SELECT id FROM models WHERE provider = 'logfare' AND model_identifier = 'flux-2-dev'",
+    )
+    .fetch_one(&srv.state.db)
+    .await
+    .unwrap();
+    sqlx::query("INSERT OR IGNORE INTO user_model_access (user_id, model_id) VALUES (?, ?)")
+        .bind(uid)
+        .bind(img_id)
+        .execute(&srv.state.db)
+        .await
+        .unwrap();
+
+    let (status, body) = srv
+        .json(reqwest::Method::GET, "/api/models", Some(&token), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let names = body.to_string();
+    assert!(
+        !names.contains("flux-2-dev"),
+        "image models must not appear in the chat selector"
+    );
+    assert!(names.contains("auto"), "chat models must still be listed");
+
+    // The grant itself is untouched, so the image tools can still resolve it.
+    let granted: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM user_model_access WHERE user_id = ? AND model_id = ?",
+    )
+    .bind(uid)
+    .bind(img_id)
+    .fetch_one(&srv.state.db)
+    .await
+    .unwrap();
+    assert_eq!(granted, 1);
+}
+
+#[tokio::test]
+async fn admin_can_delete_a_user_who_granted_access_to_others() {
+    let srv = TestServer::new().await;
+    let token = srv.register_and_login("delgranter").await;
+    let admin_id: i64 =
+        sqlx::query_scalar("SELECT id FROM users WHERE email = 'userdelgranter@test.dev'")
+            .fetch_one(&srv.state.db)
+            .await
+            .unwrap();
+    sqlx::query("UPDATE users SET role = 'admin' WHERE id = ?")
+        .bind(admin_id)
+        .execute(&srv.state.db)
+        .await
+        .unwrap();
+
+    // A third user who granted access to `other` (granted_by = granter_id).
+    let granter = srv.register_and_login("delgranter2").await;
+    let granter_id: i64 =
+        sqlx::query_scalar("SELECT id FROM users WHERE email = 'userdelgranter2@test.dev'")
+            .fetch_one(&srv.state.db)
+            .await
+            .unwrap();
+    let other = srv.register_and_login("delgrantee").await;
+    let other_id: i64 =
+        sqlx::query_scalar("SELECT id FROM users WHERE email = 'userdelgrantee@test.dev'")
+            .fetch_one(&srv.state.db)
+            .await
+            .unwrap();
+    let model_id: i64 = sqlx::query_scalar("SELECT id FROM models LIMIT 1")
+        .fetch_one(&srv.state.db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT OR IGNORE INTO user_model_access (user_id, model_id, granted_by, created_at)
+         VALUES (?, ?, ?, 0)",
+    )
+    .bind(other_id)
+    .bind(model_id)
+    .bind(granter_id)
+    .execute(&srv.state.db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT OR IGNORE INTO user_tool_access (user_id, tool_id, updated_by) VALUES (?, 'web_search', ?)",
+    )
+    .bind(other_id)
+    .bind(granter_id)
+    .execute(&srv.state.db)
+    .await
+    .unwrap();
+
+    // Deleting the granter must succeed (previously a 500 from the FK).
+    let (status, _) = srv
+        .json(
+            reqwest::Method::DELETE,
+            &format!("/api/admin/users/{granter_id}"),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // The other user and their grant survive.
+    let _ = (other, granter);
+    let grants: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM user_model_access WHERE user_id = ?")
+            .bind(other_id)
+            .fetch_one(&srv.state.db)
+            .await
+            .unwrap();
+    assert_eq!(grants, 1);
+    let dangling: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM user_model_access WHERE granted_by = ?")
+            .bind(granter_id)
+            .fetch_one(&srv.state.db)
+            .await
+            .unwrap();
+    assert_eq!(dangling, 0);
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3: usage & credit administration
+// ---------------------------------------------------------------------------
+
+async fn make_admin(srv: &TestServer, suffix: &str) -> (String, i64) {
+    let token = srv.register_and_login(suffix).await;
+    let uid: i64 = sqlx::query_scalar("SELECT id FROM users WHERE email = ?")
+        .bind(format!("user{suffix}@test.dev"))
+        .fetch_one(&srv.state.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE users SET role = 'admin' WHERE id = ?")
+        .bind(uid)
+        .execute(&srv.state.db)
+        .await
+        .unwrap();
+    (token, uid)
+}
+
+#[tokio::test]
+async fn credit_admin_endpoints_require_admin() {
+    let srv = TestServer::new().await;
+    let token = srv.register_and_login("notadmin").await;
+    for (method, path) in [
+        (reqwest::Method::GET, "/api/admin/credit/config"),
+        (reqwest::Method::GET, "/api/admin/credit/rates"),
+        (reqwest::Method::GET, "/api/admin/credit/init/preview"),
+        (reqwest::Method::GET, "/api/admin/credit/overages"),
+    ] {
+        let (status, _) = srv.json(method, path, Some(&token), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path} must require admin");
+    }
+}
+
+#[tokio::test]
+async fn admin_configures_allowance_and_initializes_existing_accounts() {
+    let srv = TestServer::new().await;
+    let (token, _admin) = make_admin(&srv, "creditadmin").await;
+
+    // Configure a default monthly allowance of 5 credits.
+    let (status, body) = srv
+        .json(
+            reqwest::Method::PATCH,
+            "/api/admin/credit/config",
+            Some(&token),
+            Some(serde_json::json!({
+                "default_monthly_allowance": 5_000_000,
+                "warning_threshold_pct": 75
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["default_monthly_allowance"], 5_000_000);
+    assert_eq!(body["warning_threshold_pct"], 75);
+
+    // Preview: every account not yet initialized this period.
+    let (status, preview) = srv
+        .json(
+            reqwest::Method::GET,
+            "/api/admin/credit/init/preview",
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let accounts = preview["accounts"].as_i64().unwrap();
+    assert!(accounts >= 1, "at least the admin account is pending");
+
+    // Run initialization.
+    let (status, result) = srv
+        .json(
+            reqwest::Method::POST,
+            "/api/admin/credit/init",
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(result["accounts_initialized"].as_i64().unwrap(), accounts);
+
+    // Idempotent: a second run initializes nobody.
+    let (status, again) = srv
+        .json(
+            reqwest::Method::POST,
+            "/api/admin/credit/init",
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(again["accounts_initialized"].as_i64().unwrap(), 0);
+
+    // Preview is now zero.
+    let (_, preview2) = srv
+        .json(
+            reqwest::Method::GET,
+            "/api/admin/credit/init/preview",
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(preview2["accounts"].as_i64().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn admin_grants_adjusts_and_revokes_credit() {
+    let srv = TestServer::new().await;
+    let (token, _admin) = make_admin(&srv, "grantadmin").await;
+    let target = srv.register_and_login("granttarget").await;
+    let target_id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE email = ?")
+        .bind("usergranttarget@test.dev")
+        .fetch_one(&srv.state.db)
+        .await
+        .unwrap();
+
+    // Grant 3 credits expiring in the future.
+    let future = chrono_like_future();
+    let (status, _) = srv
+        .json(
+            reqwest::Method::POST,
+            &format!("/api/admin/users/{target_id}/credit/grant"),
+            Some(&token),
+            Some(serde_json::json!({ "amount": 3_000_000, "expires_at": future, "note": "promo" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (_, balance) = srv
+        .json(
+            reqwest::Method::GET,
+            &format!("/api/admin/users/{target_id}/balance"),
+            Some(&token),
+            None,
+        )
+        .await;
+    let before = balance["available"].as_i64().unwrap();
+    assert!(before >= 3_000_000);
+
+    // Negative adjustment removes 1 credit.
+    let (status, _) = srv
+        .json(
+            reqwest::Method::POST,
+            &format!("/api/admin/users/{target_id}/credit/adjust"),
+            Some(&token),
+            Some(serde_json::json!({ "amount": -1_000_000 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, balance2) = srv
+        .json(
+            reqwest::Method::GET,
+            &format!("/api/admin/users/{target_id}/balance"),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(balance2["available"].as_i64().unwrap(), before - 1_000_000);
+
+    // The ledger records the grant and the adjustment.
+    let (status, ledger) = srv
+        .json(
+            reqwest::Method::GET,
+            &format!("/api/admin/users/{target_id}/ledger"),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let text = ledger.to_string();
+    assert!(text.contains("grant"));
+    assert!(text.contains("revoke"));
+
+    // The user sees their own usage.
+    let (status, usage) = srv
+        .json(reqwest::Method::GET, "/api/usage", Some(&target), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(usage["summary"]["available"].as_i64().unwrap() >= 2_000_000);
+}
+
+#[tokio::test]
+async fn publishing_a_model_rate_creates_a_new_version() {
+    let srv = TestServer::new().await;
+    let (token, _admin) = make_admin(&srv, "rateadmin").await;
+
+    let (status, first) = srv
+        .json(
+            reqwest::Method::POST,
+            "/api/admin/credit/rates",
+            Some(&token),
+            Some(serde_json::json!({
+                "model_key": "logfare/auto",
+                "input_credits_per_1k": 1_000_000,
+                "output_credits_per_1k": 2_000_000
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let v1 = first["rate_version"].as_i64().unwrap();
+
+    let (status, second) = srv
+        .json(
+            reqwest::Method::POST,
+            "/api/admin/credit/rates",
+            Some(&token),
+            Some(serde_json::json!({
+                "model_key": "logfare/auto",
+                "input_credits_per_1k": 3_000_000,
+                "output_credits_per_1k": 4_000_000
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(second["rate_version"].as_i64().unwrap(), v1 + 1);
+
+    // Both versions still exist (history is immutable).
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM model_rates WHERE model_key = 'logfare/auto'")
+            .fetch_one(&srv.state.db)
+            .await
+            .unwrap();
+    assert_eq!(count, 2);
+}
+
+#[tokio::test]
+async fn new_accounts_receive_the_default_allowance() {
+    let srv = TestServer::new().await;
+    let (token, _admin) = make_admin(&srv, "defaultadmin").await;
+    let (status, _) = srv
+        .json(
+            reqwest::Method::PATCH,
+            "/api/admin/credit/config",
+            Some(&token),
+            Some(serde_json::json!({ "default_monthly_allowance": 7_000_000 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let newbie = srv.register_and_login("newbie").await;
+    let (status, usage) = srv
+        .json(reqwest::Method::GET, "/api/usage", Some(&newbie), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        usage["summary"]["available"].as_i64().unwrap() >= 7_000_000,
+        "new account must receive the configured allowance"
+    );
+}
+
+fn chrono_like_future() -> i64 {
+    // 30 days from now, without pulling in a date crate.
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        + 30 * 86_400
+}
+
+#[tokio::test]
+async fn unlimited_quota_bypasses_the_credit_gate() {
+    let srv = TestServer::new().await;
+    let (token, _admin) = make_admin(&srv, "unlimadmin").await;
+    let user_token = srv.register_and_login("unlimuser").await;
+    let uid: i64 = sqlx::query_scalar("SELECT id FROM users WHERE email = ?")
+        .bind("userunlimuser@test.dev")
+        .fetch_one(&srv.state.db)
+        .await
+        .unwrap();
+
+    // Drain the wallet completely.
+    sqlx::query("UPDATE credit_lots SET remaining = 0 WHERE user_id = ?")
+        .bind(uid)
+        .execute(&srv.state.db)
+        .await
+        .unwrap();
+    let avail = sing_ai_backend::usage::wallet::available(&srv.state.db, uid)
+        .await
+        .unwrap();
+    assert_eq!(avail, 0, "wallet must be drained");
+    let unlim = sing_ai_backend::usage::is_unlimited(&srv.state.db, uid).await;
+    assert!(!unlim, "user must not be unlimited yet");
+
+    // A real conversation is required by the streaming endpoint.
+    let (_, conv) = srv
+        .json(
+            reqwest::Method::POST,
+            "/api/conversations",
+            Some(&user_token),
+            None,
+        )
+        .await;
+    let conv_id = conv["id"].as_i64().unwrap();
+
+    // Without unlimited, a chat turn is refused for insufficient credits.
+    let resp = srv
+        .client
+        .post(format!("{}/api/chat/stream", srv.base))
+        .header("Authorization", format!("Bearer {user_token}"))
+        .json(&serde_json::json!({
+            "conversation_id": conv_id,
+            "model": "auto",
+            "content": "hello"
+        }))
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    // The streaming endpoint returns 200 and reports the refusal as an SSE event.
+    assert!(
+        body.contains("insufficient_credits") || body.contains("credit_error"),
+        "a zero-balance user must be refused: {status} {body}"
+    );
+
+    // Enable unlimited quota.
+    let (status, _) = srv
+        .json(
+            reqwest::Method::PATCH,
+            &format!("/api/admin/users/{uid}/limits"),
+            Some(&token),
+            Some(serde_json::json!({ "unlimited": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // The same turn now runs (no credit reservation is attempted).
+    let (status, body) = srv
+        .json(
+            reqwest::Method::POST,
+            "/api/chat/stream",
+            Some(&user_token),
+            Some(serde_json::json!({
+                "conversation_id": conv_id,
+                "model": "auto",
+                "content": "hello"
+            })),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "unlimited user must be allowed: {body}"
+    );
+}
+
+// ---- Streaming auto-benchmark (POST remains a summary; GET streams) ---------
+#[tokio::test]
+async fn benchmark_stream_emits_start_probe_and_complete_for_admin() {
+    let srv = TestServer::new().await;
+    let (token, _admin) = make_admin(&srv, "benchstream").await;
+
+    // GET /api/admin/auto/probe returns the live SSE sweep.
+    let resp = srv
+        .client
+        .get(format!("{}/api/admin/auto/probe", srv.base))
+        .header("Authorization", format!("Bearer {token}"))
+        .send()
+        .await
+        .expect("benchmark stream request");
+    assert_eq!(resp.status(), StatusCode::OK, "admin may stream a sweep");
+
+    // Collect the whole SSE body (the mock sweep is fast), then split into frames.
+    let body = resp.text().await.expect("sse body");
+    let mut events: Vec<(String, String)> = Vec::new(); // (event, data)
+    for frame in body.split("\n\n") {
+        let mut event = String::new();
+        let mut data = String::new();
+        for line in frame.lines() {
+            if line.starts_with("event:") {
+                event = line[6..].trim().to_string();
+            } else if line.starts_with("data:") {
+                data.push_str(line[5..].trim());
+            }
+        }
+        if !event.is_empty() && !data.is_empty() {
+            events.push((event, data));
+        }
+    }
+
+    let names: Vec<&String> = events.iter().map(|(e, _)| e).collect();
+    assert_eq!(
+        names[0], "start",
+        "first frame names the models being probed"
+    );
+    let start: serde_json::Value = serde_json::from_str(&events[0].1).expect("start json");
+    assert!(
+        start["models"].as_array().is_some(),
+        "start carries a model list: {start}"
+    );
+
+    let has_probe = events.iter().any(|(e, _)| e == "probe");
+    // The mock provider answers, so a full sweep emits at least one probe result.
+    assert!(
+        has_probe,
+        "expected at least one `probe` frame in: {events:?}"
+    );
+
+    let complete = events
+        .iter()
+        .find(|(e, _)| e == "complete")
+        .expect("complete frame");
+    let complete_json: serde_json::Value =
+        serde_json::from_str(&complete.1).expect("complete json");
+    assert!(
+        complete_json["summary"].is_object(),
+        "complete has a summary"
+    );
+    let ranking = complete_json["ranking"].as_array().expect("ranking array");
+    let probe_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM model_probe_results")
+        .fetch_one(&srv.state.db)
+        .await
+        .unwrap();
+    let score_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM model_scores")
+        .fetch_one(&srv.state.db)
+        .await
+        .unwrap();
+    if ranking.len() != start["models"].as_array().unwrap().len() {
+        panic!("ranking len {}=/= start len {}; probe_rows={probe_rows} score_rows={score_rows} events={events:?}",
+            ranking.len(),
+            start["models"].as_array().unwrap().len());
+    }
+    assert!(ranking.iter().all(|r| r["strength"].is_number()
+        && r["speed"].is_number()
+        && r["reliability"].is_number()));
+
+    // A non-admin cannot stream the sweep.
+    let user_token = srv.register_and_login("notadmin-bench").await;
+    let resp = srv
+        .client
+        .get(format!("{}/api/admin/auto/probe", srv.base))
+        .header("Authorization", format!("Bearer {user_token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::FORBIDDEN,
+        "non-admin GET must be refused"
+    );
+}
+
+// The legacy POST still returns a JSON summary (unchanged contract).
+#[tokio::test]
+async fn benchmark_run_now_still_returns_summary_via_post() {
+    let srv = TestServer::new().await;
+    let (token, _admin) = make_admin(&srv, "benchpost").await;
+    let (status, body) = srv
+        .json(
+            reqwest::Method::POST,
+            "/api/admin/auto/probe",
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let summary = body;
+    assert!(summary["models"].is_i64() || summary["models"].is_number());
+    assert!(summary["probes"].is_number());
+    assert!(summary["passed"].is_number());
+    assert!(summary["failures"].is_number());
 }

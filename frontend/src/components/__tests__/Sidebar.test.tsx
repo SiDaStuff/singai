@@ -92,3 +92,23 @@ describe('Sidebar conversation mutations', () => {
     expect(onArchive).toHaveBeenCalledWith(1, true)
   })
 })
+describe('Sidebar account popup', () => {
+  it('opens the account popup from the username and exposes sign out there', async () => {
+    const user = userEvent.setup()
+    renderSidebar()
+
+    // The account button shows the user's identity (not a bare email-only label).
+    const accountButton = screen.getByRole('button', { name: /me@test\.dev/ })
+    expect(screen.queryByRole('menu')).not.toBeInTheDocument()
+
+    await user.click(accountButton)
+    const menu = await screen.findByRole('menu')
+    // Sign out lives INSIDE the popup, not on the sidebar itself.
+    expect(within(menu).getByRole('menuitem', { name: /Sign out/i })).toBeInTheDocument()
+    expect(within(menu).getByRole('menuitem', { name: /Settings/i })).toBeInTheDocument()
+
+    // Clicking the account button again closes it.
+    await user.click(accountButton)
+    await waitFor(() => expect(screen.queryByRole('menu')).not.toBeInTheDocument())
+  })
+})

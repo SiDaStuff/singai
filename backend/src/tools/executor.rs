@@ -68,6 +68,16 @@ pub async fn permitted_schemas(registry: &ToolRegistry, ctx: &ToolContext) -> Ve
             .is_enabled(&ctx.db, def.id)
             .await
             .unwrap_or_default();
+        if !enabled {
+            continue;
+        }
+        // Infrastructure gate: a tool whose backing service isn't configured on
+        // this deployment is not offered at all. Otherwise the model calls it,
+        // gets "not configured", and wastes a turn. web_search needs a Tavily key;
+        // weather always works (Open-Meteo needs no key) so it is not gated.
+        if def.id == "web_search" && !web_search_configured(ctx) {
+            continue;
+        }
         if let Ok(true) =
             super::permissions::user_may_use(&ctx.db, exists, enabled, ctx.user_id, def.id).await
         {
@@ -77,4 +87,15 @@ pub async fn permitted_schemas(registry: &ToolRegistry, ctx: &ToolContext) -> Ve
         }
     }
     out
+}
+
+/// Whether web search has a usable Tavily key: the process config (the tool's
+/// own `effective_config` only overrides budgets, not the key, so checking the
+/// base config is sufficient and cheap).
+fn web_search_configured(ctx: &ToolContext) -> bool {
+    ctx.config
+        .tavily
+        .api_key
+        .as_deref()
+        .is_some_and(|k| !k.trim().is_empty())
 }

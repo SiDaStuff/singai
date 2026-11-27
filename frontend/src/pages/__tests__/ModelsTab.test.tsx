@@ -30,6 +30,11 @@ const adminApi = vi.hoisted(() => ({
   audit: vi.fn(),
   getAutoConfig: vi.fn(),
   setAutoConfig: vi.fn(),
+  getAutoModels: vi.fn(),
+  setAutoModels: vi.fn(),
+  getBenchmarkScores: vi.fn(),
+  getBenchmarkProbeResults: vi.fn(),
+  runBenchmarkNow: vi.fn(),
 }))
 
 vi.mock('../../lib/api', async (importOriginal) => {
@@ -86,8 +91,20 @@ beforeEach(() => {
     candidate_count: 3,
     failover_enabled: true,
     fallback_model: '',
+    use_measured_scores: true,
+    strength_weight: 60,
+    speed_weight: 30,
+    reliability_weight: 40,
+    min_samples_for_measured: 3,
   })
   adminApi.setAutoConfig.mockImplementation(async (config) => config)
+  adminApi.getAutoModels.mockResolvedValue([])
+  adminApi.setAutoModels.mockImplementation(async (ids) => ids)
+  adminApi.getBenchmarkScores.mockResolvedValue([])
+  adminApi.getBenchmarkProbeResults.mockResolvedValue([])
+  adminApi.runBenchmarkNow.mockResolvedValue({
+    models: 0, probes: 0, responded: 0, passed: 0, failures: 0,
+  })
 })
 
 describe('Admin Auto tab', () => {

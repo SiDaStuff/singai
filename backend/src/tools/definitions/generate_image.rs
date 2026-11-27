@@ -89,10 +89,7 @@ async fn run_generate(
     }
 
     let resp = client
-        .post(format!(
-            "{}/images/generations",
-            model.base_url.trim_end_matches('/')
-        ))
+        .post(model.operation_url("text_to_image"))
         .bearer_auth(&model.api_key)
         .json(&body)
         .send()
@@ -173,9 +170,9 @@ mod test_mocked_http {
             .await
             .unwrap();
 
+        crate::tools::definitions::image_common::seed_test_endpoint(&db, &base, "sk-test").await;
         let mut cfg = Config::load();
-        cfg.logfare.api_key = Some("sk-test".into());
-        cfg.logfare.base_url = base;
+        cfg.credential_master_key = Some([7u8; 32]);
         let config = std::sync::Arc::new(cfg);
 
         let out = run_generate(

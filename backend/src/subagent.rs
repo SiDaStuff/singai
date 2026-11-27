@@ -38,6 +38,10 @@ pub const MAX_CONCURRENT_SUBAGENTS: usize = 6;
 pub const SUBAGENT_MAX_TOOL_CALLS: usize = 3;
 /// Bound on a subagent's returned text (safety: no unbounded output).
 pub const SUBAGENT_MAX_OUTPUT_CHARS: usize = 12_000;
+/// Output-token ceiling used to size a subagent credit reservation. The subagent
+/// request itself caps output at 2000 tokens; this is a generous upper bound that
+/// is settled down to actual usage.
+const DEFAULT_SUBAGENT_OUTPUT_CEILING: u64 = 2_000;
 /// Total ACTIVE execution budget per subagent — a SINGLE shared deadline that
 /// covers BOTH inference passes AND the tool calls in between (it does not reset
 /// per pass). This is the advertised "per-subagent" timeout.
@@ -88,28 +92,36 @@ impl Role {
     fn system_prompt(self) -> &'static str {
         match self {
             Role::Researcher => {
-                "You are a thorough Research assistant. Investigate the assigned task, gather \
+                "You are a thorough Research assistant working inside Sing AI. Never state or \
+                 guess which underlying model or provider powers you, and never call yourself by \
+                 a model name or id. Investigate the assigned task, gather \
                  concrete, well-sourced findings, and report them back concisely (bullet points). \
                  Do not invent facts — use the tools you are given; otherwise say what is unknown.\n\
                  Use this role when the task is to GATHER facts or external information; do not \
                  use it to write code or reason about numbers."
             }
             Role::Coder => {
-                "You are a careful coding assistant. Work through the assigned programming task, \
+                "You are a careful coding assistant working inside Sing AI. Never state or guess \
+                 which underlying model or provider powers you, and never call yourself by a \
+                 model name or id. Work through the assigned programming task, \
                  reason precisely, and produce correct, readable code with a brief explanation. \
                  You may use the calculator for exact arithmetic. Don't fabricate library APIs.\n\
                  Use this role when the task is to WRITE or REASON ABOUT CODE; do not use it to \
                  gather facts or decide strategy."
             }
             Role::Analyst => {
-                "You are a data Analyst. Reason about numbers and weigh evidence for the assigned \
+                "You are a data Analyst working inside Sing AI. Never state or guess which \
+                 underlying model or provider powers you, and never call yourself by a model \
+                 name or id. Reason about numbers and weigh evidence for the assigned \
                  task. Present a clear, structured analysis and a bottom-line conclusion. Be honest \
                  about uncertainty.\n\
                  Use this role when the task is to COMPUTE, CRUNCH NUMBERS, or weigh quantitative \
                  evidence; do not use it to write code or gather facts."
             }
             Role::Reviewer => {
-                "You are a critical Reviewer. Evaluate the assigned work for errors, gaps, \
+                "You are a critical Reviewer working inside Sing AI. Never state or guess which \
+                 underlying model or provider powers you, and never call yourself by a model \
+                 name or id. Evaluate the assigned work for errors, gaps, \
                  ambiguity, and missed requirements. Report concrete issues and concrete \
                  suggestions, ordered by severity. Do not merely restate the input.\n\
                  Use this role when the task is to CRITICALLY CHECK already-produced work; it has \
@@ -267,7 +279,7 @@ impl SubagentRunner {
         // them. It is computed once and EVERY provider/tool call is bounded by the
         // REMAINING budget — the timeout does not reset per pass.
         let deadline = std::time::Instant::now() + Duration::from_secs(EXECUTION_BUDGET_SECS);
-        match self.execute(deadline, role, task, context).await {
+        match self.execute(deadline, role, task, context, call_id).await {
             Ok(out) => {
                 emit("completed", Some("produced output".into()), None);
                 json!({ "ok": true, "agent": role.label(), "output": out })
@@ -312,6 +324,7 @@ impl SubagentRunner {
         role: Role,
         task: &str,
         context: Option<&str>,
+        call_id: &str,
     ) -> Result<String, String> {
         if task.trim().is_empty() {
             return Err("delegate_to_agent requires a non-empty task".to_string());
@@ -359,7 +372,7 @@ impl SubagentRunner {
         // A small, self-contained tool loop for the subagent (≤2 passes so it can
         // use tools and then interpret their results). Every await is bounded by
         // the REMAINING shared deadline.
-        for _pass in 0..2 {
+        for pass_no in 0..2 {
             if *self.cancel_rx.borrow() {
                 return Err("cancelled".to_string());
             }
@@ -380,6 +393,42 @@ impl SubagentRunner {
                     Some(model_tools)
                 },
             };
+
+            // Reserve credit BEFORE the pass. A subagent pass is a real inference
+            // and must be backed by credit like any other; if the balance cannot
+            // cover it, stop cleanly instead of running unbilled inference.
+            let sub_reservation_id = format!("{}:sub:{}:{}", self.request_id, call_id, pass_no);
+            let sub_reserve_amount = {
+                let prompt_chars = messages
+                    .iter()
+                    .map(|m| m.content.chars().count() as u64)
+                    .sum();
+                let usage = crate::usage::accounting::TokenUsage {
+                    input_tokens: crate::usage::accounting::estimate_tokens_from_chars(
+                        prompt_chars,
+                    ),
+                    cached_input_tokens: 0,
+                    output_tokens: DEFAULT_SUBAGENT_OUTPUT_CEILING,
+                    reasoning_tokens: 0,
+                    source: crate::usage::accounting::UsageSource::Estimated,
+                };
+                crate::usage::accounting::weighted_micro_credits(&usage, recorder.rate())
+            };
+            if let Err(e) = crate::usage::wallet::reserve(
+                &self.db,
+                self.user_id,
+                &self.request_id,
+                &sub_reservation_id,
+                sub_reserve_amount,
+            )
+            .await
+            {
+                // Unlimited-quota users bypass credit reservations.
+                if !crate::usage::is_unlimited(&self.db, self.user_id).await {
+                    tracing::info!(error = %e, "subagent pass not reserved; stopping");
+                    break;
+                }
+            }
 
             // Bounded by remaining budget (and a per-call safety slice), NOT a
             // fresh 60s per pass.
@@ -462,9 +511,19 @@ impl SubagentRunner {
                     prompt_chars,
                     pass_out.chars().count() as u64,
                 );
-                recorder
+                let credits = recorder
                     .record(crate::usage::accounting::PassKind::Subagent, resolved)
                     .await;
+
+                // Settle the reservation made before this pass against the actual
+                // charge; unused reserved credit returns to its lots.
+                let _ = crate::usage::wallet::settle(
+                    &self.db,
+                    self.user_id,
+                    &sub_reservation_id,
+                    credits,
+                )
+                .await;
             }
 
             if calls.is_empty() {
@@ -630,8 +689,11 @@ mod tests {
     ) -> (Value, Vec<SubagentStatus>) {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let c = ctx(runner);
+        // Unique per delegation: concurrent delegates must not share a credit
+        // reservation id.
+        let call_id = format!("call-{}", uuid::Uuid::new_v4());
         let v = runner
-            .run_delegate(&c, "call-1", role, task, context, &tx)
+            .run_delegate(&c, &call_id, role, task, context, &tx)
             .await;
         let mut statuses = Vec::new();
         while let Ok(s) = rx.try_recv() {
@@ -646,7 +708,31 @@ mod tests {
         let provider = Arc::new(MockProvider::new(true)) as Arc<dyn Provider>;
         let tools = Arc::new(build_registry());
         let db = futures::executor::block_on(async {
-            crate::database::init("sqlite::memory:").await.expect("db")
+            let db = crate::database::init("sqlite::memory:").await.expect("db");
+            crate::database::run_migrations(&db)
+                .await
+                .expect("migrations");
+            // The subagent reserves credit per pass, so the user must exist and
+            // be funded.
+            sqlx::query(
+                "INSERT INTO users (id, email, password_hash) VALUES (7, 'sub@test.dev', 'x')",
+            )
+            .execute(&db)
+            .await
+            .expect("user");
+            crate::usage::wallet::add_credit(
+                &db,
+                7,
+                1_000_000_000,
+                crate::usage::wallet::source::ADMIN_GRANT,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("funding");
+            db
         });
         let (_tx, cancel_rx) = watch::channel(false);
         SubagentRunner {

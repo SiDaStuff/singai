@@ -161,11 +161,29 @@ describe('task engine', () => {
     const r = await engine.createTaskPlan('a', 'c', { title: 'T', objective: 'o', tasks: [{ title: 'a' }, { title: 'b' }] })
     const plan = r.plan!
     await engine.updateTask('a', plan.id, plan.tasks[0].id, 'in_progress')
-    expect(engine.planStatusFromTasks((await tp.getTaskPlan('a', plan.id))!)).toBe('active')
+    expect((await tp.getTaskPlan('a', plan.id))!.status).toBe('active')
     await engine.updateTask('a', plan.id, plan.tasks[0].id, 'completed', { result: 'x' })
+    expect((await tp.getTaskPlan('a', plan.id))!.status).toBe('active')
     await engine.updateTask('a', plan.id, plan.tasks[1].id, 'in_progress')
     await engine.updateTask('a', plan.id, plan.tasks[1].id, 'completed', { result: 'y' })
     const donePlan = await tp.getTaskPlan('a', plan.id)
     expect(engine.planStatusFromTasks(donePlan!)).toBe('completed')
+    expect(donePlan!.status).toBe('completed')
+    // A completed plan must not block creating the next request's plan.
+    const next = await engine.createTaskPlan('a', 'c', { title: 'Next', objective: 'o', tasks: [{ title: 'next' }] })
+    expect(next.ok).toBe(true)
+  })
+
+  it('derives legacy draft records correctly and reopens completed plans on revision', async () => {
+    const created = await engine.createTaskPlan('a', 'c', { title: 'Old', objective: 'o', tasks: [{ title: 'old' }] })
+    const plan = created.plan!
+    plan.tasks[0].status = 'completed'
+    plan.tasks[0].result = 'Previously completed work.'
+    await tp.putTaskPlan(plan)
+    const revised = await engine.reviseTaskPlan('a', plan.id, { expectedVersion: plan.version, addTasks: [{ title: 'follow-up' }] })
+    expect(revised.ok).toBe(true)
+    expect(revised.plan!.status).toBe('active')
+    expect(revised.plan!.tasks[0].status).toBe('completed')
+    expect(revised.plan!.tasks[1].status).toBe('ready')
   })
 })

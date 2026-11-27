@@ -32,7 +32,7 @@ vi.mock('../../lib/api', async (importOriginal) => {
     },
     metaApi: {
       models: vi.fn().mockResolvedValue([{ id: 1, display_name: 'auto', full_id: 'auto' }]),
-      limits: vi.fn().mockResolvedValue({ trial_request_limit: 10, trial_requests_used: 0, daily_request_limit: 5, daily_requests_used: 0, max_output_tokens: 1024, max_concurrent_generations: 1, unlimited: false }),
+      limits: vi.fn().mockResolvedValue({ max_concurrent_generations: 1, unlimited: false }),
     },
     streamChat: vi.fn((_cid: number, _model: string, _content: string, onEvent: StreamHandlers['onEvent'], onError: StreamHandlers['onError']): (() => void) => {
       latestHandlers = {

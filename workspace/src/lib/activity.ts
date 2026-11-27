@@ -1,0 +1,507 @@
+// Unified live activity trace for a single assistant turn.
+//
+// The timeline is built from EXISTING SSE events (thinking / tool / subagent /
+// ask_user / delta / done) plus a small set of frontend-inferred lifecycle points
+// that have no backend event (context prep, request send, save/complete). It does
+// NOT replace the underlying tool/subagent/TaskPanel systems — it only *renders*
+// a coherent, human-readable, time-stamped view of them.
+//
+// An activity can be:
+//   * queued  — discovered but not yet started,
+//   * active  — currently running,
+//   * completed / failed / cancelled — terminal.
+//
+// Status transitions are driven by the real events; the reducer never fabricates
+// progression. Elapsed times are real measurements only.
+
+export type ActivityStatus = 'queued' | 'active' | 'completed' | 'failed' | 'cancelled'
+
+/** The stage a turn is in. Ordering is display order, not a strict sequence. */
+export type ActivityKind =
+  | 'context'
+  | 'request'
+  | 'thinking'
+  | 'capability'
+  | 'tool'
+  | 'local'
+  | 'subagent'
+  | 'review'
+  | 'progress'
+  | 'answer'
+  | 'saving'
+
+export interface Activity {
+  /** Stable per-turn id (e.g. tool call id, or a stage slug + index). */
+  id: string
+  kind: ActivityKind
+  /** Human-readable label, e.g. "Web search", "Delegating to Researcher". */
+  label: string
+  /** Optional detail (e.g. a subagent role / a tool's result preview). */
+  detail?: string
+  /** Subagent call id, when this line can open the detailed stream. */
+  subagentCallId?: string
+  status: ActivityStatus
+  /** Timestamp (epoch ms) the activity started, if known. */
+  startedAt?: number
+  /** Timestamp (epoch ms) the activity reached a terminal status, if known. */
+  endedAt?: number
+  /**
+   * Streamed reasoning text for a `thinking` activity. Rendered only when the
+   * user expands the line; never used for any other kind.
+   */
+  text?: string
+}
+
+/** A completed/failed subagent or tool result kept visible even when siblings fail. */
+export interface ActivityGroup {
+  /** Human-readable group heading, e.g. "Web search", "Thinking". */
+  label: string
+  /** True once the group's work is finished (ready to collapse). */
+  done: boolean
+  entries: Activity[]
+}
+
+export interface ActivityTrace {
+  /** Ordered timeline of activities, index 0 = oldest. */
+  items: Activity[]
+  /** Unique labels for grouping during display. */
+  groups: ActivityGroup[]
+}
+
+/** Create an empty trace. */
+export function emptyTrace(): ActivityTrace {
+  return { items: [], groups: [] }
+}
+
+/** True if any entry is still running (streaming is in progress). */
+export function hasActiveActivity(t: ActivityTrace): boolean {
+  return t.items.some((a) => a.status === 'active' || a.status === 'queued')
+}
+
+/** Mark EVERY active/queued entry terminal with the given status (cleanup). */
+export function settleAll(t: ActivityTrace, status: ActivityStatus): ActivityTrace {
+  const now = Date.now()
+  return {
+    items: t.items.map((a) =>
+      a.status === 'active' || a.status === 'queued' ? { ...a, status, endedAt: a.endedAt ?? now } : a,
+    ),
+    groups: t.groups,
+  }
+}
+
+/** Set one activity by id to a terminal status (no-op if not present). */
+export function settleItem(t: ActivityTrace, id: string, status: ActivityStatus): ActivityTrace {
+  const hasId = t.items.some((a) => a.id === id)
+  if (!hasId) return t
+  const now = Date.now()
+  return {
+    items: t.items.map((a) => (a.id === id ? { ...a, status, endedAt: a.endedAt ?? now } : a)),
+    groups: t.groups,
+  }
+}
+
+/** Append (or update by id) a single activity. */
+export function upsertActivity(
+  t: ActivityTrace,
+  a: Partial<Activity> & { id: string; kind: ActivityKind; label: string },
+): ActivityTrace {
+  const exists = t.items.some((x) => x.id === a.id)
+  if (exists) {
+    return {
+      items: t.items.map((x) =>
+        x.id === a.id
+          ? {
+              ...x,
+              ...a,
+              startedAt: a.startedAt ?? x.startedAt,
+              // Never clear a recorded end time by omission.
+              endedAt: a.endedAt ?? x.endedAt,
+            }
+          : x,
+      ),
+      groups: t.groups,
+    }
+  }
+  const item: Activity = {
+    id: a.id,
+    kind: a.kind,
+    label: a.label,
+    detail: a.detail,
+    status: a.status ?? 'active',
+    startedAt: a.startedAt,
+    endedAt: a.endedAt,
+    text: a.text,
+  }
+  return { items: [...t.items, item], groups: t.groups }
+}
+
+/** Rebuild display groups from the current item list (computed, not stored). */
+export function groupTrace(t: ActivityTrace): ActivityGroup[] {
+  // Stage headings for each kind, with a generic fallback. These are only used
+  // for grouping; the timeline renders the individual entries.
+  const HEADING: Record<ActivityKind, string> = {
+    context: 'Preparing context',
+    request: 'Sending request',
+    thinking: 'Thinking',
+    capability: 'Activating capabilities',
+    tool: 'Executing tools',
+    local: 'Using browser tools',
+    subagent: 'Coordinating agents',
+    review: 'Reviewing results',
+    progress: 'Working',
+    answer: 'Generating answer',
+    saving: 'Saving response',
+  }
+  const order: ActivityKind[] = [
+    'context', 'request', 'thinking', 'capability', 'tool', 'local',
+    'subagent', 'review', 'progress', 'answer', 'saving',
+  ]
+  // Group in display order, inlining detail lines under a stage heading.
+  const groups: ActivityGroup[] = []
+  for (const kind of order) {
+    const entries = t.items.filter((a) => a.kind === kind)
+    if (entries.length === 0) continue
+    const allDone = entries.every((a) =>
+      a.status === 'completed' || a.status === 'failed' || a.status === 'cancelled',
+    )
+    groups.push({ label: HEADING[kind], done: allDone, entries })
+  }
+  return groups
+}
+
+/**
+ * Humanize a tool id into the plain-language line the user reads, e.g.
+ * `web_search` → "Web search", `edit_document` → "Editing document".
+ * Kept here (not in the page) so the narrative wording is testable.
+ */
+export function humanizeTool(id: string): string {
+  const known: Record<string, string> = {
+    web_search: 'Web search',
+    calculator: 'Calculator',
+    date_time: 'Date & time',
+    unit_converter: 'Unit converter',
+    weather: 'Weather',
+    personal_memory: 'Personal memory',
+    conversation_search: 'Conversation search',
+    historical_message_retrieval: 'History',
+    create_task_plan: 'Creating task plan',
+    get_task_plan: 'Reading task plan',
+    update_task: 'Updating task',
+    complete_task: 'Completing task',
+    revise_task_plan: 'Revising task plan',
+    cancel_task_plan: 'Cancelling plan',
+    begin_task_execution: 'Starting task execution',
+    delegate_to_agent: 'Creating a subagent',
+    generate_image: 'Generating image',
+    image_edit: 'Editing image',
+    generate_image_variation: 'Image variation',
+    inspect_image: 'Inspecting image',
+    file_analysis: 'Reading file',
+    python_sandbox: 'Running code',
+    ask_user: 'Asking you',
+    create_document: 'Creating document',
+    read_document: 'Reading document',
+    edit_document: 'Editing document',
+    researcher: 'Researcher',
+    coder: 'Coder',
+    analyst: 'Analyst',
+    reviewer: 'Reviewer',
+  }
+  if (known[id]) return known[id]
+  // snake_case → Title Case
+  return id
+    .replace(/[_-]+/g, ' ')
+    .replace(/\b\w/g, (c) => c.toUpperCase())
+}
+
+/**
+ * Build the narrative label for a tool call, including its most useful argument
+ * so the line reads like a sentence rather than a bare tool name:
+ *   * `web_search` + `{query}` → "Searching the web for "rust async""
+ *   * `read_document` + `{name}` → "Reading index.html"
+ *   * `edit_document` + `{name}` → "Editing index.html"
+ *   * `file_analysis` + `{name}` → "Reading report.pdf"
+ * Falls back to the humanized tool name when no useful argument is present.
+ */
+export function toolNarrative(id: string, args?: Record<string, unknown>): string {
+  const a = args ?? {}
+  const str = (k: string): string | undefined => {
+    const v = a[k]
+    return typeof v === 'string' && v.trim() ? v.trim() : undefined
+  }
+  switch (id) {
+    case 'web_search': {
+      const q = str('query')
+      return q ? `Searching the web for "${truncate(q, 60)}"` : 'Searching the web'
+    }
+    case 'read_document': {
+      const n = str('name')
+      return n ? `Reading ${n}` : 'Reading document'
+    }
+    case 'edit_document': {
+      const n = str('name')
+      return n ? `Editing ${n}` : 'Editing document'
+    }
+    case 'create_document': {
+      const n = str('name')
+      return n ? `Creating ${n}` : 'Creating document'
+    }
+    case 'file_analysis': {
+      const n = str('name') ?? str('filename')
+      return n ? `Reading ${n}` : 'Reading file'
+    }
+    case 'python_sandbox':
+      return 'Running code'
+    case 'delegate_to_agent': {
+      const role = str('role') ?? str('agent')
+      return role ? `Creating a subagent (${role})` : 'Creating a subagent'
+    }
+    default:
+      return humanizeTool(id)
+  }
+}
+
+/**
+ * One ordered piece of an assistant turn, rendered inline in the conversation.
+ *
+ * This is what makes the turn read like a transcript instead of a boxed summary:
+ * the answer text, each reasoning phase, and each tool call appear in the exact
+ * order they happened, interleaved with each other.
+ *
+ *   text      ??? answer text (markdown)
+ *   thinking  ??? one reasoning phase (expandable, timed)
+ *   activity  ??? a tool / subagent / review step
+ */
+export type TurnSegment =
+  | { kind: 'text'; text: string }
+  | {
+      kind: 'thinking'
+      id: string
+      text: string
+      status: ActivityStatus
+      startedAt: number
+      endedAt?: number
+    }
+  | {
+      kind: 'activity'
+      id: string
+      label: string
+      detail?: string
+      status: ActivityStatus
+      startedAt?: number
+      endedAt?: number
+      subagentCallId?: string
+    }
+
+/** Append streamed answer text to the trailing text segment (or start one). */
+export function appendText(segs: TurnSegment[], text: string): TurnSegment[] {
+  if (!text) return segs
+  const last = segs[segs.length - 1]
+  if (last && last.kind === 'text') {
+    return [...segs.slice(0, -1), { kind: 'text', text: last.text + text }]
+  }
+  return [...segs, { kind: 'text', text }]
+}
+
+/** Append streamed reasoning to a phase, creating the phase on first token. */
+export function appendThinking(
+  segs: TurnSegment[],
+  id: string,
+  text: string,
+  startedAt: number,
+): TurnSegment[] {
+  const idx = segs.findIndex((s) => s.kind === 'thinking' && s.id === id)
+  if (idx === -1) {
+    return [...segs, { kind: 'thinking', id, text, status: 'active', startedAt }]
+  }
+  const cur = segs[idx] as Extract<TurnSegment, { kind: 'thinking' }>
+  const next = [...segs]
+  next[idx] = { ...cur, text: cur.text + text }
+  return next
+}
+
+/** Settle a reasoning phase (freezes its duration). */
+export function settleThinking(
+  segs: TurnSegment[],
+  id: string,
+  status: ActivityStatus,
+): TurnSegment[] {
+  const now = Date.now()
+  return segs.map((s) =>
+    s.kind === 'thinking' && s.id === id && s.status === 'active'
+      ? { ...s, status, endedAt: s.endedAt ?? now }
+      : s,
+  )
+}
+
+/** Append (or update by id) a tool/subagent/review step in place. */
+export function pushActivitySegment(
+  segs: TurnSegment[],
+  a: {
+    id: string
+    label: string
+    detail?: string
+    status: ActivityStatus
+    startedAt?: number
+    subagentCallId?: string
+  },
+): TurnSegment[] {
+  const idx = segs.findIndex((s) => s.kind === 'activity' && s.id === a.id)
+  if (idx === -1) {
+    return [
+      ...segs,
+      {
+        kind: 'activity',
+        id: a.id,
+        label: a.label,
+        detail: a.detail,
+        status: a.status,
+        startedAt: a.startedAt ?? Date.now(),
+        subagentCallId: a.subagentCallId,
+      },
+    ]
+  }
+  const cur = segs[idx] as Extract<TurnSegment, { kind: 'activity' }>
+  const next = [...segs]
+  next[idx] = {
+    ...cur,
+    label: a.label,
+    detail: a.detail ?? cur.detail,
+    status: a.status,
+    startedAt: cur.startedAt ?? a.startedAt,
+    subagentCallId: a.subagentCallId ?? cur.subagentCallId,
+  }
+  return next
+}
+
+/** Settle one activity segment. */
+export function settleActivitySegment(
+  segs: TurnSegment[],
+  id: string,
+  status: ActivityStatus,
+): TurnSegment[] {
+  const now = Date.now()
+  return segs.map((s) =>
+    s.kind === 'activity' && s.id === id && (s.status === 'active' || s.status === 'queued')
+      ? { ...s, status, endedAt: s.endedAt ?? now }
+      : s,
+  )
+}
+
+/** Settle every still-running segment (turn end). */
+export function settleAllSegments(segs: TurnSegment[], status: ActivityStatus): TurnSegment[] {
+  const now = Date.now()
+  return segs.map((s) => {
+    if (s.kind === 'text') return s
+    if (s.status !== 'active' && s.status !== 'queued') return s
+    return { ...s, status, endedAt: s.endedAt ?? now }
+  })
+}
+
+/**
+ * Drop the answer text the backend just superseded (a nudged pass is being
+ * restated). Only the TRAILING text is dropped: earlier narration that preceded a
+ * tool call is real history the user watched happen, and reasoning/tool steps
+ * always stay.
+ */
+export function resetTextSegments(segs: TurnSegment[]): TurnSegment[] {
+  let end = segs.length
+  while (end > 0 && segs[end - 1].kind === 'text') end -= 1
+  return segs.slice(0, end)
+}
+
+/**
+ * Reconcile the transcript's text with the turn's FINAL answer.
+ *
+ * The backend's contract is "the answer is the last pass that wrote text", so the
+ * persisted content can differ from what streamed live. Two things must happen:
+ *   * a text segment the final answer merely RESTATES is dropped (this is the
+ *     duplicate-answer bug: the model restated its plan and it printed twice);
+ *   * the final answer is present exactly once, last.
+ * Distinct narration (text the final answer does not contain) is kept, because it
+ * is real progress the user watched happen.
+ */
+export function reconcileTextSegments(segs: TurnSegment[], finalText: string): TurnSegment[] {
+  const norm = (s: string) => s.replace(/\s+/g, ' ').trim()
+  const target = norm(finalText)
+  if (!target) return segs
+  const kept = segs.filter((s) => s.kind !== 'text' || !target.includes(norm(s.text)))
+  return [...kept, { kind: 'text', text: finalText }]
+}
+
+/** The answer text carried by the segments (used to keep `content` in sync). */
+export function segmentsText(segs: TurnSegment[]): string {
+  return segs
+    .filter((s): s is Extract<TurnSegment, { kind: 'text' }> => s.kind === 'text')
+    .map((s) => s.text)
+    .join('')
+}
+
+/**
+ * A short, human-readable "what is it thinking about" phrase derived from the
+ * streamed reasoning text. Used as the secondary line under a Thinking row so
+ * the user sees a topic instead of a bare repeated label.
+ *
+ * Deliberately shallow: the first sentence-ish fragment, stripped of markdown
+ * noise and truncated. It is a *preview*, never the full chain of thought.
+ */
+export function thinkingTopic(text?: string): string | undefined {
+  if (!text) return undefined
+  const cleaned = text
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/[*_`#>]+/g, ' ')
+    // List bullets / numbering are structure, not topic.
+    .replace(/(^|\s)[-+\u2022]\s+/g, ' ')
+    .replace(/(^|\s)\d+[.)]\s+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!cleaned) return undefined
+  // Prefer the first MEANINGFUL sentence: a phase can begin mid-thought ("in
+  // prose. Simpler: ask directly."), and a 2-word fragment is not a topic.
+  const sentences = cleaned.split(/(?<=[.!?])\s+/)
+  const topic =
+    sentences.find((s) => s.trim().length >= 12) ?? sentences[0] ?? cleaned
+  return truncate(topic.replace(/[.,;:]+$/, '').trim(), 72)
+}
+
+function truncate(s: string, n: number): string {
+  return s.length <= n ? s : `${s.slice(0, n - 1)}…`
+}
+
+/**
+ * Collapse duplicate web-search/subagent activities that share a label + detail.
+ * Retries can be separated by thinking/subagent lifecycle events, so limiting
+ * this to adjacent rows still leaves duplicate quota errors in the timeline.
+ * Other tools retain their normal failure history.
+ *
+ * Identical SUCCESSFUL web searches are collapsed too: a model that proposes the
+ * same query twice (the reported "searches the web twice" bug) must not render
+ * two identical "Searching the web for …" rows.
+ */
+export function collapseDuplicateFailures(t: ActivityTrace): ActivityTrace {
+  const items: Activity[] = []
+  const seenWebSearchFailures = new Set<string>()
+  const seenWebSearchSuccesses = new Set<string>()
+  // A web-search row is labelled either "Web search" (humanized) or
+  // "Searching the web for …" (narrative), depending on whether args were known.
+  const isWebSearch = (a: Activity) =>
+    a.kind === 'tool' && (a.label === 'Web search' || a.label.startsWith('Searching the web'))
+  for (const a of t.items) {
+    if (isWebSearch(a)) {
+      const key = `${a.label}\u0000${(a.detail ?? '').trim().toLowerCase()}`
+      if (a.status === 'failed') {
+        if (seenWebSearchFailures.has(key)) continue
+        seenWebSearchFailures.add(key)
+      } else if (a.status === 'completed') {
+        if (seenWebSearchSuccesses.has(key)) continue
+        seenWebSearchSuccesses.add(key)
+      }
+    } else if (a.status === 'failed' && a.kind === 'subagent') {
+      const key = `${a.kind}\u0000${a.label}\u0000${(a.detail ?? '').trim().toLowerCase()}`
+      if (seenWebSearchFailures.has(key)) continue
+      seenWebSearchFailures.add(key)
+    }
+    items.push(a)
+  }
+  return { items, groups: t.groups }
+}

@@ -9,9 +9,16 @@
 export interface User {
   id: number
   email: string
+  /** Unique handle used for login/mentions. */
   username: string
+  /** Human display name, separate from `username` and not unique. */
+  name: string
   role: string
   email_verified: boolean
+  /** Whether onboarding (terms, privacy, personality, personalization) is done. */
+  onboarding_completed: boolean
+  personality: string
+  personalization_enabled: boolean
 }
 
 /** A fetch/stream abort raised deliberately after a terminal `done`/`error`
@@ -56,11 +63,6 @@ export interface ModelInfo {
 }
 
 export interface LimitInfo {
-  trial_request_limit: number
-  trial_requests_used: number
-  daily_request_limit: number
-  daily_requests_used: number
-  max_output_tokens: number
   max_concurrent_generations: number
   unlimited: boolean
 }
@@ -136,6 +138,29 @@ export const authApi = {
     const r = await request<{ user: User }>('/auth/username', {
       method: 'PATCH',
       body: JSON.stringify({ username }),
+    })
+    return r.user
+  },
+  /** Update the display name, agent personality, and/or personalization. */
+  async updateProfile(patch: {
+    name?: string
+    personality?: string
+    personalization_enabled?: boolean
+  }): Promise<User> {
+    const r = await request<{ user: User }>('/auth/profile', {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    })
+    return r.user
+  },
+  /** Complete onboarding (terms + privacy acceptance, personality, personalization). */
+  async completeOnboarding(personality: string, personalizationEnabled: boolean): Promise<User> {
+    const r = await request<{ user: User }>('/auth/onboarding', {
+      method: 'POST',
+      body: JSON.stringify({
+        personality,
+        personalization_enabled: personalizationEnabled,
+      }),
     })
     return r.user
   },
@@ -226,6 +251,8 @@ export interface AdminUserRow {
   id: number
   email: string
   username: string
+  /** Human display name, separate from the unique username. */
+  name: string
   role: string
   status: string
   email_verified: boolean
@@ -251,6 +278,9 @@ export interface AdminModel {
   is_default: boolean
   sort_order: number
   provider_metadata?: string | null
+  /** Owner-set capability score (0–100) copied from the provider's own ranking
+   *  (e.g. OpenRouter). Overrides the probe-graded strength in Auto routing. */
+  manual_strength?: number | null
 }
 
 export interface AdminTool {
@@ -278,11 +308,6 @@ export interface AdminStats {
 
 export interface AdminLimits {
   user_id: number
-  trial_request_limit: number
-  trial_requests_used: number
-  daily_request_limit: number
-  daily_requests_used: number
-  max_output_tokens: number
   max_concurrent_generations: number
   unlimited: boolean
 }
@@ -297,11 +322,7 @@ export interface AuditRow {
 }
 
 export interface LimitPatch {
-  total_request_limit?: number
-  daily_request_limit?: number
-  max_output_tokens?: number
   max_concurrent_generations?: number
-  grant_extra_requests?: number
   unlimited?: boolean
 }
 
@@ -340,6 +361,56 @@ export interface AutoRouterConfig {
   recent_model_bonus: number
   context_tiebreak: boolean
   order_tiebreak: boolean
+  /** Exclude models whose window can't fit the turn (prompt + output reserve). */
+  enforce_context_limits: boolean
+  /** Output tokens reserved when checking that a model's window fits the turn. */
+  context_reserve_output: number
+  // ---- Measured (benchmark) signals ----
+  /** Add benchmark-derived contributions (strength/speed/reliability) to ranking. */
+  use_measured_scores: boolean
+  /** Weight (points at score 100) for graded strength. */
+  strength_weight: number
+  /** Weight (points at score 100) for measured throughput. */
+  speed_weight: number
+  /** Weight (points at score 100) for measured reliability. */
+  reliability_weight: number
+  /** Minimum probe samples required before a measured score is trusted. */
+  min_samples_for_measured: number
+}
+
+/** A model's rolled-up benchmark scores (0..100 per axis). */
+export interface BenchmarkScoreEntry {
+  model_id: number
+  strength: number
+  speed: number
+  reliability: number
+  samples: number
+  avg_latency_ms: number | null
+  avg_tokens_per_sec: number | null
+  updated_at: number
+}
+
+/** One raw probe sample. */
+export interface BenchmarkProbeResult {
+  id: number
+  model_id: number
+  probe_id: string
+  responded: boolean
+  passed: boolean
+  latency_ms: number | null
+  output_tokens: number | null
+  tokens_per_sec: number | null
+  error_class: string | null
+  created_at: number
+}
+
+/** Summary returned after a manual probe sweep. */
+export interface BenchmarkRunSummary {
+  models: number
+  probes: number
+  responded: number
+  passed: number
+  failures: number
 }
 
 /** One admin-managed inference endpoint (secret-free view). */
@@ -354,8 +425,24 @@ export interface AdminEndpoint {
   sort_order: number
   notes: string
   extra_headers: string
+  /** Per-operation request paths as a JSON object string (empty = defaults). */
+  operation_paths: string
+  /** Chat API wire protocol selected for this endpoint. */
+  chat_protocol: 'chat_completions' | 'responses'
   api_key_configured: boolean
   configured: boolean
+  /** Number of extra rotation keys stored (beyond the primary endpoint key). */
+  extra_key_count?: number
+}
+
+/** One stored API key for a provider (secret-free view). */
+export interface AdminProviderKey {
+  id: number
+  provider: string
+  label: string
+  priority: number
+  configured: boolean
+  is_primary: boolean
 }
 
 /** Admin-tunable web search credit budgets. */
@@ -404,6 +491,8 @@ export const adminApi = {
     supports_streaming: boolean
     supports_tools: boolean
     sort_order: number
+    /** Optional owner-set capability score (0–100). */
+    manual_strength?: number | null
   }): Promise<{ id: number }> {
     return request('/admin/models', { method: 'POST', body: JSON.stringify(body) })
   },
@@ -419,6 +508,8 @@ export const adminApi = {
       max_output_tokens?: number | null
       supports_streaming: boolean
       supports_tools: boolean
+      /** `null` clears the manual score; 0–100 sets it. */
+      manual_strength?: number | null
     },
   ): Promise<void> {
     await request(`/admin/models/${id}`, { method: 'PATCH', body: JSON.stringify(body) })
@@ -486,6 +577,75 @@ export const adminApi = {
   async setAutoConfig(config: AutoRouterConfig): Promise<AutoRouterConfig> {
     return request('/admin/auto', { method: 'PATCH', body: JSON.stringify(config) })
   },
+  /** The administrator-approved Auto candidates, in PICK-PRIORITY order
+   *  (first entry = first choice). The order is preserved on save. */
+  async getAutoModels(): Promise<number[]> {
+    return request('/admin/auto/models')
+  },
+  async setAutoModels(modelIds: number[]): Promise<number[]> {
+    return request('/admin/auto/models', {
+      method: 'PUT',
+      body: JSON.stringify({ model_ids: modelIds }),
+    })
+  },
+  // ---- Benchmark (auto probe) ----
+  /** Rolled-up benchmark scores for every model. */
+  async getBenchmarkScores(): Promise<BenchmarkScoreEntry[]> {
+    return request('/admin/auto/scores')
+  },
+  /** Recent raw probe samples, optionally filtered to one model. */
+  async getBenchmarkProbeResults(modelId?: number): Promise<BenchmarkProbeResult[]> {
+    const qs = modelId != null ? `?model_id=${modelId}` : ''
+    return request(`/admin/auto/probe-results${qs}`)
+  },
+  /** Manually trigger a full probe sweep. Runs immediately and returns a summary. */
+  async runBenchmarkNow(): Promise<BenchmarkRunSummary> {
+    return request('/admin/auto/probe', { method: 'POST' })
+  },
+  /** Stream a full probe sweep with live progress + a ranked result.
+   *  `onProbe` fires per finished (model, probe); `onComplete` fires once with
+   *  the ranked per-model scores when the sweep finishes. Returns a cancel fn. */
+  streamBenchmarkNow(handlers: {
+    onStart?: (models: { model_id: number; provider: string; identifier: string }[]) => void
+    onProbe?: (p: { model_ref: string; probe_id: string; responded: boolean; passed: boolean }) => void
+    onComplete?: (r: {
+      summary: BenchmarkRunSummary
+      ranking: Array<{ model_id: number; strength: number; speed: number; reliability: number; samples: number; avg_latency_ms: number | null; avg_tokens_per_sec: number | null }>
+    }) => void
+    onError?: (e: Error) => void
+  }): () => void {
+    const controller = new AbortController()
+    ;(async () => {
+      try {
+        const res = await fetch(`${BASE}/admin/auto/probe`, {
+          credentials: 'same-origin',
+          signal: controller.signal,
+        })
+        if (!res.ok) throw new ApiError(res.status, 'stream', `Benchmark stream failed (${res.status})`)
+        const reader = res.body?.getReader()
+        if (!reader) throw new Error('No response body for benchmark stream')
+        const decoder = new TextDecoder()
+        let buffer = ''
+        while (true) {
+          const { value, done } = await reader.read()
+          if (done) break
+          buffer += decoder.decode(value, { stream: true })
+          // Emit whole LF (or CRLF) frames as they arrive.
+          let boundary = buffer.search(/\r\n\r\n|\n\n/)
+          while (boundary !== -1) {
+            const frame = buffer.slice(0, boundary)
+            buffer = buffer.slice(boundary + (buffer.slice(boundary, boundary + 4) === '\r\n\r\n' ? 4 : 2))
+            handleStreamFrame(frame, handlers)
+            boundary = buffer.search(/\r\n\r\n|\n\n/)
+          }
+        }
+        if (buffer.trim()) handleStreamFrame(buffer, handlers)
+      } catch (e) {
+        if (!controller.signal.aborted) handlers.onError?.(e instanceof Error ? e : new Error(String(e)))
+      }
+    })()
+    return () => controller.abort()
+  },
   // ---- Inference endpoints (unified provider administration) ----
   async endpoints(): Promise<AdminEndpoint[]> {
     return request('/admin/providers')
@@ -501,6 +661,28 @@ export const adminApi = {
   },
   async testEndpoint(name: string): Promise<{ ok: boolean; note?: string }> {
     return request(`/admin/providers/${encodeURIComponent(name)}/test`, { method: 'POST' })
+  },
+  // ---- Multiple API keys per provider (Auto mode rotates through them) ----
+  async providerKeys(name: string): Promise<AdminProviderKey[]> {
+    return request(`/admin/providers/${encodeURIComponent(name)}/keys`)
+  },
+  async addProviderKey(
+    name: string,
+    body: { api_key: string; label?: string; priority?: number },
+  ): Promise<AdminProviderKey> {
+    return request(`/admin/providers/${encodeURIComponent(name)}/keys`, {
+      method: 'POST',
+      body: JSON.stringify({ provider: name, ...body }),
+    })
+  },
+  async deleteProviderKey(name: string, keyId: number): Promise<void> {
+    await request(`/admin/providers/${encodeURIComponent(name)}/keys/${keyId}`, { method: 'DELETE' })
+  },
+  async setProviderKeyPriority(name: string, keyId: number, priority: number): Promise<void> {
+    await request(`/admin/providers/${encodeURIComponent(name)}/keys/${keyId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ priority }),
+    })
   },
   // ---- Web search credit budgets ----
   async getWebSearchConfig(): Promise<WebSearchConfig> {
@@ -532,6 +714,9 @@ export interface StreamUpdate {
   content?: string
   /** Why the provider ended the stream: 'stop' | 'length' | 'incomplete'. */
   finish_reason?: string
+  /** A short, user-facing explanation for a non-success terminal (e.g. why the
+   *  turn produced no answer). */
+  reason?: string
   /** Provider-reported reasoning (thinking) token count, when it reports one.
    *  Content-free metadata — proves whether an effort level actually reasoned. */
   reasoning_tokens?: number
@@ -551,6 +736,9 @@ export interface StreamUpdate {
   }
   /** Resolved model's friendly display name (Auto mode) emitted before streaming. */
   display?: string
+  /** Human-readable explanation for a terminal `error` event (provider failure,
+   *  insufficient credit, …). Never rendered raw HTML. */
+  message?: string
 }
 
 /** A tool started / finished during the assistant turn, for the activity UI. */
@@ -650,6 +838,52 @@ export function inferChat(
  * Shared SSE streaming driver: POST `body` to `${BASE}${path}`, parse the SSE
  * lines incrementally into `StreamUpdate`s, and abort via the returned cancel fn.
  */
+/** Parse one SSE frame of the benchmark stream and route it to the handlers.
+ *  Frames are `event: <name>\ndata: <json>\n\n`. */
+function handleStreamFrame(
+  frame: string,
+  handlers: {
+    onStart?: (models: { model_id: number; provider: string; identifier: string }[]) => void
+    onProbe?: (p: { model_ref: string; probe_id: string; responded: boolean; passed: boolean }) => void
+    onComplete?: (r: {
+      summary: BenchmarkRunSummary
+      ranking: Array<{ model_id: number; strength: number; speed: number; reliability: number; samples: number; avg_latency_ms: number | null; avg_tokens_per_sec: number | null }>
+    }) => void
+    onError?: (e: Error) => void
+  },
+): void {
+  const lines = frame.split('\n')
+  let event = ''
+  let data = ''
+  for (const line of lines) {
+    if (line.startsWith('event:')) event = line.slice(6).trim()
+    else if (line.startsWith('data:')) data += line.slice(5).trim()
+  }
+  if (!event || !data) return
+  try {
+    const json = JSON.parse(data)
+    if (event === 'start' && handlers.onStart && Array.isArray(json.models)) {
+      handlers.onStart(json.models)
+    } else if (event === 'probe' && handlers.onProbe) {
+      handlers.onProbe({
+        model_ref: json.model_ref,
+        probe_id: json.probe_id,
+        responded: Boolean(json.responded),
+        passed: Boolean(json.passed),
+      })
+    } else if (event === 'complete' && handlers.onComplete) {
+      handlers.onComplete({
+        summary: json.summary,
+        ranking: json.ranking ?? [],
+      })
+    } else if (event === 'error' && handlers.onError) {
+      handlers.onError(new Error(json.message ?? 'benchmark failed'))
+    }
+  } catch {
+    /* ignore a malformed frame */
+  }
+}
+
 function streamSse(
   path: string,
   body: Record<string, unknown>,
@@ -712,14 +946,19 @@ function streamSse(
         if (streamDone || terminalSeen) break
         diag.bytes += value.byteLength
         buffer += decoder.decode(value, { stream: true })
-        // SSE frames are separated by a BLANK line (`\n\n`), NOT by every `\n`.
-        // Content (paragraph breaks) can legitimately contain `\n`; we must only
-        // split frames on the full frame terminator. This is the layer where text
-        // was previously lost/corrupted when a delta contained an embedded newline.
-        let frameEnd: number
-        while ((frameEnd = buffer.indexOf('\n\n')) !== -1) {
+        // Parse either LF or CRLF frame boundaries in arrival order. A single
+        // scanner avoids leaving a complete CRLF frame buffered when a later LF
+        // boundary is also present in the same network chunk (or vice versa).
+        while (!terminalSeen) {
+          const lfEnd = buffer.indexOf('\n\n')
+          const crlfEnd = buffer.indexOf('\r\n\r\n')
+          if (lfEnd === -1 && crlfEnd === -1) break
+
+          const useCrlf = crlfEnd !== -1 && (lfEnd === -1 || crlfEnd <= lfEnd)
+          const frameEnd = useCrlf ? crlfEnd : lfEnd
+          const delimiterLength = useCrlf ? 4 : 2
           const frame = buffer.slice(0, frameEnd)
-          buffer = buffer.slice(frameEnd + 2)
+          buffer = buffer.slice(frameEnd + delimiterLength)
           const emitted = handleFrame(frame, emit)
           if (emitted && firstDeltaAt === 0 && import.meta.env.DEV) {
             firstDeltaAt = performance.now()
@@ -727,13 +966,6 @@ function streamSse(
               `[sing-ai] first content event received at ${Math.round(performance.now() - startedAt)}ms after request sent`,
             )
           }
-          if (terminalSeen) break
-        }
-        // Also handle CRLF frame terminators (`\r\n\r\n`) that may appear.
-        while (!terminalSeen && (frameEnd = buffer.indexOf('\r\n\r\n')) !== -1) {
-          const frame = buffer.slice(0, frameEnd)
-          buffer = buffer.slice(frameEnd + 4)
-          handleFrame(frame, emit)
         }
       }
       // Final frame if the stream ended without a trailing blank line.
@@ -876,6 +1108,10 @@ function handleFrame(frame: string, onEvent: (u: StreamUpdate) => void): boolean
           status: parsed.status === 'error' ? 'error' : parsed.status === 'success' ? 'success' : 'start',
           result: parsed.result,
           display_result: parsed.display_result,
+          // The proposed arguments let the UI name the work in plain language
+          // ("Searching the web for …"). Dropping them made every search render as
+          // a bare "Searching the web", so two different searches looked identical.
+          args: parsed.args && typeof parsed.args === 'object' ? parsed.args : undefined,
           subagent,
         },
       })
@@ -931,10 +1167,25 @@ function handleFrame(frame: string, onEvent: (u: StreamUpdate) => void): boolean
   } else if (event === 'done') {
     try {
       const parsed = JSON.parse(payload)
-      onEvent({ type: 'done', status: parsed.status ?? 'success', message_id: parsed.message_id, content: parsed.content, finish_reason: parsed.finish_reason, reasoning_tokens: parsed.reasoning_tokens ?? undefined })
+      onEvent({ type: 'done', status: parsed.status ?? 'success', message_id: parsed.message_id, content: parsed.content, finish_reason: parsed.finish_reason, reasoning_tokens: parsed.reasoning_tokens ?? undefined, reason: parsed.reason ?? undefined })
     } catch {
       onEvent({ type: 'done', status: 'success' })
     }
+    return false
+  } else if (event === 'error') {
+    // A terminal backend error (provider failure, insufficient credit, …). The
+    // payload carries a human-readable `message` so the UI can explain what
+    // happened instead of showing a generic failure.
+    let status = 'error'
+    let message: string | undefined
+    try {
+      const parsed = JSON.parse(payload)
+      status = String(parsed.status ?? 'error')
+      message = parsed.message ? String(parsed.message) : undefined
+    } catch {
+      /* non-JSON error payload — keep the generic status */
+    }
+    onEvent({ type: 'error', status, message })
     return false
   }
   return false
@@ -961,4 +1212,201 @@ export function formatDateTime(epochSec: number): string {
     hour: '2-digit',
     minute: '2-digit',
   })
+}
+// ---- Usage & credit (Phase 3) ----
+
+/** Micro-credits per credit (mirrors the backend constant). */
+export const MICRO_CREDITS_PER_CREDIT = 1_000_000
+
+/** Format micro-credits as a credit string with up to 4 decimals. */
+export function formatCredits(micro: number): string {
+  const v = micro / MICRO_CREDITS_PER_CREDIT
+  return v.toLocaleString(undefined, { maximumFractionDigits: 4 })
+}
+
+export interface CreditConfig {
+  default_monthly_allowance: number
+  warning_threshold_pct: number
+}
+
+export interface CreditInitPreview {
+  period_key: string
+  accounts: number
+  amount_per_account: number
+}
+
+export interface CreditInitResult {
+  accounts_initialized: number
+  credits_granted: number
+}
+
+export interface ModelRate {
+  model_key: string
+  rate_version: number
+  input_credits_per_1k: number
+  output_credits_per_1k: number
+  cached_input_credits_per_1k: number
+}
+
+export interface AdminBalance {
+  user_id: number
+  available: number
+  reserved: number
+  credits_used: number
+  input_tokens: number
+  output_tokens: number
+  monthly_allowance: number
+  allowance_enabled: boolean
+  period_key: string
+  period_reset_at: number
+}
+
+export interface UsageRecord {
+  id: number
+  request_id: string
+  user_id: number
+  model_id: number | null
+  provider: string
+  model_identifier: string
+  requested_model: string
+  auto_routed: boolean
+  pass_index: number
+  pass_kind: string
+  input_tokens: number
+  cached_input_tokens: number
+  output_tokens: number
+  reasoning_tokens: number
+  usage_source: string
+  rate_version: number
+  input_rate: number
+  output_rate: number
+  cached_input_rate: number
+  weighted_credits: number
+  created_at: number
+}
+
+export interface LedgerEntry {
+  id: number
+  entry_type: string
+  amount: number
+  lot_id: number | null
+  reservation_id: string | null
+  request_id: string | null
+  details: string | null
+  created_at: number
+}
+
+export interface OverageRow {
+  id: number
+  user_id: number
+  request_id: string
+  reservation_id: string | null
+  amount: number
+  created_at: number
+}
+
+export interface WalletSummary {
+  available: number
+  reserved: number
+  monthly_allowance: number
+  allowance_enabled: boolean
+  period_key: string
+  period_reset_at: number
+  warning_threshold_pct: number
+  input_tokens: number
+  output_tokens: number
+  credits_used: number
+  credits_remaining: number
+  allowance_consumed_pct: number
+}
+
+export interface ModelUsageTotal {
+  /** USER-FACING display name only — the backend never returns the internal
+   *  provider id or model identifier to regular users. */
+  display_name: string
+  input_tokens: number
+  output_tokens: number
+  credits: number
+  passes: number
+  estimated_passes: number
+}
+
+export interface ActiveGrant {
+  id: number
+  source: string
+  remaining: number
+  original_amount: number
+  expires_at: number | null
+  note: string | null
+}
+
+export interface MyUsage {
+  summary: WalletSummary
+  by_model: ModelUsageTotal[]
+  grants: ActiveGrant[]
+}
+
+export const usageApi = {
+  async mine(): Promise<MyUsage> {
+    return request('/usage')
+  },
+}
+
+export const creditAdminApi = {
+  async config(): Promise<CreditConfig> {
+    return request('/admin/credit/config')
+  },
+  async setConfig(patch: Partial<CreditConfig>): Promise<CreditConfig> {
+    return request('/admin/credit/config', { method: 'PATCH', body: JSON.stringify(patch) })
+  },
+  async initPreview(): Promise<CreditInitPreview> {
+    return request('/admin/credit/init/preview')
+  },
+  async runInit(): Promise<CreditInitResult> {
+    return request('/admin/credit/init', { method: 'POST' })
+  },
+  async rates(): Promise<ModelRate[]> {
+    return request('/admin/credit/rates')
+  },
+  async publishRate(body: {
+    model_key: string
+    input_credits_per_1k: number
+    output_credits_per_1k: number
+    cached_input_credits_per_1k?: number
+  }): Promise<ModelRate> {
+    return request('/admin/credit/rates', { method: 'POST', body: JSON.stringify(body) })
+  },
+  async overages(): Promise<OverageRow[]> {
+    return request('/admin/credit/overages')
+  },
+  async balance(userId: number): Promise<AdminBalance> {
+    return request(`/admin/users/${userId}/balance`)
+  },
+  async setAllowance(userId: number, monthly_amount: number, enabled: boolean): Promise<void> {
+    await request(`/admin/users/${userId}/allowance`, {
+      method: 'PUT',
+      body: JSON.stringify({ monthly_amount, enabled }),
+    })
+  },
+  async grant(userId: number, amount: number, expires_at?: number | null, note?: string): Promise<void> {
+    await request(`/admin/users/${userId}/credit/grant`, {
+      method: 'POST',
+      body: JSON.stringify({ amount, expires_at: expires_at ?? null, note }),
+    })
+  },
+  async adjust(userId: number, amount: number, note?: string): Promise<void> {
+    await request(`/admin/users/${userId}/credit/adjust`, {
+      method: 'POST',
+      body: JSON.stringify({ amount, note }),
+    })
+  },
+  async revokeLot(userId: number, lotId: number): Promise<void> {
+    await request(`/admin/users/${userId}/credit/lots/${lotId}`, { method: 'DELETE' })
+  },
+  async usage(userId: number): Promise<UsageRecord[]> {
+    return request(`/admin/users/${userId}/usage`)
+  },
+  async ledger(userId: number): Promise<LedgerEntry[]> {
+    return request(`/admin/users/${userId}/ledger`)
+  },
 }

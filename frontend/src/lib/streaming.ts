@@ -73,8 +73,12 @@ export function createCoalescedPersist(write: PersistWrite, flushIntervalMs = 50
   let lastGen = 0 // last flush/schedule call sequence
   let lastPersistedGen = 0 // gen of the most recent content handed to write()
   let lastPersistedValue = ''
+  let lastPersistedError: unknown = null
+  // Persisted status for a failed generation must be scoped to that generation;
+  // a later successful retry should not keep rejecting older/new flush waiters.
+  let failedGeneration = 0
   // Concurrent flush waiters, keyed by the generation they must see persisted.
-  let waiters: Array<{ gen: number; resolve: () => void }> = []
+  let waiters: Array<{ gen: number; resolve: () => void; reject: (error: unknown) => void }> = []
 
   async function pump(): Promise<void> {
     while (latest !== null) {
@@ -82,17 +86,16 @@ export function createCoalescedPersist(write: PersistWrite, flushIntervalMs = 50
       latest = null
       writing = true
       try {
-        // A rejected write must NOT wedge the queue: catch it so pump keeps
-        // draining newer snapshots and waiters still settle.
-        try {
-          await write(item.content)
-          lastPersistedGen = item.gen
-          lastPersistedValue = item.content
-        } catch {
-          // A failed write is not durable, but we still advance the "persisted"
-          // generation so downstream flush waiters do not hang forever.
-          lastPersistedGen = item.gen
-        }
+        await write(item.content)
+        lastPersistedGen = item.gen
+        lastPersistedValue = item.content
+        lastPersistedError = null
+        failedGeneration = 0
+      } catch (error) {
+        // Keep the queue drainable but remember that this snapshot was not durable.
+        lastPersistedGen = item.gen
+        failedGeneration = item.gen
+        lastPersistedError = error
       } finally {
         writing = false
       }
@@ -106,7 +109,10 @@ export function createCoalescedPersist(write: PersistWrite, flushIntervalMs = 50
     const settled = waiters.filter((w) => w.gen <= lastPersistedGen)
     if (settled.length === 0) return
     waiters = waiters.filter((w) => w.gen > lastPersistedGen)
-    for (const w of settled) w.resolve()
+    for (const w of settled) {
+      if (failedGeneration === w.gen) w.reject(lastPersistedError)
+      else w.resolve()
+    }
   }
 
   function scheduleLater(): void {
@@ -140,12 +146,13 @@ export function createCoalescedPersist(write: PersistWrite, flushIntervalMs = 50
       }
       // writing == true → pump() loops and drains `latest` (and our wait) after
       // the current write completes.
-      return new Promise<void>((resolve) => {
+      return new Promise<void>((resolve, reject) => {
         if (latest === null && gen <= lastPersistedGen) {
-          resolve()
+          if (failedGeneration > 0 && failedGeneration === gen) reject(lastPersistedError)
+          else resolve()
           return
         }
-        waiters.push({ gen, resolve })
+        waiters.push({ gen, resolve, reject })
         drainWaiters()
       })
     },

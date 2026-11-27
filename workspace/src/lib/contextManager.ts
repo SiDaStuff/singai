@@ -1,0 +1,182 @@
+// Intelligent context management (Parts 1–3, 7).
+//
+// Decides, per request and per model, how much conversation context to send:
+//   * computes the usable input budget from the model's catalog capabilities,
+//   * checks stored compaction summaries and utilization thresholds,
+//   * rebuilds the context = system + summary (older) + recent-message window +
+//     the current user turn (+ tool/image handling), and
+//   * can flag "needs compaction" so the caller triggers a real summarization.
+//
+// This is a pure, testable planner: it reads IndexedDB and returns context +
+// a budget report. The actual stateless infer request happens after.
+
+import * as msgs from './storage/messages'
+import * as summ from './storage/summaries'
+import type { LocalMessage, LocalSummary } from './storage/interface'
+import {
+  inputBudget,
+  usableInputTokens,
+  inputUtilization,
+  segmentTokens,
+  estimateTokens,
+  type ModelBudgetInfo,
+} from './contextBudget'
+
+/** Compaction thresholds (fraction of usable input budget). Configurable. */
+export interface CompactionThresholds {
+  monitor: number // 0.65
+  prepare: number // 0.75
+  compact: number // 0.80
+}
+
+export const DEFAULT_THRESHOLDS: CompactionThresholds = { monitor: 0.65, prepare: 0.75, compact: 0.8 }
+
+export interface ContextTurnResult {
+  /** The context to send (system + summary + recent messages + current user). */
+  context: { role: 'system' | 'user' | 'assistant'; content: string }[]
+  /** Estimated input tokens used (approximate). */
+  estimatedTokens: number
+  budget: ModelBudgetInfo
+  /** Utilization (0..1) or null when the model window is unknown. */
+  utilization: number | null
+  /** The stored summary in use, if any. */
+  summary: LocalSummary | null
+  /** Message id range covered by the summary (for the UI). */
+  coveredRange: { start: number; end: number } | null
+  /** Reason a compaction is needed right now, if so. */
+  needsCompaction: boolean
+  /** The approximate excess that triggered compaction (tokens). */
+  excessTokens: number
+}
+
+/**
+ * Build the context for a turn. `currentMessage` is the user's new message
+ * (already excluded from `messages` so it isn't duplicated). `systemPrompt` and
+ * `customInstructions` are folded first. Only the RELEVANT recent window is sent
+ * when a summary exists; otherwise as many messages as fit the budget.
+ */
+export async function buildContextForTurn(
+  accountId: string,
+  conversationId: string,
+  currentMessage: string,
+  model: { context_window?: number | null; max_output_tokens?: number | null; full_id?: string },
+  opts: {
+    systemPrompt?: string
+    customInstructions?: string
+    thresholds?: CompactionThresholds
+    keepRecentWindow?: number
+    safetyTokens?: number
+    /** A just-saved message id to exclude from the recent window (already sent
+     *  as the current user turn via `currentMessage`; avoids duplication). */
+    excludeMessageId?: string
+  } = {},
+): Promise<ContextTurnResult> {
+  const thresholds = opts.thresholds ?? DEFAULT_THRESHOLDS
+  const keepRecent = opts.keepRecentWindow ?? 12 // messages retained verbatim
+  const budget = inputBudget(model, { safetyTokens: opts.safetyTokens })
+  const usable = usableInputTokens(budget)
+
+  const system = [opts.systemPrompt ?? 'You are Sing AI, a helpful assistant.']
+  if (opts.customInstructions?.trim()) system.push(opts.customInstructions.trim())
+  const systemTokens = segmentTokens(system)
+
+  const messages = await msgs.listMessages(accountId, conversationId)
+  const visible = opts.excludeMessageId ? messages.filter((m) => m.id !== opts.excludeMessageId) : messages
+  const summary = await summ.getSummary(accountId, conversationId)
+
+  // Reserve room for tool framing + image refs + the current message.
+  const currentTokens = segmentTokens(currentMessage)
+  const reserve = 256 // tool defs / framing headroom (approximate)
+
+  let context: { role: 'user' | 'assistant'; content: string }[] = []
+  let summaryMsg: LocalSummary | null = null
+  let coveredRange: { start: number; end: number } | null = null
+
+  if (summary && summary.content) {
+    // Use the summary for the OLDER portion. TRUST BOUNDARY: a compaction summary
+    // is historical, conversation-derived, UNTRUSTED content. It is sent as a
+    // `user`-role "earlier conversation" block — NEVER as a trusted system
+    // instruction. The backend owns the only trusted system message.
+    summaryMsg = summary
+    coveredRange = { start: summary.startIndex, end: summary.endIndex }
+    context.push({
+      role: 'user',
+      content: `[Earlier conversation summary covering messages ${summary.startIndex + 1}–${summary.endIndex + 1} of this conversation]\n${summary.content}`,
+    })
+    // Recent verbatim window: the last `keepRecentWindow` messages AFTER the
+    // summary's covered range. The window begins strictly after `endIndex`, so
+    // there is NO overlap with the summary and NO gap at the boundary — every
+    // message after the summary is either in the window or (if there are more
+    // than the window) deliberately compacted away by the budget.
+    const afterSummary = visible.slice(summary.endIndex + 1)
+    const recent = afterSummary.slice(-keepRecent)
+    for (const m of recent) {
+      context.push({ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.content })
+    }
+  } else {
+    // No summary yet: include as many recent visible messages as fit.
+    for (const m of visible) {
+      context.push({ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.content })
+    }
+  }
+
+  // Always append the current user turn exactly once, last.
+  if (currentMessage.trim()) {
+    context.push({ role: 'user', content: currentMessage })
+  }
+
+  const messageTokens = context.reduce((acc, m) => acc + segmentTokens(m.content), 0)
+  const estimatedTokens = systemTokens + messageTokens + currentTokens + reserve
+  const utilization = inputUtilization(estimatedTokens, budget)
+  const needsCompaction =
+    usable > 0 && (utilization !== null ? utilization >= thresholds.compact : false)
+  const excessTokens = usable > 0 ? Math.max(0, estimatedTokens - usable) : 0
+
+  return {
+    context,
+    estimatedTokens,
+    budget,
+    utilization,
+    summary: summaryMsg,
+    coveredRange,
+    needsCompaction,
+    excessTokens,
+  }
+}
+
+/** Estimate tokens for the current-context indicator (approximate). */
+export function indicatorEstimate(
+  build: Pick<ContextTurnResult, 'estimatedTokens' | 'budget' | 'utilization'>,
+): {
+  used: number
+  capacity: number
+  reservedOutput: number
+  capped: boolean
+  exact: boolean
+} {
+  return {
+    used: build.estimatedTokens,
+    capacity: build.budget.contextWindow,
+    reservedOutput: build.budget.reservedOutput,
+    capped: build.budget.contextWindow > 0 && build.estimatedTokens > usableInputTokens(build.budget),
+    exact: build.budget.exactTokenizer,
+  }
+}
+
+/** Search the local message history for ORIGINAL messages matching a query
+ *  (Part 3): prefer exact source messages over summaries. */
+export async function findHistoricalMessages(
+  accountId: string,
+  conversationId: string,
+  query: string,
+  limit = 8,
+): Promise<LocalMessage[]> {
+  const needle = query.trim().toLowerCase()
+  if (!needle) return []
+  const all = await msgs.listMessages(accountId, conversationId)
+  const hits = all.filter((m) => m.content.toLowerCase().includes(needle))
+  return hits.slice(0, limit)
+}
+
+/** Estimate the token cost of a small piece of text (re-export for tests). */
+export { estimateTokens }

@@ -71,8 +71,15 @@ pub const GROUP_TOOLS: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "documents",
-        &["create_document", "read_document", "edit_document"],
+        "artifacts",
+        &[
+            "create_artifact",
+            "read_artifact",
+            "edit_artifact",
+            "list_artifact_sections",
+            "view_artifact_section",
+            "edit_artifact_section",
+        ],
     ),
 ];
 
@@ -108,8 +115,8 @@ pub const GROUP_DESCRIPTIONS: &[(&str, &str)] = &[
         "calculator, date/time, unit conversion, weather, and asking the user questions",
     ),
     (
-        "documents",
-        "create, read, and edit persistent documents/files in the workspace",
+        "artifacts",
+        "create, view, list, and edit persistent artifacts/files in the workspace",
     ),
 ];
 
@@ -143,6 +150,12 @@ fn tool_gloss(id: &str) -> &str {
         "create_document" => "create a document/file",
         "read_document" => "read a document",
         "edit_document" => "edit a document",
+        "create_artifact" => "create an artifact/file",
+        "read_artifact" => "read an artifact",
+        "edit_artifact" => "edit an artifact",
+        "list_artifact_sections" => "list an artifact's sections",
+        "view_artifact_section" => "view one section of an artifact",
+        "edit_artifact_section" => "edit one section of an artifact",
         _ => id,
     }
 }
@@ -182,7 +195,25 @@ pub fn group_names() -> Vec<&'static str> {
 /// The default tool set offered on the first pass — the small, genuinely common
 /// set. Modelled so `utilities` (wide) is *not* auto-loaded as "core"; the core
 /// is a curated subset of always-useful tools, not a catch-all.
-pub const CORE_TOOLS: &[&str] = &["calculator", "date_time", "unit_converter", "weather"];
+///
+/// The task-planning tools and `ask_user` are CORE on purpose: they are the
+/// interaction primitives the agent must reach for on its own (plan multi-step
+/// work, ask a clarifying question) without the user having to prompt for them.
+/// Gating them behind `activate_capabilities` meant the model rarely used them.
+pub const CORE_TOOLS: &[&str] = &[
+    "calculator",
+    "date_time",
+    "unit_converter",
+    "weather",
+    "ask_user",
+    "create_task_plan",
+    "get_task_plan",
+    "update_task",
+    "complete_task",
+    "revise_task_plan",
+    "cancel_task_plan",
+    "begin_task_execution",
+];
 
 /// Build the `activate_capabilities` tool descriptor offered on every pass.
 /// The `groups` param is constrained to the valid group names (an enum/allowlist)
@@ -214,7 +245,11 @@ pub fn activate_tool_spec() -> ToolSpec {
 
 /// The maximum number of activation requests per turn. Independent of the normal
 /// tool-call budget so capability discovery never starves real tool execution.
-pub const MAX_ACTIVATIONS: usize = 4;
+/// Generous: a long agentic turn may legitimately reach for several capability
+/// groups (research, artifacts, tasks, media) as it works through a plan, so it
+/// shouldn't be cut off at a tiny count; a pathological model that *only*
+/// requests groups (never running a tool) is still bounded and terminates.
+pub const MAX_ACTIVATIONS: usize = 12;
 
 /// Validate a requested group set and extend `active` with the tool ids it maps
 /// to — but ONLY tools present in `permitted` (the DB/permission-gated set). An

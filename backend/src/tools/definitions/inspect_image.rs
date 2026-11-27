@@ -106,10 +106,7 @@ async fn run_inspect(
 
     let client = media_client()?;
     let resp = client
-        .post(format!(
-            "{}/chat/completions",
-            model.base_url.trim_end_matches('/')
-        ))
+        .post(model.operation_url("vision"))
         .bearer_auth(&model.api_key)
         .json(&body)
         .send()
@@ -199,9 +196,14 @@ mod test_mocked_http {
             .await
             .unwrap();
 
+        crate::tools::definitions::image_common::seed_test_endpoint(
+            &db,
+            &format!("http://{addr}"),
+            "sk-test",
+        )
+        .await;
         let mut cfg = Config::load();
-        cfg.logfare.api_key = Some("sk-test".into());
-        cfg.logfare.base_url = format!("http://{addr}");
+        cfg.credential_master_key = Some([7u8; 32]);
         let config = std::sync::Arc::new(cfg);
 
         let img = crate::chat::stream::GenerateAttachment {

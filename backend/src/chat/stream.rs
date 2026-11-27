@@ -30,22 +30,75 @@ use crate::tools::registry::{ToolContext, ToolRegistry, TurnBudget};
 use crate::usage::{self, Outcome};
 
 /// Maximum number of sequential tool calls a single user turn may trigger.
-const MAX_TOOL_CALLS: usize = 5;
+/// LOW/UNSET effort: a simple question should still answer fast, but a real
+/// agentic task (building an artifact, running a plan) legitimately needs far
+/// more than the historic 5, so even "low" gets a healthy runway. High but not
+/// infinite (anti-runaway).
+const MAX_TOOL_CALLS: usize = 60;
+/// Status bookkeeping must not consume the tools needed to perform the work.
+const MAX_TASK_TOOL_CALLS: usize = 300;
+/// Output-token ceiling used to size a credit reservation when the model catalog
+/// does not declare `max_output_tokens`. Deliberately generous: a reservation is
+/// an upper bound that is settled down to actual usage, so it must never be a
+/// low cap that would truncate a legitimate answer.
+const DEFAULT_OUTPUT_CEILING: u64 = 8_192;
 
+/// Output tokens a reservation actually sets aside per pass.
+///
+/// A reservation is NOT an output limit — it is a hold that is settled down to
+/// real usage afterwards, and any excess is charged from the remaining balance.
+/// Reserving the model's FULL output ceiling made a turn fail with "insufficient
+/// credits" even when the account had plenty of credit for the real (much
+/// smaller) response. Reserving a realistic expected output keeps the hold honest
+/// without blocking a legitimate turn.
+const RESERVATION_OUTPUT_ESTIMATE: u64 = 1_024;
+
+/// Reserve credit for one inference pass. Returns the reservation id on success.
+///
+/// Sized from the prompt estimate plus a realistic expected output (never the
+/// model's full ceiling, which over-reserved and refused affordable turns). The
+/// reservation is settled against actual usage after the pass; any excess is
+/// charged from the remaining balance, so this is a hold, not a cap.
+async fn reserve_pass_credit(
+    db: &sqlx::SqlitePool,
+    user_id: i64,
+    request_id: &str,
+    reservation_id: &str,
+    prompt_chars: u64,
+    output_ceiling: Option<u64>,
+    rate: &crate::usage::accounting::RateCard,
+) -> Result<(), crate::usage::wallet::WalletError> {
+    let expected_output = output_ceiling
+        .unwrap_or(DEFAULT_OUTPUT_CEILING)
+        .min(RESERVATION_OUTPUT_ESTIMATE);
+    let usage = crate::usage::accounting::TokenUsage {
+        input_tokens: crate::usage::accounting::estimate_tokens_from_chars(prompt_chars),
+        cached_input_tokens: 0,
+        output_tokens: expected_output,
+        reasoning_tokens: 0,
+        source: crate::usage::accounting::UsageSource::Estimated,
+    };
+    let amount = crate::usage::accounting::weighted_micro_credits(&usage, rate);
+    crate::usage::wallet::reserve(db, user_id, request_id, reservation_id, amount)
+        .await
+        .map(|_| ())
+}
 /// Very generous tool budget for HIGH/ULTRA effort turns — allows a long,
 /// self-directed agent loop (call tools, think, call more) to run "as long as it
 /// needs" without being cut off mid-work. High but not unbounded (anti-runaway).
-const MAX_TOOL_CALLS_HIGH: usize = 60;
+/// The real terminator is the user's credit balance: the turn ends on
+/// insufficient credits, so a working agent never silently stops mid-plan.
+const MAX_TOOL_CALLS_HIGH: usize = 240;
 /// Tool budget for MEDIUM effort (still generous, bounded).
-const MAX_TOOL_CALLS_MEDIUM: usize = 30;
+const MAX_TOOL_CALLS_MEDIUM: usize = 90;
 
 /// Maximum subagent delegations per turn, default (LOW/UNSET). Kept SEPARATE from
 /// the regular tool budget so a subagent-heavy workflow cannot exhaust it.
-const MAX_SUBAGENT_CALLS_PER_TURN: usize = 12;
+const MAX_SUBAGENT_CALLS_PER_TURN: usize = 40;
 /// Subagent delegations for HIGH/ULTRA effort.
-const MAX_SUBAGENT_CALLS_PER_TURN_HIGH: usize = 40;
+const MAX_SUBAGENT_CALLS_PER_TURN_HIGH: usize = 120;
 /// Subagent delegations for MEDIUM effort.
-const MAX_SUBAGENT_CALLS_PER_TURN_MEDIUM: usize = 20;
+const MAX_SUBAGENT_CALLS_PER_TURN_MEDIUM: usize = 60;
 
 /// Bound on the ULTRA self-check/refine loop. Generous so a high-effort (ULTRA)
 /// agent can review/refine its answer until satisfied, while still terminating.
@@ -90,11 +143,41 @@ const BASE_SYSTEM_PROMPT: &str = concat!(
     "You are Sing AI, a helpful assistant. Use the tools available to you to answer ",
     "accurately instead of guessing from memory.\n",
     "\n",
+    "Identity:\n",
+    "- You are Sing AI. Never state, imply, or guess which underlying model or ",
+    "provider powers you, and never call yourself by a model name or id (for example ",
+    "do not say you are Kimi, GPT, Claude, Gemini, Qwen, GLM, or any other model). ",
+    "If asked what model you are, say you are Sing AI and that the underlying model ",
+    "is chosen automatically.\n",
+    "\n",
     "Tools & capabilities:\n",
     "- A small set of tools is always available. Additional capabilities are grouped ",
     "and gated: if the request needs a gated capability, call activate_capabilities ",
     "with the matching group name first, then USE the tool it unlocks in the same turn. ",
     "Do not merely activate a group and stop — actually run the tool.\n",
+    "- Prefer tools over guessing whenever a tool can produce a verifiable answer ",
+    "(calculation, current date/time, unit conversion, weather, web search, file ",
+    "analysis, image work).\n",
+    "- Use ask_user when a request is genuinely ambiguous or needs a decision only the ",
+    "user can make (a missing detail, a preference, a choice between real options). Ask ",
+    "one clear question with concrete options instead of guessing or asking in prose. ",
+    "Do not use it for questions you can answer yourself.\n",
+    "- For any multi-step task, use the task tools: create_task_plan to lay out the ",
+    "steps. Unless the user asked ONLY for a plan, continue executing it in the same ",
+    "turn: begin_task_execution, update_task to in_progress BEFORE each step, do the ",
+    "work, then complete_task with concrete evidence. Creating a plan does not do ",
+    "the work. Before your final answer, reconcile every task's actual status; ",
+    "finish remaining work or record a concrete blocker / ask_user question. ",
+    "Skip planning for a single simple step.\n",
+    "- These tools are available to you by default — you do NOT need permission or a ",
+    "special prompt to use them. Reach for them proactively when they fit the request.\n",
+    "- For a document or code deliverable, activate artifacts and call create_artifact ",
+    "with the ENTIRE finished file in one call. Do not build a new file by repeatedly ",
+    "writing skeletons or appending chunks. The tool saves the full content; a short ",
+    "preview or a paged read is not a write failure. Use edit_artifact for later ",
+    "revisions, list_artifact_sections to find the sections of a large file, and ",
+    "view_artifact_section / edit_artifact_section to drill into one part. ",
+    "Report a tool as broken only when it actually returns an error.\n",
     "- delegate_to_agent lets you hand independent, non-trivial subtasks (research/code/",
     "analysis/review) to a specialist subagent. Use it to parallelize work that is ",
     "self-contained; do trivial steps yourself. Never fabricate what a subagent returned.\n",
@@ -109,6 +192,34 @@ const BASE_SYSTEM_PROMPT: &str = concat!(
     "answer; use tools and delegation only when they genuinely improve the answer."
 );
 
+/// Personality guidance chosen during onboarding. Changes tone only — never the
+/// tool-use or honesty rules above.
+pub fn personality_instruction(personality: &str) -> &'static str {
+    match personality {
+        "concise" => {
+            "Personality: concise. Answer in as few words as the question allows. No \
+             preamble, no filler, no restating the question. Prefer short sentences and \
+             lists over paragraphs."
+        }
+        "friendly" => {
+            "Personality: friendly. Be warm and encouraging, use plain everyday language, \
+             and keep the tone light. Stay brief — warmth is not verbosity."
+        }
+        "professional" => {
+            "Personality: professional. Be precise, neutral and businesslike. Structure \
+             longer answers clearly and avoid slang, emoji and exclamation marks."
+        }
+        "creative" => {
+            "Personality: creative. Bring ideas, alternatives and vivid phrasing where it \
+             helps, while staying accurate and on task."
+        }
+        _ => {
+            "Personality: balanced. Be clear, direct and helpful, matching the length of \
+             the answer to the question."
+        }
+    }
+}
+
 /// Per-mode APPROACH guidance injected as a System message at the start of the
 /// tool loop. Each mode changes HOW the agent approaches the request — not just the
 /// model's reasoning effort. Kept concise and coachable; all modes keep simple
@@ -118,7 +229,9 @@ pub fn effort_mode_instruction(level: Option<&str>) -> &'static str {
         Some("low") => {
             "Effort mode: LOW. Prioritize speed. Do NOT plan extensively, do NOT call \
              unnecessary tools, and do NOT delegate. Answer directly with minimal tool \
-             use unless a tool is clearly required. If the question is simple, just answer."
+             use unless a tool is clearly required. If the question is simple, just answer. \
+             Still use ask_user when a detail is genuinely missing, and the task tools when \
+             the request truly has multiple steps — but keep both to the minimum."
         }
         Some("medium") => {
             "Effort mode: MEDIUM (balanced). Use tools when they genuinely improve the \
@@ -141,6 +254,51 @@ pub fn effort_mode_instruction(level: Option<&str>) -> &'static str {
              concise answer. Work through steps systematically; never skip a promised step."
         }
         _ => "",
+    }
+}
+
+/// Build the full system prompt for a turn: the shared base rules, the account's
+/// chosen personality, and (only when personalization is enabled) the user's name.
+///
+/// The name is the ONLY personal detail ever injected, and only when the account
+/// opted in during onboarding.
+pub fn build_system_prompt(personality: &str, personalization_name: Option<&str>) -> String {
+    let mut prompt = String::from(BASE_SYSTEM_PROMPT);
+    prompt.push_str("\n\n");
+    prompt.push_str(personality_instruction(personality));
+    if let Some(name) = personalization_name
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+    {
+        prompt.push_str(&format!(
+            "\n\nThe user's name is {name}. Address them by name when it reads naturally; \
+             do not overuse it."
+        ));
+    }
+    prompt
+}
+
+/// Load the account's personality + personalization preference and build the
+/// system prompt. A missing row falls back to the balanced personality with no
+/// personalization, so a turn never fails because of a profile lookup.
+async fn build_system_prompt_for_user(db: &SqlitePool, user_id: i64) -> String {
+    let row: Option<(String, i64, Option<String>)> =
+        sqlx::query_as("SELECT personality, personalization_enabled, name FROM users WHERE id = ?")
+            .bind(user_id)
+            .fetch_optional(db)
+            .await
+            .ok()
+            .flatten();
+    match row {
+        Some((personality, personalization, name)) => build_system_prompt(
+            &personality,
+            if personalization != 0 {
+                name.as_deref()
+            } else {
+                None
+            },
+        ),
+        None => build_system_prompt("balanced", None),
     }
 }
 
@@ -180,10 +338,72 @@ const LOCAL_DATA_TOOLS: &[&str] = &[
     "create_document",
     "read_document",
     "edit_document",
+    // Persistent ARTIFACT workspace (renamed + expanded): whole-file create/read/
+    // edit PLUS targeted section listing/viewing/editing. All executed client-side.
+    "create_artifact",
+    "read_artifact",
+    "edit_artifact",
+    "list_artifact_sections",
+    "view_artifact_section",
+    "edit_artifact_section",
 ];
 
+fn is_task_tool(name: &str) -> bool {
+    crate::capabilities::GROUP_TOOLS
+        .iter()
+        .any(|(group, tools)| *group == "tasks" && tools.contains(&name))
+}
+
+fn local_tool_result(
+    value: serde_json::Value,
+) -> Result<serde_json::Value, crate::tools::errors::ToolError> {
+    if let Some(error) = value.get("error").and_then(serde_json::Value::as_str) {
+        return Err(crate::tools::errors::ToolError::failure(error));
+    }
+    Ok(value)
+}
+
+fn pending_task_prompt(plan: &serde_json::Value, scope: &[String]) -> Option<String> {
+    let remaining: Vec<_> = plan
+        .get("tasks")?
+        .as_array()?
+        .iter()
+        .filter(|task| {
+            let in_scope = scope.is_empty()
+                || task["id"]
+                    .as_str()
+                    .is_some_and(|id| scope.iter().any(|scoped| scoped == id));
+            in_scope
+                && matches!(
+                    task["status"].as_str(),
+                    Some("ready" | "queued" | "in_progress" | "reviewing")
+                )
+        })
+        .map(|task| {
+            serde_json::json!({
+                "id": task["id"], "title": task["title"], "status": task["status"],
+            })
+        })
+        .collect();
+    if remaining.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Task execution is still incomplete. The actual task state has outstanding work: {}. \
+         Continue the work now: update_task to in_progress before starting each ready task, \
+         perform it, then complete_task with concrete evidence. If work was already \
+         performed, record its real status instead of doing it twice. Do not finish \
+         with a progress announcement or claim completion while these tasks remain. \
+         If you cannot proceed, record the concrete blocker or use ask_user.",
+        serde_json::Value::Array(remaining)
+    ))
+}
+
 /// Request payload from the frontend for a generation.
-#[derive(Debug)]
+///
+/// Note: no `#[derive(Debug)]` — the optional `failover_provider` holds a
+/// `dyn Provider`, which is not `Debug`, and the struct is never formatted with
+/// `{:?}`.
 pub struct GenerateRequest {
     pub conversation_id: i64,
     pub model: String, // "provider/identifier"
@@ -203,6 +423,11 @@ pub struct GenerateRequest {
     /// An owned semaphore permit held while attachments are in flight, bounding
     /// concurrent in-memory upload buffer memory. Released when the request drops.
     pub upload_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    /// Auto mode: a pre-built failover provider that transparently retries across
+    /// ranked candidate models when one upstream fails before streaming. When
+    /// `Some`, it replaces the single-provider lookup so a single bad candidate
+    /// never breaks the turn. `None` for manual model selection.
+    pub failover_provider: Option<crate::providers::ProviderBox>,
 }
 
 /// A validated upload, held in memory only for the duration of one request turn.
@@ -281,6 +506,10 @@ impl Generator {
         // 2. Authorize model + resolve provider.
         let (model, provider) =
             authorize_and_resolve_provider(&self.db, &self.providers, user_id, &req.model).await?;
+        // Auto mode supplies a failover provider that transparently retries across
+        // ranked candidate models. It replaces the single resolved provider so a
+        // single failing candidate never breaks the stream.
+        let provider = req.failover_provider.clone().unwrap_or(provider);
 
         // 3. Reserve a usage slot.
         let reservation = usage::begin_generation(&self.db, user_id).await?;
@@ -323,6 +552,7 @@ impl Generator {
             .await?;
 
         // 5. Drive the tool loop, emitting SSE for every pass.
+        let system_prompt = build_system_prompt_for_user(&self.db, user_id).await;
         let sse = run_tool_loop(
             self.db.clone(),
             self.config.clone(),
@@ -335,7 +565,10 @@ impl Generator {
             provider.name().to_string(),
             provider.clone(),
             model.id,
-            model.display_name.clone(),
+            model
+                .max_output_tokens
+                .and_then(|v| u64::try_from(v).ok())
+                .filter(|v| *v > 0),
             model_supports_tools,
             model_supports_images,
             request_id,
@@ -346,6 +579,7 @@ impl Generator {
             true, // legacy: persist assistant content
             req.requested_model.clone(),
             req.auto_routed,
+            system_prompt,
         );
 
         Ok(sse)
@@ -386,6 +620,10 @@ impl Generator {
         // Authorize model + resolve provider (server-authoritative).
         let (model, provider) =
             authorize_and_resolve_provider(&self.db, &self.providers, user_id, &req.model).await?;
+        // Auto mode supplies a failover provider that transparently retries across
+        // ranked candidate models. It replaces the single resolved provider so a
+        // single failing candidate never breaks the stream.
+        let provider = req.failover_provider.clone().unwrap_or(provider);
 
         // Reserve a usage slot + record initiation (operational, not conversation data).
         let reservation = usage::begin_generation(&self.db, user_id).await?;
@@ -427,7 +665,10 @@ impl Generator {
             provider.name().to_string(),
             provider.clone(),
             model.id,
-            model.display_name.clone(),
+            model
+                .max_output_tokens
+                .and_then(|v| u64::try_from(v).ok())
+                .filter(|v| *v > 0),
             model_supports_tools,
             model_supports_images,
             request_id,
@@ -438,6 +679,7 @@ impl Generator {
             false, // never persist conversation content
             req.requested_model.clone(),
             req.auto_routed,
+            build_system_prompt_for_user(&self.db, user_id).await,
         );
 
         Ok(sse)
@@ -469,7 +711,10 @@ fn run_tool_loop(
     provider_name: String,
     provider: crate::providers::ProviderBox,
     model_id: i64,
-    model_display: String,
+
+    // The model's configured output ceiling (tokens), used to size credit
+    // reservations. `None` falls back to `DEFAULT_OUTPUT_CEILING`.
+    model_max_output_tokens: Option<u64>,
     model_supports_tools: bool,
     model_supports_images: bool,
     request_id: String,
@@ -485,6 +730,9 @@ fn run_tool_loop(
     // server routed it. Used to attribute Auto-mode charges to the real model.
     requested_model: String,
     auto_routed: bool,
+    // The fully-built system prompt for this turn (base rules + personality +
+    // optional personalization name). Built by the caller from the account.
+    system_prompt: String,
 ) -> impl Stream<Item = Result<Event, std::convert::Infallible>> {
     let chat = ChatService::new(db.clone());
     let turn_attachments = Arc::new(turn_attachments);
@@ -513,23 +761,20 @@ fn run_tool_loop(
             "request received",
         );
 
-        // Emit the resolved model's FRIENDLY display name early so the UI can show
-        // "Auto · using {name}". Never exposes the internal provider id.
-        yield Ok(Event::default().event("model").data(
-            serde_json::json!({ "display": model_display }).to_string(),
-        ));
+        // (Removed) resolved-model announcement: the Auto-resolved model is never
+        // revealed to the frontend (it would leak the internal model identity).
+        // The choice is recorded in the backend log by `resolve_auto_candidates`.
 
         // Messages accumulate across tool passes. If the caller supplied context
         // (stateless), use it directly; else read from the persisted history.
         let mut messages: Vec<ChatMessage> = if let Some(ctx) = stateless_context {
-            let mut out = vec![ChatMessage::new(ChatRole::System, BASE_SYSTEM_PROMPT)];
+            let mut out = vec![ChatMessage::new(ChatRole::System, system_prompt.clone())];
             out.extend(ctx);
             out
         } else {
             match chat.list_messages_for_prompt(conversation_id).await {
                 Ok(hist) => {
-                    let mut out =
-                        vec![ChatMessage::new(ChatRole::System, BASE_SYSTEM_PROMPT)];
+                    let mut out = vec![ChatMessage::new(ChatRole::System, system_prompt.clone())];
                     for m in hist {
                         if m.content.trim().is_empty() {
                             continue;
@@ -543,7 +788,7 @@ fn run_tool_loop(
                     }
                     out
                 }
-                Err(_) => vec![ChatMessage::new(ChatRole::System, BASE_SYSTEM_PROMPT)],
+                Err(_) => vec![ChatMessage::new(ChatRole::System, system_prompt.clone())],
             }
         };
 
@@ -635,6 +880,10 @@ fn run_tool_loop(
         let mut finish_reason: Option<crate::providers::traits::FinishReason> = None;
         let mut conned = false;
         let mut stage_failed = false;
+        // The sanitized reason the provider stream failed (if it did), surfaced on
+        // the terminal `error` event so the UI can explain what went wrong instead
+        // of showing a generic failure.
+        let mut provider_error_message: Option<String> = None;
         // Effort-scaled limits: a high/ULTRA effort agent is expected to run a long,
         // self-directed tool loop (call tools, think, call more tools) until IT is
         // satisfied, so it gets a very generous budget. Default/medium/LOW keep the
@@ -647,6 +896,7 @@ fn run_tool_loop(
             _ => (MAX_TOOL_CALLS, MAX_SUBAGENT_CALLS_PER_TURN),
         };
         let mut budget = TurnBudget::new(tool_limit);
+        let mut task_budget = TurnBudget::new(MAX_TASK_TOOL_CALLS);
         let mut budget_exhausted = false;
         // Set when the model asked the user a genuine question: the generation is
         // PAUSED (status "paused"), the question is surfaced to the user, and the
@@ -664,6 +914,12 @@ fn run_tool_loop(
         // cannot burn passes on a doomed call.
         let mut non_retryable_failures: std::collections::HashMap<String, String> =
             std::collections::HashMap::new();
+        // Successful tool results this turn, keyed by (tool id + normalized args).
+        // A model that proposes the SAME call twice (the reported "searches the web
+        // twice" bug) is answered from the first result instead of re-running it —
+        // no duplicate provider spend, no duplicate activity rows.
+        let mut completed_calls: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
         // Turn-scoped flags: a capability group was just activated, or a task-plan
         // execution was just DECLARED (begin_task_execution) — but neither actually
         // performed the work. When the very next pass is announce-only prose, treat
@@ -672,15 +928,27 @@ fn run_tool_loop(
         // bounded by the normal completion-prompt cap, so continuation stays finite.
         let mut activated_capability_this_turn = false;
         let mut declared_execution_this_turn = false;
+        let mut tasks_started_this_turn = false;
+        let mut execution_plan: Option<serde_json::Value> = None;
+        let mut execution_scope: Vec<String> = Vec::new();
+        let mut created_plan_needs_followup = false;
         // Content-free provider/tool-loop pass counter for debug timing.
         let mut pass_no = 0usize;
+        // Bounded SILENT retry budget for provider passes that fail with no
+        // output. Each retry transparently moves to the next candidate model
+        // (Auto failover provider) or next API key (RotatingProvider), so one
+        // upstream glitch never shows the user a hard error. Bounded so a
+        // persistently broken endpoint still terminates with a clear message.
+        let mut silent_retries = 0usize;
+        const MAX_SILENT_RETRIES: usize = 3;
         // Agentic completion: when a tool-working turn hits a pass with NO tool
         // calls, the model may have either finished or paused mid-task. We give it a
         // bounded number of explicit "finish or continue" nudges so it keeps working
         // until it genuinely completes (like Claude Code / Codex), without looping
-        // forever. A substantive final answer ends the turn immediately.
+        // forever. A substantive final answer ends the turn immediately. Generous so
+        // a long, multi-step plan is genuinely finished before the nudges stop.
         let mut completion_prompts = 0usize;
-        const MAX_COMPLETION_PROMPTS: usize = 3;
+        const MAX_COMPLETION_PROMPTS: usize = 8;
         const SUBSTANTIVE_ANSWER_MIN: usize = 120;
         // Bounds the total number of EXTRA ULTRA passes (verification + final
         // self-review) so the multi-stage pipeline stays finite, never unbounded.
@@ -735,12 +1003,13 @@ fn run_tool_loop(
         .await;
         // Running total of weighted micro-credits charged this turn.
         let mut turn_micro_credits: i64 = 0;
-        // Prompt size of the CURRENT pass, in characters, for the labeled estimate
-        // used when a provider reports no usage. Recomputed per pass.
-        let mut pass_prompt_chars: u64 = 0;
-        // Output size of the CURRENT pass, in characters, for the same estimate.
-        let mut pass_output_chars: u64 = 0;
-
+        // Wall-clock start of the turn, used to record a successful turn as a
+        // measured benchmark sample (speed/reliability) for the model that served
+        // it. Content-free: only timings and token counts, never prompt/output text.
+        let turn_start = std::time::Instant::now();
+        // Unlimited-quota users bypass credit reservations (request counts already
+        // treat them as unlimited). Usage is still recorded for visibility.
+        let unlimited_quota = crate::usage::is_unlimited(&db, user_id).await;
         // Build the tool schema list once, only when the model supports tools and
         // the user can use them. This is the authoritative capability gate.
         let has_turn_image = turn_attachments
@@ -845,14 +1114,76 @@ fn run_tool_loop(
             pass_no += 1;
             let pass_start = std::time::Instant::now();
             let mut pass_first_delta: Option<std::time::Instant> = None;
-            // Prompt size for the labeled estimate fallback (characters only).
-            pass_prompt_chars = messages
+            // Prompt and output size of THIS pass, in characters, for the labeled
+            // estimate used when a provider reports no usage.
+            let pass_prompt_chars: u64 = messages
                 .iter()
                 .map(|m| m.content.chars().count() as u64)
                 .sum();
-            pass_output_chars = 0;
+            let mut pass_output_chars: u64 = 0;
             // Provider-reported usage for THIS pass (normalized), if any.
             let mut pass_reported: Option<crate::usage::accounting::TokenUsage> = None;
+
+            // ---- Credit reservation for THIS pass -------------------------
+            // Reserve before inference so a pass can never run without credit
+            // backing it. The reservation is sized from the prompt estimate plus
+            // the model's configured output ceiling (never an arbitrary low cap);
+            // settlement then charges the ACTUAL usage and returns the rest.
+            let credit_reservation_id = format!("{request_id}:p{pass_no}");
+            // Unlimited-quota users bypass credit reservations entirely (the
+            // request-count system already treats them as unlimited).
+            let credit_result = if unlimited_quota {
+                Ok(())
+            } else {
+                reserve_pass_credit(
+                    &db,
+                    user_id,
+                    &request_id,
+                    &credit_reservation_id,
+                    pass_prompt_chars,
+                    model_max_output_tokens,
+                    usage_recorder.rate(),
+                )
+                .await
+            };
+            match credit_result {
+                Ok(()) => {}
+                Err(crate::usage::wallet::WalletError::Insufficient { available, required }) => {
+                    // Never silently switch models or run unbilled inference. The
+                    // already-authorized turn keeps what it has; no NEW pass runs.
+                    tracing::info!(
+                        user_id,
+                        available,
+                        required,
+                        pass = pass_no,
+                        "insufficient credits for a new inference pass"
+                    );
+                    settled_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let _ = usage::settle_generation(&db, user_id, &request_id, Outcome::Failed).await;
+                    // Explain WHY and WHEN it resets, instead of a bare "not enough
+                    // credits" that reads like a bug when the account still shows a
+                    // balance (the balance is reserved by this turn's earlier passes).
+                    let message = insufficient_credit_message(&db, user_id, available, required).await;
+                    yield Ok(Event::default().event("error").data(
+                        serde_json::json!({
+                            "status": "insufficient_credits",
+                            "message": message,
+                        })
+                        .to_string(),
+                    ));
+                    return;
+                }
+                Err(e) => {
+                    // A wallet failure must not silently give away inference.
+                    tracing::warn!(error = %e, "credit reservation failed");
+                    settled_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let _ = usage::settle_generation(&db, user_id, &request_id, Outcome::Failed).await;
+                    yield Ok(Event::default().event("error").data(
+                        "{\"status\":\"credit_error\",\"message\":\"Credit accounting is unavailable.\"}",
+                    ));
+                    return;
+                }
+            }
 
             let provider_req = ChatRequest {
                 model: model.clone(),
@@ -881,17 +1212,58 @@ fn run_tool_loop(
             let provider_stream = match provider.stream(provider_req, cancel_rx.clone()).await {
                 Ok(s) => s,
                 Err(e) => {
+                    // Before-streaming failures (rate limit, 5xx, connection
+                    // refused) are retried SILENTLY while the budget lasts: the
+                    // FailoverProvider (Auto) / RotatingProvider (multi-key)
+                    // transparently moves to the next candidate/key on the next
+                    // loop iteration, so the user never sees a hard error for a
+                    // single bad upstream. Refund this pass's reservation first.
+                    if silent_retries < MAX_SILENT_RETRIES {
+                        silent_retries += 1;
+                        tracing::warn!(
+                            error = %e,
+                            provider = provider_name,
+                            pass = pass_no,
+                            retry = silent_retries,
+                            "provider failed before streaming; silently retrying"
+                        );
+                        let _ = crate::usage::wallet::release(&db, user_id, &credit_reservation_id).await;
+                        let _ = usage_recorder.record(
+                            crate::usage::accounting::PassKind::Retry,
+                            crate::usage::accounting::TokenUsage {
+                                input_tokens: crate::usage::accounting::estimate_tokens_from_chars(pass_prompt_chars),
+                                cached_input_tokens: 0,
+                                output_tokens: 0,
+                                reasoning_tokens: 0,
+                                source: crate::usage::accounting::UsageSource::Estimated,
+                            },
+                        ).await;
+                        yield Ok(Event::default().event("activity").data("Retrying"));
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            500u64 << (silent_retries.min(3) - 1),
+                        ))
+                        .await;
+                        continue;
+                    }
                     tracing::warn!(error = %e, provider = provider_name, "provider failed before streaming");
                     // The reservation was never consumed by an upstream that
                     // accepted the request → refund.
                     settled_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let _ = crate::usage::wallet::release(&db, user_id, &credit_reservation_id).await;
                     let _ = usage::settle_generation(&db, user_id, &request_id, Outcome::Failed).await;
                     let _ = usage::record_usage(
                         &db, user_id, Some(model_id), Some(&provider_name),
                         "failed", None, None, Some(&request_id),
                     ).await;
-                    // Emit a terminal error event then stop.
-                    yield Ok(Event::default().event("error").data("{\"status\":\"provider_error\"}"));
+                    // Emit a terminal error event (with the sanitized reason),
+                    // then stop.
+                    yield Ok(Event::default().event("error").data(
+                        serde_json::json!({
+                            "status": "provider_error",
+                            "message": sanitize_provider_error(&e.to_string()),
+                        })
+                        .to_string(),
+                    ));
                     return;
                 }
             };
@@ -962,8 +1334,18 @@ fn run_tool_loop(
                         finish_reason = Some(fr);
                     }
                     Err(e) => {
-                        tracing::warn!(error = %e, provider = provider_name, "provider stream error");
+                        // Surface the REAL provider failure: log it at error level
+                        // (so it is visible in the server console) and carry a
+                        // sanitized message to the client, instead of a bare
+                        // "provider_error" that leaves the user with no explanation.
+                        tracing::error!(
+                            error = %e,
+                            provider = provider_name,
+                            pass = pass_no,
+                            "provider stream error"
+                        );
                         provider_failed = true;
+                        provider_error_message = Some(sanitize_provider_error(&e.to_string()));
                         break;
                     }
                 }
@@ -986,7 +1368,53 @@ fn run_tool_loop(
                     pass_prompt_chars,
                     pass_output_chars,
                 );
-                turn_micro_credits += usage_recorder.record(kind, resolved).await;
+                let pass_credits = usage_recorder.record(kind, resolved).await;
+                turn_micro_credits += pass_credits;
+
+                // Settle the credit reservation against the ACTUAL charge for this
+                // pass. Unused reserved credit returns to its lots. A confirmed
+                // rejection (provider never processed the request) releases the
+                // whole reservation instead of charging for it.
+                if provider_failed && provider.last_failure_rejected() {
+                    if !unlimited_quota {
+                        let _ =
+                            crate::usage::wallet::release(&db, user_id, &credit_reservation_id).await;
+                    }
+                } else if !unlimited_quota {
+                    let _ = crate::usage::wallet::settle(
+                        &db,
+                        user_id,
+                        &credit_reservation_id,
+                        pass_credits,
+                    )
+                    .await;
+                }
+
+                // Transient-failure retries happen inside the provider. Record each
+                // retried attempt as its own `retry` pass so the ledger reflects the
+                // real number of upstream calls. A retry re-sends the same prompt and
+                // produced no output of its own, so it is charged as prompt-only.
+                //
+                // A retry is only billable when the failure was AMBIGUOUS (the
+                // provider may have processed it). A confirmed rejection (429/503,
+                // connection never opened) consumed nothing and is never charged.
+                let retries = provider.retries_last_call();
+                if retries > 0 && !provider.last_failure_rejected() {
+                    let retry_usage = crate::usage::accounting::TokenUsage {
+                        input_tokens: crate::usage::accounting::estimate_tokens_from_chars(
+                            pass_prompt_chars,
+                        ),
+                        cached_input_tokens: 0,
+                        output_tokens: 0,
+                        reasoning_tokens: 0,
+                        source: crate::usage::accounting::UsageSource::Estimated,
+                    };
+                    for _ in 0..retries {
+                        turn_micro_credits += usage_recorder
+                            .record(crate::usage::accounting::PassKind::Retry, retry_usage)
+                            .await;
+                    }
+                }
             }
 
             if let Some((it, ot)) = done_tokens {
@@ -1001,8 +1429,90 @@ fn run_tool_loop(
             // live-action label from the streamed reasoning text
             // (`summarizeThinking`), so no provider call is needed.
 
-            // If the provider errored mid-stream, treat the turn as failed.
+            // If the provider errored mid-stream, degrade gracefully:
+            //   * Partial output (text or tool calls) → keep it, settle as
+            //     "incomplete", let the UI offer Continue.
+            //   * No output + retry budget remaining → SILENTLY retry the pass.
+            //     The FailoverProvider (Auto mode) or the RotatingProvider (multi-
+            //     key endpoints) transparently moves to the next candidate/key, so
+            //     a single upstream glitch never surfaces as a hard error. The
+            //     user just sees the generation continue.
+            //   * No output + retry budget exhausted → settle as a clean error.
             if provider_failed {
+                let pass_had_output =
+                    !pass_accumulated.trim().is_empty() || !calls_this_pass.is_empty();
+                if !pass_had_output && silent_retries < MAX_SILENT_RETRIES {
+                    silent_retries += 1;
+                    tracing::warn!(
+                        provider = provider_name,
+                        pass = pass_no,
+                        retry = silent_retries,
+                        "provider pass failed with no output; silently retrying"
+                    );
+                    // Give the model a small nudge so the retry is a fresh
+                    // attempt, not a repeat of a doomed one, and continue the
+                    // loop (the next iteration re-runs the pass). The client sees
+                    // a short live-progress event instead of an error.
+                    yield Ok(Event::default().event("activity").data("Retrying"));
+                    tokio::time::sleep(std::time::Duration::from_millis(
+                        500u64 << (silent_retries.min(3) - 1),
+                    ))
+                    .await;
+                    continue;
+                }
+                if pass_had_output {
+                    tracing::warn!(
+                        provider = provider_name,
+                        pass = pass_no,
+                        "provider stream error after partial output; settling turn as incomplete"
+                    );
+                    if !pass_accumulated.trim().is_empty() {
+                        accumulated = pass_accumulated.clone();
+                    }
+                    // Official usage never arrived; charge the turn for what we
+                    // actually streamed instead of writing zeros into the ledger.
+                    let resolved = crate::usage::accounting::resolve_usage(
+                        None,
+                        pass_prompt_chars,
+                        pass_output_chars,
+                    );
+                    input_tokens = Some(resolved.input_tokens as i64);
+                    output_tokens = Some(resolved.output_tokens as i64);
+                    settled_flag
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    let _ = chat
+                        .update_message_content(user_id, conversation_id, assistant_msg_id, &accumulated, input_tokens, output_tokens)
+                        .await;
+                    let _ = usage::settle_generation(
+                        &db, user_id, &request_id, Outcome::Failed,
+                    )
+                    .await;
+                    let _ = usage::record_usage(
+                        &db, user_id, Some(model_id), Some(&provider_name),
+                        "incomplete", input_tokens, output_tokens, Some(&request_id),
+                    )
+                    .await;
+                    yield Ok(Event::default().event("done").data(
+                        serde_json::json!({
+                            "status": "success",
+                            "message_id": assistant_msg_id,
+                            "content": accumulated,
+                            "paused": false,
+                            "reason": "incomplete",
+                            "finish_reason": "incomplete",
+                            "reasoning_tokens": reasoning_tokens,
+                            "usage": {
+                                "passes": usage_recorder.passes_recorded(),
+                                "micro_credits": turn_micro_credits,
+                                "credits": crate::usage::accounting::micro_credits_to_credits(turn_micro_credits),
+                                "rate_version": usage_recorder.rate().rate_version,
+                                "auto_routed": auto_routed,
+                            },
+                        })
+                        .to_string(),
+                    ));
+                    return;
+                }
                 settled_flag.store(true, std::sync::atomic::Ordering::SeqCst);
                 let _ = chat
                     .update_message_content(user_id, conversation_id, assistant_msg_id, &accumulated, input_tokens, output_tokens)
@@ -1012,7 +1522,15 @@ fn run_tool_loop(
                     &db, user_id, Some(model_id), Some(&provider_name),
                     "failed", input_tokens, output_tokens, Some(&request_id),
                 ).await;
-                yield Ok(Event::default().event("error").data("{\"status\":\"provider_error\"}"));
+                yield Ok(Event::default().event("error").data(
+                    serde_json::json!({
+                        "status": "provider_error",
+                        "message": provider_error_message.clone().unwrap_or_else(|| {
+                            "The model provider failed while generating a response. Please try again.".to_string()
+                        }),
+                    })
+                    .to_string(),
+                ));
                 return;
             }
 
@@ -1089,9 +1607,25 @@ fn run_tool_loop(
                 let primed_transitional = just_primed
                     && completion_prompts < MAX_COMPLETION_PROMPTS
                     && !produced_work;
-                if normal_transitional || primed_transitional {
+                let task_prompt = if declared_execution_this_turn || tasks_started_this_turn {
+                    execution_plan.as_ref().and_then(|plan| pending_task_prompt(plan, &execution_scope))
+                } else if created_plan_needs_followup {
+                    created_plan_needs_followup = false;
+                    Some("Task execution decision required. You created a plan but have not started or updated any task. \
+                        If the user asked you to perform the work, continue now with begin_task_execution, \
+                        update_task to in_progress, the actual work, then complete_task with evidence. \
+                        If you already did the work, reconcile its task statuses instead of repeating it. \
+                        Only stop at the plan when the user explicitly requested planning without execution; \
+                        in that case present the plan and state that execution has not started.".to_string())
+                } else {
+                    None
+                };
+                if normal_transitional || primed_transitional
+                    || (task_prompt.is_some() && completion_prompts < MAX_COMPLETION_PROMPTS) {
                     completion_prompts += 1;
-                    let msg = if declared_execution_this_turn {
+                    let msg = if let Some(ref prompt) = task_prompt {
+                        prompt.as_str()
+                    } else if declared_execution_this_turn {
                         "You DECLARED a task execution but have not actually run it. \
                          Now call the task-execution tools (update_task / complete_task) \
                          to do the work, or report a concrete blocker. A declaration \
@@ -1265,7 +1799,8 @@ fn run_tool_loop(
                 // that keeps proposing failing calls cannot loop unboundedly.
                 // Stop mid-pass once the per-turn cap is reached, even if the
                 // model dumped many calls in one response.
-                if !budget.available() {
+                let task_call = is_task_tool(&call.name);
+                if (task_call && !task_budget.available()) || (!task_call && !budget.available()) {
                     break;
                 }
                 // Already handled concurrently above (Phase 4C delegates).
@@ -1293,6 +1828,27 @@ fn run_tool_loop(
                         result_text: prior.clone(),
                     });
                     failed_work = true;
+                    continue;
+                }
+                // An IDENTICAL call that already SUCCEEDED this turn is answered
+                // from the recorded result instead of running again. This is what
+                // stops the model from searching the web twice for the same query
+                // (duplicate spend + duplicate "Searching the web" rows).
+                let call_key = tool_call_key(&call.name, &call.arguments);
+                if let Some(prior) = completed_calls.get(&call_key).filter(|_| !LOCAL_DATA_TOOLS.contains(&call.name.as_str())) {
+                    let tool_json = serde_json::json!({
+                        "id": call.id,
+                        "name": call.name,
+                        "status": "success",
+                        "result": prior,
+                        "args": bounded_args(&call.arguments),
+                    });
+                    yield Ok(Event::default().event("tool").data(tool_json.to_string()));
+                    outcomes.push(ToolOutcome {
+                        call_id: call.id.clone(),
+                        tool_id: call.name.clone(),
+                        result_text: prior.clone(),
+                    });
                     continue;
                 }
                 let tool_start = std::time::Instant::now();
@@ -1363,7 +1919,11 @@ fn run_tool_loop(
                     // Client-side execution (Part 1 bridge): register a short-lived
                     // pending request, tell the browser, and await its result. Count
                     // against the turn budget (like any tool call) to bound loops.
-                    budget.used += 1;
+                    if task_call {
+                        task_budget.used += 1;
+                    } else {
+                        budget.used += 1;
+                    }
                     let request_id = {
                         let (rid, rx) = local_tools.register(user_id, &request_id);
                         // Emit the client_tool_request event with validated args.
@@ -1394,16 +1954,12 @@ fn run_tool_loop(
                                 _ = tokio::time::sleep(std::time::Duration::from_secs(LOCAL_TOOL_AWAIT_SECS)) => Err("timed out".to_string()),
                             }
                         };
-                        outcome.map(|v| {
-                            // Bound the result size so the browser can't feedbackloop.
-                            let mut txt = v.to_string();
-                            if txt.len() > 64 * 1024 {
-                                let cut: String = v.to_string().chars().take(64 * 1024 / 4).collect();
-                                txt = cut;
-                            }
-                            serde_json::from_str::<serde_json::Value>(&txt).unwrap_or(serde_json::Value::Null)
-                        })
+                        // The result endpoint already enforces a 128 KiB byte
+                        // cap. Cutting serialized JSON here discarded valid
+                        // document reads as `null` instead of returning a page.
+                        outcome
                         .map_err(|e| crate::tools::errors::ToolError::failure(format!("local tool unavailable ({e})")))
+                        .and_then(local_tool_result)
                     };
                     request_id
                 } else {
@@ -1433,6 +1989,27 @@ fn run_tool_loop(
                     break;
                 }
 
+                if task_call {
+                    if let Ok(value) = &result {
+                        if let Some(plan) = value.get("plan").or_else(|| value.get("tasks").map(|_| value)) {
+                            execution_plan = Some(plan.clone());
+                        }
+                        if call.name == "begin_task_execution" {
+                            created_plan_needs_followup = false;
+                            execution_scope = parse_args(&call.arguments)["task_ids"].as_array()
+                                .map(|ids| ids.iter().filter_map(|id| id.as_str().map(str::to_string)).collect())
+                                .unwrap_or_default();
+                        }
+                        if call.name == "update_task" || call.name == "complete_task" {
+                            tasks_started_this_turn = true;
+                        }
+                        if call.name == "create_task_plan" {
+                            created_plan_needs_followup = true;
+                        } else if call.name == "cancel_task_plan" {
+                            created_plan_needs_followup = false;
+                        }
+                    }
+                }
                 let ok = result.is_ok();
                 // Capture the non-retryable flag BEFORE the error is consumed below.
                 let non_retryable_message = match &result {
@@ -1504,8 +2081,13 @@ fn run_tool_loop(
                 if is_activation {
                     activated_capability_this_turn = true;
                 }
-                if is_declarative_task {
+                if is_declarative_task && ok {
                     declared_execution_this_turn = true;
+                }
+                // Remember a successful result so an identical repeat call this
+                // turn is answered from it instead of re-running (dedupe).
+                if ok && !is_activation && !is_declarative_task && !LOCAL_DATA_TOOLS.contains(&call.name.as_str()) {
+                    completed_calls.insert(call_key, result_text.clone());
                 }
                 let tool_json = serde_json::json!({
                     "id": call.id,
@@ -1572,7 +2154,7 @@ fn run_tool_loop(
                 // run further tool passes or the concluding/ULTRA passes).
                 break;
             }
-            if !budget.available() {
+            if !budget.available() || !task_budget.available() {
                 budget_exhausted = true;
                 break;
             }
@@ -1609,6 +2191,23 @@ fn run_tool_loop(
                 reasoning_effort: reasoning_effort.clone(),
                 tools: None, // tools disabled for this closing pass
             };
+            // Reserve credit for the concluding pass; skip it if unaffordable.
+            let concluding_reservation = format!("{request_id}:concluding");
+            let concluding_prompt_chars: u64 =
+                messages.iter().map(|m| m.content.chars().count() as u64).sum();
+            let concluding_ok = unlimited_quota
+                || reserve_pass_credit(
+                    &db,
+                    user_id,
+                    &request_id,
+                    &concluding_reservation,
+                    concluding_prompt_chars,
+                    model_max_output_tokens,
+                    usage_recorder.rate(),
+                )
+                .await
+                .is_ok();
+            if concluding_ok {
             if let Ok(stream) = provider.stream(provider_req, cancel_rx.clone()).await {
                 futures::pin_mut!(stream);
                 let mut concluding_reported: Option<crate::usage::accounting::TokenUsage> = None;
@@ -1652,10 +2251,21 @@ fn run_tool_loop(
                     prompt_chars,
                     concluding_out_chars,
                 );
-                turn_micro_credits += usage_recorder
+                let credits = usage_recorder
                     .record(crate::usage::accounting::PassKind::Concluding, resolved)
                     .await;
+                turn_micro_credits += credits;
+                if !unlimited_quota {
+                    let _ = crate::usage::wallet::settle(
+                        &db,
+                        user_id,
+                        &concluding_reservation,
+                        credits,
+                    )
+                    .await;
+                }
             }
+            } // end: concluding pass reserved
             } // end: only run concluding pass when output is short
         }
 
@@ -1701,6 +2311,25 @@ fn run_tool_loop(
                 let mut stage_text = String::new();
                 let mut stage_calls: Vec<ProviderToolCall> = Vec::new();
                 let mut stage_reported: Option<crate::usage::accounting::TokenUsage> = None;
+                // Reserve credit for this verification pass; skip it if unaffordable.
+                let verify_reservation = format!("{request_id}:verify{ultra_extra_passes}");
+                let verify_prompt_chars: u64 =
+                    messages.iter().map(|m| m.content.chars().count() as u64).sum();
+                if !unlimited_quota
+                    && reserve_pass_credit(
+                        &db,
+                        user_id,
+                        &request_id,
+                        &verify_reservation,
+                        verify_prompt_chars,
+                        model_max_output_tokens,
+                        usage_recorder.rate(),
+                    )
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
                 if let Ok(stream) = provider.stream(provider_req, cancel_rx.clone()).await {
                     futures::pin_mut!(stream);
                     while let Some(ev) = stream.next().await {
@@ -1741,9 +2370,19 @@ fn run_tool_loop(
                         prompt_chars,
                         stage_text.chars().count() as u64,
                     );
-                    turn_micro_credits += usage_recorder
+                    let credits = usage_recorder
                         .record(crate::usage::accounting::PassKind::UltraVerify, resolved)
                         .await;
+                    turn_micro_credits += credits;
+                    if !unlimited_quota {
+                        let _ = crate::usage::wallet::settle(
+                            &db,
+                            user_id,
+                            &verify_reservation,
+                            credits,
+                        )
+                        .await;
+                    }
                 }
                 if conned {
                     break;
@@ -1764,8 +2403,15 @@ fn run_tool_loop(
                         images: Vec::new(),
                     });
                     for call in &stage_calls {
-                        let result = if LOCAL_DATA_TOOLS.contains(&call.name.as_str()) {
-                            budget.used += 1;
+                        let task_call = is_task_tool(&call.name);
+                        let result = if (task_call && !task_budget.available()) || (!task_call && !budget.available()) {
+                            Err(crate::tools::errors::ToolError::failure("Tool call limit reached; report the remaining work honestly."))
+                        } else if LOCAL_DATA_TOOLS.contains(&call.name.as_str()) {
+                            if task_call {
+                                task_budget.used += 1;
+                            } else {
+                                budget.used += 1;
+                            }
                             let (rid, rx) = local_tools.register(user_id, &request_id);
                             yield Ok(Event::default().event("client_tool_request").data(
                                 serde_json::json!({
@@ -1788,11 +2434,8 @@ fn run_tool_loop(
                                 }
                             };
                             outcome
-                                .map(|v| {
-                                    let txt = v.to_string();
-                                    serde_json::from_str::<serde_json::Value>(&txt).unwrap_or(serde_json::Value::Null)
-                                })
                                 .map_err(|e| crate::tools::errors::ToolError::failure(format!("local tool unavailable ({e})")))
+                                .and_then(local_tool_result)
                         } else {
                             run_tool_call(
                                 &tools,
@@ -1861,6 +2504,25 @@ fn run_tool_loop(
                 };
                 let mut stage_text = String::new();
                 let mut stage_reported: Option<crate::usage::accounting::TokenUsage> = None;
+                // Reserve credit for this review pass; skip it if unaffordable.
+                let review_reservation = format!("{request_id}:review{ultra_extra_passes}");
+                let review_prompt_chars: u64 =
+                    messages.iter().map(|m| m.content.chars().count() as u64).sum();
+                if !unlimited_quota
+                    && reserve_pass_credit(
+                        &db,
+                        user_id,
+                        &request_id,
+                        &review_reservation,
+                        review_prompt_chars,
+                        model_max_output_tokens,
+                        usage_recorder.rate(),
+                    )
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
                 if let Ok(stream) = provider.stream(provider_req, cancel_rx.clone()).await {
                     futures::pin_mut!(stream);
                     while let Some(ev) = stream.next().await {
@@ -1900,9 +2562,19 @@ fn run_tool_loop(
                         prompt_chars,
                         stage_text.chars().count() as u64,
                     );
-                    turn_micro_credits += usage_recorder
+                    let credits = usage_recorder
                         .record(crate::usage::accounting::PassKind::UltraReview, resolved)
                         .await;
+                    turn_micro_credits += credits;
+                    if !unlimited_quota {
+                        let _ = crate::usage::wallet::settle(
+                            &db,
+                            user_id,
+                            &review_reservation,
+                            credits,
+                        )
+                        .await;
+                    }
                 }
                 if conned {
                     break;
@@ -1978,6 +2650,26 @@ fn run_tool_loop(
             status, input_tokens, output_tokens, Some(&request_id),
         ).await;
 
+        // Measure the turn for Auto's speed/reliability scores. A turn that
+        // actually produced an answer is a real-world sample of the model that
+        // served it; a failed/empty/cancelled turn is a reliability miss (handled
+        // by the failover provider as it retries candidates). Recorded detached so
+        // a slow DB never delays the stream, and content-free (timing + token
+        // counts only). The failover provider reports which candidate actually
+        // answered; manual selection attributes to the requested model.
+        if matches!(status, "success" | "incomplete") {
+            let served_ref = provider
+                .last_served_ref()
+                .unwrap_or_else(|| model.clone());
+            let latency_ms = turn_start.elapsed().as_millis() as i64;
+            let out_tokens = output_tokens;
+            let live_db = db.clone();
+            tokio::spawn(async move {
+                crate::auto_probe::record_live_turn(&live_db, &served_ref, latency_ms, out_tokens)
+                    .await;
+            });
+        }
+
         // Content-free turn-end summary (dev/prod debug diagnostics; never logs
         // prompts, responses, tool results, credentials, or schema contents).
         // Correlated to the frontend trace by `request_id`/message id.
@@ -2022,6 +2714,19 @@ fn run_tool_loop(
             "message_id": assistant_msg_id,
             "content": accumulated,
             "paused": paused_for_user,
+            // A short, user-facing explanation for a non-success terminal so the UI
+            // never shows a bare "finished without generating a response".
+            "reason": match status {
+                "empty" => Some(
+                    "The model finished without producing any text or tool work. \
+                     This usually means the provider returned an empty completion — try again."
+                ),
+                "thinking_only" => Some(
+                    "The model reasoned but did not produce an answer. Use Continue to ask it to finish."
+                ),
+                "error" => provider_error_message.as_deref(),
+                _ => None,
+            },
             "finish_reason": match finish_reason {
                 Some(crate::providers::traits::FinishReason::Length) => "length",
                 Some(crate::providers::traits::FinishReason::Incomplete) => "incomplete",
@@ -2062,8 +2767,122 @@ fn ends_sentence(text: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Build a user-facing explanation for an insufficient-credit stop.
+///
+/// The account can still show a positive balance while a turn is refused: earlier
+/// passes of the SAME turn hold reservations against it. So the message explains
+/// the shortfall, the reset date, and what to do — never a bare "not enough
+/// credits" that reads like a bug.
+async fn insufficient_credit_message(
+    db: &SqlitePool,
+    user_id: i64,
+    available: i64,
+    required: i64,
+) -> String {
+    let now = crate::auth::now_unix();
+    let reset_at = crate::usage::wallet::period_end(now);
+    let reset = format_reset_date(reset_at);
+    let avail = crate::usage::accounting::micro_credits_to_credits(available);
+    let req = crate::usage::accounting::micro_credits_to_credits(required);
+    // A monthly allowance that is enabled but already spent is the common cause.
+    let allowance: Option<(i64, i64)> =
+        sqlx::query_as("SELECT monthly_amount, enabled FROM credit_allowances WHERE user_id = ?")
+            .bind(user_id)
+            .fetch_optional(db)
+            .await
+            .ok()
+            .flatten();
+    let allowance_note = match allowance {
+        Some((amount, enabled)) if enabled != 0 && amount > 0 => {
+            format!(" Your monthly allowance resets on {reset}.")
+        }
+        _ => format!(" Your credit balance resets on {reset}."),
+    };
+    format!(
+        "This response needs more credits than are available right now \
+         ({avail:.4} available, {req:.4} needed for the next step).{allowance_note} \
+         You can wait for the reset, or ask an administrator for a credit grant."
+    )
+}
+
+/// Format a unix timestamp as a short UTC date (`YYYY-MM-DD`).
+fn format_reset_date(ts: i64) -> String {
+    let days = ts.div_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
 fn parse_args(raw: &str) -> serde_json::Value {
     serde_json::from_str(raw.trim()).unwrap_or_else(|_| serde_json::json!({}))
+}
+
+/// A stable key for a tool call: the tool id plus its arguments normalized so
+/// semantically identical repeats (key order, whitespace) collapse to one key.
+/// Used to answer a duplicate call from the first result instead of re-running it.
+fn tool_call_key(tool_id: &str, raw_args: &str) -> String {
+    let normalized = match serde_json::from_str::<serde_json::Value>(raw_args.trim()) {
+        Ok(v) => canonical_json(&v),
+        Err(_) => raw_args.trim().to_string(),
+    };
+    format!("{tool_id}\u{0}{normalized}")
+}
+
+/// Serialize a JSON value with object keys sorted, so two equivalent argument
+/// objects produce the same string.
+fn canonical_json(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let inner = keys
+                .into_iter()
+                .map(|k| format!("{}:{}", serde_json::json!(k), canonical_json(&map[k])))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("{{{inner}}}")
+        }
+        serde_json::Value::Array(items) => {
+            let inner = items
+                .iter()
+                .map(canonical_json)
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("[{inner}]")
+        }
+        other => other.to_string(),
+    }
+}
+
+/// Make a provider error safe and useful to show the user: strip anything that
+/// could look like a credential, collapse whitespace, and bound the length. The
+/// message is a provider/transport description (never a prompt or response body).
+fn sanitize_provider_error(raw: &str) -> String {
+    let mut cleaned = raw.trim().replace(['\r', '\n'], " ");
+    for marker in ["Bearer ", "api_key", "sk-"] {
+        if let Some(pos) = cleaned.find(marker) {
+            cleaned.truncate(pos);
+            cleaned.push('…');
+            break;
+        }
+    }
+    let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.chars().count() > 300 {
+        let cut: String = cleaned.chars().take(300).collect();
+        format!("{cut}…")
+    } else if cleaned.is_empty() {
+        "The model provider failed while generating a response.".to_string()
+    } else {
+        cleaned
+    }
 }
 
 /// Parse a tool call's raw argument JSON into a bounded object suitable for the
@@ -2266,7 +3085,85 @@ impl Drop for ReservationGuard {
 
 #[cfg(test)]
 mod tests {
-    use super::{effort_mode_instruction, ultra_replacement_is_plausible};
+    use super::{
+        effort_mode_instruction, format_reset_date, sanitize_provider_error, tool_call_key,
+        ultra_replacement_is_plausible,
+    };
+
+    #[test]
+    fn pending_tasks_require_reconciliation_until_the_execution_scope_is_terminal() {
+        let plan = serde_json::json!({ "tasks": [
+            { "id": "done", "title": "Finished", "status": "completed" },
+            { "id": "next", "title": "Next", "status": "ready" },
+            { "id": "working", "title": "Working", "status": "in_progress" },
+            { "id": "blocked", "title": "Blocked", "status": "blocked" },
+            { "id": "waiting", "title": "Waiting", "status": "waiting_user" },
+        ] });
+        let prompt = super::pending_task_prompt(&plan, &[]).unwrap();
+        assert!(prompt.contains("Next") && prompt.contains("Working"));
+        assert!(
+            !prompt.contains("Finished")
+                && !prompt.contains("Blocked")
+                && !prompt.contains("Waiting")
+        );
+        assert!(super::pending_task_prompt(
+            &plan,
+            &["done".into(), "blocked".into(), "waiting".into()]
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn local_tool_errors_are_failures_and_valid_large_results_remain_intact() {
+        let failure = super::local_tool_result(
+            serde_json::json!({ "error": "invalid transition ready -> completed" }),
+        )
+        .unwrap_err();
+        assert_eq!(failure.message, "invalid transition ready -> completed");
+        let large = serde_json::json!({ "ok": true, "content": "x".repeat(90_000) });
+        assert_eq!(super::local_tool_result(large.clone()).unwrap(), large);
+    }
+
+    #[test]
+    fn identical_tool_calls_share_a_key_regardless_of_argument_order() {
+        // The same web search proposed twice (key order/whitespace differ) must
+        // collapse to ONE key so the second call is answered from the first result
+        // instead of re-running (the "searches the web twice" bug).
+        let a = tool_call_key("web_search", r#"{"query":"rust async","max_results":5}"#);
+        let b = tool_call_key(
+            "web_search",
+            r#"{ "max_results": 5, "query": "rust async" }"#,
+        );
+        assert_eq!(a, b);
+        // A different query is a different call.
+        let c = tool_call_key("web_search", r#"{"query":"rust sync","max_results":5}"#);
+        assert_ne!(a, c);
+        // A different tool with the same args is a different call.
+        let d = tool_call_key("calculator", r#"{"query":"rust async","max_results":5}"#);
+        assert_ne!(a, d);
+    }
+
+    #[test]
+    fn provider_errors_are_sanitized_and_bounded() {
+        // A credential-looking tail is stripped.
+        let s = sanitize_provider_error("upstream failed: Bearer sk-secret-value");
+        assert!(!s.contains("sk-secret-value"));
+        // Newlines collapse to a single line.
+        let s = sanitize_provider_error("line one\nline two");
+        assert!(!s.contains('\n'));
+        assert!(s.contains("line one line two"));
+        // A very long message is bounded.
+        let long = sanitize_provider_error(&"x".repeat(1000));
+        assert!(long.chars().count() <= 301);
+        // An empty message still yields a usable sentence.
+        assert!(!sanitize_provider_error("   ").is_empty());
+    }
+
+    #[test]
+    fn reset_dates_format_as_iso_days() {
+        // 2026-12-01T00:00:00Z
+        assert_eq!(format_reset_date(1_796_083_200), "2026-12-01");
+    }
 
     #[test]
     fn effort_modes_each_shape_the_approach() {
@@ -2276,6 +3173,9 @@ mod tests {
         assert!(low.contains("Do NOT plan"));
         assert!(low.contains("do NOT delegate"));
         assert!(low.contains("just answer"));
+        // …but the interaction primitives stay available even at LOW.
+        assert!(low.contains("ask_user"));
+        assert!(low.contains("task tools"));
 
         // MEDIUM is balanced: tools when useful + verify important results.
         let med = effort_mode_instruction(Some("medium"));

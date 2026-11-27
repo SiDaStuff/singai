@@ -1,11 +1,9 @@
 //! Shared OpenAI-compatible Bearer API-key provider adapter.
 //!
 //! Every inference endpoint Sing AI talks to (Logfare, FreeInference, and any
-//! endpoint an administrator adds) speaks the OpenAI chat-completions protocol
-//! (Bearer `Authorization`, `/chat/completions` SSE with `delta`
-//! `content`/`reasoning_content`/`tool_calls`). This single parameterized adapter
-//! drives all of them, so the incremental line-based parser, tool-call assembler,
-//! and error handling are written and tested once.
+//! endpoint an administrator adds) uses an OpenAI-compatible protocol. Each
+//! endpoint may use Chat Completions or Responses; this adapter handles both wire
+//! formats.
 //!
 //! Endpoint identity (name, label, base URL, key, default model, timeout, retries,
 //! extra headers) is supplied by the caller — normally from the admin-managed
@@ -30,6 +28,31 @@ use tokio::sync::watch;
 
 use super::traits::*;
 
+/// Chat wire protocol used by an OpenAI-compatible endpoint.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatProtocol {
+    #[default]
+    ChatCompletions,
+    Responses,
+}
+
+impl ChatProtocol {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ChatCompletions => "chat_completions",
+            Self::Responses => "responses",
+        }
+    }
+
+    pub fn from_stored(value: &str) -> Self {
+        match value {
+            "responses" => Self::Responses,
+            _ => Self::ChatCompletions,
+        }
+    }
+}
+
 /// Per-endpoint identity used for availability messages and error labels.
 #[derive(Debug, Clone)]
 struct ProviderMeta {
@@ -50,7 +73,18 @@ pub struct OpenAiCompatProvider {
     /// Extra request headers an endpoint may require (e.g. an organization id or
     /// a vendor-specific API-version header). Never logged.
     extra_headers: Vec<(String, String)>,
+    /// Per-operation request paths (operation → path). Empty means the built-in
+    /// defaults apply.
+    operation_paths: std::collections::HashMap<String, String>,
+    chat_protocol: ChatProtocol,
     client: reqwest::Client,
+    /// Number of transient-failure retries performed by the most recent
+    /// `post_chat` call. Read by the accounting layer so retried attempts are
+    /// recorded as `retry` passes instead of vanishing inside the provider.
+    retries_last_call: std::sync::atomic::AtomicUsize,
+    /// Whether the most recent failed attempt was a confirmed rejection (429/503
+    /// or a connection that never opened) rather than an ambiguous failure.
+    last_failure_rejected: std::sync::atomic::AtomicBool,
 }
 
 /// Logfare provider (development, owner-only).
@@ -72,6 +106,10 @@ pub struct EndpointConfig {
     pub retry_count: usize,
     /// Extra headers to send with every request.
     pub extra_headers: Vec<(String, String)>,
+    /// Per-operation request paths (operation → path). Empty means the built-in
+    /// defaults (`/chat/completions`, …) apply.
+    pub operation_paths: std::collections::HashMap<String, String>,
+    pub chat_protocol: ChatProtocol,
 }
 
 impl EndpointConfig {
@@ -91,6 +129,8 @@ impl EndpointConfig {
             timeout: std::time::Duration::from_secs(120),
             retry_count: 3,
             extra_headers: Vec::new(),
+            operation_paths: std::collections::HashMap::new(),
+            chat_protocol: ChatProtocol::ChatCompletions,
         }
     }
 }
@@ -119,7 +159,12 @@ impl OpenAiCompatProvider {
         let label = cfg.label.clone().unwrap_or_else(|| title_case(&cfg.name));
         let client = reqwest::Client::builder()
             .connect_timeout(cfg.timeout)
-            .timeout(cfg.timeout)
+            // Idle-read cap, NOT a total-request cap: a long streaming turn must
+            // not be killed after `timeout` just because it is still producing.
+            // Any single read that stays silent this long means the connection
+            // is effectively dead (or the provider wedged), so abort it.
+            .read_timeout(cfg.timeout)
+            .tcp_keepalive(std::time::Duration::from_secs(30))
             .pool_idle_timeout(std::time::Duration::from_secs(60))
             .build()
             .expect("reqwest client build");
@@ -133,7 +178,11 @@ impl OpenAiCompatProvider {
             default_model: cfg.default_model,
             retry_count: cfg.retry_count.max(1),
             extra_headers: cfg.extra_headers,
+            operation_paths: cfg.operation_paths,
+            chat_protocol: cfg.chat_protocol,
             client,
+            retries_last_call: std::sync::atomic::AtomicUsize::new(0),
+            last_failure_rejected: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -155,6 +204,8 @@ impl OpenAiCompatProvider {
             timeout,
             retry_count,
             extra_headers: Vec::new(),
+            operation_paths: std::collections::HashMap::new(),
+            chat_protocol: ChatProtocol::ChatCompletions,
         })
     }
 
@@ -165,8 +216,40 @@ impl OpenAiCompatProvider {
         self
     }
 
+    /// The model name to send upstream: the identifier part of the requested
+    /// `provider/identifier` ref. The endpoint default is only a fallback, so a
+    /// model the user explicitly selected is never silently replaced.
+    fn upstream_model(&self, request: &ChatRequest) -> String {
+        let prefix = format!("{}/", self.meta.name);
+        if let Some(ident) = request.model.strip_prefix(&prefix) {
+            if !ident.trim().is_empty() {
+                return ident.to_string();
+            }
+        }
+        let default = self.default_model.trim();
+        let default = default.strip_prefix(&prefix).unwrap_or(default);
+        if !default.is_empty() {
+            return default.to_string();
+        }
+        request.model.clone()
+    }
+
     fn url(&self, path: &str) -> String {
         format!("{}{}", self.base_url, path)
+    }
+
+    /// The request path for an operation: the endpoint's override when present,
+    /// otherwise the built-in default. Keeps every operation configurable per
+    /// endpoint (chat, image generation, image edit, image variation, vision).
+    fn operation_url(&self, op: &str) -> String {
+        let path = self.operation_paths.get(op).cloned().unwrap_or_else(|| {
+            if self.chat_protocol == ChatProtocol::Responses && matches!(op, "chat" | "vision") {
+                "/responses".to_string()
+            } else {
+                crate::providers::endpoints::default_operation_path(op).to_string()
+            }
+        });
+        self.url(&path)
     }
 
     /// Apply the endpoint's extra headers to a request builder.
@@ -179,6 +262,9 @@ impl OpenAiCompatProvider {
 
     /// Build the JSON body for a completion request. `stream` toggles SSE.
     fn body(&self, request: &ChatRequest, stream: bool) -> serde_json::Value {
+        if self.chat_protocol == ChatProtocol::Responses {
+            return self.responses_body(request, stream);
+        }
         let messages: Vec<serde_json::Value> = request
             .messages
             .iter()
@@ -241,7 +327,7 @@ impl OpenAiCompatProvider {
             .collect();
 
         let mut body = serde_json::json!({
-            "model": self.default_model,
+            "model": self.upstream_model(request),
             "messages": messages,
             "stream": stream,
         });
@@ -284,6 +370,94 @@ impl OpenAiCompatProvider {
         body
     }
 
+    fn responses_body(&self, request: &ChatRequest, stream: bool) -> serde_json::Value {
+        let mut input = Vec::new();
+        for message in &request.messages {
+            if message.role == ChatRole::Tool {
+                input.push(serde_json::json!({
+                    "type": "function_call_output",
+                    "call_id": message.tool_call_id.as_deref().unwrap_or_default(),
+                    "output": message.content,
+                }));
+                continue;
+            }
+
+            if !message.content.is_empty() || !message.images.is_empty() {
+                let content = if message.images.is_empty() {
+                    serde_json::json!(message.content)
+                } else {
+                    let mut parts = Vec::with_capacity(message.images.len() + 1);
+                    if !message.content.trim().is_empty() {
+                        parts.push(
+                            serde_json::json!({ "type": "input_text", "text": message.content }),
+                        );
+                    }
+                    for image in &message.images {
+                        parts
+                            .push(serde_json::json!({ "type": "input_image", "image_url": image }));
+                    }
+                    serde_json::Value::Array(parts)
+                };
+                input.push(serde_json::json!({
+                    "role": message.role.as_str(),
+                    "content": content,
+                }));
+            }
+
+            if let Some(calls) = &message.tool_calls {
+                for call in calls {
+                    input.push(serde_json::json!({
+                        "type": "function_call",
+                        "call_id": call.id,
+                        "name": call.name,
+                        "arguments": call.arguments,
+                    }));
+                }
+            }
+        }
+
+        let mut body = serde_json::json!({
+            "model": self.upstream_model(request),
+            "input": input,
+            "stream": stream,
+            "store": false,
+        });
+        if let Some(tools) = &request.tools {
+            if !tools.is_empty() {
+                body["tools"] = serde_json::Value::Array(
+                    tools
+                        .iter()
+                        .map(|tool| {
+                            serde_json::json!({
+                                "type": "function",
+                                "name": tool.name,
+                                "description": tool.description,
+                                "parameters": tool.parameters,
+                            })
+                        })
+                        .collect(),
+                );
+                body["tool_choice"] = serde_json::json!("auto");
+            }
+        }
+        if let Some(tokens) = request.max_output_tokens {
+            body["max_output_tokens"] = serde_json::json!(tokens);
+        }
+        if let Some(level) = request
+            .reasoning_effort
+            .as_deref()
+            .or(if request.think_more {
+                Some("high")
+            } else {
+                None
+            })
+        {
+            let effort = if level == "ultra" { "high" } else { level };
+            body["reasoning"] = serde_json::json!({ "effort": effort });
+        }
+        body
+    }
+
     /// Perform an OpenAI-compatible chat-completions POST with bounded retry-on-
     /// transient-failure backoff. On a retriable status (429 or 5xx) it waits an
     /// increasing interval (`backoff_base_ms * 2^attempt`) and retries, up to
@@ -297,28 +471,80 @@ impl OpenAiCompatProvider {
         cancellation: &mut watch::Receiver<bool>,
         backoff_base_ms: u64,
     ) -> anyhow::Result<reqwest::Response> {
+        self.retries_last_call
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.last_failure_rejected
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         let max_attempts = self.retry_count.max(1);
 
         let mut last_resp: Option<reqwest::Response> = None;
         for attempt in 0..max_attempts {
-            let resp = self
+            if attempt > 0 {
+                self.retries_last_call
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            let resp = match self
                 .with_headers(self.client.post(url).bearer_auth(&self.api_key))
                 .json(body)
                 .send()
                 .await
-                .map_err(|e| anyhow::anyhow!("{} request failed: {e}", self.meta.label))?;
+            {
+                Ok(resp) => resp,
+                Err(e) => {
+                    // The request never reached a processing provider. That is
+                    // transient when more attempts remain (retry with backoff
+                    // like 429/5xx); only after the final attempt is it a
+                    // CONFIRMED rejection that is never charged. The full error
+                    // source chain is surfaced, not just reqwest's generic
+                    // top-level Display.
+                    let detail = error_chain(&e);
+                    if attempt + 1 == max_attempts {
+                        self.last_failure_rejected
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                        return Err(anyhow::anyhow!(
+                            "{} request failed: {detail}",
+                            self.meta.label
+                        ));
+                    }
+                    if *cancellation.borrow() {
+                        self.last_failure_rejected
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                        return Err(anyhow::anyhow!(
+                            "{} request failed: {detail}",
+                            self.meta.label
+                        ));
+                    }
+                    tracing::warn!(provider = %self.meta.name, attempt, "{detail}");
+                    tokio::time::sleep(std::time::Duration::from_millis(
+                        backoff_base_ms << attempt,
+                    ))
+                    .await;
+                    continue;
+                }
+            };
             let status = resp.status();
             if status == StatusCode::OK {
                 return Ok(resp);
             }
             // Non-retriable (auth, validation, not-found, too-large, etc.) → stop.
             if status != StatusCode::TOO_MANY_REQUESTS && !status.is_server_error() {
+                // A 4xx rejection is confirmed unprocessed.
+                self.last_failure_rejected
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
                 return Ok(resp);
             }
             // Transient (429 / 5xx): back off and retry, or hand back the response
             // on the final attempt so the caller can emit a clean error.
             last_resp = Some(resp);
             if attempt + 1 == max_attempts {
+                // Only a 429 is a CONFIRMED rejection: the provider refused the
+                // request before processing it. A 5xx is AMBIGUOUS — the upstream
+                // may have processed the request and failed afterwards — so it is
+                // deliberately NOT marked rejected and is charged conservatively.
+                if status == StatusCode::TOO_MANY_REQUESTS {
+                    self.last_failure_rejected
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 break;
             }
             let wait = std::time::Duration::from_millis(backoff_base_ms << attempt);
@@ -335,6 +561,16 @@ impl OpenAiCompatProvider {
 impl Provider for OpenAiCompatProvider {
     fn name(&self) -> &str {
         &self.meta.name
+    }
+
+    fn retries_last_call(&self) -> usize {
+        self.retries_last_call
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn last_failure_rejected(&self) -> bool {
+        self.last_failure_rejected
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     async fn models(&self) -> anyhow::Result<Vec<ModelInfo>> {
@@ -359,7 +595,7 @@ impl Provider for OpenAiCompatProvider {
 
     async fn complete(&self, request: ChatRequest) -> anyhow::Result<ChatCompletion> {
         let body = self.body(&request, false);
-        let url = self.url("/chat/completions");
+        let url = self.operation_url("chat");
 
         let mut cancel_complete = watch::channel(false).1;
         let resp = self
@@ -372,24 +608,42 @@ impl Provider for OpenAiCompatProvider {
             return Err(self.http_error(status, &text));
         }
 
-        let payload: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| anyhow::anyhow!("{} invalid JSON: {e}", self.meta.label))?;
+        let payload: serde_json::Value = resp.json().await.map_err(|e| {
+            anyhow::anyhow!("{} invalid JSON: {}", self.meta.label, error_chain(&e))
+        })?;
 
-        let content = payload
-            .pointer("/choices/0/message/content")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string();
-        let input_tokens = payload
-            .pointer("/usage/prompt_tokens")
-            .and_then(|v| v.as_u64());
-        let output_tokens = payload
-            .pointer("/usage/completion_tokens")
-            .and_then(|v| v.as_u64());
-        let reasoning_tokens = reasoning_tokens_from(&payload);
-        let cached_input_tokens = cached_input_tokens_from(&payload);
+        let (content, input_tokens, output_tokens, reasoning_tokens, cached_input_tokens) =
+            match self.chat_protocol {
+                ChatProtocol::ChatCompletions => (
+                    payload
+                        .pointer("/choices/0/message/content")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                    payload
+                        .pointer("/usage/prompt_tokens")
+                        .and_then(|v| v.as_u64()),
+                    payload
+                        .pointer("/usage/completion_tokens")
+                        .and_then(|v| v.as_u64()),
+                    reasoning_tokens_from(&payload),
+                    cached_input_tokens_from(&payload),
+                ),
+                ChatProtocol::Responses => {
+                    let usage = response_usage(&payload);
+                    (
+                        response_text_from(&payload),
+                        usage.get("input_tokens").and_then(|v| v.as_u64()),
+                        usage.get("output_tokens").and_then(|v| v.as_u64()),
+                        usage
+                            .pointer("/output_tokens_details/reasoning_tokens")
+                            .and_then(|v| v.as_u64()),
+                        usage
+                            .pointer("/input_tokens_details/cached_tokens")
+                            .and_then(|v| v.as_u64()),
+                    )
+                }
+            };
 
         Ok(ChatCompletion {
             content,
@@ -406,7 +660,7 @@ impl Provider for OpenAiCompatProvider {
         cancellation: watch::Receiver<bool>,
     ) -> anyhow::Result<BoxStream<'static, anyhow::Result<StreamEvent>>> {
         let body = self.body(&request, true);
-        let url = self.url("/chat/completions");
+        let url = self.operation_url("chat");
 
         let mut cancel_retry = cancellation.clone();
         let resp = self.post_chat(&url, &body, &mut cancel_retry, 1000).await?;
@@ -429,7 +683,13 @@ impl Provider for OpenAiCompatProvider {
             step = "provider_request_begins",
             "stream diag"
         );
-        let stream = stream_openai_events(resp, cancellation, input_tokens, self.meta.name.clone());
+        let stream = stream_openai_events(
+            resp,
+            cancellation,
+            input_tokens,
+            self.meta.name.clone(),
+            self.chat_protocol,
+        );
         Ok(Box::pin(stream))
     }
 }
@@ -454,12 +714,34 @@ fn stream_openai_events(
     mut cancellation: watch::Receiver<bool>,
     input_tokens: Option<u64>,
     provider: String,
+    protocol: ChatProtocol,
 ) -> impl Stream<Item = anyhow::Result<StreamEvent>> + Send {
+    // Capture the response's framing metadata BEFORE the body is consumed, so a
+    // mid-stream failure can be diagnosed with the actual response context
+    // (status, content-type, ...) instead of a bare "error decoding response
+    // body" whose cause hides one level down in the error source chain.
+    let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let content_length = resp
+        .headers()
+        .get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let transfer_encoding = resp
+        .headers()
+        .get(reqwest::header::TRANSFER_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
     let byte_stream = resp.bytes_stream();
 
     async_stream::try_stream! {
         futures::pin_mut!(byte_stream);
         let mut line_buf: Vec<u8> = Vec::with_capacity(256);
+        let mut input_tokens = input_tokens;
         let mut output_tokens: Option<u64> = None;
         let mut reasoning_tokens: Option<u64> = None;
         let mut cached_input_tokens: Option<u64> = None;
@@ -469,8 +751,12 @@ fn stream_openai_events(
         // and is NOT mislabelled as incomplete.
         let mut terminal_completed = false;
         let mut tool_assembler = ToolCallAssembler::default();
+        let mut response_tool_assembler = ResponseToolCallAssembler::default();
+        let mut saw_response_text_delta = false;
         let mut first_upstream_bytes = true;
         let mut first_content_event = true;
+        let stream_started = std::time::Instant::now();
+        let mut received_bytes: u64 = 0;
 
         loop {
             if *cancellation.borrow() {
@@ -486,12 +772,45 @@ fn stream_openai_events(
 
             let eof = next.is_none();
             if let Some(chunk) = next {
-                let chunk = chunk
-                    .map_err(|e| anyhow::anyhow!("{provider} stream error: {e}"))?;
+                let chunk = match chunk {
+                    Ok(c) => c,
+                    Err(e) => {
+                        // Unwrap the FULL error source chain: reqwest's top-level
+                        // Display is a generic "error decoding response body";
+                        // deeper. Attach the response's framing metadata too.
+                        let chain = error_chain(&e);
+                        let detail = format!(
+                            "{provider} stream error after {received_bytes}B in {}ms \
+                             [status={status} content_type={} content_length={} transfer_encoding={}] \
+                             {chain}",
+                            stream_started.elapsed().as_millis(),
+                            content_type.as_deref().unwrap_or("?"),
+                            content_length.as_deref().unwrap_or("?"),
+                            transfer_encoding.as_deref().unwrap_or("?"),
+                        );
+                        tracing::warn!(provider, status = %status, received_bytes, "{detail}");
+                        Err(anyhow::anyhow!("{detail}"))?
+                    }
+                };
                 if first_upstream_bytes {
                     first_upstream_bytes = false;
+                    // A provider that compresses its SSE body without honoring
+                    // compressible transport negotiation makes every chunk
+                    // unreadable — name that failure explicitly.
+                    if chunk.starts_with(&[0x1f, 0x8b]) {
+                        tracing::error!(
+                            provider,
+                            status = %status,
+                            "provider returned a gzip-compressed response body"
+                        );
+                        Err(anyhow::anyhow!(
+                            "{provider} stream error: gzip-compressed response body \
+                             (status={status}); the endpoint is compressing its SSE stream"
+                        ))?;
+                    }
                     tracing::debug!(provider, step = "first_upstream_bytes", "stream diag");
                 }
+                received_bytes += chunk.len() as u64;
                 line_buf.extend_from_slice(&chunk);
             }
 
@@ -502,7 +821,11 @@ fn stream_openai_events(
                 if line.last() == Some(&b'\r') {
                     line.pop(); // CRLF
                 }
-                for outcome in parse_data_line(&line, &mut output_tokens, &mut reasoning_tokens, &mut cached_input_tokens, &mut tool_assembler).events {
+                let parsed = match protocol {
+                    ChatProtocol::ChatCompletions => parse_data_line(&line, &mut output_tokens, &mut reasoning_tokens, &mut cached_input_tokens, &mut tool_assembler),
+                    ChatProtocol::Responses => parse_response_data_line(&line, &mut input_tokens, &mut output_tokens, &mut reasoning_tokens, &mut cached_input_tokens, &mut response_tool_assembler, &mut saw_response_text_delta),
+                };
+                for outcome in parsed.events {
                 match outcome {
                     LineOutcome::Delta(text) => {
                         if first_content_event {
@@ -537,6 +860,9 @@ fn stream_openai_events(
                                 .unwrap_or(crate::providers::traits::FinishReason::Stop),
                         };
                         return;
+                    }
+                    LineOutcome::Error => {
+                        Err(anyhow::anyhow!("{provider} Responses stream failed"))?;
                     }
                 }
                 }
@@ -690,12 +1016,277 @@ enum LineOutcome {
     /// The provider signalled a non-default finish reason (e.g. output limit).
     Finish(crate::providers::traits::FinishReason),
     Done,
+    Error,
 }
 
 impl LineOutcomes {
     fn push(&mut self, e: LineOutcome) {
         self.events.push(e);
     }
+}
+
+#[derive(Debug, Default)]
+struct ResponseToolCallAssembler {
+    calls: Vec<ResponseInProgressCall>,
+}
+
+#[derive(Debug, Default)]
+struct ResponseInProgressCall {
+    item_id: String,
+    call_id: String,
+    name: String,
+    arguments: String,
+    output_index: usize,
+}
+
+impl ResponseToolCallAssembler {
+    fn absorb_item(&mut self, item: &serde_json::Value, output_index: usize) {
+        if item.get("type").and_then(|v| v.as_str()) != Some("function_call") {
+            return;
+        }
+        let item_id = item.get("id").and_then(|v| v.as_str()).unwrap_or_default();
+        if item_id.is_empty() {
+            return;
+        }
+        let idx = self
+            .calls
+            .iter()
+            .position(|call| call.item_id == item_id)
+            .unwrap_or_else(|| {
+                self.calls.push(ResponseInProgressCall {
+                    item_id: item_id.to_string(),
+                    output_index,
+                    ..Default::default()
+                });
+                self.calls.len() - 1
+            });
+        let call = &mut self.calls[idx];
+        call.output_index = output_index;
+        if let Some(value) = item.get("call_id").and_then(|v| v.as_str()) {
+            call.call_id = value.to_string();
+        }
+        if let Some(value) = item.get("name").and_then(|v| v.as_str()) {
+            call.name = value.to_string();
+        }
+        if let Some(value) = item.get("arguments").and_then(|v| v.as_str()) {
+            call.arguments = value.to_string();
+        }
+    }
+
+    fn append_arguments(&mut self, item_id: &str, delta: &str) {
+        let idx = self
+            .calls
+            .iter()
+            .position(|call| call.item_id == item_id)
+            .unwrap_or_else(|| {
+                self.calls.push(ResponseInProgressCall {
+                    item_id: item_id.to_string(),
+                    ..Default::default()
+                });
+                self.calls.len() - 1
+            });
+        self.calls[idx].arguments.push_str(delta);
+    }
+
+    fn set_arguments(&mut self, item_id: &str, arguments: &str) {
+        if let Some(call) = self.calls.iter_mut().find(|call| call.item_id == item_id) {
+            call.arguments = arguments.to_string();
+        }
+    }
+
+    fn finish(&mut self) -> Vec<ProviderToolCall> {
+        let mut calls: Vec<_> = std::mem::take(&mut self.calls)
+            .into_iter()
+            .filter(|call| !call.call_id.is_empty() && !call.name.is_empty())
+            .map(|call| {
+                (
+                    call.output_index,
+                    ProviderToolCall {
+                        id: call.call_id,
+                        name: call.name,
+                        arguments: call.arguments,
+                    },
+                )
+            })
+            .collect();
+        calls.sort_by_key(|(index, _)| *index);
+        calls.into_iter().map(|(_, call)| call).collect()
+    }
+}
+
+fn response_text_from(response: &serde_json::Value) -> String {
+    if let Some(text) = response.get("output_text").and_then(|v| v.as_str()) {
+        if !text.is_empty() {
+            return text.to_string();
+        }
+    }
+    response
+        .get("output")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter(|item| item.get("type").and_then(|v| v.as_str()) == Some("message"))
+        .flat_map(|item| {
+            item.get("content")
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten()
+        })
+        .filter_map(|part| match part.get("type").and_then(|v| v.as_str()) {
+            Some("output_text") => part.get("text").and_then(|v| v.as_str()),
+            Some("refusal") => part.get("refusal").and_then(|v| v.as_str()),
+            _ => None,
+        })
+        .collect::<String>()
+}
+
+fn response_usage(response: &serde_json::Value) -> serde_json::Value {
+    response
+        .get("usage")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null)
+}
+
+fn response_finish_reason(response: &serde_json::Value) -> crate::providers::traits::FinishReason {
+    if response
+        .pointer("/incomplete_details/reason")
+        .and_then(|v| v.as_str())
+        == Some("max_output_tokens")
+    {
+        crate::providers::traits::FinishReason::Length
+    } else {
+        crate::providers::traits::FinishReason::Incomplete
+    }
+}
+
+fn parse_response_data_line(
+    line: &[u8],
+    input_tokens: &mut Option<u64>,
+    output_tokens: &mut Option<u64>,
+    reasoning_tokens: &mut Option<u64>,
+    cached_input_tokens: &mut Option<u64>,
+    tools: &mut ResponseToolCallAssembler,
+    saw_text_delta: &mut bool,
+) -> LineOutcomes {
+    let mut out = LineOutcomes::default();
+    if !line.starts_with(b"data:") {
+        return out;
+    }
+    let data = trim_leading_spaces(&line[b"data:".len()..]);
+    if data == b"[DONE]" {
+        out.push(LineOutcome::Done);
+        return out;
+    }
+    let Ok(event) = serde_json::from_slice::<serde_json::Value>(data) else {
+        return out;
+    };
+    let event_type = event
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    let response = event.get("response").unwrap_or(&event);
+    let usage = response_usage(response);
+    if let Some(value) = usage.get("input_tokens").and_then(|v| v.as_u64()) {
+        *input_tokens = Some(value);
+    }
+    if let Some(value) = usage.get("output_tokens").and_then(|v| v.as_u64()) {
+        *output_tokens = Some(value);
+    }
+    if let Some(value) = usage
+        .pointer("/output_tokens_details/reasoning_tokens")
+        .and_then(|v| v.as_u64())
+    {
+        *reasoning_tokens = Some(value);
+    }
+    if let Some(value) = usage
+        .pointer("/input_tokens_details/cached_tokens")
+        .and_then(|v| v.as_u64())
+    {
+        *cached_input_tokens = Some(value);
+    }
+
+    match event_type {
+        "response.output_text.delta" | "response.refusal.delta" => {
+            if let Some(delta) = event
+                .get("delta")
+                .and_then(|v| v.as_str())
+                .filter(|v| !v.is_empty())
+            {
+                *saw_text_delta = true;
+                out.push(LineOutcome::Delta(delta.to_string()));
+            }
+        }
+        "response.reasoning_summary_text.delta" => {
+            if let Some(delta) = event
+                .get("delta")
+                .and_then(|v| v.as_str())
+                .filter(|v| !v.is_empty())
+            {
+                out.push(LineOutcome::Thinking(delta.to_string()));
+            }
+        }
+        "response.output_item.added" | "response.output_item.done" => {
+            if let Some(item) = event.get("item") {
+                tools.absorb_item(
+                    item,
+                    event
+                        .get("output_index")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0) as usize,
+                );
+            }
+        }
+        "response.function_call_arguments.delta" => {
+            if let (Some(item_id), Some(delta)) = (
+                event.get("item_id").and_then(|v| v.as_str()),
+                event.get("delta").and_then(|v| v.as_str()),
+            ) {
+                tools.append_arguments(item_id, delta);
+            }
+        }
+        "response.function_call_arguments.done" => {
+            if let (Some(item_id), Some(arguments)) = (
+                event.get("item_id").and_then(|v| v.as_str()),
+                event.get("arguments").and_then(|v| v.as_str()),
+            ) {
+                tools.set_arguments(item_id, arguments);
+            }
+        }
+        "response.completed" | "response.incomplete" => {
+            if !*saw_text_delta {
+                let text = response_text_from(response);
+                if !text.is_empty() {
+                    out.push(LineOutcome::Delta(text));
+                }
+            }
+            // Completed output items are authoritative and avoid executing
+            // partial JSON arguments after a length-limited response.
+            if let Some(items) = response.get("output").and_then(|v| v.as_array()) {
+                for (index, item) in items.iter().enumerate() {
+                    if event_type == "response.completed"
+                        || item.get("status").and_then(|v| v.as_str()) == Some("completed")
+                    {
+                        tools.absorb_item(item, index);
+                    }
+                }
+            }
+            if event_type == "response.completed" {
+                let calls = tools.finish();
+                if !calls.is_empty() {
+                    out.push(LineOutcome::ToolCalls(calls));
+                }
+            }
+            out.push(LineOutcome::Finish(if event_type == "response.completed" {
+                crate::providers::traits::FinishReason::Stop
+            } else {
+                response_finish_reason(response)
+            }));
+            out.push(LineOutcome::Done);
+        }
+        "response.failed" | "error" => out.push(LineOutcome::Error),
+        _ => {}
+    }
+    out
 }
 
 /// Parse one complete SSE `data:` line into a [`LineOutcomes`] batch. Pure and
@@ -879,6 +1470,23 @@ fn service_unavailable_message(retry_after: Option<&str>, label: &str) -> String
     }
 }
 
+/// Flatten an error's full `source()` chain into one line. reqwest's top-level
+/// Display for body failures is a generic "error decoding response body"; the
+/// actual cause lives further down the chain and is otherwise never logged.
+fn error_chain(e: &dyn std::error::Error) -> String {
+    let mut chain = e.to_string();
+    let mut src = e.source();
+    while let Some(link) = src {
+        let link_str = link.to_string();
+        if !chain.contains(&link_str) {
+            chain.push_str(" <- ");
+            chain.push_str(&link_str);
+        }
+        src = link.source();
+    }
+    chain
+}
+
 /// Strip anything that could look like a credential from an upstream error body.
 /// We never forward the raw upstream body wholesale; we only keep a short,
 /// trimmed excerpt if it looks like plain prose.
@@ -907,7 +1515,8 @@ mod tests {
         asm: &mut ToolCallAssembler,
     ) -> Vec<LineOutcome> {
         let mut reasoning = None;
-        parse_data_line(line, out_tok, &mut reasoning, asm).events
+        let mut cached = None;
+        parse_data_line(line, out_tok, &mut reasoning, &mut cached, asm).events
     }
 
     #[test]
@@ -1273,6 +1882,157 @@ mod http_tests {
         }
     }
 
+    #[test]
+    fn sends_the_selected_model_not_the_endpoint_default() {
+        let p = provider("http://127.0.0.1:1");
+        let mut req = sample_request();
+        req.model = "logfare/kimi-k3.1-pro".into();
+        assert_eq!(p.upstream_model(&req), "kimi-k3.1-pro");
+        // The upstream API expects the bare model name.
+        req.model = "logfare/auto".into();
+        assert_eq!(p.upstream_model(&req), "auto");
+    }
+
+    #[test]
+    fn responses_body_maps_history_tools_images_and_reasoning() {
+        let p = OpenAiCompatProvider::from_endpoint(EndpointConfig {
+            chat_protocol: ChatProtocol::Responses,
+            ..EndpointConfig::new("wire", "key", "https://example.test/v1")
+        });
+        let mut user = ChatMessage::new(ChatRole::User, "What is in this picture?");
+        user.images.push("data:image/png;base64,AAAA".into());
+        let mut assistant = ChatMessage::new(ChatRole::Assistant, "I will calculate that.");
+        assistant.tool_calls = Some(vec![ProviderToolCall {
+            id: "call-1".into(),
+            name: "calculator".into(),
+            arguments: "{\"expression\":\"2+2\"}".into(),
+        }]);
+        let mut tool = ChatMessage::new(ChatRole::Tool, "4");
+        tool.tool_call_id = Some("call-1".into());
+        let request = ChatRequest {
+            model: "wire/model-x".into(),
+            messages: vec![
+                ChatMessage::new(ChatRole::System, "Be concise."),
+                user,
+                assistant,
+                tool,
+            ],
+            max_output_tokens: Some(2048),
+            think_more: false,
+            reasoning_effort: Some("ultra".into()),
+            tools: Some(vec![ToolSpec {
+                name: "calculator".into(),
+                description: "Compute".into(),
+                parameters: serde_json::json!({"type":"object"}),
+            }]),
+        };
+        let body = p.body(&request, true);
+        assert_eq!(body["model"], "model-x");
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["store"], false);
+        assert_eq!(body["input"][0]["role"], "system");
+        assert_eq!(body["input"][1]["content"][1]["type"], "input_image");
+        assert_eq!(body["input"][2]["role"], "assistant");
+        assert_eq!(body["input"][3]["type"], "function_call");
+        assert_eq!(body["input"][3]["call_id"], "call-1");
+        assert_eq!(body["input"][4]["type"], "function_call_output");
+        assert_eq!(body["input"][4]["output"], "4");
+        assert_eq!(body["tools"][0]["name"], "calculator");
+        assert_eq!(body["reasoning"]["effort"], "high");
+        assert_eq!(body["max_output_tokens"], 2048);
+        assert_eq!(p.operation_url("chat"), "https://example.test/v1/responses");
+        assert_eq!(
+            p.operation_url("vision"),
+            "https://example.test/v1/responses"
+        );
+    }
+
+    #[test]
+    fn responses_stream_events_assemble_tool_calls_and_usage() {
+        let mut input = None;
+        let mut output = None;
+        let mut reasoning = None;
+        let mut cached = None;
+        let mut tools = ResponseToolCallAssembler::default();
+        let mut saw_text = false;
+        let parse = |line: &[u8],
+                     input: &mut Option<u64>,
+                     output: &mut Option<u64>,
+                     reasoning: &mut Option<u64>,
+                     cached: &mut Option<u64>,
+                     tools: &mut ResponseToolCallAssembler,
+                     saw_text: &mut bool| {
+            parse_response_data_line(line, input, output, reasoning, cached, tools, saw_text).events
+        };
+
+        let text = parse(
+            br#"data: {"type":"response.output_text.delta","delta":"Ready."}"#,
+            &mut input,
+            &mut output,
+            &mut reasoning,
+            &mut cached,
+            &mut tools,
+            &mut saw_text,
+        );
+        assert!(matches!(&text[0], LineOutcome::Delta(value) if value == "Ready."));
+        let thought = parse(br#"data: {"type":"response.reasoning_summary_text.delta","delta":"Checking the result."}"#, &mut input, &mut output, &mut reasoning, &mut cached, &mut tools, &mut saw_text);
+        assert!(
+            matches!(&thought[0], LineOutcome::Thinking(value) if value == "Checking the result.")
+        );
+        parse(br#"data: {"type":"response.output_item.added","output_index":1,"item":{"id":"fc_item_1","type":"function_call","call_id":"call_1","name":"calculator","arguments":""}}"#, &mut input, &mut output, &mut reasoning, &mut cached, &mut tools, &mut saw_text);
+        parse(br#"data: {"type":"response.function_call_arguments.delta","item_id":"fc_item_1","delta":"{\"expression\":"}"#, &mut input, &mut output, &mut reasoning, &mut cached, &mut tools, &mut saw_text);
+        parse(br#"data: {"type":"response.function_call_arguments.delta","item_id":"fc_item_1","delta":"\"2+2\"}"}"#, &mut input, &mut output, &mut reasoning, &mut cached, &mut tools, &mut saw_text);
+        let completed = parse(br#"data: {"type":"response.completed","response":{"usage":{"input_tokens":12,"output_tokens":7,"input_tokens_details":{"cached_tokens":3},"output_tokens_details":{"reasoning_tokens":2}},"output":[{"id":"fc_item_1","type":"function_call","call_id":"call_1","name":"calculator","arguments":"{\"expression\":\"2+2\"}"}]}}"#, &mut input, &mut output, &mut reasoning, &mut cached, &mut tools, &mut saw_text);
+        let call = completed
+            .iter()
+            .find_map(|event| {
+                if let LineOutcome::ToolCalls(calls) = event {
+                    calls.first()
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        assert_eq!(call.id, "call_1");
+        assert_eq!(call.name, "calculator");
+        assert_eq!(call.arguments, "{\"expression\":\"2+2\"}");
+        assert!(completed.iter().any(|event| matches!(
+            event,
+            LineOutcome::Finish(crate::providers::traits::FinishReason::Stop)
+        )));
+        assert!(completed
+            .iter()
+            .any(|event| matches!(event, LineOutcome::Done)));
+        assert_eq!(input, Some(12));
+        assert_eq!(output, Some(7));
+        assert_eq!(reasoning, Some(2));
+        assert_eq!(cached, Some(3));
+    }
+
+    #[test]
+    fn responses_incomplete_falls_back_to_final_text_and_marks_output_limit() {
+        let mut input = None;
+        let mut output = None;
+        let mut reasoning = None;
+        let mut cached = None;
+        let mut tools = ResponseToolCallAssembler::default();
+        let mut saw_text = false;
+        let events = parse_response_data_line(
+            br#"data: {"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"message","content":[{"type":"output_text","text":"Partial answer"}]}]}}"#,
+            &mut input, &mut output, &mut reasoning, &mut cached, &mut tools, &mut saw_text,
+        ).events;
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, LineOutcome::Delta(text) if text == "Partial answer")));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            LineOutcome::Finish(crate::providers::traits::FinishReason::Length)
+        )));
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, LineOutcome::Done)));
+    }
+
     #[tokio::test]
     async fn streams_openai_sse_deltas() {
         // Mock: returns three deltas then [DONE].
@@ -1386,6 +2146,94 @@ mod http_tests {
         assert_eq!(c.content, "Hi there");
         assert_eq!(c.input_tokens, Some(5));
         assert_eq!(c.output_tokens, Some(2));
+    }
+
+    #[tokio::test]
+    async fn responses_complete_parses_output_text_and_usage() {
+        let app = Router::new().route(
+            "/responses",
+            post(|Json(body): Json<serde_json::Value>| async move {
+                assert_eq!(body["store"], false);
+                Json(serde_json::json!({
+                    "output": [{ "type": "message", "content": [{ "type": "output_text", "text": "Responses answer" }] }],
+                    "usage": { "input_tokens": 8, "output_tokens": 3, "input_tokens_details": { "cached_tokens": 2 }, "output_tokens_details": { "reasoning_tokens": 1 } }
+                }))
+            }),
+        );
+        let base = start_server(app).await;
+        let provider = OpenAiCompatProvider::from_endpoint(EndpointConfig {
+            chat_protocol: ChatProtocol::Responses,
+            ..EndpointConfig::new("responses", "test-key", base)
+        });
+        let result = provider.complete(sample_request()).await.unwrap();
+        assert_eq!(result.content, "Responses answer");
+        assert_eq!(result.input_tokens, Some(8));
+        assert_eq!(result.output_tokens, Some(3));
+        assert_eq!(result.reasoning_tokens, Some(1));
+        assert_eq!(result.cached_input_tokens, Some(2));
+    }
+
+    #[tokio::test]
+    async fn responses_stream_posts_responses_shape_and_assembles_tool_calls() {
+        let app = Router::new().route(
+            "/responses",
+            post(|Json(body): Json<serde_json::Value>| async move {
+                assert_eq!(body["stream"], true);
+                assert_eq!(body["store"], false);
+                assert!(body.get("input").is_some());
+                assert!(body.get("messages").is_none());
+                let events = [
+                    serde_json::json!({"type":"response.output_text.delta","delta":"Answer"}),
+                    serde_json::json!({"type":"response.output_item.added","output_index":1,"item":{"id":"fc_item","type":"function_call","call_id":"call_1","name":"calculator","arguments":""}}),
+                    serde_json::json!({"type":"response.function_call_arguments.delta","item_id":"fc_item","delta":r#"{"expression":"2+2"}"#}),
+                    serde_json::json!({"type":"response.completed","response":{"usage":{"input_tokens":10,"output_tokens":4},"output":[{"type":"message","content":[{"type":"output_text","text":"Answer"}]},{"id":"fc_item","type":"function_call","call_id":"call_1","name":"calculator","arguments":r#"{"expression":"2+2"}"#}]}}),
+                ];
+                let body = events.into_iter().map(|event| format!("data: {event}\n\n")).collect::<String>();
+                ([("content-type", "text/event-stream")], axum::body::Body::from(body))
+            }),
+        );
+        let base = start_server(app).await;
+        let provider = OpenAiCompatProvider::from_endpoint(EndpointConfig {
+            chat_protocol: ChatProtocol::Responses,
+            ..EndpointConfig::new("responses", "test-key", base)
+        });
+        let mut request = sample_request();
+        request.tools = Some(vec![ToolSpec {
+            name: "calculator".into(),
+            description: "Compute".into(),
+            parameters: serde_json::json!({"type":"object"}),
+        }]);
+        let cancellation = watch::channel(false).1;
+        let mut stream = provider.stream(request, cancellation).await.unwrap();
+        let mut text = String::new();
+        let mut call = None;
+        let mut usage = None;
+        while let Some(event) = stream.next().await {
+            match event.unwrap() {
+                StreamEvent::Delta(delta) => text.push_str(&delta),
+                StreamEvent::ToolCall(tool) => call = Some(tool),
+                StreamEvent::Done {
+                    input_tokens,
+                    output_tokens,
+                    finish_reason,
+                    ..
+                } => usage = Some((input_tokens, output_tokens, finish_reason)),
+                StreamEvent::Thinking(_) => {}
+            }
+        }
+        assert_eq!(text, "Answer");
+        let call = call.unwrap();
+        assert_eq!(call.id, "call_1");
+        assert_eq!(call.name, "calculator");
+        assert_eq!(call.arguments, r#"{"expression":"2+2"}"#);
+        assert_eq!(
+            usage,
+            Some((
+                Some(10),
+                Some(4),
+                crate::providers::traits::FinishReason::Stop
+            ))
+        );
     }
 
     /// Serve raw OpenAI SSE bytes as the response body (no `Sse` wrapper, so we
@@ -1858,11 +2706,240 @@ mod http_tests {
         // reasoning-token slot alongside completion_tokens.
         let mut out = None;
         let mut reasoning = None;
+        let mut cached = None;
         let mut asm = ToolCallAssembler::default();
         let line = br#"data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":9,"completion_tokens":41,"completion_tokens_details":{"reasoning_tokens":27}}}"#;
-        let ev = parse_data_line(line, &mut out, &mut reasoning, &mut asm).events;
+        let ev = parse_data_line(line, &mut out, &mut reasoning, &mut cached, &mut asm).events;
         assert_eq!(out, Some(41));
         assert_eq!(reasoning, Some(27));
         assert!(ev.iter().any(|o| matches!(o, LineOutcome::Finish(_))));
+    }
+}
+
+#[cfg(test)]
+mod retry_accounting_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn retries_last_call_counts_transient_retries() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits2 = hits.clone();
+        let app = axum::Router::new().route(
+            "/chat/completions",
+            axum::routing::post(move || {
+                let n = hits2.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n < 2 {
+                        (axum::http::StatusCode::SERVICE_UNAVAILABLE, "busy")
+                    } else {
+                        (axum::http::StatusCode::OK, "{}")
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let p = OpenAiCompatProvider::configured(
+            "logfare",
+            "sk-test".into(),
+            format!("http://{addr}"),
+            "logfare/auto".into(),
+            std::time::Duration::from_secs(5),
+            3,
+        );
+        let mut cancel = tokio::sync::watch::channel(false).1;
+        let body = serde_json::json!({"model": "auto", "messages": []});
+        let resp = p
+            .post_chat(
+                &format!("http://{addr}/chat/completions"),
+                &body,
+                &mut cancel,
+                1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        assert_eq!(
+            p.retries_last_call(),
+            2,
+            "two transient retries were performed"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn no_retries_reports_zero() {
+        let app = axum::Router::new().route(
+            "/chat/completions",
+            axum::routing::post(|| async { (axum::http::StatusCode::OK, "{}") }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let p = OpenAiCompatProvider::configured(
+            "logfare",
+            "sk-test".into(),
+            format!("http://{addr}"),
+            "logfare/auto".into(),
+            std::time::Duration::from_secs(5),
+            3,
+        );
+        let mut cancel = tokio::sync::watch::channel(false).1;
+        let body = serde_json::json!({"model": "auto", "messages": []});
+        p.post_chat(
+            &format!("http://{addr}/chat/completions"),
+            &body,
+            &mut cancel,
+            1,
+        )
+        .await
+        .unwrap();
+        assert_eq!(p.retries_last_call(), 0);
+    }
+}
+
+#[cfg(test)]
+mod failure_classification_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    async fn provider_hitting(status: axum::http::StatusCode) -> OpenAiCompatProvider {
+        let app = axum::Router::new().route(
+            "/chat/completions",
+            axum::routing::post(move || async move { (status, "nope") }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        OpenAiCompatProvider::configured(
+            "logfare",
+            "sk-test".into(),
+            format!("http://{addr}"),
+            "logfare/auto".into(),
+            std::time::Duration::from_secs(5),
+            1,
+        )
+    }
+
+    #[tokio::test]
+    async fn a_429_is_a_confirmed_rejection() {
+        let p = provider_hitting(axum::http::StatusCode::TOO_MANY_REQUESTS).await;
+        let mut cancel = tokio::sync::watch::channel(false).1;
+        let body = serde_json::json!({"model": "auto", "messages": []});
+        let _ = p
+            .post_chat(
+                &format!("{}/chat/completions", p.base_url),
+                &body,
+                &mut cancel,
+                1,
+            )
+            .await;
+        assert!(
+            p.last_failure_rejected(),
+            "429 means the request was not processed"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_503_is_ambiguous_not_a_confirmed_rejection() {
+        // A 503 may occur AFTER the upstream processed the request, so it must be
+        // treated conservatively (charged), never assumed free.
+        let p = provider_hitting(axum::http::StatusCode::SERVICE_UNAVAILABLE).await;
+        let mut cancel = tokio::sync::watch::channel(false).1;
+        let body = serde_json::json!({"model": "auto", "messages": []});
+        let _ = p
+            .post_chat(
+                &format!("{}/chat/completions", p.base_url),
+                &body,
+                &mut cancel,
+                1,
+            )
+            .await;
+        assert!(
+            !p.last_failure_rejected(),
+            "503 is ambiguous and must not be assumed unprocessed"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_connection_failure_is_a_confirmed_rejection() {
+        // Nothing is listening on this port: the request never reached a provider.
+        let p = OpenAiCompatProvider::configured(
+            "logfare",
+            "sk-test".into(),
+            "http://127.0.0.1:1".into(),
+            "logfare/auto".into(),
+            std::time::Duration::from_secs(2),
+            1,
+        );
+        let mut cancel = tokio::sync::watch::channel(false).1;
+        let body = serde_json::json!({"model": "auto", "messages": []});
+        let _ = p
+            .post_chat("http://127.0.0.1:1/chat/completions", &body, &mut cancel, 1)
+            .await;
+        assert!(p.last_failure_rejected());
+    }
+
+    #[tokio::test]
+    async fn a_400_is_a_confirmed_rejection() {
+        let p = provider_hitting(axum::http::StatusCode::BAD_REQUEST).await;
+        let mut cancel = tokio::sync::watch::channel(false).1;
+        let body = serde_json::json!({"model": "auto", "messages": []});
+        let _ = p
+            .post_chat(
+                &format!("{}/chat/completions", p.base_url),
+                &body,
+                &mut cancel,
+                1,
+            )
+            .await;
+        assert!(p.last_failure_rejected());
+    }
+
+    #[tokio::test]
+    async fn retries_are_counted() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits2 = hits.clone();
+        let app = axum::Router::new().route(
+            "/chat/completions",
+            axum::routing::post(move || {
+                let n = hits2.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n < 1 {
+                        (axum::http::StatusCode::TOO_MANY_REQUESTS, "slow down")
+                    } else {
+                        (axum::http::StatusCode::OK, "{}")
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let p = OpenAiCompatProvider::configured(
+            "logfare",
+            "sk-test".into(),
+            format!("http://{addr}"),
+            "logfare/auto".into(),
+            std::time::Duration::from_secs(5),
+            3,
+        );
+        let mut cancel = tokio::sync::watch::channel(false).1;
+        let body = serde_json::json!({"model": "auto", "messages": []});
+        p.post_chat(
+            &format!("http://{addr}/chat/completions"),
+            &body,
+            &mut cancel,
+            1,
+        )
+        .await
+        .unwrap();
+        assert_eq!(p.retries_last_call(), 1);
     }
 }

@@ -2,6 +2,7 @@
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
+use axum::response::IntoResponse;
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
@@ -78,15 +79,61 @@ pub fn router() -> Router<AppState> {
             "/api/admin/providers/:name/test",
             post(test_provider_connection),
         )
+        // Multiple API keys per provider (Auto mode rotates through them)
+        .route(
+            "/api/admin/providers/:name/keys",
+            get(list_provider_keys).post(add_provider_key),
+        )
+        .route(
+            "/api/admin/providers/:name/keys/:key_id",
+            delete(delete_provider_key).patch(set_provider_key_priority),
+        )
         .route(
             "/api/admin/auto",
             get(get_auto_config).patch(set_auto_config),
+        )
+        // administrator-approved Auto model allowlist
+        .route(
+            "/api/admin/auto/models",
+            get(get_auto_models).put(set_auto_models),
+        )
+        // benchmark results & on-demand probe runner
+        .route("/api/admin/auto/scores", get(benchmark_scores))
+        .route(
+            "/api/admin/auto/probe-results",
+            get(benchmark_probe_results),
+        )
+        .route(
+            "/api/admin/auto/probe",
+            post(benchmark_run_now).get(benchmark_run_stream),
         )
         // web search credit budgets (admin-tunable; no restart needed)
         .route(
             "/api/admin/web-search",
             get(get_web_search_config).patch(set_web_search_config),
         )
+        // usage & credit management (Phase 3)
+        .route(
+            "/api/admin/credit/config",
+            get(get_credit_config).patch(set_credit_config),
+        )
+        .route("/api/admin/credit/init/preview", get(credit_init_preview))
+        .route("/api/admin/credit/init", post(credit_init_run))
+        .route(
+            "/api/admin/credit/rates",
+            get(list_model_rates).post(publish_model_rate),
+        )
+        .route("/api/admin/credit/overages", get(list_overages))
+        .route("/api/admin/users/:id/balance", get(get_balance))
+        .route("/api/admin/users/:id/allowance", put(set_user_allowance))
+        .route("/api/admin/users/:id/credit/grant", post(grant_credit))
+        .route("/api/admin/users/:id/credit/adjust", post(adjust_credit))
+        .route(
+            "/api/admin/users/:id/credit/lots/:lot_id",
+            delete(revoke_grant),
+        )
+        .route("/api/admin/users/:id/usage", get(user_usage_records))
+        .route("/api/admin/users/:id/ledger", get(user_ledger))
 }
 
 // ---------------------------------------------------------------------------
@@ -108,6 +155,8 @@ struct UserRowDto {
     id: i64,
     email: String,
     username: String,
+    /// Human display name, separate from the unique username.
+    name: String,
     role: String,
     status: String,
     email_verified: bool,
@@ -121,6 +170,7 @@ impl From<crate::admin::service::AdminUserRow> for UserRowDto {
             id: u.id,
             email: u.email,
             username: u.username,
+            name: u.name,
             role: u.role,
             status: u.status,
             email_verified: u.email_verified_at.is_some(),
@@ -424,6 +474,230 @@ struct SettingValue {
     value: String,
 }
 
+// ---------------------------------------------------------------------------
+// Auto model allowlist
+// ---------------------------------------------------------------------------
+/// The administrator-approved set of models Auto mode may pick from. An empty
+/// list means "no restriction" (every granted model is eligible).
+async fn get_auto_models(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+) -> Result<Json<Vec<i64>>, ApiError> {
+    require_admin(&user)?;
+    Ok(Json(crate::models::auto_model_ids(&state.db).await?))
+}
+
+#[derive(serde::Deserialize)]
+struct AutoModelsReq {
+    model_ids: Vec<i64>,
+}
+
+async fn set_auto_models(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Json(body): Json<AutoModelsReq>,
+) -> Result<Json<Vec<i64>>, ApiError> {
+    require_admin(&user)?;
+    crate::models::set_auto_model_ids(&state.db, &body.model_ids).await?;
+    audit::log(
+        &state.db,
+        user.id,
+        "auto_models.updated",
+        None,
+        Some(&serde_json::json!({ "model_ids": body.model_ids })),
+    )
+    .await
+    .ok();
+    Ok(Json(crate::models::auto_model_ids(&state.db).await?))
+}
+
+// ---------------------------------------------------------------------------
+// Benchmark (auto probe)
+// ---------------------------------------------------------------------------
+/// Rolled-up benchmark scores for every model, newest first.
+async fn benchmark_scores(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+) -> Result<Json<Vec<crate::auto_probe::ModelScoreEntry>>, ApiError> {
+    require_admin(&user)?;
+    Ok(Json(crate::auto_probe::list_scores(&state.db).await?))
+}
+
+/// Recent probe raw results, optionally filtered to one model.
+async fn benchmark_probe_results(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Query(params): Query<BenchmarkProbeResultsQuery>,
+) -> Result<Json<Vec<crate::auto_probe::ProbeResultEntry>>, ApiError> {
+    require_admin(&user)?;
+    // ?model_id=N filters to one model; absent means all models.
+    Ok(Json(
+        crate::auto_probe::list_results(&state.db, params.model_id, 100).await?,
+    ))
+}
+
+#[derive(serde::Deserialize)]
+struct BenchmarkProbeResultsQuery {
+    model_id: Option<i64>,
+}
+
+/// Manually trigger a full probe sweep. Runs immediately and returns a summary.
+async fn benchmark_run_now(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+) -> Result<Json<crate::auto_probe::ProbeRunSummary>, ApiError> {
+    require_admin(&user)?;
+    let providers = crate::providers::build_registry_db(&state.config, &state.db).await;
+    let summary = crate::auto_probe::run_probe_sweep(&state.db, &providers).await?;
+    audit::log(
+        &state.db,
+        user.id,
+        "auto_probe.manual_run",
+        None,
+        Some(&serde_json::json!({
+            "models": summary.models,
+            "probes": summary.probes,
+            "passed": summary.passed,
+            "failures": summary.failures,
+        })),
+    )
+    .await
+    .ok();
+    Ok(Json(summary))
+}
+
+/// Stream a MANUAL benchmark sweep as server-sent events so the admin UI shows
+/// live progress (which model + probe is being measured) and, on completion, the
+/// ranked per-model scores. `GET /api/admin/auto/probe`.
+///
+/// Events:
+///   * `start`    — `{ models: [{model_id, provider, identifier}] }` (the chat-
+///       capable, configured models that will be probed).
+///   * `probe`    — `{ model_ref, probe_id, passed, responded }` per finished
+///       probe, so the UI can tick each model's row as it is measured.
+///   * `complete` — `{ summary: {...}, ranking: [{model_id, strength, speed,
+///       reliability, samples, avg_latency_ms, avg_tokens_per_sec}] }`
+///       sorted best→worst by the measured score, so the admin sees
+///       exactly which models rank how (and which is Auto's pick).
+async fn benchmark_run_stream(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+) -> Result<axum::response::Response, ApiError> {
+    use axum::response::sse::{Event, KeepAlive, Sse as SseResponse};
+
+    require_admin(&user)?;
+    let providers = crate::providers::build_registry_db(&state.config, &state.db).await;
+
+    // Who will be measured, so the UI can render the table before the first result.
+    let targets = crate::auto_probe::probe_target_models(&state.db, &providers).await;
+    let start_payload = serde_json::json!({
+        "models": targets.iter().map(|m| serde_json::json!({
+            "model_id": m.id,
+            "provider": m.provider,
+            "identifier": m.model_identifier,
+        })).collect::<Vec<_>>(),
+    });
+
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
+    let db = state.db.clone();
+    let config = state.config.clone();
+
+    // Run the sweep on a spawned task (it may take many seconds with a 25s probe
+    // timeout); every finished probe is forwarded as a `probe` event, and the
+    // final `complete` event carries the ranked scores.
+    tokio::spawn(async move {
+        let _ = tx.send(
+            Event::default()
+                .event("start")
+                .data(start_payload.to_string()),
+        );
+        let providers_for_sweep = crate::providers::build_registry_db(&config, &db).await;
+        let summary = crate::auto_probe::run_probe_sweep_cb(
+            &db,
+            &providers_for_sweep,
+            |model_ref, probe_id, responded, passed| {
+                let _ = tx.send(
+                    Event::default().event("probe").data(
+                        serde_json::json!({
+                            "model_ref": model_ref,
+                            "probe_id": probe_id,
+                            "responded": responded,
+                            "passed": passed,
+                        })
+                        .to_string(),
+                    ),
+                );
+            },
+        )
+        .await;
+
+        match summary {
+            Ok(summary) => {
+                // Read the freshly rolled-up scores (the sweep just persisted them),
+                // sorted by the same measured ranking the UI should show.
+                let ranking = crate::auto_probe::list_scores(&db)
+                    .await
+                    .unwrap_or_default();
+                let complete = serde_json::json!({
+                    "summary": {
+                        "models": summary.models,
+                        "probes": summary.probes,
+                        "responded": summary.responded,
+                        "passed": summary.passed,
+                        "failures": summary.failures,
+                    },
+                    "ranking": ranking.iter().map(|s| serde_json::json!({
+                        "model_id": s.model_id,
+                        "strength": s.strength,
+                        "speed": s.speed,
+                        "reliability": s.reliability,
+                        "samples": s.samples,
+                        "avg_latency_ms": s.avg_latency_ms,
+                        "avg_tokens_per_sec": s.avg_tokens_per_sec,
+                    })).collect::<Vec<_>>(),
+                });
+                let _ = tx.send(
+                    Event::default()
+                        .event("complete")
+                        .data(complete.to_string()),
+                );
+            }
+            Err(_) => {
+                let _ =
+                    tx.send(Event::default().event("error").data(
+                        serde_json::json!({ "message": "benchmark sweep failed" }).to_string(),
+                    ));
+            }
+        }
+    });
+
+    // Poll the mpsc receiver as an SSE stream: unfold maps each received Event
+    // to Ok(Event) (Infallible), and None ends the stream after the spawned
+    // sweep task sends its final event and drops the sender.
+    let stream = futures::stream::unfold(rx, |mut rx| async move {
+        rx.recv()
+            .await
+            .map(|ev| (Ok::<Event, std::convert::Infallible>(ev), rx))
+    });
+    let mut response = SseResponse::new(stream)
+        .keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(15)))
+        .into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("text/event-stream"),
+    );
+    headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store, no-transform"),
+    );
+    headers.insert(
+        axum::http::HeaderName::from_static("x-accel-buffering"),
+        axum::http::HeaderValue::from_static("no"),
+    );
+    Ok(response)
+}
+
 async fn get_setting(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
@@ -497,6 +771,10 @@ struct CreateModelReq {
     supports_streaming: bool,
     supports_tools: bool,
     sort_order: i64,
+    /// Owner-supplied capability score (0–100), typically pasted from the
+    /// provider's listing. Overrides the probe-graded strength in Auto routing.
+    #[serde(default)]
+    manual_strength: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -511,6 +789,9 @@ struct UpdateModelReq {
     max_output_tokens: Option<i64>,
     supports_streaming: bool,
     supports_tools: bool,
+    /// `None` clears the manual score; 0–100 sets it.
+    #[serde(default)]
+    manual_strength: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -541,6 +822,7 @@ async fn create_model(
             body.supports_streaming,
             body.supports_tools,
             body.sort_order,
+            body.manual_strength,
         )
         .await?;
     Ok(Json(serde_json::json!({ "id": id })))
@@ -566,6 +848,7 @@ async fn update_model(
         body.max_output_tokens,
         body.supports_streaming,
         body.supports_tools,
+        body.manual_strength,
     )
     .await?;
     Ok(StatusCode::OK)
@@ -688,11 +971,17 @@ async fn list_provider_connections(
     let rows = crate::providers::endpoints::load_rows(&state.db)
         .await
         .map_err(|_| ApiError::internal())?;
-    Ok(Json(
-        rows.iter()
-            .map(crate::providers::endpoints::to_dto)
-            .collect(),
-    ))
+    let mut out = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let mut dto = crate::providers::endpoints::to_dto(row);
+        // Populate the rotation-key count so the admin sees how many keys each
+        // provider has (beyond the primary key on the endpoint row).
+        if let Ok(keys) = crate::providers::endpoints::list_keys(&state.db, &row.provider).await {
+            dto.extra_key_count = keys.len() as i64;
+        }
+        out.push(dto);
+    }
+    Ok(Json(out))
 }
 
 async fn get_provider_connection(
@@ -773,9 +1062,21 @@ async fn delete_provider_connection(
     AuthUser(user): AuthUser,
 ) -> Result<StatusCode, ApiError> {
     require_admin(&user)?;
-    crate::providers::endpoints::disable(&state.db, &name)
+    let name = crate::providers::endpoints::normalize_name(&name).map_err(ApiError::bad_request)?;
+    let models = crate::providers::endpoints::model_count(&state.db, &name)
         .await
         .map_err(ApiError::bad_request)?;
+    if models > 0 {
+        return Err(ApiError::conflict(format!(
+            "endpoint is used by {models} model(s); delete or move them first"
+        )));
+    }
+    let deleted = crate::providers::endpoints::delete(&state.db, &name)
+        .await
+        .map_err(ApiError::bad_request)?;
+    if !deleted {
+        return Err(ApiError::not_found("endpoint"));
+    }
     audit::log(
         &state.db,
         user.id,
@@ -831,6 +1132,107 @@ async fn test_provider_connection(
             "note": e.to_string(),
         }))),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Multiple API keys per provider
+//
+// An administrator can store several keys for one endpoint. Auto mode rotates
+// through them on a transient failure so a single bad/rate-limited key never
+// breaks the stream. Keys are encrypted at rest and never returned by the API.
+// ---------------------------------------------------------------------------
+async fn list_provider_keys(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    AuthUser(user): AuthUser,
+) -> Result<Json<Vec<crate::providers::endpoints::ProviderKeyDto>>, ApiError> {
+    require_admin(&user)?;
+    let keys = crate::providers::endpoints::list_keys(&state.db, &name)
+        .await
+        .map_err(|_| ApiError::internal())?;
+    Ok(Json(keys))
+}
+
+async fn add_provider_key(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    AuthUser(user): AuthUser,
+    Json(body): Json<crate::providers::endpoints::ProviderKeyInput>,
+) -> Result<Json<crate::providers::endpoints::ProviderKeyDto>, ApiError> {
+    require_admin(&user)?;
+    let cipher = state
+        .config
+        .credential_master_key
+        .map(crate::providers::credentials::CredentialCipherkey::from_key);
+    // The path segment is authoritative for which provider the key belongs to.
+    let input = crate::providers::endpoints::ProviderKeyInput {
+        provider: name.clone(),
+        ..body
+    };
+    let dto = crate::providers::endpoints::add_key(&state.db, cipher.as_ref(), &input)
+        .await
+        .map_err(ApiError::bad_request)?;
+    audit::log(
+        &state.db,
+        user.id,
+        "provider.key_added",
+        None,
+        Some(&serde_json::json!({ "provider": name, "key_id": dto.id })),
+    )
+    .await
+    .ok();
+    Ok(Json(dto))
+}
+
+async fn delete_provider_key(
+    State(state): State<AppState>,
+    Path((name, key_id)): Path<(String, i64)>,
+    AuthUser(user): AuthUser,
+) -> Result<StatusCode, ApiError> {
+    require_admin(&user)?;
+    let removed = crate::providers::endpoints::delete_key(&state.db, key_id)
+        .await
+        .map_err(|_| ApiError::internal())?;
+    if !removed {
+        return Err(ApiError::not_found("provider key"));
+    }
+    audit::log(
+        &state.db,
+        user.id,
+        "provider.key_deleted",
+        None,
+        Some(&serde_json::json!({ "provider": name, "key_id": key_id })),
+    )
+    .await
+    .ok();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct KeyPriorityReq {
+    priority: i64,
+}
+
+async fn set_provider_key_priority(
+    State(state): State<AppState>,
+    Path((name, key_id)): Path<(String, i64)>,
+    AuthUser(user): AuthUser,
+    Json(body): Json<KeyPriorityReq>,
+) -> Result<StatusCode, ApiError> {
+    require_admin(&user)?;
+    crate::providers::endpoints::set_key_priority(&state.db, key_id, body.priority)
+        .await
+        .map_err(ApiError::bad_request)?;
+    audit::log(
+        &state.db,
+        user.id,
+        "provider.key_reordered",
+        None,
+        Some(&serde_json::json!({ "provider": name, "key_id": key_id, "priority": body.priority })),
+    )
+    .await
+    .ok();
+    Ok(StatusCode::OK)
 }
 // ---------------------------------------------------------------------------
 // Web search credit budgets
@@ -941,4 +1343,464 @@ async fn set_web_search_config(
         allow_cache_when_exhausted: cfg.allow_cache_when_exhausted,
         api_key_configured: cfg.api_key.is_some(),
     }))
+}
+
+// ---------------------------------------------------------------------------
+// Usage & credit management (Phase 3)
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+struct CreditConfigDto {
+    default_monthly_allowance: i64,
+    warning_threshold_pct: i64,
+}
+
+#[derive(Deserialize)]
+struct CreditConfigReq {
+    default_monthly_allowance: Option<i64>,
+    warning_threshold_pct: Option<i64>,
+}
+
+async fn get_credit_config(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+) -> Result<Json<CreditConfigDto>, ApiError> {
+    require_admin(&user)?;
+    Ok(Json(CreditConfigDto {
+        default_monthly_allowance: crate::usage::wallet::default_monthly_allowance(&state.db).await,
+        warning_threshold_pct: crate::usage::wallet::warning_threshold_pct(&state.db).await,
+    }))
+}
+
+async fn set_credit_config(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Json(body): Json<CreditConfigReq>,
+) -> Result<Json<CreditConfigDto>, ApiError> {
+    require_admin(&user)?;
+    if let Some(v) = body.default_monthly_allowance {
+        if v < 0 {
+            return Err(ApiError::bad_request("allowance cannot be negative"));
+        }
+        crate::usage::wallet::set_config_i64(&state.db, "credit_default_monthly_allowance", v)
+            .await
+            .map_err(|_| ApiError::internal())?;
+    }
+    if let Some(v) = body.warning_threshold_pct {
+        if !(0..=100).contains(&v) {
+            return Err(ApiError::bad_request("threshold must be 0-100"));
+        }
+        crate::usage::wallet::set_config_i64(&state.db, "credit_warning_threshold_pct", v)
+            .await
+            .map_err(|_| ApiError::internal())?;
+    }
+    audit::log(
+        &state.db,
+        user.id,
+        "credit.config_changed",
+        None,
+        Some(&serde_json::json!({
+            "default_monthly_allowance": body.default_monthly_allowance,
+            "warning_threshold_pct": body.warning_threshold_pct,
+        })),
+    )
+    .await?;
+    get_credit_config(State(state), AuthUser(user)).await
+}
+
+#[derive(Serialize)]
+struct InitPreviewDto {
+    period_key: String,
+    accounts: i64,
+    amount_per_account: i64,
+}
+
+async fn credit_init_preview(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+) -> Result<Json<InitPreviewDto>, ApiError> {
+    require_admin(&user)?;
+    let now = crate::auth::now_unix();
+    Ok(Json(InitPreviewDto {
+        period_key: crate::usage::wallet::period_key(now),
+        accounts: crate::usage::wallet::initialization_preview(&state.db, now)
+            .await
+            .map_err(|_| ApiError::internal())?,
+        amount_per_account: crate::usage::wallet::default_monthly_allowance(&state.db).await,
+    }))
+}
+
+#[derive(Serialize)]
+struct InitResultDto {
+    accounts_initialized: i64,
+    credits_granted: i64,
+}
+
+async fn credit_init_run(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+) -> Result<Json<InitResultDto>, ApiError> {
+    require_admin(&user)?;
+    let now = crate::auth::now_unix();
+    let (accounts_initialized, credits_granted) =
+        crate::usage::wallet::initialize_existing_accounts(&state.db, user.id, now)
+            .await
+            .map_err(|_| ApiError::internal())?;
+    audit::log(
+        &state.db,
+        user.id,
+        "credit.accounts_initialized",
+        None,
+        Some(&serde_json::json!({
+            "accounts": accounts_initialized,
+            "credits": credits_granted,
+            "period": crate::usage::wallet::period_key(now),
+        })),
+    )
+    .await?;
+    Ok(Json(InitResultDto {
+        accounts_initialized,
+        credits_granted,
+    }))
+}
+
+#[derive(Serialize)]
+struct ModelRateDto {
+    model_key: String,
+    rate_version: i64,
+    input_credits_per_1k: i64,
+    output_credits_per_1k: i64,
+    cached_input_credits_per_1k: i64,
+}
+
+async fn list_model_rates(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+) -> Result<Json<Vec<ModelRateDto>>, ApiError> {
+    require_admin(&user)?;
+    let rows: Vec<(String, i64, i64, i64, i64)> = sqlx::query_as(
+        "SELECT model_key, rate_version, input_credits_per_1k, output_credits_per_1k,
+                cached_input_credits_per_1k
+         FROM model_rates r
+         WHERE rate_version = (SELECT MAX(rate_version) FROM model_rates WHERE model_key = r.model_key)
+         ORDER BY model_key",
+    )
+    .fetch_all(&state.db)
+    .await
+    .map_err(|_| ApiError::internal())?;
+    Ok(Json(
+        rows.into_iter()
+            .map(
+                |(model_key, rate_version, input, output, cached)| ModelRateDto {
+                    model_key,
+                    rate_version,
+                    input_credits_per_1k: input,
+                    output_credits_per_1k: output,
+                    cached_input_credits_per_1k: cached,
+                },
+            )
+            .collect(),
+    ))
+}
+
+#[derive(Deserialize)]
+struct ModelRateReq {
+    model_key: String,
+    input_credits_per_1k: i64,
+    output_credits_per_1k: i64,
+    #[serde(default)]
+    cached_input_credits_per_1k: i64,
+}
+
+async fn publish_model_rate(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Json(body): Json<ModelRateReq>,
+) -> Result<Json<ModelRateDto>, ApiError> {
+    require_admin(&user)?;
+    let key = body.model_key.trim();
+    if key.is_empty() {
+        return Err(ApiError::bad_request("model_key is required"));
+    }
+    if body.input_credits_per_1k < 0
+        || body.output_credits_per_1k < 0
+        || body.cached_input_credits_per_1k < 0
+    {
+        return Err(ApiError::bad_request("rates cannot be negative"));
+    }
+    let card = crate::usage::accounting::publish_rate(
+        &state.db,
+        key,
+        body.input_credits_per_1k,
+        body.output_credits_per_1k,
+        body.cached_input_credits_per_1k,
+    )
+    .await
+    .map_err(|_| ApiError::internal())?;
+    audit::log(
+        &state.db,
+        user.id,
+        "credit.rate_published",
+        None,
+        Some(&serde_json::json!({
+            "model_key": card.model_key,
+            "rate_version": card.rate_version,
+            "input": card.input_per_1k,
+            "output": card.output_per_1k,
+        })),
+    )
+    .await?;
+    Ok(Json(ModelRateDto {
+        model_key: card.model_key,
+        rate_version: card.rate_version,
+        input_credits_per_1k: card.input_per_1k,
+        output_credits_per_1k: card.output_per_1k,
+        cached_input_credits_per_1k: card.cached_input_per_1k,
+    }))
+}
+
+#[derive(Serialize)]
+struct BalanceDto {
+    user_id: i64,
+    available: i64,
+    reserved: i64,
+    credits_used: i64,
+    input_tokens: i64,
+    output_tokens: i64,
+    monthly_allowance: i64,
+    allowance_enabled: bool,
+    period_key: String,
+    period_reset_at: i64,
+}
+
+async fn get_balance(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    AuthUser(user): AuthUser,
+) -> Result<Json<BalanceDto>, ApiError> {
+    require_admin(&user)?;
+    let now = crate::auth::now_unix();
+    let s = crate::usage::wallet::summary(&state.db, id, now)
+        .await
+        .map_err(|_| ApiError::internal())?;
+    Ok(Json(BalanceDto {
+        user_id: id,
+        available: s.available,
+        reserved: s.reserved,
+        credits_used: s.credits_used,
+        input_tokens: s.input_tokens,
+        output_tokens: s.output_tokens,
+        monthly_allowance: s.monthly_allowance,
+        allowance_enabled: s.allowance_enabled,
+        period_key: s.period_key,
+        period_reset_at: s.period_reset_at,
+    }))
+}
+
+#[derive(Deserialize)]
+struct AllowanceReq {
+    monthly_amount: i64,
+    #[serde(default = "default_true")]
+    enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+async fn set_user_allowance(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    AuthUser(user): AuthUser,
+    Json(body): Json<AllowanceReq>,
+) -> Result<StatusCode, ApiError> {
+    require_admin(&user)?;
+    if body.monthly_amount < 0 {
+        return Err(ApiError::bad_request("allowance cannot be negative"));
+    }
+    crate::usage::wallet::set_monthly_allowance(&state.db, id, body.monthly_amount, body.enabled)
+        .await
+        .map_err(|_| ApiError::internal())?;
+    audit::log(
+        &state.db,
+        user.id,
+        "credit.allowance_set",
+        Some(id),
+        Some(&serde_json::json!({
+            "monthly_amount": body.monthly_amount,
+            "enabled": body.enabled,
+        })),
+    )
+    .await?;
+    Ok(StatusCode::OK)
+}
+
+#[derive(Deserialize)]
+struct GrantReq {
+    amount: i64,
+    /// Optional absolute expiration (unix seconds).
+    expires_at: Option<i64>,
+    note: Option<String>,
+}
+
+async fn grant_credit(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    AuthUser(user): AuthUser,
+    Json(body): Json<GrantReq>,
+) -> Result<StatusCode, ApiError> {
+    require_admin(&user)?;
+    if body.amount <= 0 {
+        return Err(ApiError::bad_request("amount must be positive"));
+    }
+    if let Some(exp) = body.expires_at {
+        if exp <= crate::auth::now_unix() {
+            return Err(ApiError::bad_request("expiration must be in the future"));
+        }
+    }
+    crate::usage::wallet::add_credit(
+        &state.db,
+        id,
+        body.amount,
+        crate::usage::wallet::source::ADMIN_GRANT,
+        body.expires_at,
+        None,
+        body.note.as_deref(),
+        None,
+    )
+    .await
+    .map_err(|_| ApiError::internal())?;
+    audit::log(
+        &state.db,
+        user.id,
+        "credit.granted",
+        Some(id),
+        Some(&serde_json::json!({
+            "amount": body.amount,
+            "expires_at": body.expires_at,
+        })),
+    )
+    .await?;
+    Ok(StatusCode::OK)
+}
+
+#[derive(Deserialize)]
+struct AdjustReq {
+    /// Signed adjustment: positive adds credit, negative removes it.
+    amount: i64,
+    note: Option<String>,
+}
+
+async fn adjust_credit(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    AuthUser(user): AuthUser,
+    Json(body): Json<AdjustReq>,
+) -> Result<StatusCode, ApiError> {
+    require_admin(&user)?;
+    if body.amount == 0 {
+        return Err(ApiError::bad_request("amount cannot be zero"));
+    }
+    if body.amount > 0 {
+        crate::usage::wallet::add_credit(
+            &state.db,
+            id,
+            body.amount,
+            crate::usage::wallet::source::ADJUSTMENT,
+            None,
+            None,
+            body.note.as_deref(),
+            None,
+        )
+        .await
+        .map_err(|_| ApiError::internal())?;
+    } else {
+        // Negative adjustment: revoke from the earliest-expiring lots.
+        let lots = crate::usage::wallet::active_grants(&state.db, id)
+            .await
+            .map_err(|_| ApiError::internal())?;
+        let mut need = -body.amount;
+        for lot in lots {
+            if need == 0 {
+                break;
+            }
+            let take = lot.remaining.min(need);
+            crate::usage::wallet::revoke_lot(&state.db, id, lot.id, Some(take), None)
+                .await
+                .map_err(|_| ApiError::internal())?;
+            need -= take;
+        }
+        if need > 0 {
+            return Err(ApiError::bad_request(
+                "adjustment exceeds the user's available credit",
+            ));
+        }
+    }
+    audit::log(
+        &state.db,
+        user.id,
+        "credit.adjusted",
+        Some(id),
+        Some(&serde_json::json!({ "amount": body.amount })),
+    )
+    .await?;
+    Ok(StatusCode::OK)
+}
+
+async fn revoke_grant(
+    State(state): State<AppState>,
+    Path((id, lot_id)): Path<(i64, i64)>,
+    AuthUser(user): AuthUser,
+) -> Result<StatusCode, ApiError> {
+    require_admin(&user)?;
+    let removed = crate::usage::wallet::revoke_lot(&state.db, id, lot_id, None, None)
+        .await
+        .map_err(|_| ApiError::internal())?;
+    audit::log(
+        &state.db,
+        user.id,
+        "credit.revoked",
+        Some(id),
+        Some(&serde_json::json!({ "lot_id": lot_id, "removed": removed })),
+    )
+    .await?;
+    Ok(StatusCode::OK)
+}
+
+async fn user_usage_records(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    AuthUser(user): AuthUser,
+) -> Result<Json<Vec<crate::usage::accounting::UsageRecord>>, ApiError> {
+    require_admin(&user)?;
+    Ok(Json(
+        crate::usage::wallet::recent_usage(&state.db, id, 200)
+            .await
+            .map_err(|_| ApiError::internal())?,
+    ))
+}
+
+async fn user_ledger(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    AuthUser(user): AuthUser,
+) -> Result<Json<Vec<crate::usage::wallet::LedgerEntry>>, ApiError> {
+    require_admin(&user)?;
+    Ok(Json(
+        crate::usage::wallet::ledger(&state.db, id, 200)
+            .await
+            .map_err(|_| ApiError::internal())?,
+    ))
+}
+
+async fn list_overages(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+) -> Result<Json<Vec<crate::usage::wallet::OverageRow>>, ApiError> {
+    require_admin(&user)?;
+    Ok(Json(
+        crate::usage::wallet::open_overages(&state.db, 200)
+            .await
+            .map_err(|_| ApiError::internal())?,
+    ))
 }

@@ -1,0 +1,324 @@
+@import "tailwindcss";
+
+/* ---------------------------------------------------------------------------
+   Sing AI theme — clean, modern, refined. Light and dark via .dark class.
+   Tokens are defined once and consumed by Tailwind utilities.
+--------------------------------------------------------------------------- */
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI",
+    Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas,
+    "Liberation Mono", monospace;
+
+  /* Brand: a calm indigo/slate identity. */
+  --color-brand-50: #eef2ff;
+  --color-brand-100: #e0e7ff;
+  --color-brand-200: #c7d2fe;
+  --color-brand-300: #a5b4fc;
+  --color-brand-400: #818cf8;
+  --color-brand-500: #6366f1;
+  --color-brand-600: #4f46e5;
+  --color-brand-700: #4338ca;
+  --color-brand-800: #3730a3;
+  --color-brand-900: #312e81;
+
+  /* Surface scale (light). */
+  --color-surface-0: #ffffff;
+  --color-surface-1: #fafafa;
+  --color-surface-2: #f4f4f5;
+  --color-surface-3: #e4e4e7;
+  --color-ink-900: #18181b;
+  --color-ink-700: #3f3f46;
+  --color-ink-500: #71717a;
+  --color-ink-400: #a1a1aa;
+}
+
+/* Dark-mode overrides of the same token names. */
+.dark {
+  --color-surface-0: #0f1115;
+  --color-surface-1: #16181d;
+  --color-surface-2: #1d2026;
+  --color-surface-3: #2a2e37;
+  --color-ink-900: #f4f4f5;
+  --color-ink-700: #d4d4d8;
+  --color-ink-500: #a1a1aa;
+  --color-ink-400: #71717a;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background-color: var(--color-surface-0);
+  color: var(--color-ink-900);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+/* Thin, unobtrusive scrollbars. */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-surface-3) transparent;
+}
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+*::-webkit-scrollbar-thumb {
+  background-color: var(--color-surface-3);
+  border-radius: 8px;
+}
+
+/* Markdown content typography. */
+.md {
+  line-height: 1.7;
+  font-size: 0.95rem;
+}
+.md p {
+  margin: 0.5rem 0;
+}
+.md ul {
+  list-style: disc;
+  margin: 0.5rem 0;
+  padding-left: 1.25rem;
+}
+.md ol {
+  list-style: decimal;
+  margin: 0.5rem 0;
+  padding-left: 1.25rem;
+}
+.md h1,
+.md h2,
+.md h3 {
+  font-weight: 600;
+  margin: 1rem 0 0.4rem;
+  line-height: 1.3;
+}
+.md h1 {
+  font-size: 1.25rem;
+}
+.md h2 {
+  font-size: 1.1rem;
+}
+.md h3 {
+  font-size: 1rem;
+}
+.md blockquote {
+  border-left: 3px solid var(--color-surface-3);
+  padding-left: 0.75rem;
+  color: var(--color-ink-500);
+  margin: 0.5rem 0;
+}
+.md code:not(pre code) {
+  font-family: var(--font-mono);
+  font-size: 0.85em;
+  background: var(--color-surface-2);
+  padding: 0.1em 0.35em;
+  border-radius: 4px;
+}
+.md pre {
+  border-radius: 10px;
+  overflow: auto;
+  margin: 0.75rem 0;
+  font-size: 0.85rem;
+}
+.md a {
+  color: var(--color-brand-500);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.md table {
+  border-collapse: collapse;
+  margin: 0.75rem 0;
+  width: 100%;
+}
+.md th,
+.md td {
+  border: 1px solid var(--color-surface-3);
+  padding: 0.4rem 0.6rem;
+  text-align: left;
+}
+
+/* Fade-in for streamed content. */
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+.animate-fade-in {
+  animation: fade-in 0.15s ease-out;
+}
+
+/* Gentle fade of newly-arriving assistant text so it doesn't "pop" in. It runs
+   once per content block (stable DOM node) to avoid re-animation flicker. */
+@keyframes message-fade {
+  from {
+    opacity: 0.4;
+  }
+  to {
+    opacity: 1;
+  }
+}
+.message-fade {
+  animation: message-fade 0.28s ease-out;
+}
+
+/* KaTeX math: keep inline math aligned and sized with body text, and let block
+   equations (display math) never overflow the message bubble. */
+.katex-display {
+  margin: 0.5rem 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 2px 0;
+}
+.md .katex {
+  font-size: 1.05em;
+}
+.md .katex-display > .katex {
+  font-size: 1.1em;
+  white-space: normal;
+}
+
+/* Cursor while streaming: a soft, slow pulse rather than a hard blinking bar,
+   so newly arriving characters don't create a flickering effect. */
+.streaming-cursor::after {
+  content: "▍";
+  color: var(--color-brand-500);
+  margin-left: 1px;
+  animation: streaming-glow 1.6s ease-in-out infinite;
+  opacity: 0.9;
+}
+@keyframes streaming-glow {
+  0%,
+  100% {
+    opacity: 0.25;
+  }
+  50% {
+    opacity: 0.9;
+  }
+}
+
+/* Gentle "breathing" pulse for the Sing AI star loading indicator. */
+@keyframes star-breathe {
+  0%,
+  100% {
+    opacity: 0.55;
+    transform: scale(0.92);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.04);
+  }
+}
+.animate-star-breathe {
+  animation: star-breathe 1.4s ease-in-out infinite;
+}
+
+/* Respect users who prefer reduced motion: no looping animations. */
+@media (prefers-reduced-motion: reduce) {
+  .animate-star-breathe,
+  .animate-fade-in,
+  .message-fade {
+    animation: none !important;
+  }
+  .streaming-cursor::after {
+    animation: none !important;
+    opacity: 0.6;
+  }
+  .singai-idle,
+  .singai-hover,
+  .singai-generating {
+    animation: none !important;
+    transform: none !important;
+    filter: none !important;
+  }
+  .singai-generating [data-role="blob"] {
+    animation: none !important;
+  }
+}
+
+/* ---------------------------------------------------------------------------
+   Sing AI official logo animations (component lib/singai-logo)
+   These animate SVG transforms ONLY (no filter, no glow, no layout shift).
+   Using CSS `filter` on an SVG with a clipped gradient body is unreliable
+   across renderers and caused visual glitches, so the mark is clean flat SVG
+   with a gentle transform-only breathe.
+--------------------------------------------------------------------------- */
+
+/* --- Idle: gentle breathing -------------------------------------------- */
+.singai-idle {
+  transform-origin: 50% 50%;
+  animation: singai-idle-breathe 3.2s ease-in-out infinite;
+}
+@keyframes singai-idle-breathe {
+  0%,
+  100% {
+    transform: scale(0.985);
+  }
+  50% {
+    transform: scale(1.015);
+  }
+}
+
+/* --- Hover: subtle rotation + slight scale-up -------------------------- */
+.singai-hover {
+  transform-origin: 50% 50%;
+  transition: transform 0.35s ease;
+}
+.singai-hover:hover {
+  transform: rotate(-8deg) scale(1.06);
+}
+
+/* --- Generating: continuous rotation ------------------------------------ */
+.singai-generating {
+  transform-origin: 50% 50%;
+  animation: singai-generating-spin 2.4s linear infinite;
+}
+@keyframes singai-generating-spin {
+  from {
+    transform: rotate(0deg) scale(1);
+  }
+  50% {
+    transform: rotate(8deg) scale(1.06);
+  }
+  to {
+    transform: rotate(360deg) scale(1);
+  }
+}
+
+/* Staggered, subtle color pulses across the four mesh blobs while generating. */
+.singai-generating [data-role="blob"] {
+  animation: singai-point-pulse 1.6s ease-in-out infinite;
+}
+.singai-generating [data-blob="green"] {
+  animation-delay: 0s;
+}
+.singai-generating [data-blob="blue"] {
+  animation-delay: 0.4s;
+}
+.singai-generating [data-blob="yellow"] {
+  animation-delay: 0.8s;
+}
+.singai-generating [data-blob="red"] {
+  animation-delay: 1.2s;
+}
+@keyframes singai-point-pulse {
+  0%,
+  100% {
+    opacity: 0.78;
+  }
+  50% {
+    opacity: 1;
+  }
+}
