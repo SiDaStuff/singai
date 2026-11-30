@@ -83,6 +83,7 @@ export function SingAIMark({ size = 40, className = '', variant = 'idle', animat
       {ARMS.map((a, i) => (
         <path
           key={i}
+          data-arm={i}
           d={a.d}
           transform={`scale(${SCALE})`}
           fill="none"

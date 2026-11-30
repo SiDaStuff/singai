@@ -3,10 +3,12 @@ import { useState } from 'react'
 import { Markdown } from './Markdown'
 import { SingAIMark } from './SingAILogo'
 import { ActivityTimeline, TurnTimeline } from './ActivityTimeline'
+import { AssistantThinkingSkeleton, ImageGeneratingSkeleton } from './ChatSkeleton'
 import type { ToolActivity } from '../lib/api'
 import { formatRelativeTime } from '../lib/api'
 import { useChatUi } from '../lib/chatUi'
 import { formatBytes } from '../lib/attachmentLimits'
+import { useStoredImages } from '../lib/useStoredImages'
 
 /** Download a cross-origin remote image by fetching it to a blob + object URL
  *  (revoked after use). Local/data URLs use the plain `download` attribute. */
@@ -34,7 +36,7 @@ function downloadRemote(url: string, filename: string): void {
 export function AssistantAvatar({ variant = 'idle' }: { variant?: 'idle' | 'generating' }) {
   // The four-color brand mark IS the assistant avatar — rendered directly with a
   // consistent size, no padded/gray box around it.
-  return <SingAIMark size={26} variant={variant} className="shrink-0" />
+  return <SingAIMark size={26} variant={variant} animated={variant === 'generating'} className="shrink-0" />
 }
 
 export function UserAvatar() {
@@ -76,12 +78,13 @@ interface BubbleMessage {
   /** Files uploaded with this message (rendered above the text). */
   attachments?: { name: string; mime: string; size: number; mediaId?: string }[]
   outputImages?: string[]
+  outputMediaIds?: string[]
   imageLabels?: { text: string; kind: 'generated' | 'edited' | 'upload' }[]
   imaging?: boolean
   /** True when the response hit the provider output token limit. */
   outputTruncated?: boolean
-  /** Why the response ended short: 'length' (output cap) | 'incomplete' (interrupted/EOF). */
-  incompleteReason?: 'length' | 'incomplete'
+  /** Why the response ended short: 'length' (output cap) | 'incomplete' (interrupted/EOF) | 'thinking_only'. */
+  incompleteReason?: 'length' | 'incomplete' | 'thinking_only'
   /** An ask_user pause: awaiting the user's answer. */
   pendingQuestion?: {
     pendingId: string
@@ -94,6 +97,7 @@ interface BubbleMessage {
 
 interface MessageBubbleProps {
   message: BubbleMessage
+  mediaAccountId?: string
   streaming?: boolean
   /** Optional unified activity timeline for this assistant response (ephemeral). */
   activityGroups?: import('../lib/activity').ActivityGroup[]
@@ -120,13 +124,14 @@ interface MessageBubbleProps {
   onImageAction?: (index: number, action: 'edit' | 'reference' | 'delete') => void
 }
 
-export function MessageBubble({ message, streaming, activityGroups, turnSegments, lastEventAt, onViewSubagent, onRegenerate, canRegenerate, onThinkMore, onEditMessage, onContinue, onAskUserAnswer, onOpenLightbox, onImageAction }: MessageBubbleProps) {
+export function MessageBubble({ message, mediaAccountId, streaming, activityGroups, turnSegments, lastEventAt, onViewSubagent, onRegenerate, canRegenerate, onThinkMore, onEditMessage, onContinue, onAskUserAnswer, onOpenLightbox, onImageAction }: MessageBubbleProps) {
   const [copied, setCopied] = useState(false)
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState('')
   const [saving, setSaving] = useState(false)
   const [askAnswer, setAskAnswer] = useState('')
   const ui = useChatUi()
+  const storedImages = useStoredImages(mediaAccountId, message.outputMediaIds, message.outputImages)
   // Normalized send-time for the (optional) timestamp row.
   const sentAt = message.createdAt != null && message.createdAt > 0
     ? (message.createdAt > 1e12 ? message.createdAt / 1000 : message.createdAt)
@@ -224,11 +229,11 @@ export function MessageBubble({ message, streaming, activityGroups, turnSegments
               </div>
             </div>
           ) : message.content ? (
-            <div className="rounded-2xl rounded-tr-sm bg-brand-600 px-4 py-2.5 text-[0.95rem] leading-relaxed text-white shadow-sm">
+            <div className="rounded-2xl rounded-br-md bg-brand-600 px-4 py-2.5 text-[0.95rem] leading-relaxed text-white shadow-sm">
               {message.content}
             </div>
           ) : (
-            <div className="rounded-2xl rounded-tr-sm bg-brand-600 px-3 py-1.5 text-xs text-white/70 shadow-sm">
+            <div className="rounded-2xl rounded-br-md bg-brand-600 px-3 py-1.5 text-xs text-white/75 shadow-sm">
               {imageCount > 0
                 ? `Attached ${imageCount} image${imageCount === 1 ? '' : 's'}`
                 : `Attached ${files.length} file${files.length === 1 ? '' : 's'}`}
@@ -275,13 +280,13 @@ export function MessageBubble({ message, streaming, activityGroups, turnSegments
     return (
       <div className={`animate-fade-in flex ${rowGap} px-2`} role="status" aria-live="polite" data-testid="assistant-loading">
         {assistantAvatarLive}
-        <div className="min-w-0 max-w-[85%]">
+        <div className="min-w-0 flex-1 max-w-[85%]">
           {turnSegments && turnSegments.length > 0 ? (
             <TurnTimeline segments={turnSegments} streaming={streaming} lastEventAt={lastEventAt} onViewSubagent={onViewSubagent} autoOpenThinking={ui.autoOpenThinking} />
           ) : activityGroups && activityGroups.length > 0 ? (
             <ActivityTimeline groups={activityGroups} streaming={streaming} lastEventAt={lastEventAt} onViewSubagent={onViewSubagent} autoOpenThinking={ui.autoOpenThinking} />
           ) : (
-            <span className="text-sm text-ink-400">Working…</span>
+            <AssistantThinkingSkeleton />
           )}
         </div>
       </div>
@@ -363,8 +368,8 @@ export function MessageBubble({ message, streaming, activityGroups, turnSegments
 
   return (
     <div className={`group flex ${rowGap} px-2`}>
-      {assistantAvatar}
-      <div className="min-w-0 max-w-[85%]">
+      {streaming ? assistantAvatarLive : assistantAvatar}
+      <div className="min-w-0 flex-1 max-w-[85%]">
         {turnSegments && turnSegments.length > 0 ? (
           <TurnTimeline segments={turnSegments} streaming={streaming} lastEventAt={lastEventAt} onViewSubagent={onViewSubagent} autoOpenThinking={ui.autoOpenThinking} />
         ) : activityGroups && activityGroups.length > 0 ? (
@@ -374,20 +379,18 @@ export function MessageBubble({ message, streaming, activityGroups, turnSegments
             streamlined "Thinking" line the local path renders, never the raw
             chain-of-thought text. */}
         {(!activityGroups || activityGroups.length === 0) && message.thinkingActive && (
-          <div className="mb-2 flex items-center gap-2 text-[12px] text-ink-500" data-testid="thinking-line">
-            <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-brand-400" />
-            <span>Thinking</span>
+          <div className="mb-2 flex items-center gap-2 text-[12px] font-medium" data-testid="thinking-line">
+            <span className="thinking-shimmer-text">Thinking</span>
           </div>
         )}
         {message.imaging && (message.outputImages ?? []).length === 0 && (
-          <div className="mb-2 inline-flex items-center gap-1.5 rounded-lg border border-brand-500/20 bg-surface-1 px-3 py-1.5 text-[12px] text-ink-500">
-            <span className="h-1.5 w-1.5 rounded-full animate-pulse bg-brand-400" />
-            Generating image…
-          </div>
+          <ImageGeneratingSkeleton />
         )}
-        {(message.outputImages ?? []).length > 0 && (
-          <div className="mb-2 flex flex-wrap gap-2">
-            {(message.outputImages ?? []).map((src, i) => {
+        {((message.outputMediaIds?.length ?? 0) > 0 || storedImages.images.length > 0) && (
+          <div ref={storedImages.ref} className="mb-2 flex min-h-12 flex-wrap gap-2">
+            {storedImages.loading && <span className="text-xs text-ink-400">Loading images…</span>}
+            {storedImages.images.map((src, i) => {
+              if (!src) return null
               const label = message.imageLabels?.[i]
               return (
                 <figure key={`${i}`} className="relative group">
@@ -399,6 +402,8 @@ export function MessageBubble({ message, streaming, activityGroups, turnSegments
                     <img
                       src={src}
                       alt="Generated"
+                      loading="lazy"
+                      decoding="async"
                       className="block max-h-64 max-w-full rounded-xl"
                     />
                   </button>
@@ -466,17 +471,22 @@ export function MessageBubble({ message, streaming, activityGroups, turnSegments
           </div>
         )}
         {message.outputTruncated && !streaming && (
-          <div className="mt-2 flex items-center gap-2 text-[12px] text-amber-600" data-testid="incomplete-banner">
-            <AlertTriangle size={13} />
-            <span>
-              {message.incompleteReason === 'incomplete'
-                ? 'This answer was interrupted and is incomplete.'
-                : 'Output limit reached — this answer is incomplete.'}
+          <div
+            className="mt-2.5 flex flex-wrap items-center gap-2.5 rounded-xl border border-amber-500/25 bg-amber-500/[0.06] px-3 py-2 text-[12px] text-amber-700 dark:text-amber-300"
+            data-testid="incomplete-banner"
+          >
+            <AlertTriangle size={14} className="shrink-0 text-amber-500" />
+            <span className="min-w-0 flex-1">
+              {message.incompleteReason === 'thinking_only'
+                ? 'The assistant paused after thinking without writing a reply.'
+                : message.incompleteReason === 'incomplete'
+                  ? 'This answer was interrupted and is incomplete.'
+                  : 'Output limit reached — this answer is incomplete.'}
             </span>
             {onContinue && (
               <button
                 onClick={onContinue}
-                className="rounded-full border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 font-medium text-amber-700 hover:bg-amber-500/20"
+                className="shrink-0 rounded-full border border-amber-500/40 bg-amber-500/15 px-3 py-1 text-[11.5px] font-medium text-amber-800 transition-colors hover:bg-amber-500/25 dark:text-amber-200"
                 title="Continue generating"
               >
                 Continue generating

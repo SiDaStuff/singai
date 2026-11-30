@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Menu, AlertTriangle, FileText } from 'lucide-react'
+import { Menu, AlertTriangle } from 'lucide-react'
 import { metaApi, inferChat, convApi, type LimitInfo, type ModelInfo, type ToolActivity, type AttachmentInput } from '../lib/api'
 import { Composer, type PendingAttachment } from '../components/Composer'
 import { MessageBubble } from '../components/MessageBubble'
@@ -8,6 +8,7 @@ import { SettingsModal } from '../components/SettingsModal'
 import { MigrationModal } from '../components/MigrationModal'
 import { ImageLightbox } from '../components/ImageLightbox'
 import { SingAIMark } from '../components/SingAILogo'
+import { MessageListSkeleton } from '../components/ChatSkeleton'
 import { useAuth } from '../lib/auth'
 import { useChatUi } from '../lib/chatUi'
 import { useToast } from '../lib/toast'
@@ -21,7 +22,7 @@ import * as pqStore from '../lib/storage/pendingQuestions'
 import * as summaryStore from '../lib/storage/summaries'
 import * as docStore from '../lib/storage/documents'
 import type { LocalDocument } from '../lib/storage/documents'
-import { methodForKind, mimeForExtension, kindLabel } from '../lib/fileKinds'
+import { mimeForExtension } from '../lib/fileKinds'
 import { newId, type LocalConversation, type LocalMessage, type LocalMessageAttachment } from '../lib/storage/interface'
 import { saveMediaContext, selectMediaForTurn, storedToAttachment } from '../lib/mediaContext'
 import { buildStickyAttachments } from '../lib/attachmentContext'
@@ -33,8 +34,7 @@ import { createLatestThrottle, createCoalescedPersist } from '../lib/streaming'
 import * as taskEngine from '../lib/taskEngine'
 import * as taskPlanStore from '../lib/storage/taskPlans'
 import type { TaskPlanRecord } from '../lib/storage/taskPlans'
-import { planStatusFromTasks } from '../lib/taskEngine'
-import { TaskPanel } from '../components/TaskPanel'
+import { WorkspacePanel } from '../components/WorkspacePanel'
 import { DevStatsPanel, type TurnStats } from '../components/DevStatsPanel'
 import { useDevMode } from '../lib/devMode'
 import {
@@ -102,8 +102,8 @@ interface ViewMessage extends LocalMessage {
   imageLabels?: { text: string; kind: 'generated' | 'edited' | 'upload' }[]
   /** True when the response hit the provider output-token limit (offer Continue). */
   outputTruncated?: boolean
-  /** Why the response was truncated/interrupted: 'length' | 'incomplete'. */
-  incompleteReason?: 'length' | 'incomplete'
+  /** Why the response was truncated/interrupted: 'length' | 'incomplete' | 'thinking_only'. */
+  incompleteReason?: 'length' | 'incomplete' | 'thinking_only'
   /** True when the turn finished normally but produced no user-facing content
    *  (a distinct recoverable terminal, not a blank success). */
   emptyResponse?: boolean
@@ -126,7 +126,16 @@ export function ChatPageLocal() {
   const accountId = String(user?.id ?? 'guest')
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [conversations, setConversations] = useState<LocalConversation[]>([])
-  const [activeId, setActiveId] = useState<string | null>(null)
+  const [activeId, setActiveId] = useState<string | null>(() => {
+    try {
+      const q = typeof window !== 'undefined' && window.location.hash.includes('?')
+        ? new URLSearchParams(window.location.hash.split('?')[1])
+        : null
+      return q?.get('conv') || localStorage.getItem(`singai:localactive:${accountId}`) || null
+    } catch {
+      return null
+    }
+  })
   const [messages, setMessages] = useState<ViewMessage[]>([])
   const [models, setModels] = useState<ModelInfo[]>([])
   const [limits, setLimits] = useState<LimitInfo | null>(null)
@@ -209,6 +218,9 @@ export function ChatPageLocal() {
   } | null>(null)
   /** Document currently being edited inline (name + live content draft). */
   const [editingDoc, setEditingDoc] = useState<{ name: string; content: string } | null>(null)
+  /** Skeleton-loading flags for initial sidebar hydration and chat switches. */
+  const [loadingConversations, setLoadingConversations] = useState(true)
+  const [loadingMessages, setLoadingMessages] = useState(false)
 
   const refreshDocs = useCallback(async (convId: string | null) => {
     if (!convId) {
@@ -277,6 +289,7 @@ export function ChatPageLocal() {
           id: a.id,
           label: a.label,
           detail: a.detail,
+          output: a.output,
           status: a.status ?? 'active',
           startedAt: a.startedAt,
         }),
@@ -304,37 +317,39 @@ export function ChatPageLocal() {
   /** Per-turn flush of partial assistant content (Stop/cancel durability). */
   const turnFlushRef = useRef<(() => void) | null>(null)
 
+  const lastMsgContentLen = messages[messages.length - 1]?.content?.length ?? 0
   const scroll = useSmartScroll<HTMLDivElement>({
     follow: streaming && streamingConv === activeId,
-    contentKey: messages.length,
+    contentKey: `${activeId ?? ''}:${messages.length}:${lastMsgContentLen}:${turnSegments.length}:${activityGroups.length}`,
   })
   const scrollRef = scroll.ref
 
   // Identify the currently streaming assistant message so deltas append only to it.
   const streamTargetRef = useRef<string | null>(null)
 
-  // Load models + limits + conversations on mount.
+  // Local chat restoration must not wait for API metadata.
   useEffect(() => {
+    let cancelled = false
+    setLoadingConversations(true)
+    void metaApi.models().then((modelList) => {
+      if (cancelled) return
+      setModels(modelList)
+      if (modelList.length > 0) setModel(modelList[0].full_id)
+    }).catch((e) => { if (!cancelled) setError(errorMessage(e)) })
+    void metaApi.limits().then((lims) => {
+      if (!cancelled) setLimits(lims)
+    }).catch((e) => { if (!cancelled) setError(errorMessage(e)) })
     void (async () => {
       try {
-        const [modelList, lims, convs] = await Promise.all([
-          metaApi.models(),
-          metaApi.limits(),
-          convStore.listConversations(accountId),
-        ])
-        setModels(modelList)
-        setLimits(lims)
+        const convs = await convStore.listConversations(accountId)
+        if (cancelled) return
         setConversations(convs)
-        if (modelList.length > 0) setModel(modelList[0].full_id)
         // Offer migration only when there are NO local conversations but the
         // server still holds some (a one-time move; never auto-deletes).
         if (convs.length === 0) {
-          try {
-            const serverConvs = await convApi.list()
-            if (serverConvs.length > 0) setShowMigration(true)
-          } catch {
-            /* server unreachable — skip migration offer */
-          }
+          void convApi.list().then((serverConvs) => {
+            if (!cancelled && serverConvs.length > 0) setShowMigration(true)
+          }).catch(() => { /* server unreachable — skip migration offer */ })
         }
         // Home-page / deep-link handoff: `#/?conv=<id>` opens that conversation,
         // `#/?prompt=<text>` pre-fills the composer for a new chat. Consumed once,
@@ -347,16 +362,20 @@ export function ChatPageLocal() {
         if (deepConv && convs.some((c) => c.id === deepConv)) {
           setActiveId(deepConv)
         } else {
-          // Restore last active conversation if present.
+          // Restore last active conversation if present; clear if it no longer exists.
           const stored = localStorage.getItem(`singai:localactive:${accountId}`)
           if (stored && convs.some((c) => c.id === stored)) setActiveId(stored)
+          else if (activeRef.current && !convs.some((c) => c.id === activeRef.current)) setActiveId(null)
         }
         if (deepPrompt) setDraftPrompt(deepPrompt)
         if (q) window.history.replaceState(null, '', '#/')
       } catch (e) {
-        setError(errorMessage(e))
+        if (!cancelled) setError(errorMessage(e))
+      } finally {
+        if (!cancelled) setLoadingConversations(false)
       }
     })()
+    return () => { cancelled = true }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [accountId])
 
@@ -369,6 +388,7 @@ export function ChatPageLocal() {
     setPreviewingDoc(null)
     setEditingDoc(null)
     if (activeId === null) {
+      setLoadingMessages(false)
       setMessages([])
       setDocuments([])
       scroll.jumpToLatest()
@@ -383,6 +403,7 @@ export function ChatPageLocal() {
     // only refresh the document list. This is what makes switching away and back
     // mid-stream seamless instead of showing a "resume" banner.
     if (streamingAssistantId.current !== null && turnConvRef.current === activeId) {
+      setLoadingMessages(false)
       // Restore the LIVE list captured while streaming (the persisted snapshot
       // lags by up to ~500ms and would drop the in-flight bubble).
       const cached = liveMessagesRef.current
@@ -399,11 +420,13 @@ export function ChatPageLocal() {
     // instant instead of re-hydrating every generated image on the main thread.
     const cachedView = messageViewCache.get(accountId, activeId)
     if (cachedView && cachedView.length > 0) {
+      setLoadingMessages(false)
       setMessages(cachedView as ViewMessage[])
       scroll.jumpToLatest()
       return
     }
     let cancelled = false
+    setLoadingMessages(true)
     void (async () => {
       try {
         const rows = await msgStore.listMessages(accountId, activeId)
@@ -507,6 +530,8 @@ export function ChatPageLocal() {
         setMessages(view)
       } catch (e) {
         if (!cancelled) setError(errorMessage(e))
+      } finally {
+        if (!cancelled) setLoadingMessages(false)
       }
     })()
     return () => {
@@ -660,7 +685,9 @@ export function ChatPageLocal() {
   // ----------------------------------------------------------------------
   // Sending a turn: save user message + media, build context, infer, stream.
   // ----------------------------------------------------------------------
-  const sendMessage = async (content: string, level: string, attachments?: PendingAttachment[]) => {
+  const lastVariantRef = useRef<string>('auto')
+
+  const sendMessage = async (content: string, level: string, variant?: string, attachments?: PendingAttachment[]) => {
     const text = content.trim() || (attachments && attachments.length > 0 ? '[attachment]' : '')
     // If the user chose an image to edit / use-as-reference, forward it with this
     // turn so the media context targets it explicitly (no re-upload).
@@ -688,7 +715,8 @@ export function ChatPageLocal() {
       await refreshList()
     }
     lastEffortRef.current = level
-    await sendIn(convId, text, { thinkingLevel: level, attachments: combined })
+    if (variant) lastVariantRef.current = variant
+    await sendIn(convId, text, { thinkingLevel: level, autoVariant: variant, attachments: combined })
   }
 
   // Persist whatever content was actively streaming when the user navigates away
@@ -714,6 +742,7 @@ export function ChatPageLocal() {
     opts?: {
       appendUser?: boolean
       thinkingLevel?: string
+      autoVariant?: string
       attachments?: PendingAttachment[]
       /** Continue an existing partial response: reuse ITS assistant message id and
        *  pre-seed the accumulated content so this turn EXTENDS the same bubble. */
@@ -739,6 +768,7 @@ export function ChatPageLocal() {
     const appendUser = opts?.appendUser ?? true
     // Follow-up turns inherit the user's selected effort (never silently Medium).
     const thinkingLevel = opts?.thinkingLevel ?? lastEffortRef.current
+    const autoVariant = opts?.autoVariant ?? lastVariantRef.current
     const attachments = opts?.attachments
     const continuePartial = opts?.continuePartial
 
@@ -1044,6 +1074,14 @@ export function ChatPageLocal() {
     // The provider-response phase ends once the first event (thinking/delta/tool)
     // arrives — handled inline in the event callback below.
 
+    const settleStageRows = () => {
+      for (const item of activityTrace.current.items) {
+        if ((item.kind === 'progress' || item.kind === 'review') && (item.status === 'active' || item.status === 'queued')) {
+          settleActivity(item.id, 'completed')
+        }
+      }
+    }
+
     const cancelFn = inferChat(
       convId,
       model,
@@ -1051,8 +1089,6 @@ export function ChatPageLocal() {
       context,
       (u) => {
         if (streamTargetRef.current !== assistantId) return
-        // Any event — including a server heartbeat — proves the turn is alive.
-        lastEventAtRef.current = Date.now()
         if (trace && trace.firstEventMs === 0) trace.firstEventMs = performance.now() - trace.submitMs
         // First provider response completes the "sending request" phase.
         if (activityTrace.current.items.some((a) => a.id === 'req' && a.status === 'active')) {
@@ -1065,10 +1101,11 @@ export function ChatPageLocal() {
           return
         }
         if (u.type === 'heartbeat') {
-          // Keep-alive only: it refreshed `lastEventAt` above. No content, no
-          // state change — the turn is simply still alive.
+          // Keep-alive only: do not reset `lastEventAtRef` so silence detection still
+          // surfaces the live Working… spinner during long provider passes.
           return
         }
+        lastEventAtRef.current = Date.now()
         if (u.type === 'answer_reset') {
           // A reset supersedes this request's output, never the saved answer
           // that a continuation is extending.
@@ -1090,10 +1127,11 @@ export function ChatPageLocal() {
             applySegments((s) => settleThinking(s, phase, 'completed'))
             thinkingPhaseRef.current = null
           }
-          // Real output resumed: the "Continuing the work" stage is over.
-          settleActivity('progress', 'completed')
-          assistantContent += u.text ?? ''
-          applySegments((s) => appendText(s, u.text ?? ''))
+          // Real output resumed: the "Continuing the work" / review stage is over.
+          settleStageRows()
+          const rawDelta = (u.text ?? '').replace(/<[｜|]DSML[｜|][\s\S]*$/g, '')
+          assistantContent += rawDelta
+          applySegments((s) => appendText(s, rawDelta))
           if (import.meta.env.DEV) deltas += 1
           // Streamlined UI: the streamed text itself IS the progress; no separate
           // "Generating your answer · N chars" line (reads as noise).
@@ -1107,8 +1145,8 @@ export function ChatPageLocal() {
           // after a tool call appears as a new "Thinking" entry instead of
           // overwriting the first one (Copilot-style narrative).
           thinkingChars += (u.text ?? '').length
-          // Reasoning resumed: the "Continuing the work" stage is over.
-          settleActivity('progress', 'completed')
+          // Reasoning resumed: the "Continuing the work" / review stage is over.
+          settleStageRows()
           if (!thinkingPhaseRef.current) {
             thinkingPhaseRef.current = `thinking-${++thinkingPhaseSeq.current}`
             pushActivity({
@@ -1158,8 +1196,9 @@ export function ChatPageLocal() {
           // Surface them as their own timeline stage (a static label, never a
           // reprint of the answer) so the multi-stage pipeline is visible.
           if (u.activity === 'Verifying the answer' || u.activity === 'Reviewing the answer') {
+            settleStageRows()
             pushActivity({
-              id: 'review',
+              id: `review-${++thinkingPhaseSeq.current}`,
               kind: 'review',
               label: u.activity,
               status: 'active',
@@ -1167,10 +1206,11 @@ export function ChatPageLocal() {
             })
           } else if (u.activity === 'Continuing the work') {
             // The backend is starting another internal pass (it nudged the model
-            // to finish or continue). Show it as live progress so the turn never
-            // looks frozen on the last settled row.
+            // to finish or continue). Show it as a new latest progress row so the
+            // animated spinner is always on the latest line at the bottom.
+            settleStageRows()
             pushActivity({
-              id: 'progress',
+              id: `progress-${++thinkingPhaseSeq.current}`,
               kind: 'progress',
               label: 'Continuing the work',
               status: 'active',
@@ -1184,6 +1224,7 @@ export function ChatPageLocal() {
           )
         } else if (u.type === 'tool' && u.tool) {
           const tool = u.tool
+          settleStageRows()
           // A tool call ends the current reasoning phase: the next reasoning
           // (if any) is a NEW "Thinking" line, not a continuation of this one.
           if (thinkingPhaseRef.current) {
@@ -1263,6 +1304,18 @@ export function ChatPageLocal() {
           if (tool.name === 'begin_task_execution' && tool.status === 'success' && convId) {
             executionContractRef.current = executionContractRef.current ?? { id: `exec-tool-${tool.id}`, planId: '' }
           }
+          const rawOut = tool.display_result || tool.result
+          let parsedOutput: string | undefined
+          if (tool.status !== 'start' && rawOut) {
+            try {
+              const parsed = JSON.parse(rawOut) as Record<string, unknown>
+              parsedOutput = tool.name === 'run_command'
+                ? `$ ${String(tool.args?.command ?? '')}\nExit code: ${String(parsed.exit_code ?? 'not run')}\n\nSTDOUT\n${String(parsed.stdout ?? '')}\n\nSTDERR\n${String(parsed.stderr ?? parsed.error ?? '')}`
+                : JSON.stringify(parsed, null, 2)
+            } catch {
+              parsedOutput = rawOut
+            }
+          }
           pushActivity({
             id: `tool-${tool.id}`,
             kind,
@@ -1270,8 +1323,9 @@ export function ChatPageLocal() {
             // Surface failures/timeouts with their reason so an unlogged or stalled
             // tool is visible rather than a silent active entry.
             detail: tool.status === 'error'
-              ? (tool.display_result || tool.result ? toolErrorDetail(tool.name, tool.display_result || tool.result || '') : 'failed')
+              ? (rawOut ? toolErrorDetail(tool.name, rawOut) : 'failed')
               : undefined,
+            output: parsedOutput,
             status: tool.status === 'start' ? 'active' : tool.status === 'error' ? 'failed' : 'completed',
             startedAt: Date.now(),
           })
@@ -1485,7 +1539,7 @@ export function ChatPageLocal() {
                   role: 'assistant',
                   content: assistantContent,
                   createdAt: Date.now(),
-                  generation: { pending: false, truncated: true, incompleteReason: 'incomplete' },
+                  generation: { pending: false, truncated: true, incompleteReason: 'thinking_only' },
                 })
               } catch {
                 /* best-effort */
@@ -1500,7 +1554,7 @@ export function ChatPageLocal() {
                       pending: false,
                       thinkingActive: false,
                       outputTruncated: true,
-                      incompleteReason: 'incomplete',
+                      incompleteReason: 'thinking_only',
                     }
                   : m,
               ),
@@ -1854,7 +1908,7 @@ export function ChatPageLocal() {
         toast.error(msg)
         setMessages((prev) => prev.map((m) => (m.id === assistantId ? { ...m, streaming: false, pending: false, failed: true } : m)))
       },
-      { thinking_level: thinkingLevel, attachments: forwardedAttachments },
+      { thinking_level: thinkingLevel, auto_variant: autoVariant, attachments: forwardedAttachments },
     )
 
     stopRef.current = cancelFn
@@ -2170,6 +2224,7 @@ export function ChatPageLocal() {
         onPin={(id, pinned) => void handlePinned(id, pinned)}
         onArchive={(id, archived) => void handleArchived(id, archived)}
         onOpenSettings={() => setShowSettings(true)}
+        loading={loadingConversations}
       />
 
       <main className="flex h-full min-w-0 flex-1 flex-col bg-surface-0">
@@ -2194,7 +2249,7 @@ export function ChatPageLocal() {
         )}
 
         <div className="relative flex-1">
-          <div ref={scrollRef} onScroll={scroll.onScroll} className="absolute inset-0 overflow-y-auto">
+          <div ref={scrollRef} onScroll={scroll.onScroll} className="absolute inset-0 overflow-y-auto [overflow-anchor:none]">
             {showEmpty ? (
               <LocalEmptyState
                 onNew={() => void newConversation()}
@@ -2203,6 +2258,8 @@ export function ChatPageLocal() {
                   void newConversation().then(() => setDraftPrompt(prompt))
                 }}
               />
+            ) : loadingMessages && messages.length === 0 ? (
+              <MessageListSkeleton />
             ) : messages.length === 0 ? (
               <div className="flex h-full items-center justify-center text-sm text-ink-400">
                 Start a conversation below.
@@ -2213,6 +2270,7 @@ export function ChatPageLocal() {
                   <MessageBubble
                     key={m.id}
                     message={m}
+                    mediaAccountId={accountId}
                     streaming={m.streaming}
                     activityGroups={
                       activityOwnerRef.current !== null && String(m.id) === activityOwnerRef.current
@@ -2269,161 +2327,61 @@ export function ChatPageLocal() {
           <ContextIndicator data={contextInfo} />
         </div>
 
-        {/* TaskPanel: pinned above the composer, always visible while scrolling.
-            Disappears when there is no plan; a completed/cancelled plan shows
-            collapsed to a compact summary bar. */}
-        {taskPlan && (
-          <div className="shrink-0 border-t border-surface-2">
-            <div className="mx-auto w-full max-w-3xl px-4 py-2 lg:px-6">
-              <TaskPanel
-                plan={taskPlan}
-                onCancelPlan={(id) => void handleCancelPlan(id)}
-                defaultExpanded={['active', 'waiting_user'].includes(planStatusFromTasks(taskPlan))}
-              />
-            </div>
-          </div>
-        )}
+        {/* Unified Workspace: tasks + artifacts in one clean, collapsible strip.
+            Renders nothing when the conversation has neither, keeping an ordinary
+            chat clean. */}
+        <WorkspacePanel
+          plan={taskPlan}
+          onCancelPlan={(id) => void handleCancelPlan(id)}
+          artifacts={documents}
+          onPreview={(d) => setPreviewingDoc(d)}
+          onEdit={(d) => setEditingDoc({ name: d.name, content: d.content })}
+          onDownload={downloadDocument}
+          onDelete={(name) => void deleteDoc(name)}
+          editing={editingDoc}
+          onEditingContent={(name, content) => setEditingDoc({ name, content })}
+          onSaveEditing={() => void saveEditedDoc()}
+          onCancelEditing={() => setEditingDoc(null)}
+          defaultTab={taskPlan ? 'tasks' : 'artifacts'}
+        />
 
-        {/* Incomplete-execution banner: the model promised execution via
-            `begin_task_execution` but the turn ended with in-scope work unfinished.
-            Show remaining work + a clear Continue action rather than a silent success. */}
+        {/* Incomplete-execution notice: a compact, quiet inline line (not a chunky
+            full-width strip) so transient state doesn't crowd the workspace. */}
         {incompleteExecution && incompleteExecution.remaining.length > 0 && (
-          <div className="shrink-0 border-t border-amber-500/30 bg-amber-500/8">
-            <div className="mx-auto w-full max-w-3xl px-4 py-2 lg:px-6">
-              <div
-                className="flex flex-wrap items-center gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[12px] text-amber-700 dark:text-amber-400"
+          <div className="shrink-0 border-t border-amber-500/20 bg-amber-500/5">
+            <div className="mx-auto flex w-full max-w-3xl flex-wrap items-center gap-2 px-4 py-1.5 lg:px-6">
+              <AlertTriangle size={13} className="shrink-0 text-amber-500" />
+              <span className="min-w-0 flex-1 truncate text-[12px] text-amber-700 dark:text-amber-300">
+                {incompleteExecution.remaining.length} task
+                {incompleteExecution.remaining.length === 1 ? '' : 's'} still outstanding.
+              </span>
+              <button
+                type="button"
+                onClick={continueExecution}
+                className="shrink-0 rounded-full px-2.5 py-0.5 text-[11px] font-medium text-amber-700 hover:bg-amber-500/10 dark:text-amber-300"
                 data-testid="incomplete-execution"
               >
-                <AlertTriangle size={14} className="shrink-0" />
-                <span className="min-w-0">
-                  Work was started but not finished — {incompleteExecution.remaining.length} task
-                  {incompleteExecution.remaining.length === 1 ? '' : 's'} still outstanding.
-                </span>
-                <button
-                  type="button"
-                  onClick={continueExecution}
-                  className="ml-auto shrink-0 rounded-full border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 font-medium text-amber-700 hover:bg-amber-500/20 dark:text-amber-300"
-                  title="Keep executing the remaining tasks"
-                >
-                  Continue executing
-                </button>
-              </div>
+                Continue executing
+              </button>
             </div>
           </div>
         )}
 
-        {/* Reconnect banner: a mid-stream response survived a page refresh (persisted
-            `generation.pending`). Offer to resume it in place after reconnect. */}
+        {/* Reconnect notice: a compact, quiet inline line. */}
         {reconnectContinue && (
-          <div className="shrink-0 border-t border-brand-500/30 bg-brand-500/8">
-            <div className="mx-auto w-full max-w-3xl px-4 py-2 lg:px-6">
-              <div
-                className="flex flex-wrap items-center gap-2 rounded-lg border border-brand-500/30 bg-brand-500/10 px-3 py-2 text-[12px] text-brand-700 dark:text-brand-300"
-                data-testid="reconnect-continue"
+          <div className="shrink-0 border-t border-brand-500/20 bg-brand-500/5" data-testid="reconnect-continue">
+            <div className="mx-auto flex w-full max-w-3xl flex-wrap items-center gap-2 px-4 py-1.5 lg:px-6">
+              <span className="min-w-0 flex-1 truncate text-[12px] text-brand-700 dark:text-brand-300">
+                Your last response was still being written when this page refreshed. Resume here.
+              </span>
+              <button
+                type="button"
+                onClick={continueReconnect}
+                className="shrink-0 rounded-full px-2.5 py-0.5 text-[11px] font-medium text-brand-700 hover:bg-brand-500/10 dark:text-brand-300"
+                data-testid="reconnect-continue-btn"
               >
-                <AlertTriangle size={14} className="shrink-0" />
-                <span className="min-w-0">
-                  Your last response was still being written when this page refreshed. Resume it here.
-                </span>
-                <button
-                  type="button"
-                  onClick={continueReconnect}
-                  className="ml-auto shrink-0 rounded-full border border-brand-500/40 bg-brand-500/10 px-2.5 py-1 font-medium text-brand-700 hover:bg-brand-500/20 dark:text-brand-300"
-                  title="Resume the interrupted response in the same bubble"
-                  data-testid="reconnect-continue-btn"
-                >
-                  Continue
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* Persistent artifacts (agent/subagent file workspace): inline preview. */}
-        {documents.length > 0 && (
-          <div className="shrink-0 border-t border-surface-2">
-            <div className="mx-auto w-full max-w-3xl px-4 py-2 lg:px-6">
-              <div className="rounded-lg border border-brand-500/20 bg-surface-1 px-3 py-2" data-testid="documents-panel">
-                <div className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-ink-400">Artifacts</div>
-                <ul className="space-y-1">
-                  {documents.map((d) => (
-                    <li key={d.name} className="flex items-center gap-2">
-                      <FileText size={13} className="shrink-0 text-ink-400" />
-                      <span className="min-w-0 flex-1 truncate text-[12px] text-ink-800">{d.name}</span>
-                      <span className="rounded-full bg-surface-2 px-1.5 py-px text-[9px] uppercase tracking-wide text-ink-400">{kindLabel(d.kind)}</span>
-                      {methodForKind(d.kind) !== 'binary' && (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() => setPreviewingDoc(d)}
-                            className="rounded border border-surface-3 px-2 py-0.5 text-[11px] text-brand-600 hover:bg-surface-2 dark:text-brand-400"
-                            title="Preview"
-                            data-testid={`preview-${d.name}`}
-                          >
-                            Preview
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setEditingDoc({ name: d.name, content: d.content })}
-                            className="rounded border border-surface-3 px-2 py-0.5 text-[11px] text-ink-600 hover:bg-surface-2"
-                            title="Edit contents"
-                          >
-                            Edit
-                          </button>
-                        </>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => downloadDocument(d)}
-                        className="rounded border border-surface-3 px-2 py-0.5 text-[11px] text-ink-600 hover:bg-surface-2"
-                        title="Download file"
-                        data-testid={`download-${d.name}`}
-                      >
-                        Download
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void deleteDoc(d.name)}
-                        className="rounded border border-surface-3 px-2 py-0.5 text-[11px] text-ink-600 hover:bg-red-500/15 hover:text-red-600"
-                        title="Delete document"
-                        data-testid={`delete-${d.name}`}
-                      >
-                        Delete
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-                {editingDoc && (
-                  <div data-testid="doc-editor">
-                    <div className="mt-2 flex items-center gap-2 border-t border-surface-2 pt-2">
-                      <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-ink-800">{editingDoc.name}</span>
-                      <button
-                        type="button"
-                        onClick={() => void saveEditedDoc()}
-                        className="rounded bg-brand-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-brand-700"
-                        data-testid="doc-save"
-                      >
-                        Save
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setEditingDoc(null)}
-                        className="rounded border border-surface-3 px-2.5 py-1 text-[11px] text-ink-600 hover:bg-surface-2"
-                        data-testid="doc-cancel"
-                      >
-                        Cancel
-                      </button>
-                    </div>
-                    <textarea
-                      value={editingDoc.content}
-                      onChange={(e) => setEditingDoc({ name: editingDoc.name, content: e.target.value })}
-                      spellCheck={false}
-                      className="mt-2 h-40 w-full resize-y rounded-md border border-surface-3 bg-surface-2 p-2 font-mono text-[12px] text-ink-800 focus:border-brand-500 focus:outline-none"
-                      data-testid="doc-editor-textarea"
-                    />
-                  </div>
-                )}
-              </div>
+                Continue
+              </button>
             </div>
           </div>
         )}
@@ -2441,9 +2399,9 @@ export function ChatPageLocal() {
           models={models}
           model={model}
           onModelChange={setModel}
-          onSend={(c, t, a) => {
+          onSend={(c, t, v, a) => {
             setDraftPrompt('')
-            void sendMessage(c, t, a)
+            void sendMessage(c, t, v, a)
           }}
           onStop={stop}
           streaming={streaming && streamingConv === activeId}
@@ -2567,24 +2525,24 @@ function LocalEmptyState({ onNew, displayName, onExample }: LocalEmptyStateProps
     'Analyze a file or image',
   ]
   return (
-    <div className="flex h-full flex-col items-center justify-center px-6 text-center">
+    <div className="animate-fade-in flex h-full flex-col items-center justify-center px-6 text-center">
       <div className="mb-5 flex items-center justify-center">
-        <SingAIMark size={56} variant="idle" />
+        <SingAIMark size={58} variant="hover" />
       </div>
-      <h1 className="text-2xl font-semibold text-ink-900">Welcome{firstName ? `, ${firstName}` : ''}</h1>
+      <h1 className="text-2xl font-semibold tracking-tight text-ink-900">Welcome{firstName ? `, ${firstName}` : ''}</h1>
       <p className="mt-2 max-w-md text-[0.95rem] text-ink-500">What would you like to work on?</p>
-      <div className="mt-6 grid w-full max-w-xl grid-cols-1 gap-2 sm:grid-cols-2">
+      <div className="mt-7 grid w-full max-w-xl grid-cols-1 gap-2.5 sm:grid-cols-2">
         {examples.map((example) => (
           <button
             key={example}
             onClick={() => onExample(example)}
-            className="rounded-xl border border-surface-3 bg-surface-1 px-4 py-3 text-left text-sm text-ink-700 transition-colors hover:border-brand-400 hover:bg-surface-2"
+            className="rounded-xl border border-surface-3/90 bg-surface-1 px-4 py-3.5 text-left text-sm text-ink-700 shadow-[0_1px_2px_rgba(0,0,0,0.03)] transition-all duration-150 hover:-translate-y-0.5 hover:border-brand-400/70 hover:bg-surface-2/80 hover:text-ink-900 hover:shadow-sm"
           >
             {example}
           </button>
         ))}
       </div>
-      <button onClick={onNew} className="mt-5 inline-flex items-center gap-2 rounded-xl bg-brand-600 px-4 py-2.5 text-sm font-medium text-white transition-colors hover:bg-brand-500">
+      <button onClick={onNew} className="mt-6 inline-flex items-center gap-2 rounded-xl bg-brand-600 px-4 py-2.5 text-sm font-medium text-white shadow-sm transition-all duration-150 hover:bg-brand-500 active:scale-[0.98]">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
           <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2Z" />
           <path d="M12 8v6" /><path d="M9 11h6" />

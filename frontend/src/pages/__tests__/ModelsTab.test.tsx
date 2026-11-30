@@ -113,14 +113,14 @@ describe('Admin Auto tab', () => {
     renderAdmin()
 
     await user.click(screen.getByRole('button', { name: 'Auto' }))
-    expect(await screen.findByText('Effort profile')).toBeInTheDocument()
-    // The Auto tab has several selects; target the global effort profile by label.
-    await user.selectOptions(screen.getByLabelText('Effort profile'), 'reasoning')
+    expect(await screen.findByText('Auto variant')).toBeInTheDocument()
+    // The Auto tab has several selects; target the global variant by label.
+    await user.selectOptions(screen.getByLabelText('Variant'), 'strong')
     await user.click(screen.getByRole('button', { name: 'Save Auto settings' }))
 
     await waitFor(() => expect(adminApi.setAutoConfig).toHaveBeenCalled())
     expect(adminApi.setAutoConfig.mock.calls[0][0]).toMatchObject({
-      effort_profile: 'reasoning',
+      effort_profile: 'strong',
       candidate_count: 3,
       failover_enabled: true,
     })

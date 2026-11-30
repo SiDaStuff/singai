@@ -14,25 +14,41 @@ export function HomePage() {
             <div className="text-sm font-semibold text-ink-900">Sing AI</div>
             <div className="text-xs text-ink-400">One assistant. Many capabilities.</div>
           </div>
-          <a href="#/" className="text-sm text-brand-500 hover:underline">
-            Open Sing AI
-          </a>
+          <div className="flex items-center gap-3">
+            <a href="#/login" className="text-sm font-medium text-ink-600 transition-colors hover:text-ink-900">
+              Sign in
+            </a>
+            <a
+              href="#/register"
+              className="rounded-lg bg-brand-600 px-3.5 py-1.5 text-sm font-medium text-white transition-colors hover:bg-brand-500"
+            >
+              Get started
+            </a>
+          </div>
         </div>
       </header>
       <main className="mx-auto max-w-3xl px-6 py-10">
         <div className="flex flex-col items-center text-center">
-          <SingAIMark size={64} variant="idle" />
-          <h1 className="mt-5 text-3xl font-semibold text-ink-900">Sing AI</h1>
+          <SingAIMark size={64} variant="hover" />
+          <h1 className="mt-5 text-3xl font-semibold tracking-tight text-ink-900">Sing AI</h1>
           <p className="mt-3 max-w-xl text-[0.95rem] leading-relaxed text-ink-500">
             One assistant, many capabilities. Ask questions, analyze files, write and
             debug code, generate images, and run multi-step tasks — all in one place.
           </p>
-          <a
-            href="#/"
-            className="mt-7 inline-flex items-center rounded-xl bg-brand-600 px-5 py-2.5 text-sm font-medium text-white transition-colors hover:bg-brand-500"
-          >
-            Open Sing AI
-          </a>
+          <div className="mt-7 flex flex-wrap items-center justify-center gap-3">
+            <a
+              href="#/login"
+              className="inline-flex items-center rounded-xl bg-brand-600 px-5 py-2.5 text-sm font-medium text-white shadow-sm transition-colors hover:bg-brand-500"
+            >
+              Sign in
+            </a>
+            <a
+              href="#/register"
+              className="inline-flex items-center rounded-xl border border-surface-3 bg-surface-1 px-5 py-2.5 text-sm font-medium text-ink-800 transition-colors hover:bg-surface-2"
+            >
+              Create account
+            </a>
+          </div>
         </div>
 
         <section className="mt-12 grid grid-cols-1 gap-3 sm:grid-cols-3">

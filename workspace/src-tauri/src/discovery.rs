@@ -135,7 +135,7 @@ fn has_any(scan: &Scan, names: &[&str]) -> bool {
 
 /// Detect kinds from the scanned tree. Order matters: more specific stacks
 /// first (Rust+axum, Node+React/Vite), generic fallbacks last.
-pub fn detect(scan: &Scan) -> Vec<ProjectKind> {
+fn detect(scan: &Scan) -> Vec<ProjectKind> {
     let mut kinds: Vec<ProjectKind> = Vec::new();
 
     // ---- Rust / Cargo ----

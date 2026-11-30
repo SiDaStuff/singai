@@ -4,13 +4,35 @@
 // granted and enabled for, then picks the best one. Nothing here calls a model.
 // Every weight, tie-break and eligibility rule the router uses is editable here,
 // plus per-effort profiles so Low can prefer speed while Ultra prefers reasoning.
-import { useEffect, useState } from 'react'
-import { adminApi, type AdminModel, type AutoRouterConfig } from '../lib/api'
+import { useEffect, useRef, useState } from 'react'
+import {
+  adminApi,
+  type AdminModel,
+  type AutoRouterConfig,
+  type BenchmarkRunSummary,
+  type BenchmarkScoreEntry,
+} from '../lib/api'
 import { errorMessage } from '../lib/mutation'
 import { useToast } from '../lib/toast'
 
 const inputCls =
   'w-full rounded-lg border border-surface-3 bg-surface-0 px-2.5 py-1.5 text-sm text-ink-900 outline-none focus:border-brand-400'
+
+/** A thin 0..100 score bar (labeled with the numeric value). */
+function ScoreBar({ label, value, title }: { label: string; value: number; title: string }) {
+  const pct = Math.max(0, Math.min(100, value))
+  return (
+    <div className="min-w-0" title={title}>
+      <div className="mb-0.5 flex items-baseline justify-between gap-2">
+        <span className="text-[11px] font-medium text-ink-500">{label}</span>
+        <span className="text-[11px] tabular-nums text-ink-700">{pct.toFixed(0)}</span>
+      </div>
+      <div className="h-1.5 overflow-hidden rounded-full bg-surface-3">
+        <div className="h-full rounded-full bg-brand-500" style={{ width: `${pct}%` }} />
+      </div>
+    </div>
+  )
+}
 
 export function AutoTab() {
   const [config, setConfig] = useState<AutoRouterConfig | null>(null)
@@ -19,13 +41,70 @@ export function AutoTab() {
   const [models, setModels] = useState<AdminModel[]>([])
   const [approved, setApproved] = useState<number[]>([])
   const [approvedSaving, setApprovedSaving] = useState(false)
+  const [scores, setScores] = useState<BenchmarkScoreEntry[]>([])
+  const [probing, setProbing] = useState(false)
+  const [probeSummary, setProbeSummary] = useState<BenchmarkRunSummary | null>(null)
+  /** Live per-model benchmark progress (model_id → ticks while probing). */
+  const [probeProgress, setProbeProgress] = useState<
+    { model_id: number; passed: number; wrong: number; noReply: number; done: boolean }[]
+  >([])
+  /** The ranked, per-model result from the most recent streaming sweep. */
+  const [ranking, setRanking] = useState<
+    Array<{ model_id: number; speed: number; reliability: number; samples: number; avg_latency_ms: number | null; avg_tokens_per_sec: number | null }>
+  >([])
+  const cancelRef = useRef<(() => void) | null>(null)
   const toast = useToast()
+
+  const refreshScores = () => {
+    void adminApi.getBenchmarkScores().then(setScores).catch(() => setScores([]))
+  }
 
   useEffect(() => {
     void adminApi.getAutoConfig().then(setConfig).catch((e) => setError(errorMessage(e)))
     void adminApi.models().then(setModels).catch(() => setModels([]))
     void adminApi.getAutoModels().then(setApproved).catch(() => setApproved([]))
+    refreshScores()
   }, [])
+
+  /** Run a full benchmark sweep right now (real, cheap probe calls) with LIVE
+ *  progress streamed back: which model is being measured, pass/fail per probe,
+ *  and — on completion — the ranked per-model scores. */
+  const runProbes = () => {
+    setProbing(true)
+    setProbeSummary(null)
+    setRanking([])
+    setProbeProgress([])
+    cancelRef.current?.()
+    cancelRef.current = adminApi.streamBenchmarkNow({
+      onStart: (models) =>
+        setProbeProgress(models.map((m) => ({ model_id: m.model_id, passed: 0, wrong: 0, noReply: 0, done: false }))),
+      onProbe: (p) =>
+        setProbeProgress((cur) => {
+          // Map a model_ref (provider/identifier) back to its model id via `models`.
+          const m = models.find((x) => `${x.provider}/${x.model_identifier}` === p.model_ref)
+          const match = cur.find((row) => m ? row.model_id === m.id : false)
+          if (!match) return cur
+          const next = { ...match }
+          if (p.passed) next.passed += 1
+          else if (p.responded) next.wrong += 1
+          else next.noReply += 1
+          return cur.map((row) => (row.model_id === match.model_id ? next : row))
+        }),
+      onComplete: (r) => {
+        setProbeSummary(r.summary)
+        setRanking(r.ranking)
+        refreshScores()
+        toast.success('Benchmark complete')
+        setProbing(false)
+      },
+      onError: (e) => {
+        setError(errorMessage(e))
+        setProbing(false)
+      },
+    })
+  }
+
+  useEffect(() => () => cancelRef.current?.(), [])
 
   /** Add a model at the end of the priority list (lowest priority). */
   const addApproved = (id: number) => {
@@ -99,10 +178,10 @@ export function AutoTab() {
         })}
         className={inputCls}
       >
-        <option value="">Use global profile</option>
-        <option value="balanced">Balanced</option>
-        <option value="fast">Fast</option>
-        <option value="reasoning">Reasoning</option>
+        <option value="">Use global variant</option>
+        <option value="auto">Auto (balanced)</option>
+        <option value="strong">Strong (quality first)</option>
+        <option value="fast">Fast (speed + reliability)</option>
       </select>
     </label>
   )
@@ -222,18 +301,22 @@ export function AutoTab() {
       </section>
 
       <section className="space-y-3">
-        <h3 className="text-sm font-semibold text-ink-900">Global profile</h3>
+        <h3 className="text-sm font-semibold text-ink-900">Auto variant</h3>
+        <p className="text-[12px] text-ink-400">
+          The global default weighting Auto uses when a chat does not override it.
+          Users can also switch it per chat in the model selector.
+        </p>
         <div className="grid gap-4 sm:grid-cols-2">
           <label className="block text-sm">
-            <span className="mb-1 block font-medium text-ink-700">Effort profile</span>
+            <span className="mb-1 block font-medium text-ink-700">Variant</span>
             <select
               value={config.effort_profile}
               onChange={(e) => setConfig({ ...config, effort_profile: e.target.value as AutoRouterConfig['effort_profile'] })}
               className={inputCls}
             >
-              <option value="balanced">Balanced</option>
-              <option value="fast">Fast</option>
-              <option value="reasoning">Reasoning</option>
+              <option value="auto">Auto — balances speed, strength &amp; reliability</option>
+              <option value="strong">Strong — prioritizes strength (quality / capability)</option>
+              <option value="fast">Fast — prioritizes speed &amp; reliability</option>
             </select>
           </label>
           {num('candidate_count', 'Candidate count', 'How many ranked models to consider for failover.')}
@@ -243,7 +326,7 @@ export function AutoTab() {
       <section className="space-y-3">
         <h3 className="text-sm font-semibold text-ink-900">Per-effort overrides</h3>
         <p className="text-[12px] text-ink-400">
-          An override replaces the global profile for that effort level only.
+          An override replaces the default variant for that effort level only.
         </p>
         <div className="grid gap-4 sm:grid-cols-4">
           {profileSelect('low')}
@@ -298,7 +381,163 @@ export function AutoTab() {
         </p>
         <div className="grid gap-4 sm:grid-cols-2">
           {check('enforce_context_limits', 'Enforce model context limits', 'Avoids sending a turn to a model whose context window is too small.')}
+          {num('context_limit_tokens', 'Context budget cap (tokens)', 'Hard cap on the automatic routing context (default 500,000). No model is ever asked to exceed this.')}
           {num('context_reserve_output', 'Output reserve (tokens)', 'Space kept for the model’s response when checking the context window.')}
+        </div>
+      </section>
+
+      <section className="space-y-3">
+        <h3 className="text-sm font-semibold text-ink-900">Measured benchmark scores</h3>
+        <p className="text-[12px] text-ink-400">
+          Auto periodically sends the same fixed probe prompt to every enabled model
+          and measures how fast it replies (speed, tokens/sec) and how often it
+          COMPLETES within its retry budget without an error (reliability). Strength
+          ("how good the model is") is NOT measured by probes — you set it manually
+          on each model's catalog page. The scores below are added to the static
+          weights when ranking; a model with too few samples is ignored until it
+          has enough.
+        </p>
+
+        <div className="rounded-lg border border-surface-2">
+          {scores.length === 0 ? (
+            <div className="px-3 py-3 text-sm text-ink-400">
+              No benchmark data yet — run a sweep below to measure the enabled models.
+            </div>
+          ) : (
+            scores.map((s) => {
+              const m = models.find((x) => x.id === s.model_id)
+              return (
+                <div
+                  key={s.model_id}
+                  className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b border-surface-2 px-3 py-2 text-sm last:border-0"
+                >
+                  <span className="min-w-0 flex-1 truncate text-ink-700">
+                    {m ? m.display_name : `model #${s.model_id}`}
+                    {m && (
+                      <span className="ml-2 text-[10px] font-mono text-ink-400">
+                        {m.provider}/{m.model_identifier}
+                      </span>
+                    )}
+                  </span>
+                  <span className="w-36">
+                    <ScoreBar label="Speed" value={s.speed} title="Throughput (tokens/sec)" />
+                  </span>
+                  <span className="w-36">
+                    <ScoreBar label="Reliability" value={s.reliability} title="Completed within retry budget" />
+                  </span>
+                  <span className="w-28 text-right text-[11px] tabular-nums text-ink-400">
+                    {s.samples} samples
+                    {s.avg_latency_ms != null && (
+                      <span className="block">{(s.avg_latency_ms / 1000).toFixed(1)}s avg</span>
+                    )}
+                  </span>
+                </div>
+              )
+            })
+          )}
+        </div>
+
+        <div className="flex items-center gap-3">
+          <button
+            onClick={() => void runProbes()}
+            disabled={probing}
+            className="rounded-lg bg-brand-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-brand-500 disabled:opacity-50"
+          >
+            {probing ? 'Running probes…' : 'Run benchmark now'}
+          </button>
+          {probing && (
+            <button
+              onClick={() => cancelRef.current?.()}
+              className="rounded-lg border border-surface-3 px-3 py-1.5 text-sm text-ink-600 hover:bg-surface-2"
+            >
+              Stop
+            </button>
+          )}
+          {probeSummary && (
+            <span className="text-[12px] text-ink-500" data-testid="benchmark-summary">
+              {probeSummary.models} models · {probeSummary.probes} probes ·{' '}
+              {probeSummary.passed} passed · {probeSummary.failures} failed
+            </span>
+          )}
+        </div>
+
+        {/* Live per-model progress while probing (streamed from the sweep). */}
+        {probing && probeProgress.length > 0 && (
+          <div className="rounded-lg border border-surface-2" data-testid="benchmark-progress">
+            {probeProgress.map((row, i) => {
+              const m = models.find((x) => x.id === row.model_id)
+              return (
+                <div
+                  key={row.model_id}
+                  className="flex items-center gap-2 border-b border-surface-2 px-3 py-1.5 text-sm last:border-0"
+                >
+                  <span className="w-6 shrink-0 text-center text-[11px] tabular-nums text-ink-400">{i + 1}</span>
+                  <span className="min-w-0 flex-1 truncate text-ink-700">
+                    {m ? m.display_name : `model #${row.model_id}`}
+                  </span>
+                  <span className="text-[11px] tabular-nums text-ink-500" data-testid={`probe-tick-${row.model_id}`}>
+                    ✓ {row.passed} passed · ✗ {row.wrong} wrong · — {row.noReply} no reply
+                  </span>
+                </div>
+              )
+            })}
+          </div>
+        )}
+
+        {/* Ranked result: which model Auto will pick and how each scored. */}
+        {ranking.length > 0 && (
+          <div className="rounded-lg border border-surface-2" data-testid="benchmark-ranking">
+            <div className="border-b border-surface-2 px-3 py-2 text-sm font-semibold text-ink-900">
+              Auto's measured ranking
+            </div>
+            {ranking.map((r, i) => {
+              const m = models.find((x) => x.id === r.model_id)
+              const total = r.speed + r.reliability
+              return (
+                <div
+                  key={r.model_id}
+                  className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b border-surface-2 px-3 py-2 text-sm last:border-0"
+                >
+                  <span className="w-6 shrink-0 text-center text-[11px] tabular-nums text-ink-400">
+                    {i === 0 ? '★' : i + 1}
+                  </span>
+                  <span className="min-w-0 flex-1 truncate text-ink-700">
+                    {m ? m.display_name : `model #${r.model_id}`}
+                    {i === 0 && (
+                      <span className="ml-2 rounded-full bg-brand-500/15 px-2 py-px text-[10px] font-semibold text-brand-600">
+                        Auto pick
+                      </span>
+                    )}
+                  </span>
+                  <span className="w-24">
+                    <ScoreBar label="Speed" value={r.speed} title="Throughput (tokens/sec)" />
+                  </span>
+                  <span className="w-24">
+                    <ScoreBar label="Reliability" value={r.reliability} title="Completed within retry budget" />
+                  </span>
+                  <span className="w-28 text-right text-[11px] tabular-nums text-ink-400" title="Combined measured score (speed + reliability)">
+                    {total.toFixed(0)}/200 · {r.samples} samples
+                  </span>
+                </div>
+              )
+            })}
+          </div>
+        )}
+
+        <p className="text-[11px] text-ink-400">
+          Probing makes small real inference calls to each enabled model. The automatic
+          schedule sends one rotating probe per model every 10 minutes
+          (config: <code>SING_AUTO_PROBE_ENABLED</code>, default off);
+          this button runs a full sweep once immediately. Real user turns also feed the
+          speed and reliability scores, so the numbers improve without probing.
+        </p>
+
+        <div className="grid gap-4 sm:grid-cols-2">
+          {check('use_measured_scores', 'Use measured scores in ranking', 'Adds probe-measured speed + reliability to the static weights below. Strength is manual-only.')}
+          {num('min_samples_for_measured', 'Min samples to trust', 'A model needs at least this many probe samples before its scores count.')}
+          {num('strength_weight', 'Strength weight', 'Points added at score 100 for the model’s manual strength score.')}
+          {num('speed_weight', 'Speed weight', 'Points added at score 100 for tokens/sec.')}
+          {num('reliability_weight', 'Reliability weight', 'Points added at score 100 for completing within the retry budget.')}
         </div>
       </section>
 

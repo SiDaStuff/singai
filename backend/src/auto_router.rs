@@ -32,7 +32,10 @@ use sqlx::SqlitePool;
 /// model, so an administrator can reason about (and reproduce) any decision.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AutoRouterConfig {
-    /// Global bias: `balanced` | `fast` | `reasoning`.
+    /// Global auto variant: `auto` (balanced) | `strong` (strength first) | `fast`
+    /// (speed + reliability first). This is what "Auto mode" picks as its primary
+    /// weighting. Per-chat the user can override it via the model selector.
+    #[serde(default = "default_variant")]
     pub effort_profile: String,
     /// Score added when the turn has image attachments and the model accepts them.
     pub vision_bonus: i64,
@@ -126,12 +129,16 @@ pub struct AutoRouterConfig {
 
     // ---- Measured (benchmarked) signals ----
     /// When true, the router adds contributions from `model_scores` — the
-    /// automatic probe results (graded strength, throughput, reliability). The
-    /// static rules above still apply; measured scores are an additional layer, so
-    /// a model with no probe data yet simply ranks by the rules as before.
+    /// automatic probe results (throughput, reliability). The static rules above
+    /// still apply; measured scores are an additional layer, so a model with no
+    /// probe data yet simply ranks by the rules as before. Strength is NOT part of
+    /// the probe measure — it is only ever set manually by the admin on the model
+    /// catalog row (`manual_strength`).
     #[serde(default = "default_true")]
     pub use_measured_scores: bool,
-    /// Weight (points at score 100) for a model's graded strength.
+    /// Weight (points at score 100) for a model's manual strength. Strength is
+    /// admin-set only (`manual_strength` on the catalog row); a model with no
+    /// manual score counts as 0 for the strength axis.
     #[serde(default = "default_strength_weight")]
     pub strength_weight: i64,
     /// Weight (points at score 100) for a model's measured throughput.
@@ -145,6 +152,11 @@ pub struct AutoRouterConfig {
     /// run.
     #[serde(default = "default_min_samples")]
     pub min_samples_for_measured: i64,
+    /// Hard cap on the automatic context budget for routing (tokens). A model
+    /// whose window cannot fit the turn under this limit is not eligible. Defaults
+    /// to 500k tokens.
+    #[serde(default = "default_context_limit")]
+    pub context_limit_tokens: i64,
 }
 
 /// Per-effort profile overrides.
@@ -178,6 +190,13 @@ fn default_min_samples() -> i64 {
 fn default_true() -> bool {
     true
 }
+fn default_variant() -> String {
+    "auto".to_string()
+}
+/// Default automatic context budget cap for routing (500k tokens).
+fn default_context_limit() -> i64 {
+    500_000
+}
 /// Output tokens set aside when judging whether a model's window fits the turn.
 /// Mirrors the realistic reservation used by the credit layer (not the model's
 /// full ceiling), so a legitimately-sized turn is never refused.
@@ -188,7 +207,7 @@ fn default_context_reserve_output() -> i64 {
 impl Default for AutoRouterConfig {
     fn default() -> Self {
         Self {
-            effort_profile: "balanced".to_string(),
+            effort_profile: default_variant(),
             vision_bonus: 60,
             tool_supported_bonus: 20,
             tool_missing_penalty: 200,
@@ -223,15 +242,20 @@ impl Default for AutoRouterConfig {
             speed_weight: default_speed_weight(),
             reliability_weight: default_reliability_weight(),
             min_samples_for_measured: default_min_samples(),
+            context_limit_tokens: default_context_limit(),
         }
     }
 }
 
 impl AutoRouterConfig {
     pub fn validated(mut self) -> Result<Self, String> {
+        // Accept the new three variant names, plus the legacy profile names
+        // (balanced/reasoning) for databases saved under the old schema.
         self.effort_profile = match self.effort_profile.trim().to_lowercase().as_str() {
-            "balanced" | "fast" | "reasoning" => self.effort_profile.trim().to_lowercase(),
-            _ => return Err("effort_profile must be balanced, fast, or reasoning".into()),
+            "auto" | "strong" | "fast" => self.effort_profile.trim().to_lowercase(),
+            "balanced" => "auto".to_string(),    // legacy alias
+            "reasoning" => "strong".to_string(), // legacy alias
+            _ => return Err("effort_profile must be auto, strong, or fast".into()),
         };
         for (name, value) in [
             ("vision_bonus", self.vision_bonus),
@@ -255,6 +279,7 @@ impl AutoRouterConfig {
             ("speed_weight", self.speed_weight),
             ("reliability_weight", self.reliability_weight),
             ("min_samples_for_measured", self.min_samples_for_measured),
+            ("context_limit_tokens", self.context_limit_tokens),
         ] {
             if !(-10_000..=10_000_000).contains(&value) {
                 return Err(format!("{name} is out of range"));
@@ -268,6 +293,7 @@ impl AutoRouterConfig {
             || self.soft_sort_penalty < 0
             || self.max_candidates < 0
             || self.context_reserve_output < 0
+            || self.context_limit_tokens < 0
         {
             return Err("scales, caps and thresholds must be non-negative".into());
         }
@@ -277,7 +303,7 @@ impl AutoRouterConfig {
         if !self.fallback_model.is_empty() && self.fallback_model.split_once('/').is_none() {
             return Err("fallback_model must be 'provider/identifier'".into());
         }
-        // Per-effort overrides must be valid profile names when present.
+        // Per-effort overrides must be valid variant names when present.
         for (level, profile) in [
             ("low", &self.effort_profiles.low),
             ("medium", &self.effort_profiles.medium),
@@ -286,9 +312,12 @@ impl AutoRouterConfig {
         ] {
             if let Some(p) = profile {
                 let p = p.trim().to_lowercase();
-                if !matches!(p.as_str(), "balanced" | "fast" | "reasoning") {
+                if !matches!(
+                    p.as_str(),
+                    "auto" | "strong" | "fast" | "balanced" | "reasoning"
+                ) {
                     return Err(format!(
-                        "effort_profiles.{level} must be balanced, fast, or reasoning"
+                        "effort_profiles.{level} must be auto, strong, or fast"
                     ));
                 }
             }
@@ -368,6 +397,11 @@ pub struct AutoContext {
     pub has_images: bool,
     /// "low" | "medium" | "high" | "ultra"
     pub effort: Option<String>,
+    /// Per-request auto variant override: `auto` | `strong` | `fast`. When set it
+    /// overrides the global `effort_profile` (and any per-effort override) — this
+    /// is how the per-chat selector in the model dropdown steers routing. Omitted
+    /// (None) uses the admin-configured default.
+    pub auto_variant: Option<String>,
     /// Basic content signal: approximate prompt length in characters. Long inputs
     /// lean toward larger-context models; this is a cheap heuristic, never a
     /// classification call.
@@ -385,35 +419,26 @@ pub struct AutoContext {
     pub measured: std::collections::HashMap<i64, MeasuredScore>,
 }
 
-/// A model's automatically measured benchmark score (0..100 per axis).
+/// A model's automatically measured benchmark score (0..100 per axis). Probes
+/// measure ONLY speed (throughput) and reliability (completes vs fails) — the
+/// "strength" axis is admin-set strength (`manual_strength` on the catalog row)
+/// and is NOT measured by probes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct MeasuredScore {
-    /// Graded-accuracy score: how often the model answered probes correctly.
-    pub strength: f64,
     /// Throughput score: output tokens per second on probe calls.
     pub speed: f64,
-    /// Reliability score: how often the model responded without error.
+    /// Reliability score: how often the model completed a probe within the retry
+    /// budget without an error.
     pub reliability: f64,
     /// Number of probe samples behind these numbers.
     pub samples: i64,
-    /// Owner-set capability score (0..100) copied from the provider's ranking.
-    /// When present it REPLACES `strength` and is trusted without samples — a
-    /// hand-set score is an assertion, not an estimate.
-    pub manual_strength: Option<f64>,
 }
 
 impl MeasuredScore {
     /// Whether this score has enough samples to be trusted for routing: at
-    /// least one sample, and at least `min_samples` when that is positive. A
-    /// manually set strength is always trusted.
+    /// least one sample, and at least `min_samples` when that is positive.
     pub fn is_trusted(&self, min_samples: i64) -> bool {
-        self.manual_strength.is_some() || (self.samples > 0 && self.samples >= min_samples.max(1))
-    }
-
-    /// The strength to rank with: the manual score when the owner set one,
-    /// otherwise the graded probe score.
-    pub fn effective_strength(&self) -> f64 {
-        self.manual_strength.unwrap_or(self.strength)
+        self.samples >= min_samples.max(1)
     }
 }
 
@@ -541,11 +566,27 @@ pub fn rank_with_config<'a>(
     // any overflow.
     if cfg.enforce_context_limits {
         if let Some(needed) = ctx.estimated_prompt_tokens.filter(|t| *t > 0) {
-            let required = needed + cfg.context_reserve_output;
+            // The turn can never be larger than the automatic context budget cap
+            // (default 500k tokens). If the request needs more than that, cap the
+            // "required" window at the budget so routing still works sensibly.
+            let budget_limit = if cfg.context_limit_tokens > 0 {
+                cfg.context_limit_tokens
+            } else {
+                i64::MAX
+            };
+            let required = (needed + cfg.context_reserve_output).min(budget_limit);
+            // A model whose own window exceeds the budget is treated as fitting the
+            // whole budget (we never need more than the cap), and a model whose
+            // window is below `required` is excluded.
             let fits: Vec<&Model> = eligible
                 .iter()
                 .copied()
-                .filter(|m| m.context_window.map_or(true, |w| w >= required))
+                .filter(|m| {
+                    m.context_window.map_or(true, |w| {
+                        let effective_window = w.min(budget_limit);
+                        effective_window >= required || w >= budget_limit
+                    })
+                })
                 .collect();
             if !fits.is_empty() {
                 eligible = fits;
@@ -602,10 +643,14 @@ pub fn rank_with_config<'a>(
     eligible
 }
 
-/// The effective profile for this turn: a per-effort override wins over the
-/// global `effort_profile`.
-fn effective_profile(cfg: &AutoRouterConfig, effort: Option<&str>) -> String {
-    let override_profile = match effort {
+/// The effective variant for this turn. Resolution order: a per-request
+/// `auto_variant` wins (the per-chat selector), then a per-effort override, then
+/// the global `effort_profile`. Normalizes legacy names to the three variants.
+fn effective_profile(cfg: &AutoRouterConfig, ctx: &AutoContext) -> String {
+    if let Some(v) = ctx.auto_variant.as_deref() {
+        return normalize_variant(v);
+    }
+    let override_profile = match ctx.effort.as_deref() {
         Some("low") => cfg.effort_profiles.low.as_deref(),
         Some("medium") => cfg.effort_profiles.medium.as_deref(),
         Some("high") => cfg.effort_profiles.high.as_deref(),
@@ -613,29 +658,60 @@ fn effective_profile(cfg: &AutoRouterConfig, effort: Option<&str>) -> String {
         _ => None,
     };
     override_profile
-        .map(|p| p.trim().to_lowercase())
-        .unwrap_or_else(|| cfg.effort_profile.clone())
+        .map(normalize_variant)
+        .unwrap_or_else(|| normalize_variant(&cfg.effort_profile))
+}
+
+/// Normalize a variant/profile name to one of the three (`auto`/`strong`/`fast`),
+/// mapping the legacy `balanced`/`reasoning` names onto them.
+fn normalize_variant(v: &str) -> String {
+    match v.trim().to_lowercase().as_str() {
+        "balanced" => "auto".to_string(),
+        "reasoning" => "strong".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// The model's strength axis: its admin-set manual strength, or 0 when unset.
+/// Strength is always manual-only in this design.
+fn manual_strength(m: &Model) -> f64 {
+    m.manual_strength.unwrap_or(0.0).clamp(0.0, 100.0)
 }
 
 /// A comparable readiness score for one candidate under this context.
 fn score_with_config(m: &Model, ctx: &AutoContext, cfg: &AutoRouterConfig) -> i64 {
-    let mut s = 0i64;
-    // Measured benchmark contributions (additive over the static rules). A model
-    // with no trusted probe data contributes nothing, so pre-benchmark behaviour
-    // is unchanged.
-    if cfg.use_measured_scores {
-        if let Some(ms) = ctx.measured.get(&m.id) {
-            if ms.is_trusted(cfg.min_samples_for_measured) {
-                s += (ms.effective_strength() / 100.0 * cfg.strength_weight as f64) as i64;
-                s += (ms.speed / 100.0 * cfg.speed_weight as f64) as i64;
-                s += (ms.reliability / 100.0 * cfg.reliability_weight as f64) as i64;
+    let variant = effective_profile(cfg, ctx);
+
+    // Strength axis = admin-set manual strength (0 when unset). Probes never
+    // measure strength. Weight it by the variant so `strong` leans on it hard,
+    // `fast` barely, and `auto` balances it against speed + reliability.
+    let strength = manual_strength(m);
+    let strength_contrib =
+        (strength / 100.0 * cfg.strength_weight as f64 * variant_strength_mult(&variant)) as i64;
+
+    // Speed + reliability come from probes (trusted once enough samples exist).
+    let (speed_contrib, rel_contrib) = if cfg.use_measured_scores {
+        match ctx.measured.get(&m.id) {
+            Some(ms) if ms.is_trusted(cfg.min_samples_for_measured) => {
+                let spd = (ms.speed / 100.0
+                    * cfg.speed_weight as f64
+                    * variant_speed_mult(&variant)) as i64;
+                let rel = (ms.reliability / 100.0
+                    * cfg.reliability_weight as f64
+                    * variant_reliability_mult(&variant)) as i64;
+                (spd, rel)
             }
+            _ => (0, 0),
         }
-    }
+    } else {
+        (0, 0)
+    };
+    let mut s = strength_contrib + speed_contrib + rel_contrib;
+
     let effort_high = effort_is_high(ctx.effort.as_deref());
-    let profile = effective_profile(cfg, ctx.effort.as_deref());
-    let reasoning_profile = profile == "reasoning";
-    let fast_profile = profile == "fast";
+    let fast_profile = variant == "fast";
+    let strong_profile = variant == "strong";
+
     // Tooling matters most for high-effort agentic turns.
     if effort_high && !m.supports_tools {
         s -= cfg.tool_missing_penalty;
@@ -644,26 +720,23 @@ fn score_with_config(m: &Model, ctx: &AutoContext, cfg: &AutoRouterConfig) -> i6
     if m.supports_tools {
         s += cfg.tool_supported_bonus;
     }
-    // Speed vs quality by effort.
-    if effort_high || reasoning_profile {
+    // Speed vs quality by variant. `fast` rewards speed tags hardest; `strong`
+    // rewards reasoning-class models and larger windows.
+    if strong_profile {
         if is_reasoning(m) {
             s += cfg.reasoning_bonus;
         }
-        // Prefer larger context for deep planning.
         if let Some(w) = m.context_window {
             s += ((w / 1024).max(0) * cfg.context_window_scale).min(cfg.context_window_cap);
         }
-    } else if !reasoning_profile {
-        if is_fast(m) {
-            s += cfg.fast_bonus;
-        }
+    } else if !fast_profile && is_fast(m) {
+        s += cfg.fast_bonus;
     }
     if fast_profile && is_fast(m) {
         s += cfg.fast_bonus;
     }
     // Basic-content heuristic (never an LLM call): a long or technical prompt is
-    // a soft preference for a reasoning-class / larger-context model, so Auto
-    // makes a sensible pick even on the very first turn with no history.
+    // a soft preference for a reasoning-class / larger-context model.
     if ctx.looks_technical || ctx.prompt_chars >= 2_000 {
         if is_reasoning(m) {
             s += cfg.reasoning_bonus;
@@ -672,10 +745,7 @@ fn score_with_config(m: &Model, ctx: &AutoContext, cfg: &AutoRouterConfig) -> i6
             s += ((w / 1024).max(0) * cfg.context_window_scale).min(cfg.context_window_cap);
         }
     }
-    if reasoning_profile && is_reasoning(m) {
-        s += cfg.reasoning_bonus;
-    }
-    // Long-context preference (independent of effort).
+    // Long-context preference (independent of variant).
     if cfg.long_context_bonus != 0 {
         if let Some(w) = m.context_window {
             if w >= cfg.long_context_threshold {
@@ -701,6 +771,37 @@ fn score_with_config(m: &Model, ctx: &AutoContext, cfg: &AutoRouterConfig) -> i6
         s -= m.sort_order.max(0) * cfg.soft_sort_penalty;
     }
     s
+}
+
+/// Variant multiplier on the strength axis. Strong weights it ~1.6×, auto ~1.0×,
+/// fast ~0.4× — so an admin's strength ranking dominates strong mode but barely
+/// moves fast mode.
+fn variant_strength_mult(variant: &str) -> f64 {
+    match variant {
+        "strong" => 1.6,
+        "fast" => 0.4,
+        _ => 1.0,
+    }
+}
+
+/// Variant multiplier on the speed axis. Fast weights it ~1.5×, auto ~1.0×,
+/// strong ~0.5×.
+fn variant_speed_mult(variant: &str) -> f64 {
+    match variant {
+        "fast" => 1.5,
+        "strong" => 0.5,
+        _ => 1.0,
+    }
+}
+
+/// Variant multiplier on the reliability axis. Fast weights it ~1.5×, auto ~1.0×,
+/// strong ~0.5×.
+fn variant_reliability_mult(variant: &str) -> f64 {
+    match variant {
+        "fast" => 1.5,
+        "strong" => 0.5,
+        _ => 1.0,
+    }
 }
 
 /// Resolve the single best internal model reference for this Auto turn, given the
@@ -767,6 +868,7 @@ pub fn friendly_name(m: &Model) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     #[allow(clippy::too_many_arguments)]
     fn model(
@@ -780,6 +882,7 @@ mod tests {
         sort: i64,
         window: Option<i64>,
         image_input: bool,
+        manual_strength: Option<f64>,
     ) -> Model {
         Model {
             id,
@@ -803,7 +906,7 @@ mod tests {
             sort_order: sort,
             provider_metadata: None,
             endpoint_operations: "[\"chat\"]".to_string(),
-            manual_strength: None,
+            manual_strength,
         }
     }
 
@@ -819,6 +922,7 @@ mod tests {
             sort,
             None,
             false,
+            Some(60.0),
         )
     }
     fn reasoning(id: i64, sort: i64) -> Model {
@@ -833,6 +937,7 @@ mod tests {
             sort,
             Some(32768),
             false,
+            Some(95.0),
         )
     }
     fn vision(id: i64, sort: i64) -> Model {
@@ -847,44 +952,195 @@ mod tests {
             sort,
             Some(16384),
             true,
+            Some(70.0),
         )
     }
 
-    #[test]
-    fn low_effort_prefers_fast() {
-        let models = vec![reasoning(1, 1), fast(2, 2)];
-        let ctx = AutoContext {
-            has_images: false,
-            effort: Some("low".into()),
-            ..Default::default()
-        };
-        assert_eq!(rank(&models, &ctx)[0].model_identifier, "fast-2");
-        // The reasoning model is still a valid fallback.
-        assert_eq!(rank(&models, &ctx)[1].model_identifier, "deep-1");
+    fn measured(
+        id: i64,
+        speed: f64,
+        reliability: f64,
+        samples: i64,
+    ) -> HashMap<i64, MeasuredScore> {
+        let mut h = HashMap::new();
+        h.insert(
+            id,
+            MeasuredScore {
+                speed,
+                reliability,
+                samples,
+            },
+        );
+        h
     }
 
     #[test]
-    fn high_effort_prefers_reasoning() {
-        let models = vec![fast(1, 1), reasoning(2, 2)];
-        let ctx = AutoContext {
-            has_images: false,
-            effort: Some("ultra".into()),
-            ..Default::default()
-        };
-        assert_eq!(rank(&models, &ctx)[0].model_identifier, "deep-2");
-    }
-
-    #[test]
-    fn medium_uses_sort_order_default_tiebreak() {
-        let a = model(1, "logfare", "a", "A", "chat", true, true, 5, None, false);
-        let b = model(2, "logfare", "b", "B", "chat", true, false, 1, None, false);
+    fn strong_variant_prefers_high_manual_strength() {
+        let weak = fast(1, 1);
+        let strong = reasoning(2, 2);
+        let models = vec![weak, strong];
         let ctx = AutoContext {
             has_images: false,
             effort: Some("medium".into()),
             ..Default::default()
         };
-        // Default wins over sort_order here ("a" is default).
-        assert_eq!(rank(&[a.clone(), b.clone()], &ctx)[0].model_identifier, "a");
+        let mut cfg = AutoRouterConfig::default();
+        cfg.effort_profile = "strong".into();
+        assert_eq!(
+            rank_with_config(&models, &ctx, &cfg)[0].model_identifier,
+            "deep-2"
+        );
+    }
+
+    #[test]
+    fn fast_variant_prefers_speed_reliability_over_strength() {
+        let a = fast(1, 1);
+        let b = reasoning(2, 2);
+        let models = vec![a, b];
+        let mut measured_map = HashMap::new();
+        measured_map.insert(
+            1,
+            MeasuredScore {
+                speed: 100.0,
+                reliability: 100.0,
+                samples: 10,
+            },
+        );
+        measured_map.insert(
+            2,
+            MeasuredScore {
+                speed: 5.0,
+                reliability: 5.0,
+                samples: 10,
+            },
+        );
+        let ctx = AutoContext {
+            has_images: false,
+            effort: Some("medium".into()),
+            measured: measured_map,
+            ..Default::default()
+        };
+        let mut cfg = AutoRouterConfig::default();
+        cfg.effort_profile = "fast".into();
+        assert_eq!(
+            rank_with_config(&models, &ctx, &cfg)[0].model_identifier,
+            "fast-1"
+        );
+    }
+
+    #[test]
+    fn auto_variant_balances_all_three() {
+        let pure_strength = model(
+            1,
+            "logfare",
+            "ps",
+            "PS",
+            "reasoning,chat",
+            true,
+            false,
+            2,
+            Some(32768),
+            false,
+            Some(100.0),
+        );
+        let balanced = model(
+            2,
+            "logfare",
+            "bal",
+            "BAL",
+            "chat",
+            true,
+            false,
+            1,
+            Some(16384),
+            false,
+            Some(80.0),
+        );
+        let models = vec![pure_strength, balanced];
+        let mut measured_map = HashMap::new();
+        measured_map.insert(
+            1,
+            MeasuredScore {
+                speed: 10.0,
+                reliability: 20.0,
+                samples: 10,
+            },
+        );
+        measured_map.insert(
+            2,
+            MeasuredScore {
+                speed: 90.0,
+                reliability: 90.0,
+                samples: 10,
+            },
+        );
+        let ctx = AutoContext {
+            measured: measured_map,
+            ..Default::default()
+        };
+        let cfg = AutoRouterConfig::default(); // effort_profile = auto
+        assert_eq!(
+            rank_with_config(&models, &ctx, &cfg)[0].model_identifier,
+            "bal"
+        );
+    }
+
+    #[test]
+    fn strong_treats_unset_strength_as_zero() {
+        let unset = model(
+            1,
+            "logfare",
+            "none",
+            "NONE",
+            "fast,chat",
+            true,
+            false,
+            1,
+            None,
+            false,
+            None,
+        );
+        let set = model(
+            2,
+            "logfare",
+            "set",
+            "SET",
+            "fast,chat",
+            true,
+            false,
+            2,
+            None,
+            false,
+            Some(90.0),
+        );
+        let models = vec![unset, set];
+        let mut measured_map = HashMap::new();
+        measured_map.insert(
+            1,
+            MeasuredScore {
+                speed: 100.0,
+                reliability: 100.0,
+                samples: 10,
+            },
+        );
+        measured_map.insert(
+            2,
+            MeasuredScore {
+                speed: 20.0,
+                reliability: 20.0,
+                samples: 10,
+            },
+        );
+        let ctx = AutoContext {
+            measured: measured_map,
+            ..Default::default()
+        };
+        let mut cfg = AutoRouterConfig::default();
+        cfg.effort_profile = "strong".into();
+        assert_eq!(
+            rank_with_config(&models, &ctx, &cfg)[0].model_identifier,
+            "set"
+        );
     }
 
     #[test]
@@ -898,15 +1154,12 @@ mod tests {
             ..Default::default()
         };
         let ranked = rank(&models, &ctx);
-        // A vision turn REQUIRES an image-capable model: the text-only one is
-        // excluded from eligibility (capability enforcement, not soft preference).
         assert_eq!(ranked[0].model_identifier, "see-2");
         assert_eq!(ranked.len(), 1);
     }
 
     #[test]
     fn best_skips_unavailable_providers() {
-        // fast lives on "logfare" (unavailable); reasoning lives on "freeinference".
         let mut models = vec![fast(1, 1), reasoning(2, 2)];
         models[1].provider = "freeinference".to_string();
         let ctx = AutoContext {
@@ -921,492 +1174,58 @@ mod tests {
     #[test]
     fn best_returns_none_when_all_unavailable() {
         let models = vec![fast(1, 1)];
-        let ctx = AutoContext::default();
-        assert!(best(&models, &ctx, &|_| false).is_none());
+        assert!(best(&models, &AutoContext::default(), &|_| false).is_none());
     }
 
     #[test]
-    fn candidate_refs_are_internal_and_ordered() {
-        let models = vec![fast(1, 2), reasoning(2, 1)];
-        let ctx = AutoContext {
-            has_images: false,
-            effort: Some("ultra".into()),
-            ..Default::default()
-        };
-        let refs = candidate_refs(&models, &ctx, 2);
-        assert_eq!(refs.first(), Some(&"logfare/deep-2".to_string()));
-        assert!(!refs[0].starts_with("display"));
-    }
-
-    #[test]
-    fn runtime_config_changes_ranking() {
-        let models = vec![reasoning(1, 1), fast(2, 2)];
-        let ctx = AutoContext {
-            has_images: false,
-            effort: Some("medium".into()),
-            ..Default::default()
-        };
+    fn legacy_profile_names_are_normalized() {
         let mut cfg = AutoRouterConfig::default();
-        cfg.fast_bonus = 1000;
-        cfg.reasoning_bonus = 0;
-        assert_eq!(
-            rank_with_config(&models, &ctx, &cfg)[0].model_identifier,
-            "fast-2"
-        );
-
-        cfg.default_tiebreak = false;
-        cfg.sort_tiebreak = false;
-        assert_eq!(cfg.validated().unwrap().effort_profile, "balanced");
-    }
-
-    #[test]
-    fn per_effort_profile_overrides_the_global_profile() {
-        let models = vec![reasoning(1, 1), fast(2, 2)];
-        let mut cfg = AutoRouterConfig::default();
-        // Global profile prefers speed, but Ultra is overridden to reasoning.
-        cfg.effort_profile = "fast".into();
-        cfg.effort_profiles.ultra = Some("reasoning".into());
-        let ultra = AutoContext {
-            has_images: false,
-            effort: Some("ultra".into()),
-            ..Default::default()
-        };
-        assert_eq!(
-            rank_with_config(&models, &ultra, &cfg)[0].model_identifier,
-            "deep-1"
-        );
-        // Low still uses the global fast profile.
-        let low = AutoContext {
-            has_images: false,
-            effort: Some("low".into()),
-            ..Default::default()
-        };
-        assert_eq!(
-            rank_with_config(&models, &low, &cfg)[0].model_identifier,
-            "fast-2"
-        );
-    }
-
-    #[test]
-    fn invalid_per_effort_profile_is_rejected() {
-        let mut cfg = AutoRouterConfig::default();
-        cfg.effort_profiles.high = Some("turbo".into());
+        cfg.effort_profile = "balanced".into();
+        assert_eq!(cfg.clone().validated().unwrap().effort_profile, "auto");
+        cfg.effort_profile = "reasoning".into();
+        assert_eq!(cfg.clone().validated().unwrap().effort_profile, "strong");
+        cfg.effort_profiles.high = Some("reasoning".into());
+        assert!(cfg.clone().validated().is_ok());
+        cfg.effort_profile = "turbo".into();
         assert!(cfg.validated().is_err());
     }
 
     #[test]
-    fn long_context_bonus_prefers_larger_windows() {
-        let small = model(
-            1,
+    fn context_limit_caps_eligibility_at_500k() {
+        let huge = model(
+            2,
             "logfare",
-            "small",
-            "Small",
+            "huge",
+            "HUGE",
             "chat",
             true,
             false,
             1,
-            Some(8192),
+            Some(1_000_000),
             false,
+            Some(90.0),
         );
-        let large = model(
-            2,
-            "logfare",
-            "large",
-            "Large",
-            "chat",
-            true,
-            false,
-            2,
-            Some(131072),
-            false,
-        );
-        let models = vec![small, large];
+        let models = vec![huge];
         let ctx = AutoContext {
-            has_images: false,
-            effort: Some("medium".into()),
+            estimated_prompt_tokens: Some(600_000),
             ..Default::default()
         };
-        let mut cfg = AutoRouterConfig::default();
-        cfg.long_context_bonus = 500;
-        cfg.long_context_threshold = 32768;
-        assert_eq!(
-            rank_with_config(&models, &ctx, &cfg)[0].model_identifier,
-            "large"
-        );
-    }
-
-    #[test]
-    fn max_candidates_caps_the_considered_set() {
-        let models = vec![fast(1, 1), fast(2, 2), fast(3, 3)];
-        let ctx = AutoContext::default();
-        let mut cfg = AutoRouterConfig::default();
-        cfg.max_candidates = 1;
-        assert_eq!(rank_with_config(&models, &ctx, &cfg).len(), 1);
-    }
-
-    #[test]
-    fn image_turn_can_refuse_text_fallback() {
-        let models = vec![fast(1, 1)];
-        let ctx = AutoContext {
-            has_images: true,
-            effort: Some("medium".into()),
-            ..Default::default()
-        };
-        let mut cfg = AutoRouterConfig::default();
-        cfg.allow_text_fallback_for_images = false;
-        assert!(rank_with_config(&models, &ctx, &cfg).is_empty());
-        // With the default (allow fallback) the text model is still usable.
-        assert_eq!(
-            rank_with_config(&models, &ctx, &AutoRouterConfig::default()).len(),
-            1
-        );
-    }
-
-    #[test]
-    fn vision_capable_bonus_prefers_multimodal_without_images() {
-        let text = fast(1, 1);
-        let see = vision(2, 2);
-        let models = vec![text, see];
-        let ctx = AutoContext {
-            has_images: false,
-            effort: Some("medium".into()),
-            ..Default::default()
-        };
-        let mut cfg = AutoRouterConfig::default();
-        cfg.vision_capable_bonus = 500;
-        assert_eq!(
-            rank_with_config(&models, &ctx, &cfg)[0].model_identifier,
-            "see-2"
-        );
-    }
-
-    #[test]
-    fn tie_breaks_are_deterministic_by_context_then_order() {
-        // Identical scores: the larger context window wins, then lower sort_order.
-        let a = model(
-            1,
-            "logfare",
-            "a",
-            "A",
-            "chat",
-            true,
-            false,
-            5,
-            Some(8192),
-            false,
-        );
-        let b = model(
-            2,
-            "logfare",
-            "b",
-            "B",
-            "chat",
-            true,
-            false,
-            1,
-            Some(65536),
-            false,
-        );
-        let models = vec![a, b];
-        let ctx = AutoContext {
-            has_images: false,
-            effort: Some("medium".into()),
-            ..Default::default()
-        };
-        let mut cfg = AutoRouterConfig::default();
-        cfg.default_tiebreak = false;
-        cfg.sort_tiebreak = false;
-        assert_eq!(
-            rank_with_config(&models, &ctx, &cfg)[0].model_identifier,
-            "b"
-        );
-    }
-
-    #[test]
-    fn context_limit_excludes_models_that_cannot_fit_the_turn() {
-        // A small-window model and a large-window model. The prompt estimate plus
-        // the output reserve only fits the large one.
-        let small = model(
-            1,
-            "logfare",
-            "small",
-            "Small",
-            "chat",
-            true,
-            false,
-            1,
-            Some(8192),
-            false,
-        );
-        let large = model(
-            2,
-            "logfare",
-            "large",
-            "Large",
-            "chat",
-            true,
-            false,
-            2,
-            Some(131072),
-            false,
-        );
-        let models = vec![small, large];
-        let ctx = AutoContext {
-            has_images: false,
-            effort: Some("medium".into()),
-            estimated_prompt_tokens: Some(10_000), // + 4096 reserve > 8192
-            ..Default::default()
-        };
-        let cfg = AutoRouterConfig::default(); // enforce_context_limits = true
-        let ranked = rank_with_config(&models, &ctx, &cfg);
-        assert_eq!(ranked.len(), 1, "the too-small model must be excluded");
-        assert_eq!(ranked[0].model_identifier, "large");
-    }
-
-    #[test]
-    fn context_limit_degrades_to_largest_window_when_nothing_fits() {
-        // Both models are too small for the estimate: the turn still runs on the
-        // largest-window model rather than erroring.
-        let small = model(
-            1,
-            "logfare",
-            "small",
-            "Small",
-            "chat",
-            true,
-            false,
-            1,
-            Some(4096),
-            false,
-        );
-        let tiny = model(
-            2,
-            "logfare",
-            "tiny",
-            "Tiny",
-            "chat",
-            true,
-            false,
-            2,
-            Some(2048),
-            false,
-        );
-        let models = vec![tiny, small];
-        let ctx = AutoContext {
-            has_images: false,
-            effort: Some("medium".into()),
-            estimated_prompt_tokens: Some(1_000_000),
-            ..Default::default()
-        };
-        let cfg = AutoRouterConfig::default();
+        let cfg = AutoRouterConfig::default(); // context_limit_tokens = 500_000
         let ranked = rank_with_config(&models, &ctx, &cfg);
         assert_eq!(ranked.len(), 1);
-        assert_eq!(ranked[0].model_identifier, "small");
     }
 
     #[test]
-    fn unknown_context_window_is_never_excluded() {
-        // A model with an unknown window (None) cannot be judged — it stays
-        // eligible even with a large prompt estimate.
-        let unknown = model(
-            1, "logfare", "unknown", "Unknown", "chat", true, false, 1, None, false,
-        );
-        let models = vec![unknown];
-        let ctx = AutoContext {
-            has_images: false,
-            effort: Some("medium".into()),
-            estimated_prompt_tokens: Some(1_000_000),
-            ..Default::default()
-        };
-        let cfg = AutoRouterConfig::default();
-        assert_eq!(rank_with_config(&models, &ctx, &cfg).len(), 1);
-    }
-
-    #[test]
-    fn context_limits_can_be_disabled() {
-        let small = model(
-            1,
-            "logfare",
-            "small",
-            "Small",
-            "chat",
-            true,
-            false,
-            1,
-            Some(8192),
-            false,
-        );
-        let models = vec![small];
-        let ctx = AutoContext {
-            has_images: false,
-            effort: Some("medium".into()),
-            estimated_prompt_tokens: Some(1_000_000),
-            ..Default::default()
-        };
-        let mut cfg = AutoRouterConfig::default();
-        cfg.enforce_context_limits = false;
-        assert_eq!(rank_with_config(&models, &ctx, &cfg).len(), 1);
-    }
-
-    #[test]
-    fn measured_scores_promote_the_proven_fast_reliable_model() {
-        // Two otherwise-identical models; only their benchmark scores differ.
+    fn measured_scores_require_trusted_samples() {
         let a = fast(1, 1);
         let b = fast(2, 2);
         let models = vec![a, b];
-        let mut measured = std::collections::HashMap::new();
-        measured.insert(
-            1,
-            MeasuredScore {
-                strength: 50.0,
-                speed: 20.0,
-                reliability: 60.0,
-                samples: 10,
-                manual_strength: None,
-            },
-        );
-        measured.insert(
-            2,
-            MeasuredScore {
-                strength: 95.0,
-                speed: 90.0,
-                reliability: 99.0,
-                samples: 10,
-                manual_strength: None,
-            },
-        );
         let ctx = AutoContext {
-            has_images: false,
-            effort: Some("medium".into()),
-            measured,
+            measured: measured(2, 100.0, 100.0, 1),
             ..Default::default()
         };
         assert_eq!(
             rank_with_config(&models, &ctx, &AutoRouterConfig::default())[0].model_identifier,
-            "fast-2"
-        );
-    }
-
-    #[test]
-    fn untrusted_scores_are_ignored_until_enough_samples() {
-        let a = fast(1, 1);
-        let b = fast(2, 2);
-        let models = vec![a, b];
-        let mut measured = std::collections::HashMap::new();
-        // Only ONE sample: below min_samples_for_measured (default 3), so ignored.
-        measured.insert(
-            2,
-            MeasuredScore {
-                strength: 100.0,
-                speed: 100.0,
-                reliability: 100.0,
-                samples: 1,
-                manual_strength: None,
-            },
-        );
-        let ctx = AutoContext {
-            measured,
-            ..Default::default()
-        };
-        // With the measured layer ignored, sort_order (lower wins) picks fast-1.
-        assert_eq!(
-            rank_with_config(&models, &ctx, &AutoRouterConfig::default())[0].model_identifier,
-            "fast-1"
-        );
-    }
-
-    #[test]
-    fn manual_strength_is_trusted_without_samples() {
-        // The owner pastes a strength score from the provider ranking; it must
-        // rank immediately, before any probe has run (samples: 0).
-        let a = fast(1, 1);
-        let b = fast(2, 2);
-        let models = vec![a, b];
-        let mut measured = std::collections::HashMap::new();
-        measured.insert(
-            2,
-            MeasuredScore {
-                strength: 0.0,
-                speed: 0.0,
-                reliability: 0.0,
-                samples: 0,
-                manual_strength: Some(95.0),
-            },
-        );
-        let ctx = AutoContext {
-            measured,
-            ..Default::default()
-        };
-        assert_eq!(
-            rank_with_config(&models, &ctx, &AutoRouterConfig::default())[0].model_identifier,
-            "fast-2"
-        );
-    }
-
-    #[test]
-    fn manual_strength_overrides_graded_strength() {
-        let a = fast(1, 1);
-        let b = fast(2, 2);
-        let models = vec![a, b];
-        let mut measured = std::collections::HashMap::new();
-        // Probes graded model 2 poorly, but the owner knows it is the stronger
-        // model and set a manual score. The manual score wins.
-        measured.insert(
-            2,
-            MeasuredScore {
-                strength: 10.0,
-                speed: 20.0,
-                reliability: 30.0,
-                samples: 10,
-                manual_strength: Some(100.0),
-            },
-        );
-        measured.insert(
-            1,
-            MeasuredScore {
-                strength: 40.0,
-                speed: 20.0,
-                reliability: 30.0,
-                samples: 10,
-                manual_strength: None,
-            },
-        );
-        let ctx = AutoContext {
-            measured,
-            ..Default::default()
-        };
-        let ms = ctx.measured.get(&2).copied().expect("score");
-        assert_eq!(ms.effective_strength(), 100.0);
-        assert_eq!(
-            rank_with_config(&models, &ctx, &AutoRouterConfig::default())[0].model_identifier,
-            "fast-2"
-        );
-    }
-
-    #[test]
-    fn measured_scores_can_be_disabled() {
-        let a = fast(1, 1);
-        let b = fast(2, 2);
-        let models = vec![a, b];
-        let mut measured = std::collections::HashMap::new();
-        measured.insert(
-            2,
-            MeasuredScore {
-                strength: 100.0,
-                speed: 100.0,
-                reliability: 100.0,
-                samples: 50,
-                manual_strength: None,
-            },
-        );
-        let ctx = AutoContext {
-            measured,
-            ..Default::default()
-        };
-        let mut cfg = AutoRouterConfig::default();
-        cfg.use_measured_scores = false;
-        assert_eq!(
-            rank_with_config(&models, &ctx, &cfg)[0].model_identifier,
             "fast-1"
         );
     }

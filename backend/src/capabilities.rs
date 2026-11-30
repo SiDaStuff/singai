@@ -206,6 +206,12 @@ pub const CORE_TOOLS: &[&str] = &[
     "unit_converter",
     "weather",
     "ask_user",
+    // Personal-data tools are always in the core set: the model must be able
+    // to honor "remember this" / recall requests without a capability hop
+    // (which it previously skipped, so memory was effectively never used).
+    "personal_memory",
+    "conversation_search",
+    "historical_message_retrieval",
     "create_task_plan",
     "get_task_plan",
     "update_task",

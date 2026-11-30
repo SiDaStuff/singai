@@ -38,6 +38,8 @@ export interface Activity {
   label: string
   /** Optional detail (e.g. a subagent role / a tool's result preview). */
   detail?: string
+  output?: string
+  changeId?: string
   /** Subagent call id, when this line can open the detailed stream. */
   subagentCallId?: string
   status: ActivityStatus
@@ -127,6 +129,8 @@ export function upsertActivity(
     kind: a.kind,
     label: a.label,
     detail: a.detail,
+    output: a.output,
+    changeId: a.changeId,
     status: a.status ?? 'active',
     startedAt: a.startedAt,
     endedAt: a.endedAt,
@@ -236,6 +240,11 @@ export function toolNarrative(id: string, args?: Record<string, unknown>): strin
     return typeof v === 'string' && v.trim() ? v.trim() : undefined
   }
   switch (id) {
+    case 'read_project_file': return str('path') ? `Reading ${str('path')}` : 'Reading file'
+    case 'edit_file': return str('path') ? `Editing ${str('path')}` : 'Editing file'
+    case 'create_file': return str('path') ? `Creating ${str('path')}` : 'Creating file'
+    case 'delete_file': return str('path') ? `Deleting ${str('path')}` : 'Deleting file'
+    case 'run_command': return str('command') ? `Running: ${truncate(str('command')!, 100)}` : 'Running command'
     case 'web_search': {
       const q = str('query')
       return q ? `Searching the web for "${truncate(q, 60)}"` : 'Searching the web'
@@ -323,6 +332,8 @@ export type TurnSegment =
       id: string
       label: string
       detail?: string
+      output?: string
+      changeId?: string
       status: ActivityStatus
       startedAt?: number
       endedAt?: number
@@ -377,6 +388,8 @@ export function pushActivitySegment(
     id: string
     label: string
     detail?: string
+    output?: string
+    changeId?: string
     status: ActivityStatus
     startedAt?: number
     subagentCallId?: string
@@ -391,6 +404,8 @@ export function pushActivitySegment(
         id: a.id,
         label: a.label,
         detail: a.detail,
+        output: a.output,
+        changeId: a.changeId,
         status: a.status,
         startedAt: a.startedAt ?? Date.now(),
         subagentCallId: a.subagentCallId,
@@ -403,7 +418,10 @@ export function pushActivitySegment(
     ...cur,
     label: a.label,
     detail: a.detail ?? cur.detail,
+    output: a.output ?? cur.output,
+    changeId: a.changeId ?? cur.changeId,
     status: a.status,
+    endedAt: a.status === 'active' || a.status === 'queued' ? cur.endedAt : cur.endedAt ?? Date.now(),
     startedAt: cur.startedAt ?? a.startedAt,
     subagentCallId: a.subagentCallId ?? cur.subagentCallId,
   }

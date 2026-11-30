@@ -140,11 +140,14 @@ export function TaskPanel({
   plan,
   onCancelPlan,
   defaultExpanded = false,
+  embedded = false,
 }: {
   plan?: TaskPlanRecord
   onCancelPlan?: (planId: string) => void
   /** Start expanded (true) or collapsed to a compact bar (false). */
   defaultExpanded?: boolean
+  /** Render without its own outer card border/bg (when inside a parent shell). */
+  embedded?: boolean
 }) {
   const [expanded, setExpanded] = useState(defaultExpanded)
 
@@ -168,7 +171,7 @@ export function TaskPanel({
   const completed = memos.completed
 
   return (
-    <div className="my-2 overflow-hidden rounded-lg border border-brand-500/20 bg-surface-1">
+    <div className={embedded ? 'my-1' : 'my-2 overflow-hidden rounded-lg border border-brand-500/20 bg-surface-1'}>
       {/* Header */}
       <button
         type="button"

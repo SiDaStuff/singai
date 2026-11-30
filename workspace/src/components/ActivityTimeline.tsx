@@ -21,18 +21,45 @@
 // elapsed times, never exposes chain-of-thought or prompts.
 
 import { useEffect, useState } from 'react'
-import { Loader2, Check, AlertTriangle, Ban, ChevronRight } from 'lucide-react'
+import { Check, AlertTriangle, Ban, ChevronRight, Sparkles } from 'lucide-react'
 import { thinkingTopic, type Activity, type ActivityGroup, type ActivityStatus, type TurnSegment } from '../lib/activity'
 import { Markdown } from './Markdown'
+import { ChangeDiff } from './EditReviewBar'
+import { workspaceApi, type FileChange } from '../lib/workspaceBridge'
+import { changesUpdated, onChangesUpdated, reviewChange } from '../lib/editReview'
 
-/** A per-kind status mark (activity semantics only). */
+/** A per-kind status mark (activity semantics only). Uses an understated
+ *  monochrome arc indicator when active (no colored pulse). */
 function StatusMark({ status }: { status: ActivityStatus }) {
   switch (status) {
-    case 'active': return <Loader2 size={12} className="animate-spin text-brand-500" data-testid="activity-active" />
+    case 'active':
+      return (
+        <span
+          className="inline-flex h-3.5 w-3.5 items-center justify-center text-ink-400"
+          data-testid="activity-active"
+        >
+          <svg
+            width="12"
+            height="12"
+            viewBox="0 0 16 16"
+            fill="none"
+            className="activity-ring-spin"
+            aria-hidden="true"
+          >
+            <circle cx="8" cy="8" r="6" stroke="currentColor" strokeOpacity="0.22" strokeWidth="1.75" />
+            <path d="M14 8a6 6 0 0 0-6-6" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" />
+          </svg>
+        </span>
+      )
     case 'completed': return <Check size={12} className="text-emerald-500" />
     case 'failed': return <AlertTriangle size={12} className="text-red-500" />
     case 'cancelled': return <Ban size={12} className="text-ink-400" />
-    case 'queued': return <Loader2 size={12} className="animate-spin text-ink-400" />
+    case 'queued':
+      return (
+        <span className="inline-flex h-3.5 w-3.5 items-center justify-center">
+          <span className="h-1.5 w-1.5 rounded-full bg-ink-400/60" />
+        </span>
+      )
   }
 }
 
@@ -50,47 +77,53 @@ function fmtElapsed(startedAt?: number, endedAt?: number): string {
 }
 
 /** One inline activity line: status mark + label (+ optional detail + elapsed). */
-export function ActivityLine({ label, detail, status, startedAt, endedAt, onClick }: {
+export function ActivityLine({ label, detail, output, changeId, status, startedAt, endedAt, onClick }: {
   label: string
   detail?: string
+  output?: string
+  changeId?: string
   status: ActivityStatus
   startedAt?: number
   endedAt?: number
   onClick?: () => void
 }) {
+  const [open, setOpen] = useState(false)
+  const [change, setChange] = useState<FileChange | undefined>()
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+  useEffect(() => {
+    if (!open || !changeId) return
+    let live = true
+    const refresh = () => {
+      if (typeof workspaceApi.listChanges !== 'function') return
+      void workspaceApi.listChanges('').then((rows) => { if (live) setChange(rows.find((c) => c.id === changeId)) }).catch((e) => { if (live) setError(String(e)) })
+    }
+    refresh()
+    const stop = onChangesUpdated(refresh)
+    return () => { live = false; stop() }
+  }, [open, changeId])
+  const inspectable = output !== undefined || Boolean(changeId)
   const elapsed = fmtElapsed(startedAt, endedAt)
-  const text = (
-    <>
-      <span className="[overflow-wrap:anywhere]">{label}</span>
-      {detail ? <span className="block truncate text-[11px] text-ink-500">{detail}</span> : null}
-    </>
-  )
-  return (
-    <li className="flex items-start gap-2 py-0.5 text-[12px] leading-relaxed">
-      <span className="mt-0.5 shrink-0 text-ink-400"><StatusMark status={status} /></span>
-      {onClick ? (
-        <button type="button" className="min-w-0 flex-1 text-left hover:text-ink-600" onClick={onClick}>
-          {text}
-        </button>
-      ) : (
-        <span
-          className={`min-w-0 flex-1 ${
-            status === 'failed' ? 'text-red-600 dark:text-red-400'
-            : status === 'cancelled' ? 'text-ink-400'
-            : status === 'completed' ? 'text-ink-500'
-            : 'text-ink-800'
-          }`}
-        >
-          {text}
-        </span>
-      )}
-      {elapsed && (
-        <span className="shrink-0 tabular-nums text-[10px] text-ink-400" data-testid="activity-elapsed">
-          {elapsed}
-        </span>
-      )}
-    </li>
-  )
+  const review = async (action: 'keep' | 'revert') => {
+    if (!change) return
+    setBusy(true); setError('')
+    try { await reviewChange(change, action) } catch (e) { setError(String(e)); changesUpdated() } finally { setBusy(false) }
+  }
+  return <li className="py-0.5 text-[12px] leading-relaxed">
+    <div className="flex items-start gap-2">
+      <span className="mt-0.5 shrink-0 text-ink-400"><StatusMark status={status}/></span>
+      <button type="button" disabled={!inspectable && !onClick} aria-expanded={inspectable ? open : undefined} onClick={() => inspectable ? setOpen(!open) : onClick?.()} className={`min-w-0 flex-1 text-left disabled:cursor-default ${status === 'failed' ? 'text-red-600' : 'text-ink-600'}`}>
+        <span className="[overflow-wrap:anywhere]">{inspectable ? (open ? '▾ ' : '▸ ') : ''}{label}</span>
+        {detail && <span className="block truncate text-[11px] text-ink-500">{detail}</span>}
+      </button>
+      {elapsed && <span className="shrink-0 tabular-nums text-[10px] text-ink-400" data-testid="activity-elapsed">{elapsed}</span>}
+    </div>
+    {open && <div className="ml-5 mt-1 rounded border border-surface-3 bg-surface-1 p-2">
+      {change ? <><ChangeDiff change={change}/>{change.status === 'pending' && <div className="mt-2 flex gap-3"><button disabled={busy || status === 'active'} onClick={() => void review('keep')}>Keep edit</button><button disabled={busy || status === 'active'} onClick={() => void review('revert')}>Revert edit</button></div>}</> : changeId ? <p className="text-ink-500">Edit undo is available in the original desktop session and project.</p> : null}
+      {output !== undefined && <pre aria-label="Tool response" data-testid="activity-output" className="max-h-80 overflow-auto whitespace-pre-wrap break-words font-mono text-[11px] text-ink-700">{output || '(No output)'}</pre>}
+      {error && <p role="alert" className="text-red-600">{error}</p>}
+    </div>}
+  </li>
 }
 
 /**
@@ -115,43 +148,46 @@ export function ThinkingLine({ activity, autoOpen }: { activity: Activity; autoO
   return (
     <li className="py-0.5 text-[12px] leading-relaxed" data-testid="thinking-row">
       <div className="flex items-start gap-2">
-        <span className="mt-0.5 shrink-0 text-ink-400"><StatusMark status={activity.status} /></span>
+        <span className="mt-1 shrink-0 text-ink-400"><StatusMark status={activity.status} /></span>
         <button
           type="button"
           onClick={() => hasText && setManual(!open)}
           aria-expanded={hasText ? open : undefined}
           disabled={!hasText}
-          className={`flex min-w-0 flex-1 items-start gap-1 text-left ${
-            hasText ? 'hover:text-ink-600' : 'cursor-default'
+          className={`flex min-w-0 flex-1 items-start gap-1.5 rounded-md px-1.5 py-0.5 -ml-1.5 text-left transition-colors ${
+            hasText ? 'hover:bg-surface-2/80 hover:text-ink-800' : 'cursor-default'
           }`}
         >
           {hasText && (
             <ChevronRight
               size={12}
-              className={`mt-1 shrink-0 text-ink-400 transition-transform ${open ? 'rotate-90' : ''}`}
+              className={`mt-1 shrink-0 text-ink-400 transition-transform duration-150 ${open ? 'rotate-90' : ''}`}
             />
           )}
           <span className="min-w-0 flex-1">
-            <span className={running ? 'text-ink-800' : 'text-ink-500'}>Thinking</span>
+            <span className="inline-flex items-center gap-1 font-medium text-ink-500">
+              <Sparkles size={11} className="text-ink-400" />
+              <span className={running ? 'thinking-shimmer-text' : ''}>Thinking</span>
+            </span>
             {topic && !open ? (
-              <span className="block truncate text-[11px] text-ink-500" data-testid="thinking-topic">
+              <span className="block truncate text-[11px] text-ink-400" data-testid="thinking-topic">
                 {topic}
               </span>
             ) : null}
           </span>
         </button>
         {elapsed && (
-          <span className="shrink-0 tabular-nums text-[10px] text-ink-400" data-testid="thinking-elapsed">
+          <span className="mt-0.5 shrink-0 tabular-nums text-[10px] text-ink-400" data-testid="thinking-elapsed">
             {elapsed}
           </span>
         )}
       </div>
       {open && hasText && (
         <div
-          className="mt-1 whitespace-pre-wrap border-l-2 border-surface-3 pl-3 text-[11.5px] leading-relaxed text-ink-500 [overflow-wrap:anywhere]"
+          className="md-thinking mt-1.5 ml-5 rounded-xl border border-surface-3/70 bg-surface-1/80 px-3.5 py-2.5 [overflow-wrap:anywhere]"
           data-testid="thinking-text"
         >
-          {activity.text}
+          <Markdown content={activity.text ?? ''} />
         </div>
       )}
     </li>
@@ -264,10 +300,16 @@ export function TurnTimeline({
     (acc, s, i) => (s.kind === 'thinking' ? i : acc),
     -1,
   )
+  const latestActive = segments.reduce(
+    (acc, s, i) => (s.kind !== 'text' && (s.status === 'active' || s.status === 'queued') ? i : acc),
+    -1,
+  )
 
   if (segments.length === 0) {
     return streaming ? <WorkingLine since={lastEventAt?.()} /> : null
   }
+  const trailingIsNonText = segments[segments.length - 1]?.kind !== 'text'
+  const showWorking = Boolean(streaming && latestActive === -1 && (silent || trailingIsNonText))
   return (
     <div data-testid="turn-timeline">
       {segments.map((s, i) => {
@@ -281,6 +323,10 @@ export function TurnTimeline({
             </div>
           )
         }
+        const effectiveStatus: ActivityStatus =
+          (s.status === 'active' || s.status === 'queued') && i !== latestActive
+            ? 'completed'
+            : s.status
         if (s.kind === 'thinking') {
           return (
             <ul key={s.id} className="my-1 space-y-0.5">
@@ -290,9 +336,9 @@ export function TurnTimeline({
                   id: s.id,
                   kind: 'thinking',
                   label: 'Thinking',
-                  status: s.status,
+                  status: effectiveStatus,
                   startedAt: s.startedAt,
-                  endedAt: s.endedAt,
+                  endedAt: effectiveStatus === 'completed' ? (s.endedAt ?? s.startedAt) : s.endedAt,
                   text: s.text,
                 }}
               />
@@ -304,9 +350,11 @@ export function TurnTimeline({
             <ActivityLine
               label={s.label}
               detail={s.detail}
-              status={s.status}
+              output={s.output}
+              changeId={s.changeId}
+              status={effectiveStatus}
               startedAt={s.startedAt}
-              endedAt={s.endedAt}
+              endedAt={effectiveStatus === 'completed' ? (s.endedAt ?? s.startedAt) : s.endedAt}
               onClick={
                 s.subagentCallId && onViewSubagent
                   ? () => onViewSubagent(s.subagentCallId!)
@@ -316,7 +364,7 @@ export function TurnTimeline({
           </ul>
         )
       })}
-      {silent && <WorkingLine since={lastEventAt?.()} />}
+      {showWorking && <WorkingLine since={lastEventAt?.()} />}
     </div>
   )
 }
@@ -348,36 +396,50 @@ export function ActivityTimeline({
   const silent = useSilence(streaming, lastEventAt)
   // Index of the last thinking entry within `work` (for the auto-open rule).
   let lastThinking = -1
+  let lastActive = -1
   work.forEach((e, i) => {
     if (e.kind === 'thinking') lastThinking = i
+    if (e.status === 'active' || e.status === 'queued') lastActive = i
   })
 
   if (work.length === 0) {
     return streaming ? <WorkingLine since={lastEventAt?.()} /> : null
   }
+  const showWorking = Boolean(streaming && lastActive === -1 && silent)
 
   // Inline list — no box, no border, no scroll region, no summary line. It sits
   // directly in the conversation flow above the answer, exactly like Copilot.
   return (
     <>
       <ul className="mb-2 space-y-0.5" data-testid="activity-timeline">
-        {work.map((e, i) =>
-          e.kind === 'thinking' ? (
-            <ThinkingLine key={e.id} autoOpen={autoOpenThinking && i === lastThinking} activity={e} />
+        {work.map((e, i) => {
+          const effectiveStatus: ActivityStatus =
+            (e.status === 'active' || e.status === 'queued') && i !== lastActive
+              ? 'completed'
+              : e.status
+          const effectiveEnd = effectiveStatus === 'completed' ? (e.endedAt ?? e.startedAt) : e.endedAt
+          return e.kind === 'thinking' ? (
+            <ThinkingLine
+              key={e.id}
+              autoOpen={autoOpenThinking && i === lastThinking}
+              activity={{ ...e, status: effectiveStatus, endedAt: effectiveEnd }}
+            />
           ) : (
             <ActivityLine
               key={e.id}
               label={e.label}
               detail={e.detail}
-              status={e.status}
+              output={e.output}
+              changeId={e.changeId}
+              status={effectiveStatus}
               startedAt={e.startedAt}
-              endedAt={e.endedAt}
+              endedAt={effectiveEnd}
               onClick={e.subagentCallId && onViewSubagent ? () => onViewSubagent(e.subagentCallId!) : undefined}
             />
-          ),
-        )}
+          )
+        })}
       </ul>
-      {silent && <WorkingLine since={lastEventAt?.()} />}
+      {showWorking && <WorkingLine since={lastEventAt?.()} />}
     </>
   )
 }

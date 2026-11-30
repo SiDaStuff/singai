@@ -38,6 +38,8 @@ export interface Activity {
   label: string
   /** Optional detail (e.g. a subagent role / a tool's result preview). */
   detail?: string
+  output?: string
+  changeId?: string
   /** Subagent call id, when this line can open the detailed stream. */
   subagentCallId?: string
   status: ActivityStatus
@@ -127,6 +129,8 @@ export function upsertActivity(
     kind: a.kind,
     label: a.label,
     detail: a.detail,
+    output: a.output,
+    changeId: a.changeId,
     status: a.status ?? 'active',
     startedAt: a.startedAt,
     endedAt: a.endedAt,
@@ -202,6 +206,12 @@ export function humanizeTool(id: string): string {
     create_document: 'Creating document',
     read_document: 'Reading document',
     edit_document: 'Editing document',
+    create_artifact: 'Creating artifact',
+    read_artifact: 'Reading artifact',
+    edit_artifact: 'Editing artifact',
+    list_artifact_sections: 'Indexing artifact sections',
+    view_artifact_section: 'Reading artifact section',
+    edit_artifact_section: 'Editing artifact section',
     researcher: 'Researcher',
     coder: 'Coder',
     analyst: 'Analyst',
@@ -230,6 +240,11 @@ export function toolNarrative(id: string, args?: Record<string, unknown>): strin
     return typeof v === 'string' && v.trim() ? v.trim() : undefined
   }
   switch (id) {
+    case 'read_project_file': return str('path') ? `Reading ${str('path')}` : 'Reading file'
+    case 'edit_file': return str('path') ? `Editing ${str('path')}` : 'Editing file'
+    case 'create_file': return str('path') ? `Creating ${str('path')}` : 'Creating file'
+    case 'delete_file': return str('path') ? `Deleting ${str('path')}` : 'Deleting file'
+    case 'run_command': return str('command') ? `Running: ${truncate(str('command')!, 100)}` : 'Running command'
     case 'web_search': {
       const q = str('query')
       return q ? `Searching the web for "${truncate(q, 60)}"` : 'Searching the web'
@@ -245,6 +260,36 @@ export function toolNarrative(id: string, args?: Record<string, unknown>): strin
     case 'create_document': {
       const n = str('name')
       return n ? `Creating ${n}` : 'Creating document'
+    }
+    case 'create_artifact': {
+      const n = str('name')
+      return n ? `Creating ${n}` : 'Creating artifact'
+    }
+    case 'edit_artifact': {
+      const n = str('name')
+      return n ? `Editing ${n}` : 'Editing artifact'
+    }
+    case 'read_artifact': {
+      const n = str('name')
+      return n ? `Reading ${n}` : 'Reading artifact'
+    }
+    case 'list_artifact_sections': {
+      const n = str('name')
+      return n ? `Indexing sections of ${n}` : 'Indexing artifact sections'
+    }
+    case 'view_artifact_section': {
+      const n = str('name')
+      const sec = str('section')
+      if (n && sec) return `Reading "${sec}" in ${n}`
+      if (n) return `Reading a section of ${n}`
+      return 'Reading artifact section'
+    }
+    case 'edit_artifact_section': {
+      const n = str('name')
+      const sec = str('section')
+      if (n && sec) return `Editing "${sec}" in ${n}`
+      if (n) return `Editing a section of ${n}`
+      return 'Editing artifact section'
     }
     case 'file_analysis': {
       const n = str('name') ?? str('filename')
@@ -287,6 +332,8 @@ export type TurnSegment =
       id: string
       label: string
       detail?: string
+      output?: string
+      changeId?: string
       status: ActivityStatus
       startedAt?: number
       endedAt?: number
@@ -341,6 +388,8 @@ export function pushActivitySegment(
     id: string
     label: string
     detail?: string
+    output?: string
+    changeId?: string
     status: ActivityStatus
     startedAt?: number
     subagentCallId?: string
@@ -355,6 +404,8 @@ export function pushActivitySegment(
         id: a.id,
         label: a.label,
         detail: a.detail,
+        output: a.output,
+        changeId: a.changeId,
         status: a.status,
         startedAt: a.startedAt ?? Date.now(),
         subagentCallId: a.subagentCallId,
@@ -367,7 +418,10 @@ export function pushActivitySegment(
     ...cur,
     label: a.label,
     detail: a.detail ?? cur.detail,
+    output: a.output ?? cur.output,
+    changeId: a.changeId ?? cur.changeId,
     status: a.status,
+    endedAt: a.status === 'active' || a.status === 'queued' ? cur.endedAt : cur.endedAt ?? Date.now(),
     startedAt: cur.startedAt ?? a.startedAt,
     subagentCallId: a.subagentCallId ?? cur.subagentCallId,
   }

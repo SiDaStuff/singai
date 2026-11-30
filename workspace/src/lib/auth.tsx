@@ -27,20 +27,47 @@ type AuthState = {
 
 const AuthContext = createContext<AuthState | null>(null)
 
+const AUTH_CACHE_KEY = 'singai:auth:user'
+
+function readCachedUser(): User | null {
+  try {
+    const raw = localStorage.getItem(AUTH_CACHE_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as User
+    return parsed && typeof parsed.id === 'number' ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+function writeCachedUser(u: User | null): void {
+  try {
+    if (u) localStorage.setItem(AUTH_CACHE_KEY, JSON.stringify(u))
+    else localStorage.removeItem(AUTH_CACHE_KEY)
+  } catch {
+    /* ignore storage errors */
+  }
+}
+
 export function AuthProvider({ children }: { children: ReactNode }) {
-  const [user, setUser] = useState<User | null>(null)
-  const [loading, setLoading] = useState(true)
+  const [user, setUser] = useState<User | null>(() => readCachedUser())
+  const [loading, setLoading] = useState<boolean>(() => readCachedUser() === null)
+
+  const commitUser = useCallback((u: User | null) => {
+    writeCachedUser(u)
+    setUser(u)
+  }, [])
 
   const refresh = useCallback(async () => {
     try {
       const u = await authApi.me()
-      setUser(u)
+      commitUser(u)
     } catch {
-      setUser(null)
+      commitUser(null)
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [commitUser])
 
   useEffect(() => {
     void refresh()
@@ -48,47 +75,47 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const login = useCallback(async (email: string, password: string) => {
     const u = await authApi.login(email, password)
-    setUser(u)
+    commitUser(u)
     return u
-  }, [])
+  }, [commitUser])
 
   const register = useCallback(async (username: string, email: string, password: string) => {
     const u = await authApi.register(username, email, password)
-    setUser(u)
+    commitUser(u)
     return u
-  }, [])
+  }, [commitUser])
 
   const updateUsername = useCallback(async (username: string) => {
     const u = await authApi.updateUsername(username)
-    setUser(u)
+    commitUser(u)
     return u
-  }, [])
+  }, [commitUser])
 
   const updateProfile = useCallback(
     async (patch: { name?: string; personality?: string; personalization_enabled?: boolean }) => {
       const u = await authApi.updateProfile(patch)
-      setUser(u)
+      commitUser(u)
       return u
     },
-    [],
+    [commitUser],
   )
 
   const completeOnboarding = useCallback(
     async (personality: string, personalizationEnabled: boolean) => {
       const u = await authApi.completeOnboarding(personality, personalizationEnabled)
-      setUser(u)
+      commitUser(u)
       return u
     },
-    [],
+    [commitUser],
   )
 
   const logout = useCallback(async () => {
     try {
       await authApi.logout()
     } finally {
-      setUser(null)
+      commitUser(null)
     }
-  }, [])
+  }, [commitUser])
 
   const value = useMemo(
     () => ({

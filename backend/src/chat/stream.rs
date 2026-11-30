@@ -171,6 +171,20 @@ const BASE_SYSTEM_PROMPT: &str = concat!(
     "Skip planning for a single simple step.\n",
     "- These tools are available to you by default — you do NOT need permission or a ",
     "special prompt to use them. Reach for them proactively when they fit the request.\n",
+    "- CALL TOOLS CORRECTLY: pass every REQUIRED argument exactly as its schema names ",
+    "it. If a tool's schema says `path` is required, send {\"path\": \"src/main.rs\"} — ",
+    "never send an empty object, and never invent a different argument name. Before ",
+    "calling read/edit/create_file for a file, you must already know its relative path ",
+    "from list_project_files, get_project_structure, or the user's message. After a ",
+    "tool call fails validation, re-read the schema and retry ONCE with corrected ",
+    "arguments; do not repeat the same failing call.\n",
+    "- When offered, personal_memory, conversation_search and historical_message_retrieval ",
+    "are available directly: no capability activation is needed. Use personal_memory ",
+    "save/edit when the user asks you to remember a durable fact or preference; search/get ",
+    "before answering a recall question or relying on a saved preference. Search past ",
+    "conversations when the answer depends on earlier chats. Do not claim something was ",
+    "saved or recalled unless the tool result confirms it. Never invent memories or ",
+    "save credentials, transient task details, or unrelated personal information.\n",
     "- For a document or code deliverable, activate artifacts and call create_artifact ",
     "with the ENTIRE finished file in one call. Do not build a new file by repeatedly ",
     "writing skeletons or appending chunks. The tool saves the full content; a short ",
@@ -308,6 +322,18 @@ async fn build_system_prompt_for_user(db: &SqlitePool, user_id: i64) -> String {
 /// prevents a dead/mis-fired local tool from freezing the whole turn (and the
 /// user's generating indicator) for many seconds. See the tool-loop wait below.
 const LOCAL_TOOL_AWAIT_SECS: u64 = 8;
+/// Desktop agent tools (`run_command`, `create_file`, `edit_file`, `delete_file`)
+/// may run compilers/tests (Gradle, Cargo, npm) or wait on user approval in Ask
+/// mode, so they get a 240s budget instead of the 8s IndexedDB round-trip cap.
+const DESKTOP_AGENT_TOOL_AWAIT_SECS: u64 = 240;
+
+fn local_tool_await_secs(tool_name: &str) -> u64 {
+    if crate::tools::definitions::agent_tools::DESKTOP_AGENT_TOOLS.contains(&tool_name) {
+        DESKTOP_AGENT_TOOL_AWAIT_SECS
+    } else {
+        LOCAL_TOOL_AWAIT_SECS
+    }
+}
 
 /// When the tool budget runs out, only run an extra "answer directly" pass if the
 /// accumulated output is empty or a short intro (< this many chars). If the model
@@ -346,6 +372,20 @@ const LOCAL_DATA_TOOLS: &[&str] = &[
     "list_artifact_sections",
     "view_artifact_section",
     "edit_artifact_section",
+    // Desktop (Workspace/Tauri) read-only project tools: executed client-side
+    // through Tauri's workspace-scoped command bridge when a project is open.
+    "list_project_files",
+    "read_project_file",
+    "search_project_files",
+    "get_project_structure",
+    "get_project_info",
+    // Desktop (Workspace/Tauri) agent write/exec tools: file create/edit/delete
+    // and shell commands, gated client-side by the agent permission mode
+    // (Plan/Ask/Auto/Yolo) and the Tauri-side command safety checker.
+    "create_file",
+    "edit_file",
+    "delete_file",
+    "run_command",
 ];
 
 fn is_task_tool(name: &str) -> bool {
@@ -690,6 +730,10 @@ impl Generator {
 struct ToolOutcome {
     call_id: String,
     tool_id: String,
+    /// Valid JSON arguments string echoed back in the assistant's `tool_calls`
+    /// history so multi-turn providers (notably DeepSeek/OpenAI-compat relays)
+    /// see the real arguments instead of empty `""` blocks.
+    arguments: String,
     result_text: String,
 }
 
@@ -949,6 +993,8 @@ fn run_tool_loop(
         // a long, multi-step plan is genuinely finished before the nudges stop.
         let mut completion_prompts = 0usize;
         const MAX_COMPLETION_PROMPTS: usize = 8;
+        let mut thinking_only_retries = 0usize;
+        const MAX_THINKING_ONLY_RETRIES: usize = 2;
         const SUBSTANTIVE_ANSWER_MIN: usize = 120;
         // Bounds the total number of EXTRA ULTRA passes (verification + final
         // self-review) so the multi-stage pipeline stays finite, never unbounded.
@@ -1016,7 +1062,7 @@ fn run_tool_loop(
             .iter()
             .any(|a| a.mime.starts_with("image/"));
         // DB + permission-gated set of tools this user may see/run this turn.
-        let permitted: Vec<(String, serde_json::Value)> = if model_supports_tools {
+        let mut permitted: Vec<(String, serde_json::Value)> = if model_supports_tools {
             crate::tools::executor::permitted_schemas(&tools, &tool_ctx)
                 .await
                 .into_iter()
@@ -1043,6 +1089,26 @@ fn run_tool_loop(
         } else {
             Vec::new()
         };
+        // Desktop Workspace read-only project tools: expose ONLY when the
+        // stateless client reports an open desktop project folder, so web chats
+        // never see desktop-only tools.
+        let has_desktop_project = is_stateless
+            && model_supports_tools
+            && messages
+                .iter()
+                .any(|m| m.content.contains("[Desktop workspace open:"));
+        if has_desktop_project {
+            for id in crate::tools::definitions::project_tools::DESKTOP_PROJECT_TOOLS
+                .iter()
+                .chain(crate::tools::definitions::agent_tools::DESKTOP_AGENT_TOOLS.iter())
+            {
+                if !permitted.iter().any(|(existing, _)| existing == id) {
+                    if let Some(schema) = tools.schema(id) {
+                        permitted.push(((*id).to_string(), schema));
+                    }
+                }
+            }
+        }
         // Name -> schema for every permitted tool (authoritative DB/permission gate).
         let permitted_map: std::collections::HashMap<&str, &serde_json::Value> =
             permitted.iter().map(|(id, s)| (id.as_str(), s)).collect();
@@ -1055,6 +1121,16 @@ fn run_tool_loop(
             .copied()
             .filter(|id| permitted_map.contains_key(id))
             .collect();
+        if has_desktop_project {
+            for id in crate::tools::definitions::project_tools::DESKTOP_PROJECT_TOOLS
+                .iter()
+                .chain(crate::tools::definitions::agent_tools::DESKTOP_AGENT_TOOLS.iter())
+            {
+                if permitted_map.contains_key(id) && !active_tools.contains(id) {
+                    active_tools.push(id);
+                }
+            }
+        }
         active_tools.sort_unstable();
         let mut activations_used = 0usize;
         // Hard-stop guard so a pathological model that ONLY requests capability
@@ -1270,6 +1346,7 @@ fn run_tool_loop(
 
             futures::pin_mut!(provider_stream);
             let mut provider_failed = false;
+            let mut pass_saw_thinking = false;
             let mut calls_this_pass: Vec<ProviderToolCall> = Vec::new();
             let mut done_tokens: Option<(Option<i64>, Option<i64>)> = None;
             pass_accumulated.clear();
@@ -1285,6 +1362,7 @@ fn run_tool_loop(
                         // a "thinking_only" terminal.
                         if !text.trim().is_empty() {
                             saw_thinking = true;
+                            pass_saw_thinking = true;
                         }
                         yield Ok(Event::default().event("thinking").data(text));
                     }
@@ -1607,6 +1685,15 @@ fn run_tool_loop(
                 let primed_transitional = just_primed
                     && completion_prompts < MAX_COMPLETION_PROMPTS
                     && !produced_work;
+                // A thinking-only pass (model reasoned about what to do, e.g.
+                // "First step is activating artifacts... Time to get to work!",
+                // then ended with zero text and zero tool calls) is a known
+                // reasoning-model stall. Nudge it automatically (bounded) before
+                // surfacing a `thinking_only` terminal to the user.
+                let thinking_only_stall = pass_saw_thinking
+                    && textual.is_empty()
+                    && thinking_only_retries < MAX_THINKING_ONLY_RETRIES
+                    && completion_prompts < MAX_COMPLETION_PROMPTS;
                 let task_prompt = if declared_execution_this_turn || tasks_started_this_turn {
                     execution_plan.as_ref().and_then(|plan| pending_task_prompt(plan, &execution_scope))
                 } else if created_plan_needs_followup {
@@ -1620,11 +1707,18 @@ fn run_tool_loop(
                 } else {
                     None
                 };
-                if normal_transitional || primed_transitional
+                if normal_transitional || primed_transitional || thinking_only_stall
                     || (task_prompt.is_some() && completion_prompts < MAX_COMPLETION_PROMPTS) {
                     completion_prompts += 1;
+                    if thinking_only_stall {
+                        thinking_only_retries += 1;
+                    }
                     let msg = if let Some(ref prompt) = task_prompt {
                         prompt.as_str()
+                    } else if thinking_only_stall {
+                        "You finished reasoning without calling a tool or writing a response. \
+                         Do not repeat your reasoning — immediately call the required tool \
+                         (such as activate_capabilities) or write the complete final answer for the user."
                     } else if declared_execution_this_turn {
                         "You DECLARED a task execution but have not actually run it. \
                          Now call the task-execution tools (update_task / complete_task) \
@@ -1782,7 +1876,12 @@ fn run_tool_loop(
                             });
                             let json = serde_json::json!({ "id": call.id, "name": name, "status": status, "result": result_text, "subagent": subagent });
                             yield Ok(Event::default().event("tool").data(json.to_string()));
-                            outcomes.push(ToolOutcome { call_id: call.id.clone(), tool_id: name, result_text });
+                            outcomes.push(ToolOutcome {
+                                call_id: call.id.clone(),
+                                tool_id: name,
+                                arguments: normalize_tool_arguments(&call.arguments),
+                                result_text,
+                            });
                             if ok {
                                 produced_work = true;
                             } else {
@@ -1825,6 +1924,7 @@ fn run_tool_loop(
                     outcomes.push(ToolOutcome {
                         call_id: call.id.clone(),
                         tool_id: call.name.clone(),
+                        arguments: normalize_tool_arguments(&call.arguments),
                         result_text: prior.clone(),
                     });
                     failed_work = true;
@@ -1847,6 +1947,7 @@ fn run_tool_loop(
                     outcomes.push(ToolOutcome {
                         call_id: call.id.clone(),
                         tool_id: call.name.clone(),
+                        arguments: normalize_tool_arguments(&call.arguments),
                         result_text: prior.clone(),
                     });
                     continue;
@@ -1857,6 +1958,7 @@ fn run_tool_loop(
                     "id": call.id,
                     "name": call.name,
                     "status": "start",
+                    "args": bounded_args(&call.arguments),
                 });
                 yield Ok(Event::default().event("tool").data(tool_json.to_string()));
 
@@ -1924,13 +2026,16 @@ fn run_tool_loop(
                     } else {
                         budget.used += 1;
                     }
-                    let request_id = {
+                    let request_id = match validate_local_tool_args(&tools, &call.name, &call.arguments) {
+                        Err(error) => Err(error),
+                        Ok(args) => {
                         let (rid, rx) = local_tools.register(user_id, &request_id);
                         // Emit the client_tool_request event with validated args.
                         let treq = serde_json::json!({
                             "request_id": rid,
+                            "tool_call_id": call.id,
                             "tool_id": call.name,
-                            "args": parse_args(&call.arguments),
+                            "args": args,
                         });
                         yield Ok(Event::default().event("client_tool_request").data(treq.to_string()));
                         // Await the browser's result (bounded), honouring cancel.
@@ -1951,7 +2056,7 @@ fn run_tool_loop(
                                 // `done` promptly, instead of freezing the whole
                                 // SSE stream (and the user's generating indicator)
                                 // for 45s while waiting.
-                                _ = tokio::time::sleep(std::time::Duration::from_secs(LOCAL_TOOL_AWAIT_SECS)) => Err("timed out".to_string()),
+                                _ = tokio::time::sleep(std::time::Duration::from_secs(local_tool_await_secs(&call.name))) => Err("timed out".to_string()),
                             }
                         };
                         // The result endpoint already enforces a 128 KiB byte
@@ -1960,6 +2065,7 @@ fn run_tool_loop(
                         outcome
                         .map_err(|e| crate::tools::errors::ToolError::failure(format!("local tool unavailable ({e})")))
                         .and_then(local_tool_result)
+                        }
                     };
                     request_id
                 } else {
@@ -2104,6 +2210,7 @@ fn run_tool_loop(
                 outcomes.push(ToolOutcome {
                     call_id: call.id,
                     tool_id: call.name,
+                    arguments: normalize_tool_arguments(&call.arguments),
                     result_text,
                 });
                 if ok && !is_activation && !is_declarative_task {
@@ -2129,7 +2236,7 @@ fn run_tool_loop(
                         .map(|o| ProviderToolCall {
                             id: o.call_id.clone(),
                             name: o.tool_id.clone(),
-                            arguments: String::new(),
+                            arguments: o.arguments.clone(),
                         })
                         .collect(),
                 ),
@@ -2412,12 +2519,16 @@ fn run_tool_loop(
                             } else {
                                 budget.used += 1;
                             }
+                            match validate_local_tool_args(&tools, &call.name, &call.arguments) {
+                            Err(error) => Err(error),
+                            Ok(args) => {
                             let (rid, rx) = local_tools.register(user_id, &request_id);
                             yield Ok(Event::default().event("client_tool_request").data(
                                 serde_json::json!({
                                     "request_id": rid,
+                                    "tool_call_id": call.id,
                                     "tool_id": call.name,
-                                    "args": parse_args(&call.arguments),
+                                    "args": args,
                                 }).to_string()
                             ));
                             let outcome = if *cancel_rx.borrow() {
@@ -2430,12 +2541,14 @@ fn run_tool_loop(
                                         Ok(Err(e)) => Err(e),
                                         Err(_) => Err("no response".to_string()),
                                     },
-                                    _ = tokio::time::sleep(std::time::Duration::from_secs(LOCAL_TOOL_AWAIT_SECS)) => Err("timed out".to_string()),
+                                    _ = tokio::time::sleep(std::time::Duration::from_secs(local_tool_await_secs(&call.name))) => Err("timed out".to_string()),
                                 }
                             };
                             outcome
                                 .map_err(|e| crate::tools::errors::ToolError::failure(format!("local tool unavailable ({e})")))
                                 .and_then(local_tool_result)
+                            }
+                            }
                         } else {
                             run_tool_call(
                                 &tools,
@@ -2821,8 +2934,204 @@ fn format_reset_date(ts: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+/// Local tools must cross the same schema boundary as server tools BEFORE an
+/// SSE request is registered. A rejected call feeds a validation error back to
+/// the model immediately, without invoking IPC, waiting, or guessing a path.
+fn validate_local_tool_args(
+    tools: &crate::tools::registry::ToolRegistry,
+    name: &str,
+    raw: &str,
+) -> Result<serde_json::Value, crate::tools::errors::ToolError> {
+    let mut parsed = parse_args(raw);
+    if let Some(obj) = parsed.as_object_mut() {
+        let aliases: &[(&str, &[&str])] = match name {
+            "read_project_file" | "create_file" | "edit_file" | "delete_file" => &[
+                (
+                    "path",
+                    &["file_path", "filepath", "filename", "rel", "target_file"],
+                ),
+                ("search", &["old_str", "old_string", "old_text", "find"]),
+                (
+                    "replace",
+                    &["new_str", "new_string", "new_text", "replacement"],
+                ),
+                ("content", &["text", "body", "code", "file_text"]),
+            ],
+            "run_command" => &[(
+                "command",
+                &["cmd", "script", "bash", "powershell", "shell_command"],
+            )],
+            "list_project_files" => &[("dir", &["directory", "folder", "path"])],
+            "search_project_files" => &[("pattern", &["query", "search", "regex"])],
+            _ => &[],
+        };
+        for &(canonical, keys) in aliases {
+            if !obj.contains_key(canonical) {
+                for &alias in keys {
+                    if let Some(val) = obj.remove(alias) {
+                        obj.insert(canonical.to_string(), val);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    tools
+        .validate(name, &parsed)
+        .map(|mut args| {
+            // The shared validator fills absent optional numeric/JSON values with
+            // null. The browser distinguishes absent from explicit values (e.g.
+            // Number(null) would turn a missing expected_version into version 0).
+            if let Some(object) = args.as_object_mut() {
+                object.retain(|_, value| !value.is_null());
+            }
+            args
+        })
+        .map_err(|error| {
+            if error.code == "validation_error" {
+                crate::tools::errors::ToolError::validation(format!(
+                    "{}; call {name} with a JSON object using its declared argument names. \
+                 Correct the arguments before retrying; never guess missing values.",
+                    error.message
+                ))
+            } else {
+                error
+            }
+        })
+}
+
 fn parse_args(raw: &str) -> serde_json::Value {
-    serde_json::from_str(raw.trim()).unwrap_or_else(|_| serde_json::json!({}))
+    let trimmed = raw.trim();
+    match serde_json::from_str::<serde_json::Value>(trimmed) {
+        Ok(v) => v,
+        // Models sometimes emit an unquoted bare value ("src/main.rs"), wrap the
+        // JSON in prose/backticks, leave unescaped Windows backslashes (`.\gradlew.bat`),
+        // or emit DSML/XML `<parameter name="key">val</parameter>` tags inside
+        // `function.arguments`. Recover the common shapes instead of failing
+        // straight to an empty object.
+        Err(_) => {
+            // Strip markdown fences / surrounding prose: take the first { to the last }.
+            if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}')) {
+                if start < end {
+                    let slice = &trimmed[start..=end];
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(slice) {
+                        return v;
+                    }
+                    // Repair unescaped Windows backslashes inside JSON strings
+                    // (e.g. `{"command": ".\gradlew.bat :backend:compileJava"}`).
+                    let repaired = repair_unescaped_backslashes(slice);
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&repaired) {
+                        return v;
+                    }
+                }
+            }
+            // Recover DSML / XML `<parameter name="key">value</parameter>` blocks.
+            if let Some(v) = parse_xml_parameter_args(trimmed) {
+                return v;
+            }
+            // A bare unquoted scalar: treat the whole string as one string value
+            // (validate_args wraps it into the tool's single string param).
+            if !trimmed.is_empty() && !trimmed.contains('{') {
+                return serde_json::json!(trimmed);
+            }
+            serde_json::json!({})
+        }
+    }
+}
+
+/// Repair unescaped backslashes in a JSON string (common on Windows when a model
+/// writes `.\gradlew.bat` or `src\main.rs` with single `\`).
+fn repair_unescaped_backslashes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    let mut chars = s.chars().peekable();
+    let mut in_string = false;
+    while let Some(c) = chars.next() {
+        if c == '"' {
+            in_string = !in_string;
+            out.push(c);
+        } else if in_string && c == '\\' {
+            match chars.peek().copied() {
+                Some('"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't') => {
+                    out.push('\\');
+                    if let Some(next) = chars.next() {
+                        out.push(next);
+                    }
+                }
+                Some('u') => {
+                    out.push('\\');
+                    if let Some(next) = chars.next() {
+                        out.push(next);
+                    }
+                }
+                _ => {
+                    // Unescaped literal backslash (e.g. `\.`, `\g`, `\s`) → double it.
+                    out.push_str("\\\\");
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Extract `<parameter name="k">v</parameter>` or `<｜DSML｜parameter name="k">v</｜DSML｜parameter>`
+/// pairs into a JSON object when a model emits XML/DSML inside `function.arguments`.
+fn parse_xml_parameter_args(s: &str) -> Option<serde_json::Value> {
+    if !s.contains("parameter") {
+        return None;
+    }
+    let mut map = serde_json::Map::new();
+    let mut rest = s;
+    while let Some(pos) = rest.find("parameter") {
+        let after_kw = &rest[pos + "parameter".len()..];
+        let Some(gt) = after_kw.find('>') else { break };
+        let attr_part = &after_kw[..gt];
+        let body_start = &after_kw[gt + 1..];
+        let close_pos = body_start
+            .find("</\u{ff5c}DSML\u{ff5c}parameter>")
+            .or_else(|| body_start.find("</|DSML|parameter>"))
+            .or_else(|| body_start.find("</parameter>"));
+        let Some(end_val) = close_pos else { break };
+        let val = &body_start[..end_val];
+        for quote in ['"', '\''] {
+            let needle = format!("name={quote}");
+            if let Some(np) = attr_part.find(&needle) {
+                let k_start = np + needle.len();
+                if let Some(k_end) = attr_part[k_start..].find(quote) {
+                    let key = &attr_part[k_start..k_start + k_end];
+                    if !key.is_empty() {
+                        map.insert(key.to_string(), serde_json::Value::String(val.to_string()));
+                    }
+                    break;
+                }
+            }
+        }
+        let after_close = &body_start[end_val..];
+        if let Some(close_gt) = after_close.find('>') {
+            rest = &after_close[close_gt + 1..];
+        } else {
+            break;
+        }
+    }
+    if map.is_empty() {
+        None
+    } else {
+        Some(serde_json::Value::Object(map))
+    }
+}
+
+/// Normalize a tool call's raw arguments string into valid JSON for feeding back
+/// in the assistant message's `tool_calls` history. Preserves the model's real
+/// arguments so follow-up passes see them (instead of empty `""`, which makes
+/// DeepSeek-style templates emit empty `<invoke></invoke>` blocks).
+fn normalize_tool_arguments(raw: &str) -> String {
+    let parsed = parse_args(raw);
+    if parsed.is_object() {
+        serde_json::to_string(&parsed).unwrap_or_else(|_| "{}".to_string())
+    } else {
+        "{}".to_string()
+    }
 }
 
 /// A stable key for a tool call: the tool id plus its arguments normalized so
@@ -2890,28 +3199,44 @@ fn sanitize_provider_error(raw: &str) -> String {
 /// large payloads (file contents, base64 images) are dropped so the SSE frame
 /// stays small and nothing sensitive is echoed back.
 fn bounded_args(raw: &str) -> serde_json::Value {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
-        return serde_json::Value::Null;
-    };
+    let value = parse_args(raw);
     let Some(obj) = value.as_object() else {
         return serde_json::Value::Null;
     };
     let mut out = serde_json::Map::new();
     for (k, v) in obj {
+        // Normalize common aliases so the UI activity line (`toolNarrative`) can
+        // immediately show the path or command even when the model used `file_path` or `cmd`.
+        let key = match k.as_str() {
+            "file_path" | "filepath" | "file" | "filename" | "rel" | "target_file"
+                if !obj.contains_key("path") =>
+            {
+                "path"
+            }
+            "cmd" | "script" | "bash" | "powershell" | "shell_command"
+                if !obj.contains_key("command") =>
+            {
+                "command"
+            }
+            other => other,
+        };
         match v {
             // Never echo an inline data URL (image/attachment payload) even when
             // it is short: it is never useful in the activity line.
             serde_json::Value::String(s) if s.len() <= 200 && !s.starts_with("data:") => {
-                out.insert(k.clone(), serde_json::Value::String(s.clone()));
+                out.insert(key.to_string(), serde_json::Value::String(s.clone()));
             }
             serde_json::Value::Number(n) => {
-                out.insert(k.clone(), serde_json::Value::Number(n.clone()));
+                out.insert(key.to_string(), serde_json::Value::Number(n.clone()));
             }
             serde_json::Value::Bool(b) => {
-                out.insert(k.clone(), serde_json::Value::Bool(*b));
+                out.insert(key.to_string(), serde_json::Value::Bool(*b));
             }
             _ => {}
         }
+    }
+    if out.is_empty() && !raw.trim().starts_with('{') {
+        return serde_json::Value::Null;
     }
     serde_json::Value::Object(out)
 }
@@ -3091,6 +3416,51 @@ mod tests {
     };
 
     #[test]
+    fn local_tool_arguments_are_validated_before_the_client_bridge() {
+        let registry = crate::tools::definitions::build_registry();
+        for raw in [
+            r#""src/main.rs""#,
+            r#"{"args":{"path":"src/main.rs"}}"#,
+            r#""{\"path\":\"src/main.rs\"}""#,
+        ] {
+            let args =
+                super::validate_local_tool_args(&registry, "read_project_file", raw).unwrap();
+            assert_eq!(args["path"], "src/main.rs");
+            assert!(args.is_object());
+        }
+        let error =
+            super::validate_local_tool_args(&registry, "read_project_file", "{}").unwrap_err();
+        assert!(error.message.contains("path"));
+        assert!(error.message.contains("before retrying"));
+        assert!(
+            super::validate_local_tool_args(&registry, "create_file", r#""src/main.rs""#).is_err()
+        );
+        assert!(super::validate_local_tool_args(&registry, "personal_memory", "{}").is_err());
+        let task = super::validate_local_tool_args(
+            &registry,
+            "update_task",
+            r#"{"plan_id":"p","task_id":"t","to":"in_progress"}"#,
+        )
+        .unwrap();
+        assert!(task.get("expected_version").is_none());
+    }
+
+    #[test]
+    fn memory_prompt_matches_directly_available_core_tools() {
+        for id in [
+            "personal_memory",
+            "conversation_search",
+            "historical_message_retrieval",
+        ] {
+            assert!(crate::capabilities::CORE_TOOLS.contains(&id));
+        }
+        let prompt = super::build_system_prompt("balanced", None);
+        assert!(prompt.contains("no capability activation is needed"));
+        assert!(prompt.contains("unless the tool result confirms"));
+        assert!(!prompt.contains("are in the gated 'personal' group"));
+    }
+
+    #[test]
     fn pending_tasks_require_reconciliation_until_the_execution_scope_is_terminal() {
         let plan = serde_json::json!({ "tasks": [
             { "id": "done", "title": "Finished", "status": "completed" },
@@ -3247,5 +3617,49 @@ mod tests {
         assert!(out.get("nested").is_none());
         // Malformed input is null, never a panic.
         assert!(super::bounded_args("not json").is_null());
+    }
+
+    #[test]
+    fn normalize_tool_arguments_preserves_valid_json_and_defaults_empty() {
+        let raw = r#"{"path":"src/holdings.ts","search":"a","replace":"b"}"#;
+        let out = super::normalize_tool_arguments(raw);
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["path"], "src/holdings.ts");
+        assert_eq!(parsed["search"], "a");
+        assert_eq!(parsed["replace"], "b");
+        assert_eq!(super::normalize_tool_arguments(""), "{}");
+        assert_eq!(super::normalize_tool_arguments("not json"), "{}");
+    }
+
+    #[test]
+    fn parse_and_validate_recovers_windows_backslashes_aliases_and_xml_params() {
+        let registry = crate::tools::definitions::build_registry();
+        // Unescaped Windows backslashes inside `run_command` JSON.
+        let win_cmd = r#"{"command": ".\gradlew.bat :backend:compileJava --console=plain"}"#;
+        let v1 = super::validate_local_tool_args(&registry, "run_command", win_cmd).unwrap();
+        assert_eq!(
+            v1["command"],
+            r".\gradlew.bat :backend:compileJava --console=plain"
+        );
+        // Parameter alias (`cmd` -> `command`, `file_path` -> `path`).
+        let cmd_alias = r#"{"cmd": "cargo test"}"#;
+        let v2 = super::validate_local_tool_args(&registry, "run_command", cmd_alias).unwrap();
+        assert_eq!(v2["command"], "cargo test");
+
+        let file_alias = r#"{"file_path": "src/main.rs"}"#;
+        let v3 =
+            super::validate_local_tool_args(&registry, "read_project_file", file_alias).unwrap();
+        assert_eq!(v3["path"], "src/main.rs");
+
+        // DSML / XML parameter blocks inside `function.arguments`.
+        let xml_args =
+            r#"<｜DSML｜parameter name="path" string="true">src/holdings.ts</｜DSML｜parameter>"#;
+        let v4 = super::validate_local_tool_args(&registry, "read_project_file", xml_args).unwrap();
+        assert_eq!(v4["path"], "src/holdings.ts");
+
+        // Desktop agent tools get the 240s await window while IndexedDB tools keep 8s.
+        assert_eq!(super::local_tool_await_secs("run_command"), 240);
+        assert_eq!(super::local_tool_await_secs("edit_file"), 240);
+        assert_eq!(super::local_tool_await_secs("personal_memory"), 8);
     }
 }

@@ -50,7 +50,7 @@ export function AutoTab() {
   >([])
   /** The ranked, per-model result from the most recent streaming sweep. */
   const [ranking, setRanking] = useState<
-    Array<{ model_id: number; strength: number; speed: number; reliability: number; samples: number; avg_latency_ms: number | null; avg_tokens_per_sec: number | null }>
+    Array<{ model_id: number; speed: number; reliability: number; samples: number; avg_latency_ms: number | null; avg_tokens_per_sec: number | null }>
   >([])
   const cancelRef = useRef<(() => void) | null>(null)
   const toast = useToast()
@@ -178,10 +178,10 @@ export function AutoTab() {
         })}
         className={inputCls}
       >
-        <option value="">Use global profile</option>
-        <option value="balanced">Balanced</option>
-        <option value="fast">Fast</option>
-        <option value="reasoning">Reasoning</option>
+        <option value="">Use global variant</option>
+        <option value="auto">Auto (balanced)</option>
+        <option value="strong">Strong (quality first)</option>
+        <option value="fast">Fast (speed + reliability)</option>
       </select>
     </label>
   )
@@ -301,18 +301,22 @@ export function AutoTab() {
       </section>
 
       <section className="space-y-3">
-        <h3 className="text-sm font-semibold text-ink-900">Global profile</h3>
+        <h3 className="text-sm font-semibold text-ink-900">Auto variant</h3>
+        <p className="text-[12px] text-ink-400">
+          The global default weighting Auto uses when a chat does not override it.
+          Users can also switch it per chat in the model selector.
+        </p>
         <div className="grid gap-4 sm:grid-cols-2">
           <label className="block text-sm">
-            <span className="mb-1 block font-medium text-ink-700">Effort profile</span>
+            <span className="mb-1 block font-medium text-ink-700">Variant</span>
             <select
               value={config.effort_profile}
               onChange={(e) => setConfig({ ...config, effort_profile: e.target.value as AutoRouterConfig['effort_profile'] })}
               className={inputCls}
             >
-              <option value="balanced">Balanced</option>
-              <option value="fast">Fast</option>
-              <option value="reasoning">Reasoning</option>
+              <option value="auto">Auto — balances speed, strength &amp; reliability</option>
+              <option value="strong">Strong — prioritizes strength (quality / capability)</option>
+              <option value="fast">Fast — prioritizes speed &amp; reliability</option>
             </select>
           </label>
           {num('candidate_count', 'Candidate count', 'How many ranked models to consider for failover.')}
@@ -322,7 +326,7 @@ export function AutoTab() {
       <section className="space-y-3">
         <h3 className="text-sm font-semibold text-ink-900">Per-effort overrides</h3>
         <p className="text-[12px] text-ink-400">
-          An override replaces the global profile for that effort level only.
+          An override replaces the default variant for that effort level only.
         </p>
         <div className="grid gap-4 sm:grid-cols-4">
           {profileSelect('low')}
@@ -377,6 +381,7 @@ export function AutoTab() {
         </p>
         <div className="grid gap-4 sm:grid-cols-2">
           {check('enforce_context_limits', 'Enforce model context limits', 'Avoids sending a turn to a model whose context window is too small.')}
+          {num('context_limit_tokens', 'Context budget cap (tokens)', 'Hard cap on the automatic routing context (default 500,000). No model is ever asked to exceed this.')}
           {num('context_reserve_output', 'Output reserve (tokens)', 'Space kept for the model’s response when checking the context window.')}
         </div>
       </section>
@@ -384,11 +389,13 @@ export function AutoTab() {
       <section className="space-y-3">
         <h3 className="text-sm font-semibold text-ink-900">Measured benchmark scores</h3>
         <p className="text-[12px] text-ink-400">
-          Auto periodically sends short, graded probe prompts to every enabled model
-          and measures how often it answers correctly (strength), how fast it replies
-          (speed, tokens/sec) and how often it responds without an error (reliability).
-          The scores below are added to the static weights when ranking; a model with
-          too few samples is ignored until it has enough.
+          Auto periodically sends the same fixed probe prompt to every enabled model
+          and measures how fast it replies (speed, tokens/sec) and how often it
+          COMPLETES within its retry budget without an error (reliability). Strength
+          ("how good the model is") is NOT measured by probes — you set it manually
+          on each model's catalog page. The scores below are added to the static
+          weights when ranking; a model with too few samples is ignored until it
+          has enough.
         </p>
 
         <div className="rounded-lg border border-surface-2">
@@ -412,14 +419,11 @@ export function AutoTab() {
                       </span>
                     )}
                   </span>
-                  <span className="w-40">
-                    <ScoreBar label="Strength" value={s.strength} title="Graded-answer accuracy" />
-                  </span>
                   <span className="w-36">
                     <ScoreBar label="Speed" value={s.speed} title="Throughput (tokens/sec)" />
                   </span>
                   <span className="w-36">
-                    <ScoreBar label="Reliability" value={s.reliability} title="Responded without error" />
+                    <ScoreBar label="Reliability" value={s.reliability} title="Completed within retry budget" />
                   </span>
                   <span className="w-28 text-right text-[11px] tabular-nums text-ink-400">
                     {s.samples} samples
@@ -488,7 +492,7 @@ export function AutoTab() {
             </div>
             {ranking.map((r, i) => {
               const m = models.find((x) => x.id === r.model_id)
-              const total = r.strength + r.speed + r.reliability
+              const total = r.speed + r.reliability
               return (
                 <div
                   key={r.model_id}
@@ -505,17 +509,14 @@ export function AutoTab() {
                       </span>
                     )}
                   </span>
-                  <span className="w-28">
-                    <ScoreBar label="Strength" value={r.strength} title="Graded-answer accuracy" />
-                  </span>
                   <span className="w-24">
                     <ScoreBar label="Speed" value={r.speed} title="Throughput (tokens/sec)" />
                   </span>
                   <span className="w-24">
-                    <ScoreBar label="Reliability" value={r.reliability} title="Responded without error" />
+                    <ScoreBar label="Reliability" value={r.reliability} title="Completed within retry budget" />
                   </span>
-                  <span className="w-28 text-right text-[11px] tabular-nums text-ink-400" title="Combined measured score">
-                    {total.toFixed(0)}/300 · {r.samples} samples
+                  <span className="w-28 text-right text-[11px] tabular-nums text-ink-400" title="Combined measured score (speed + reliability)">
+                    {total.toFixed(0)}/200 · {r.samples} samples
                   </span>
                 </div>
               )
@@ -532,11 +533,11 @@ export function AutoTab() {
         </p>
 
         <div className="grid gap-4 sm:grid-cols-2">
-          {check('use_measured_scores', 'Use measured scores in ranking', 'Adds strength/speed/reliability to the static weights below.')}
+          {check('use_measured_scores', 'Use measured scores in ranking', 'Adds probe-measured speed + reliability to the static weights below. Strength is manual-only.')}
           {num('min_samples_for_measured', 'Min samples to trust', 'A model needs at least this many probe samples before its scores count.')}
-          {num('strength_weight', 'Strength weight', 'Points added at score 100 for graded accuracy.')}
+          {num('strength_weight', 'Strength weight', 'Points added at score 100 for the model’s manual strength score.')}
           {num('speed_weight', 'Speed weight', 'Points added at score 100 for tokens/sec.')}
-          {num('reliability_weight', 'Reliability weight', 'Points added at score 100 for responding without error.')}
+          {num('reliability_weight', 'Reliability weight', 'Points added at score 100 for completing within the retry budget.')}
         </div>
       </section>
 

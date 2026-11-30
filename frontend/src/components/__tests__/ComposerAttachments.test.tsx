@@ -70,7 +70,7 @@ describe('Composer attachments', () => {
     await waitFor(() => expect(screen.getByText('rows.csv')).toBeInTheDocument())
     fireEvent.click(screen.getByTitle('Send'))
     await waitFor(() => expect(onSend).toHaveBeenCalled())
-    const [, , sent] = onSend.mock.calls[0]
+    const [, , , sent] = onSend.mock.calls[0]
     expect(sent).toHaveLength(1)
     expect(sent[0].name).toBe('rows.csv')
     expect(sent[0].mime).toBe('text/csv')

@@ -30,6 +30,7 @@ pub struct TreeNode {
 #[derive(Debug)]
 struct IgnoreRule {
     /// Raw pattern with `!` stripped (negation tracked separately).
+    #[allow(dead_code)]
     pattern: String,
     negated: bool,
     /// Pattern ends with `/`: matches directories only.

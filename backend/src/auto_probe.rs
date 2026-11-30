@@ -2,18 +2,22 @@
 //!
 //! Auto mode used to rank models entirely from static catalog metadata (tags,
 //! context window, sort order). This module measures what each model ACTUALLY
-//! does on this deployment by sending short, deterministic probe prompts on a
-//! timer and grading the replies analytically — no judge LLM, no manual ranking,
+//! does on this deployment by sending one short, fixed, never-changing probe
+//! prompt on a timer and measuring the reply — no judge LLM, no manual ranking,
 //! no conversation content stored.
 //!
-//! Three scores are derived and rolled up into `model_scores`:
-//!   * strength   — how often the graded answer was correct;
-//!   * speed      — normalized output tokens/second;
-//!   * reliability— how often the model responded at all without an error.
+//! Two scores are derived and rolled up into `model_scores`:
+//!   * speed       — normalized output tokens/second;
+//!   * reliability — how often the model COMPLETED the probe within the retry
+//!                   budget without an error.
+//!
+//! There is NO graded "strength" from probes: a model's strength ("how good it
+//! is") is set MANUALLY by the admin on the catalog row (`models.manual_strength`).
+//! This module measures only what a probe can truthfully tell you — speed and
+//! whether the model completes — while strength stays an admin assertion.
 //!
 //! `auto_router` reads these scores per turn and adds them as weights on top of
-//! its static rules. A model with no trustworthy samples contributes nothing, so
-//! routing is unchanged until benchmarking has actually run.
+//! its static rules, scaled by the active auto variant (auto/strong/fast).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -28,9 +32,8 @@ use crate::errors::ApiError;
 use crate::models::Model;
 use crate::providers::traits::{ChatMessage, ChatRequest, ChatRole, ProviderBox, ProviderRegistry};
 
-/// Interval between automatic probe ticks. Each tick sends ONE probe prompt to
-/// each enabled chat model (rotating through [`PROBES`]), so a model is measured
-/// continuously without a burst of six calls every few hours.
+/// Interval between automatic probe ticks. Each tick sends the single probe
+/// prompt to each enabled chat model.
 pub const DEFAULT_PROBE_INTERVAL: Duration = Duration::from_secs(10 * 60);
 /// Maximum output tokens requested on a probe (keeps credit cost tiny).
 const PROBE_MAX_OUTPUT_TOKENS: u64 = 96;
@@ -38,6 +41,9 @@ const PROBE_MAX_OUTPUT_TOKENS: u64 = 96;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(25);
 /// How long raw samples are kept (the scores table is the compact summary).
 const RESULT_RETENTION_SECS: i64 = 30 * 24 * 3600;
+/// How many attempts a model gets to COMPLETE one probe before it is counted as a
+/// reliability failure.
+pub const PROBE_RETRIES: u32 = 5;
 
 /// Number of recent samples used when computing a score.
 const SCORE_WINDOW: i64 = 40;
@@ -46,87 +52,30 @@ const SCORE_HALF_LIFE_SECS: f64 = 7.0 * 24.0 * 3600.0;
 /// Tokens/second treated as the top of the speed range. Faster still scores 100.
 const SPEED_SATURATION_TPS: f64 = 120.0;
 
-/// A deterministic probe: the grading rule is a pure function of the model's
-/// output, so no second model is needed to judge correctness.
+/// The single, fixed, never-changing probe prompt. Every enabled chat model is
+/// probed on a timer with THIS exact prompt, so speed and completion are measured
+/// against the same workload over time.
 #[derive(Debug, Clone, Copy)]
 pub struct Probe {
     pub id: &'static str,
-    /// System instruction shared by all probes (sets the answer format).
     pub system: &'static str,
     pub prompt: &'static str,
 }
 
-/// The graded probe set. Small on purpose: every enabled model is probed on a
-/// timer, so each extra prompt is a recurring real inference cost. The tasks
-/// exercise arithmetic, instruction-following, structured output and precision —
-/// qualitatively different failure modes.
-pub const PROBES: &[Probe] = &[
-    Probe {
-        id: "arithmetic_1",
-        system: "You are being benchmarked. Follow the format exactly. Respond with ONLY the final number — no explanation, no punctuation.",
-        prompt: "What is 17 * 23? Reply with only the integer.",
-    },
-    Probe {
-        id: "arithmetic_2",
-        system: "You are being benchmarked. Follow the format exactly. Respond with ONLY the final number — no explanation, no punctuation.",
-        prompt: "Compute (144 / 12) + 7. Reply with only the integer.",
-    },
-    Probe {
-        id: "instruction_format",
-        system: "You are being benchmarked. Follow the format exactly. Respond with ONLY the final number — no explanation, no punctuation.",
-        prompt: "How many letters are in the word 'orange'? Reply with only the integer.",
-    },
-    Probe {
-        id: "json_1",
-        system: "You are being benchmarked. Respond with ONLY a valid JSON object and no code fences or prose.",
-        prompt: "Return a JSON object with keys \"a\" (the value 3) and \"b\" (the value 5).",
-    },
-    Probe {
-        id: "precision_1",
-        system: "You are being benchmarked. Follow the format exactly. Respond with ONLY the final number — no explanation, no punctuation.",
-        prompt: "What is 9 * 0.5? Reply with only the number.",
-    },
-    Probe {
-        id: "logic_1",
-        system: "You are being benchmarked. Follow the format exactly. Respond with ONLY the final word — no explanation, no punctuation.",
-        prompt: "If all cats are animals, and Felix is a cat, what is Felix? Reply with only the lowercase word.",
-    },
-];
+/// The probe set: exactly one fixed prompt. No grading — the answer's correctness
+/// is irrelevant; we only measure speed and whether the model completed within
+/// the retry budget.
+pub const PROBES: &[Probe] = &[Probe {
+    id: "single_probe",
+    system: "You are being benchmarked. Reply with a brief, complete answer to the prompt.",
+    prompt: "What is the capital of France? Answer in a single short sentence.",
+}];
 
-/// Grade a probe response. Pure and deterministic: anything that isn't the exact
-/// expected answer (ignoring surrounding whitespace and a light answer prefix)
-/// is a failure. A model that explains instead of following the format fails —
-/// that is precisely the behaviour Auto should penalize.
-pub fn grade(probe_id: &str, output: &str) -> bool {
-    let normalized = output.trim().trim_matches('"').trim();
-    let normalized = normalized
-        .strip_prefix("ANSWER:")
-        .or_else(|| strip_prefix_ci(normalized, "answer:"))
-        .unwrap_or(normalized)
-        .trim();
-    match probe_id {
-        "arithmetic_1" => normalized == "391",
-        "arithmetic_2" => normalized == "19",
-        "instruction_format" => normalized == "6",
-        "precision_1" => normalized == "4.5" || normalized == "4,5" || normalized == "4.50",
-        "logic_1" => normalized.eq_ignore_ascii_case("animal"),
-        "json_1" => {
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(normalized) else {
-                return false;
-            };
-            v.get("a").and_then(|x| x.as_i64()) == Some(3)
-                && v.get("b").and_then(|x| x.as_i64()) == Some(5)
-        }
-        _ => false, // unknown probe ids never pass (fail closed)
-    }
-}
-
-fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(&s[prefix.len()..])
-    } else {
-        None
-    }
+/// Grade a probe response. Deprecated — probes no longer grade correctness.
+/// Retained as a no-op returning true so callers that still reference it compile;
+/// strength is manual-only now.
+pub fn grade(_probe_id: &str, _output: &str) -> bool {
+    true
 }
 
 /// One persisted probe outcome (raw sample).
@@ -144,11 +93,11 @@ pub struct ProbeResultEntry {
     pub created_at: i64,
 }
 
-/// A model's persisted benchmark score, as shown to admins.
+/// A model's persisted benchmark score, as shown to admins. Strength is NOT here —
+/// it is set manually on the model catalog row and shown/probed separately.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ModelScoreEntry {
     pub model_id: i64,
-    pub strength: f64,
     pub speed: f64,
     pub reliability: f64,
     pub samples: i64,
@@ -169,51 +118,26 @@ pub struct ProbeRunSummary {
 
 /// Load the measured scores for every model into the router's lookup map. Called
 /// once per Auto turn; missing tables (before migration) yield an empty map.
-///
-/// The owner's manual strength (if set on the catalog row) is joined in and
-/// overrides the probe-graded strength — a hand-set score is an assertion about
-/// the model's capability, and is trusted without samples.
+/// Probes measure only speed + reliability; strength is read directly from the
+/// model's `manual_strength` field by the router.
 pub async fn load_measured_scores(db: &SqlitePool) -> HashMap<i64, MeasuredScore> {
-    type RowData = (i64, f64, f64, f64, i64, Option<f64>);
+    type RowData = (i64, f64, f64, i64);
     let rows = sqlx::query_as::<_, RowData>(
-        "SELECT s.model_id, s.strength, s.speed, s.reliability, s.samples, m.manual_strength
-         FROM model_scores s
-         LEFT JOIN models m ON m.id = s.model_id",
+        "SELECT model_id, speed, reliability, samples FROM model_scores",
     )
     .fetch_all(db)
     .await;
     let mut out = HashMap::new();
     if let Ok(rows) = rows {
-        for (id, strength, speed, reliability, samples, manual) in rows {
+        for (id, speed, reliability, samples) in rows {
             out.insert(
                 id,
                 MeasuredScore {
-                    strength,
                     speed,
                     reliability,
                     samples,
-                    manual_strength: manual,
                 },
             );
-        }
-    }
-    // A model with a manual strength but NO probe samples yet has no
-    // `model_scores` row, so the join above never saw it. Add those rows so the
-    // hand-set score ranks immediately.
-    type ManualRow = (i64, f64);
-    if let Ok(rows) = sqlx::query_as::<_, ManualRow>(
-        "SELECT id, manual_strength FROM models WHERE manual_strength IS NOT NULL",
-    )
-    .fetch_all(db)
-    .await
-    {
-        for (id, manual) in rows {
-            out.entry(id)
-                .and_modify(|s| s.manual_strength = Some(manual))
-                .or_insert(MeasuredScore {
-                    manual_strength: Some(manual),
-                    ..Default::default()
-                });
         }
     }
     out
@@ -221,11 +145,11 @@ pub async fn load_measured_scores(db: &SqlitePool) -> HashMap<i64, MeasuredScore
 
 /// List all rolled-up model scores (admin view).
 pub async fn list_scores(db: &SqlitePool) -> Result<Vec<ModelScoreEntry>, ApiError> {
-    type RowData = (i64, f64, f64, f64, i64, Option<f64>, Option<f64>, i64);
+    type RowData = (i64, f64, f64, i64, Option<f64>, Option<f64>, i64);
     let rows = sqlx::query_as::<_, RowData>(
-        "SELECT model_id, strength, speed, reliability, samples,
+        "SELECT model_id, speed, reliability, samples,
                 avg_latency_ms, avg_tokens_per_sec, updated_at
-         FROM model_scores ORDER BY strength DESC, model_id",
+         FROM model_scores ORDER BY reliability DESC, model_id",
     )
     .fetch_all(db)
     .await
@@ -235,7 +159,6 @@ pub async fn list_scores(db: &SqlitePool) -> Result<Vec<ModelScoreEntry>, ApiErr
         .map(
             |(
                 model_id,
-                strength,
                 speed,
                 reliability,
                 samples,
@@ -244,7 +167,6 @@ pub async fn list_scores(db: &SqlitePool) -> Result<Vec<ModelScoreEntry>, ApiErr
                 updated_at,
             )| ModelScoreEntry {
                 model_id,
-                strength,
                 speed,
                 reliability,
                 samples,
@@ -308,7 +230,11 @@ pub fn error_class(err: &str) -> &'static str {
     }
 }
 
-/// Run one probe against one provider/model, returning the graded outcome.
+/// Run one probe against one provider/model with up to [`PROBE_RETRIES`] attempts
+/// to COMPLETE (respond with non-empty content, no error). The precise once-delivered
+/// answer is irrelevant — we only measure whether the model can complete a simple
+/// prompt within the retry budget (reliability) and how fast it does so (speed).
+/// Returns `(responded, completed, latency_ms, output_tokens, tokens_per_sec, error_class)`.
 async fn run_probe(
     provider: &ProviderBox,
     model_ref: &str,
@@ -321,7 +247,8 @@ async fn run_probe(
     Option<f64>,
     Option<String>,
 ) {
-    let req = ChatRequest {
+    // Short-lived streaming-free completion used for a speed + completion probe.
+    let make_req = || ChatRequest {
         model: model_ref.to_string(),
         messages: vec![
             ChatMessage::new(ChatRole::System, probe.system),
@@ -333,75 +260,100 @@ async fn run_probe(
         tools: None, // probes never invoke tools (and never pay for tool schemas)
     };
 
-    let started = Instant::now();
-    let result = tokio::time::timeout(PROBE_TIMEOUT, provider.complete(req)).await;
-    let latency_ms = started.elapsed().as_millis() as i64;
+    // Final measured result from a successful completion, or the last failure.
+    let mut final_result: (
+        bool,
+        bool,
+        Option<i64>,
+        Option<i64>,
+        Option<f64>,
+        Option<String>,
+    ) = (false, false, None, None, None, None);
 
-    match result {
-        Ok(Ok(completion)) => {
-            let output_tokens = completion.output_tokens.map(|n| n as i64).or_else(|| {
-                // Providers that don't report usage: estimate from characters so
-                // the speed score still has a signal (4 chars ≈ 1 token).
-                let est = (completion.content.chars().count() / 4) as i64;
-                (est > 0).then_some(est)
-            });
-            let tps = output_tokens.map(|n| n as f64 / (latency_ms.max(1) as f64 / 1000.0));
-            let responded = !completion.content.trim().is_empty();
-            let passed = responded && grade(probe.id, &completion.content);
-            let err = if responded {
-                None
-            } else {
-                Some("empty".to_string())
-            };
-            (responded, passed, Some(latency_ms), output_tokens, tps, err)
+    for attempt in 0..PROBE_RETRIES {
+        let started = Instant::now();
+        let outcome = tokio::time::timeout(PROBE_TIMEOUT, provider.complete(make_req())).await;
+        let latency_ms = started.elapsed().as_millis() as i64;
+
+        let result: (
+            bool,
+            bool,
+            Option<i64>,
+            Option<i64>,
+            Option<f64>,
+            Option<String>,
+        ) = match outcome {
+            Ok(Ok(completion)) => {
+                let output_tokens = completion.output_tokens.map(|n| n as i64).or_else(|| {
+                    // Providers that don't report usage: estimate from characters so
+                    // the speed score still has a signal (4 chars ≈ 1 token).
+                    let est = (completion.content.chars().count() / 4) as i64;
+                    (est > 0).then_some(est)
+                });
+                let tps = output_tokens.map(|n| n as f64 / (latency_ms.max(1) as f64 / 1000.0));
+                let responded = !completion.content.trim().is_empty();
+                // "ever_delivered" from a real completion is a success; correctness
+                // is not measured (strength is manual-only).
+                let completed = responded;
+                let err = if responded {
+                    None
+                } else {
+                    Some("empty".to_string())
+                };
+                (
+                    responded,
+                    completed,
+                    Some(latency_ms),
+                    output_tokens,
+                    tps,
+                    err,
+                )
+            }
+            Ok(Err(e)) => (
+                false,
+                false,
+                Some(latency_ms),
+                None,
+                None,
+                Some(error_class(&e.to_string()).to_string()),
+            ),
+            Err(_) => (
+                false,
+                false,
+                Some(latency_ms),
+                None,
+                None,
+                Some("timeout".to_string()),
+            ),
+        };
+
+        // A successful completion ends the retry loop; keep the measured speed.
+        if result.0 {
+            return result;
         }
-        Ok(Err(e)) => (
-            false,
-            false,
-            Some(latency_ms),
-            None,
-            None,
-            Some(error_class(&e.to_string()).to_string()),
-        ),
-        Err(_) => (
-            false,
-            false,
-            Some(latency_ms),
-            None,
-            None,
-            Some("timeout".to_string()),
-        ),
+        final_result = result;
+        if attempt + 1 < PROBE_RETRIES {
+            // Small backoff between retries so a transient outage has a chance to
+            // clear before burning the rest of the budget.
+            tokio::time::sleep(Duration::from_millis(250 * (attempt as u64 + 1))).await;
+        }
     }
+    final_result
 }
 
 /// Recompute one model's rolled-up scores from its recent samples.
+///
+/// Probes measure ONLY reliability (fraction of samples that completed/responded)
+/// and speed (throughput). Strength is NOT derived here — it is set manually by
+/// the admin on the catalog row (`models.manual_strength`) and the router reads
+/// it directly. The `model_scores.strength` column is still written as 0.0 for
+/// schema continuity but is never consumed by routing.
 ///
 /// Each axis is an exponentially time-weighted average over the last
 /// `SCORE_WINDOW` samples. Weight is `2^(-age / half_life)`, so a model that got
 /// worse recently falls faster than a one-off failure would suggest, while old
 /// results still contribute. Everything is scaled to 0..100.
-///
-/// `strength` is computed from its OWN window of graded probe samples only: a
-/// real user turn proves the model responded quickly, not that its answer was
-/// correct, so it feeds reliability and speed but never capability. Keeping the
-/// windows separate stops a burst of real traffic from flushing the graded
-/// samples out of the strength window.
 async fn rollup_scores(db: &SqlitePool, model_id: i64, now: i64) -> Result<(), ApiError> {
-    // ---- graded strength window ----
-    type GradedRow = (i64, i64);
-    let graded = sqlx::query_as::<_, GradedRow>(
-        "SELECT passed, created_at FROM model_probe_results
-         WHERE model_id = ?1 AND probe_id NOT IN (?2, ?3)
-         ORDER BY created_at DESC, id DESC LIMIT ?4",
-    )
-    .bind(model_id)
-    .bind(LIVE_TURN_PROBE_ID)
-    .bind(AUTO_FAILURE_PROBE_ID)
-    .bind(SCORE_WINDOW)
-    .fetch_all(db)
-    .await
-    .map_err(|_| ApiError::internal())?;
-
     // ---- all-sample window (reliability + speed) ----
     // `latency_ms` is stored INTEGER; decode it as i64 (a mismatched f64 decode
     // used to make this whole rollup return an error, leaving model_scores empty
@@ -419,7 +371,7 @@ async fn rollup_scores(db: &SqlitePool, model_id: i64, now: i64) -> Result<(), A
     .fetch_all(db)
     .await
     .map_err(|_| ApiError::internal())?;
-    if rows.is_empty() && graded.is_empty() {
+    if rows.is_empty() {
         return Ok(());
     }
 
@@ -447,20 +399,6 @@ async fn rollup_scores(db: &SqlitePool, model_id: i64, now: i64) -> Result<(), A
         }
     }
 
-    let mut graded_weight_sum = 0.0;
-    let mut passed_sum = 0.0;
-    for (passed, created_at) in &graded {
-        let age = (now - created_at).max(0) as f64;
-        let w = 2.0_f64.powf(-age / SCORE_HALF_LIFE_SECS);
-        graded_weight_sum += w;
-        passed_sum += w * (*passed as f64);
-    }
-
-    let strength = if graded_weight_sum > 0.0 {
-        (passed_sum / graded_weight_sum * 100.0).min(100.0)
-    } else {
-        0.0
-    };
     let reliability = if weight_sum > 0.0 {
         (responded_sum / weight_sum * 100.0).min(100.0)
     } else {
@@ -486,16 +424,15 @@ async fn rollup_scores(db: &SqlitePool, model_id: i64, now: i64) -> Result<(), A
     sqlx::query(
         "INSERT INTO model_scores
             (model_id, strength, speed, reliability, samples, avg_latency_ms, avg_tokens_per_sec, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         VALUES (?1, 0, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT(model_id) DO UPDATE SET
-            strength = excluded.strength, speed = excluded.speed,
+            speed = excluded.speed,
             reliability = excluded.reliability, samples = excluded.samples,
             avg_latency_ms = excluded.avg_latency_ms,
             avg_tokens_per_sec = excluded.avg_tokens_per_sec,
             updated_at = excluded.updated_at",
     )
     .bind(model_id)
-    .bind(strength)
     .bind(speed)
     .bind(reliability)
     .bind(samples)
@@ -927,38 +864,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn grades_exact_answers() {
-        assert!(grade("arithmetic_1", "391"));
-        assert!(grade("arithmetic_1", " 391 \n"));
-        assert!(grade("json_1", r#"{"a":3,"b":5}"#));
-        assert!(!grade("json_1", r#"{"a":3,"b":6}"#));
-        assert!(!grade("arithmetic_1", "The answer is 391."));
-        assert!(!grade("arithmetic_1", "392"));
+    fn grade_is_always_true_now_that_strength_is_manual_only() {
+        // Probes no longer grade correctness — strength is admin-set. `grade` is
+        // a compatibility no-op.
+        assert!(grade("anything", "whatever"));
+        assert!(grade("single_probe", ""));
     }
 
     #[test]
-    fn grades_all_defined_probes() {
-        for probe in PROBES {
-            let answer = match probe.id {
-                "arithmetic_1" => "391",
-                "arithmetic_2" => "19",
-                "instruction_format" => "6",
-                "precision_1" => "4.5",
-                "logic_1" => "animal",
-                "json_1" => r#"{"a":3,"b":5}"#,
-                _ => unreachable!(),
-            };
-            assert!(
-                grade(probe.id, answer),
-                "probe {} must grade its answer",
-                probe.id
-            );
-        }
-    }
-
-    #[test]
-    fn unknown_probe_fails_closed() {
-        assert!(!grade("does_not_exist", "anything"));
+    fn probe_set_is_a_single_fixed_prompt() {
+        assert_eq!(PROBES.len(), 1);
+        assert_eq!(PROBES[0].id, "single_probe");
+        // The prompt never changes, so speed + completion are measured against a
+        // stable workload over time.
+        assert!(!PROBES[0].prompt.is_empty());
     }
 
     #[test]

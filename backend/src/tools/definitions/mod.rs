@@ -5,6 +5,7 @@
 //! (e.g. an isolated Python sandbox, media generation models) are registered but
 //! report "unavailable" at execution time and default to disabled.
 
+pub mod agent_tools;
 pub mod artifact_management;
 pub mod ask_user;
 pub mod calculator;
@@ -13,6 +14,7 @@ pub mod date_time;
 pub mod delegate_to_agent;
 pub mod document_management;
 pub mod memory;
+pub mod project_tools;
 pub mod task_management;
 pub mod unit_converter;
 pub mod web_search;
@@ -50,6 +52,8 @@ pub fn build_registry() -> ToolRegistry {
     task_management::register(&mut reg);
     document_management::register(&mut reg);
     artifact_management::register(&mut reg);
+    project_tools::register(&mut reg);
+    agent_tools::register(&mut reg);
     delegate_to_agent::register(&mut reg);
     file_analysis::register(&mut reg);
     ask_user::register(&mut reg);

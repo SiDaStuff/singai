@@ -112,7 +112,7 @@ export async function createTaskPlan(
   // Idempotency (Part B #10): don't create a second plan for a conversation that
   // already has a live (draft/active/waiting/reviewing) plan.
   const live = (await tp.listPlans(accountId, conversationId)).find((p) =>
-    ['draft', 'active', 'waiting_user', 'reviewing'].includes(p.status),
+    ['draft', 'active', 'waiting_user', 'reviewing'].includes(planStatusFromTasks(p)),
   )
   if (live) {
     return { ok: false, error: 'a task plan already exists for this conversation; use get_task_plan to resume it', plan: live }
@@ -246,6 +246,7 @@ export async function updateTask(
   }
   plan.version += 1
   plan.updatedAt = Date.now()
+  plan.status = planStatusFromTasks(plan)
   await tp.putTaskPlan(plan)
   return { ok: true, plan }
 }
@@ -301,6 +302,7 @@ export async function reviseTaskPlan(
   )
   plan.version += 1
   plan.updatedAt = now
+  plan.status = planStatusFromTasks(plan)
   await tp.putTaskPlan(plan)
   return { ok: true, plan }
 }
@@ -338,7 +340,9 @@ export function planStatusFromTasks(plan: TaskPlanRecord): TaskPlanStatus {
   if (anyFail && !anyActive) return 'failed'
   if (waitUser && !anyActive) return 'waiting_user'
   if (anyActive) return 'active'
-  return plan.status
+  if (plan.tasks.every((t) => t.status === 'completed' || t.status === 'cancelled')) return 'cancelled'
+  if (plan.status === 'draft' && plan.tasks.every((t) => ['ready', 'queued'].includes(t.status))) return 'draft'
+  return 'active'
 }
 
 export type { TaskPlan, TaskRecord }

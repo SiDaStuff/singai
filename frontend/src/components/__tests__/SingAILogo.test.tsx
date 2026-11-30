@@ -21,10 +21,11 @@ describe('Sing AI official logo', () => {
     expect(container.querySelectorAll('rect, clipPath, circle')).toHaveLength(0)
   })
 
-  it('applies the generating animation class variant', () => {
+  it('applies the generating animation class variant and exposes arm wave attributes', () => {
     const { container } = render(<SingAIMark variant="generating" />)
     const svg = container.querySelector('svg')
     expect(svg?.className.baseVal).toContain('singai-generating')
+    expect(container.querySelectorAll('path[data-arm]').length).toBe(4)
   })
 
   it('renders the wordmark separately from the symbol', () => {

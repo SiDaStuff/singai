@@ -36,6 +36,7 @@ fn is_text_file(name: &str) -> bool {
 }
 
 /// Maximum bytes read per file (bounded so the model never gets a huge blob).
+#[allow(dead_code)]
 pub const MAX_READ_BYTES: u64 = 40 * 1024;
 /// Maximum lines returned by `read_project_file`.
 pub const MAX_READ_LINES: usize = 1_000;

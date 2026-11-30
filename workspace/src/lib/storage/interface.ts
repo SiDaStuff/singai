@@ -12,6 +12,9 @@ export interface LocalConversation {
   archived: boolean
   createdAt: number
   updatedAt: number
+  /** Desktop (Workspace) only: project folder bound to this conversation. */
+  projectPath?: string
+  projectName?: string
 }
 
 export type LocalMessageRole = 'user' | 'assistant' | 'system' | 'tool'
@@ -52,7 +55,7 @@ export interface LocalMessage {
   generation?: {
     pending?: boolean
     truncated?: boolean
-    incompleteReason?: 'length' | 'incomplete'
+    incompleteReason?: 'length' | 'incomplete' | 'thinking_only'
   }
 }
 

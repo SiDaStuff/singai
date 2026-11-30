@@ -648,7 +648,6 @@ async fn benchmark_run_stream(
                     },
                     "ranking": ranking.iter().map(|s| serde_json::json!({
                         "model_id": s.model_id,
-                        "strength": s.strength,
                         "speed": s.speed,
                         "reliability": s.reliability,
                         "samples": s.samples,

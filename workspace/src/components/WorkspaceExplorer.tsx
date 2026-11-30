@@ -81,7 +81,13 @@ function TreeRow({
   )
 }
 
-export function WorkspaceExplorer({ onClose }: { onClose: () => void }) {
+export function WorkspaceExplorer({
+  onClose,
+  onProjectChanged,
+}: {
+  onClose: () => void
+  onProjectChanged?: (ws: WorkspaceInfo) => void
+}) {
   const [workspace, setWorkspace] = useState<WorkspaceInfo | null>(null)
   const [tree, setTree] = useState<TreeNode[] | null>(null)
   const [loading, setLoading] = useState(true)
@@ -122,7 +128,10 @@ export function WorkspaceExplorer({ onClose }: { onClose: () => void }) {
     setError(null)
     try {
       const ws = await workspaceApi.openFolder()
-      if (ws) await loadTree(ws)
+      if (ws) {
+        onProjectChanged?.(ws)
+        await loadTree(ws)
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
     }

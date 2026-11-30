@@ -2,13 +2,14 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, fireEvent } from '@testing-library/react'
 import { Composer } from '../Composer'
 
-// The composer's effort selector must expose all four modes and pass the selected
-// mode through as `thinking_level` so the backend applies the right effort strategy.
+// The model dropdown is now a combined panel: Auto variant (auto/strong/fast)
+// with explainers, effort (Low/Med/High/Ultra), and the model list. Selecting a
+// variant / effort persists it and passes it through on send.
 const models = [
   { id: 1, display_name: 'auto', full_id: 'auto', input_modalities: ['text'] as string[] },
 ]
 
-function renderComposer(onSend: (c: string, level: string, a?: unknown[]) => void) {
+function renderComposer(onSend: (c: string, level: string, v: string, a?: unknown[]) => void) {
   return render(
     <Composer
       models={models}
@@ -22,48 +23,68 @@ function renderComposer(onSend: (c: string, level: string, a?: unknown[]) => voi
   )
 }
 
-// In jsdom, the effort buttons are rendered with their visible labels.
 async function typeAndSubmit(text: string) {
   const ta = screen.getByPlaceholderText(/Message Sing AI/)
   fireEvent.change(ta, { target: { value: text } })
   fireEvent.click(screen.getByTitle('Send'))
 }
 
-describe('Composer effort selector', () => {
+function openPanel() {
+  fireEvent.click(screen.getByTestId('model-select-toggle'))
+}
+
+describe('Composer model panel (variant + effort + model)', () => {
   beforeEach(() => vi.clearAllMocks())
 
-  it('shows Low, Medium, High and Ultra effort modes', () => {
+  it('exposes the three Auto variants with explainers', async () => {
     renderComposer(() => {})
-    expect(screen.getByRole('button', { name: /low/i })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /medium/i })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /high/i })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /ultra/i })).toBeInTheDocument()
-    // The selector explains the modes in a tooltip.
-    expect(
-      screen.getByTitle(/Effort mode — how thoroughly the agent works/i),
-    ).toBeInTheDocument()
+    openPanel()
+    expect(screen.getByTestId('variant-auto')).toBeInTheDocument()
+    expect(screen.getByTestId('variant-strong')).toBeInTheDocument()
+    expect(screen.getByTestId('variant-fast')).toBeInTheDocument()
+    // Explainers describe what each variant prioritises.
+    expect(screen.getByText(/balances speed, strength and reliability/i)).toBeInTheDocument()
+    expect(screen.getByText(/prioritizes quality & capability/i)).toBeInTheDocument()
+    expect(screen.getByText(/prioritizes speed and reliability/i)).toBeInTheDocument()
   })
 
-  it('defaults to low and passes the selected mode through on send', async () => {
+  it('exposes the four effort modes inside the panel', async () => {
+    renderComposer(() => {})
+    openPanel()
+    expect(screen.getByTestId('effort-low')).toBeInTheDocument()
+    expect(screen.getByTestId('effort-medium')).toBeInTheDocument()
+    expect(screen.getByTestId('effort-high')).toBeInTheDocument()
+    expect(screen.getByTestId('effort-ultra')).toBeInTheDocument()
+  })
+
+  it('defaults to auto variant + low effort, and passes both through on send', async () => {
     const onSend = vi.fn()
     renderComposer(onSend)
     await typeAndSubmit('hello')
-    // Default effort is Low (fast, minimal tool use).
-    expect(onSend).toHaveBeenCalledWith('hello', 'low', undefined)
+    // Default: auto variant, low effort.
+    expect(onSend).toHaveBeenCalledWith('hello', 'low', 'auto', undefined)
   })
 
-  it('passes low and ultra effort through when selected', async () => {
+  it('passes a selected variant and effort through on send', async () => {
     const onSend = vi.fn()
     renderComposer(onSend)
 
-    // Select Low, send.
-    fireEvent.click(screen.getByRole('button', { name: /^low/i }))
-    await typeAndSubmit('quick math')
-    expect(onSend).toHaveBeenLastCalledWith('quick math', 'low', undefined)
+    // Pick Strong variant + High effort, then send.
+    openPanel()
+    fireEvent.click(screen.getByTestId('variant-strong'))
+    fireEvent.click(screen.getByTestId('effort-high'))
+    // Close the panel before sending.
+    fireEvent.click(screen.getByTestId('model-select-toggle'))
+    await typeAndSubmit('analyse this deeply')
+    expect(onSend).toHaveBeenLastCalledWith('analyse this deeply', 'high', 'strong', undefined)
+  })
 
-    // Select Ultra, send.
-    fireEvent.click(screen.getByRole('button', { name: /^ultra/i }))
-    await typeAndSubmit('build a report')
-    expect(onSend).toHaveBeenLastCalledWith('build a report', 'ultra', undefined)
+  it('shows the active variant + effort in the trigger label', async () => {
+    renderComposer(() => {})
+    openPanel()
+    fireEvent.click(screen.getByTestId('variant-fast'))
+    fireEvent.click(screen.getByTestId('model-select-toggle'))
+    // Trigger label reflects the Auto Fast variant.
+    expect(screen.getByTestId('model-select-toggle')).toHaveTextContent(/Auto · Fast/i)
   })
 })

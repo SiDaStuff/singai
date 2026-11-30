@@ -94,3 +94,23 @@ export async function setArchived(
     await db.put('conversations', c, key(accountId, id))
   }
 }
+
+/** Bind or clear a desktop project folder for a single conversation. */
+export async function setProjectFolder(
+  accountId: string | number,
+  id: string,
+  project: { path: string; name: string } | null,
+): Promise<LocalConversation | undefined> {
+  const db = await openDB()
+  const c = await getConversation(accountId, id)
+  if (!c) return undefined
+  if (project) {
+    c.projectPath = project.path
+    c.projectName = project.name
+  } else {
+    delete c.projectPath
+    delete c.projectName
+  }
+  await db.put('conversations', c, key(accountId, id))
+  return c
+}

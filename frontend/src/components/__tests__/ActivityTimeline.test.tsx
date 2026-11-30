@@ -287,4 +287,75 @@ describe('TurnTimeline (interleaved transcript)', () => {
     )
     expect(screen.getByText('Continuing the work')).toBeInTheDocument()
   })
+
+  it('expands a command or tool row on click to view its response', async () => {
+    const user = userEvent.setup()
+    const segs: TurnSegment[] = [
+      {
+        kind: 'activity',
+        id: 'cmd-1',
+        label: 'Running: cargo test',
+        detail: 'Exit code 0',
+        output: '$ cargo test\nExit code: 0\n\nSTDOUT\ntest result: ok. 12 passed',
+        status: 'completed',
+        startedAt: 1_000,
+        endedAt: 2_000,
+      },
+    ]
+    render(
+      <ThemeProvider>
+        <TurnTimeline segments={segs} />
+      </ThemeProvider>,
+    )
+    expect(screen.queryByTestId('activity-output')).not.toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: /Running: cargo test/i }))
+    expect(screen.getByTestId('activity-output')).toHaveTextContent('test result: ok. 12 passed')
+  })
+
+  it('places the animated active icon only on the latest active line and shows Working… after a settled trailing tool step while streaming', () => {
+    const multiActive: TurnSegment[] = [
+      {
+        kind: 'thinking',
+        id: 't-first',
+        text: 'First thought',
+        status: 'active',
+        startedAt: 1000,
+      },
+      {
+        kind: 'activity',
+        id: 'a-latest',
+        label: 'Reading src/App.tsx',
+        status: 'active',
+        startedAt: 2000,
+      },
+    ]
+    const { unmount } = render(
+      <ThemeProvider>
+        <TurnTimeline segments={multiActive} streaming lastEventAt={() => Date.now()} />
+      </ThemeProvider>,
+    )
+    // Only the latest line should have the animated spinner.
+    expect(screen.getAllByTestId('activity-active')).toHaveLength(1)
+    unmount()
+
+    // When the trailing segment is a settled tool call and the turn is still
+    // streaming, the live Working… spinner appears at the bottom immediately.
+    const settledTrailing: TurnSegment[] = [
+      {
+        kind: 'activity',
+        id: 'a-done',
+        label: 'Reading src/App.tsx',
+        status: 'completed',
+        startedAt: 1000,
+        endedAt: 1500,
+      },
+    ]
+    render(
+      <ThemeProvider>
+        <TurnTimeline segments={settledTrailing} streaming lastEventAt={() => Date.now()} />
+      </ThemeProvider>,
+    )
+    expect(screen.getByTestId('working-row')).toBeInTheDocument()
+    expect(screen.getAllByTestId('activity-active')).toHaveLength(1)
+  })
 })

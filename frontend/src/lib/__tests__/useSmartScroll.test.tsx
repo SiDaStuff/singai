@@ -340,4 +340,22 @@ describe('useSmartScroll', () => {
     grow(0, 3000)
     expect(p.el.scrollTop).toBe(900)
   })
+
+  it('absorbs >20 rapid streaming pins before a deferred scroll event arrives', () => {
+    render(<Driver contentKey={0} />)
+    const p = panels[0]
+    act(() => p.setTop(400)) // at bottom
+    // 25 rapid pins in one burst (previously evicted after 8 and falsely detached).
+    for (let i = 1; i <= 25; i++) {
+      grow(0, 1000 + i * 100)
+    }
+    // Deferred scroll event for the first pin (top = 500) arrives now.
+    act(() => {
+      p.el.scrollTop = 500
+      p.el.dispatchEvent(new Event('scroll'))
+    })
+    expect((screen.getByTestId('detached') as HTMLElement).textContent).toBe('false')
+    grow(0, 4000)
+    expect(p.el.scrollTop).toBe(3400)
+  })
 })

@@ -8,10 +8,31 @@ import { defineConfig } from 'vite'
 // so Workspace never collides with the Sing AI dev frontend (5173).
 export default defineConfig({
   plugins: [react(), tailwindcss()],
+  optimizeDeps: {
+    include: [
+      'react',
+      'react-dom',
+      'react-dom/client',
+      'lucide-react',
+      'idb',
+      'react-markdown',
+      'remark-gfm',
+      'remark-math',
+      'rehype-katex',
+      'katex',
+      '@tauri-apps/api/core',
+    ],
+  },
   server: {
     port: 1420,
     strictPort: true,
     host: '127.0.0.1',
+    proxy: {
+      '/api': {
+        target: 'http://127.0.0.1:8080',
+        changeOrigin: true,
+      },
+    },
   },
   clearScreen: false,
   envPrefix: ['VITE_', 'TAURI_ENV_*'],

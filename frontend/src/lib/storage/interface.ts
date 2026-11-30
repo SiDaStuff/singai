@@ -52,7 +52,7 @@ export interface LocalMessage {
   generation?: {
     pending?: boolean
     truncated?: boolean
-    incompleteReason?: 'length' | 'incomplete'
+    incompleteReason?: 'length' | 'incomplete' | 'thinking_only'
   }
 }
 

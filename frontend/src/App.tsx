@@ -1,19 +1,26 @@
-import { useEffect, useState } from 'react'
+import { lazy, Suspense, useEffect, useState } from 'react'
 import { AuthProvider, useAuth } from './lib/auth'
 import { ThemeProvider } from './lib/theme'
 import { ToastProvider } from './lib/toast'
 import { ConfirmProvider } from './lib/confirm'
-import { LoginPage } from './pages/LoginPage'
-import { RegisterPage } from './pages/RegisterPage'
-import { ChatPage } from './pages/ChatPage'
-import { ChatPageLocal } from './pages/ChatPageLocal'
-import { HomePage } from './pages/HomePage'
 import { LOCAL_CHAT_ENABLED } from './lib/localFlags'
-import { AdminPage } from './pages/AdminPage'
-import { TermsPage } from './pages/TermsPage'
-import { PrivacyPage } from './pages/PrivacyPage'
-import { UsernamePromptModal } from './components/UsernamePromptModal'
-import { OnboardingFlow } from './components/OnboardingFlow'
+
+// Load only the selected screen, not admin, onboarding, both chat engines and
+// their Markdown/math dependencies before auth can even start.
+const LoginPage = lazy(() => import('./pages/LoginPage').then((m) => ({ default: m.LoginPage })))
+const RegisterPage = lazy(() => import('./pages/RegisterPage').then((m) => ({ default: m.RegisterPage })))
+const ChatPage = lazy(() => import('./pages/ChatPage').then((m) => ({ default: m.ChatPage })))
+const ChatPageLocal = lazy(() => import('./pages/ChatPageLocal').then((m) => ({ default: m.ChatPageLocal })))
+const HomePage = lazy(() => import('./pages/HomePage').then((m) => ({ default: m.HomePage })))
+const AdminPage = lazy(() => import('./pages/AdminPage').then((m) => ({ default: m.AdminPage })))
+const TermsPage = lazy(() => import('./pages/TermsPage').then((m) => ({ default: m.TermsPage })))
+const PrivacyPage = lazy(() => import('./pages/PrivacyPage').then((m) => ({ default: m.PrivacyPage })))
+const UsernamePromptModal = lazy(() => import('./components/UsernamePromptModal').then((m) => ({ default: m.UsernamePromptModal })))
+const OnboardingFlow = lazy(() => import('./components/OnboardingFlow').then((m) => ({ default: m.OnboardingFlow })))
+
+function LoadingScreen() {
+  return <div role="status" className="flex h-full items-center justify-center bg-surface-0 text-sm text-ink-400">Loading…</div>
+}
 
 function useHashRoute() {
   const [hash, setHash] = useState(() => window.location.hash)
@@ -28,45 +35,23 @@ function useHashRoute() {
 function Screens() {
   const { user, loading } = useAuth()
   const hash = useHashRoute()
-  const [route, setRoute] = useState('chat')
+  // Derive synchronously: an admin/legal deep link must not briefly mount the
+  // chat screen and start restoring a conversation before the route effect runs.
+  const route = hash.split('?')[0].split('/')[1] || 'chat'
 
-  // Resolve the route from the hash only after auth is known.
-  useEffect(() => {
-    if (hash.startsWith('#/admin')) setRoute('admin')
-    else if (hash.startsWith('#/register')) setRoute('register')
-    else if (hash.startsWith('#/login')) setRoute('login')
-    else if (hash.startsWith('#/terms')) setRoute('terms')
-    else if (hash.startsWith('#/privacy')) setRoute('privacy')
-    else if (hash.startsWith('#/home')) setRoute('home')
-    else setRoute('chat')
-  }, [hash])
+  if (loading) return <LoadingScreen />
 
-  useEffect(() => {
-    if (route === 'register' || route === 'login') {
-      window.location.hash = `#/${route}`
-    }
-  }, [route])
-
-  if (loading) {
-    return (
-      <div className="flex h-full items-center justify-center bg-surface-0">
-        <div className="flex items-center gap-3 text-ink-400">
-          <span className="h-3 w-3 animate-spin rounded-full border-2 border-brand-500 border-t-transparent" />
-          <span className="text-sm">Loading…</span>
-        </div>
-      </div>
-    )
-  }
-
-  // Public pages (about / legal) don't require auth.
+  // Public legal pages don't require auth.
   if (route === 'terms') return <TermsPage />
   if (route === 'privacy') return <PrivacyPage />
   if (route === 'home') return <HomePage />
 
-  // Authenticated users on auth pages are sent to chat.
+  // Unauthenticated visitors land on the public HomePage by default;
+  // explicit #/login and #/register open the auth screens.
   if (!user) {
     if (route === 'register') return <RegisterPage onDone={() => (window.location.hash = '#/')} />
-    return <LoginPage onDone={() => (window.location.hash = '#/')} />
+    if (route === 'login') return <LoginPage onDone={() => (window.location.hash = '#/')} />
+    return <HomePage />
   }
 
   // Existing accounts created before usernames were introduced may have no
@@ -104,7 +89,9 @@ export default function App() {
       <ToastProvider>
         <ConfirmProvider>
           <AuthProvider>
-            <Screens />
+            <Suspense fallback={<LoadingScreen />}>
+              <Screens />
+            </Suspense>
           </AuthProvider>
         </ConfirmProvider>
       </ToastProvider>

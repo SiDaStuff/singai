@@ -327,7 +327,7 @@ export interface LimitPatch {
 }
 
 export interface AutoRouterConfig {
-  effort_profile: 'balanced' | 'fast' | 'reasoning'
+  effort_profile: 'auto' | 'strong' | 'fast'
   vision_bonus: number
   tool_supported_bonus: number
   tool_missing_penalty: number
@@ -368,7 +368,7 @@ export interface AutoRouterConfig {
   // ---- Measured (benchmark) signals ----
   /** Add benchmark-derived contributions (strength/speed/reliability) to ranking. */
   use_measured_scores: boolean
-  /** Weight (points at score 100) for graded strength. */
+  /** Weight (points at score 100) for the model's MANUAL strength score. */
   strength_weight: number
   /** Weight (points at score 100) for measured throughput. */
   speed_weight: number
@@ -376,12 +376,13 @@ export interface AutoRouterConfig {
   reliability_weight: number
   /** Minimum probe samples required before a measured score is trusted. */
   min_samples_for_measured: number
+  /** Hard cap on the automatic context budget for routing (tokens). Default 500k. */
+  context_limit_tokens: number
 }
 
 /** A model's rolled-up benchmark scores (0..100 per axis). */
 export interface BenchmarkScoreEntry {
   model_id: number
-  strength: number
   speed: number
   reliability: number
   samples: number
@@ -776,7 +777,7 @@ export function streamChat(
   content: string,
   onEvent: (u: StreamUpdate) => void,
   onError: (e: Error) => void,
-  opts?: { thinking_level?: string; think_more?: boolean; attachments?: AttachmentInput[] },
+  opts?: { thinking_level?: string; auto_variant?: string; think_more?: boolean; attachments?: AttachmentInput[] },
 ): () => void {
   return streamSse(
     '/chat/stream',
@@ -785,6 +786,7 @@ export function streamChat(
       model,
       content,
       thinking_level: opts?.thinking_level,
+      auto_variant: opts?.auto_variant,
       think_more: opts?.think_more ?? false,
       attachments: opts?.attachments?.length ? opts.attachments : undefined,
     },
@@ -817,7 +819,7 @@ export function inferChat(
   context: ContextMsg[],
   onEvent: (u: StreamUpdate) => void,
   onError: (e: Error) => void,
-  opts?: { thinking_level?: string; attachments?: AttachmentInput[] },
+  opts?: { thinking_level?: string; auto_variant?: string; attachments?: AttachmentInput[] },
 ): () => void {
   return streamSse(
     '/chat/infer',
@@ -826,6 +828,7 @@ export function inferChat(
       model,
       content,
       thinking_level: opts?.thinking_level,
+      auto_variant: opts?.auto_variant,
       context,
       attachments: opts?.attachments?.length ? opts.attachments : undefined,
     },
@@ -1005,6 +1008,7 @@ function streamSse(
  */
 export interface LocalToolRequest {
   request_id: string
+  tool_call_id?: string
   tool_id: string
   args: Record<string, unknown>
 }
@@ -1013,6 +1017,11 @@ let localToolHandler: ((req: LocalToolRequest) => void) | null = null
 /** Set (or clear) the handler that executes local-data tools on the client. */
 export function setLocalToolHandler(fn: ((req: LocalToolRequest) => void) | null): void {
   localToolHandler = fn
+}
+
+/** The currently registered local tool handler. */
+export function getLocalToolHandler(): ((req: LocalToolRequest) => void) | null {
+  return localToolHandler
 }
 
 /** Post a local tool result back to the backend for the pending turn request. */
@@ -1125,10 +1134,11 @@ function handleFrame(frame: string, onEvent: (u: StreamUpdate) => void): boolean
     try {
       const parsed = JSON.parse(payload)
       const reqId = parsed.request_id as string
+      const toolCallId = typeof parsed.tool_call_id === 'string' ? parsed.tool_call_id : undefined
       const toolId = parsed.tool_id as string
       const args = parsed.args ?? {}
       if (reqId && toolId && typeof localToolHandler === 'function') {
-        void localToolHandler({ request_id: reqId, tool_id: toolId, args })
+        void localToolHandler({ request_id: reqId, tool_call_id: toolCallId, tool_id: toolId, args })
       }
     } catch {
       /* ignore malformed event */

@@ -601,13 +601,14 @@ function ModelsTab() {
               <th className="px-3 py-2">Endpoint</th>
               <th className="px-3 py-2">Input</th>
               <th className="px-3 py-2">Output</th>
+              <th className="px-3 py-2">Strength</th>
               <th className="px-3 py-2">Status</th>
               <th className="px-3 py-2 text-right">Actions</th>
             </tr>
           </thead>
           <tbody>
             {loading ? (
-              <tr><td colSpan={7} className="px-3 py-4 text-sm text-ink-400">Loading…</td></tr>
+              <tr><td colSpan={8} className="px-3 py-4 text-sm text-ink-400">Loading...</td></tr>
             ) : (
               models.map((m) => (
                 <tr key={m.id} className="border-b border-surface-2 last:border-0 hover:bg-surface-1/50">
@@ -627,6 +628,16 @@ function ModelsTab() {
                   </td>
                   <td className="px-3 py-2 text-ink-500">{safeList(m.input_modalities).join(', ') || '—'}</td>
                   <td className="px-3 py-2 text-ink-500">{safeList(m.output_modalities).join(', ') || '—'}</td>
+                  <td className="px-3 py-2">
+                    {m.manual_strength != null ? (
+                      <span title="Owner-set strength (the model's quality ranking, used by Strong Auto mode)">
+                        <span className="font-medium text-ink-900">{m.manual_strength}</span>
+                        <span className="text-ink-400">/100</span>
+                      </span>
+                    ) : (
+                      <span className="text-ink-400" title="No manual score set; treat as strength 0">—</span>
+                    )}
+                  </td>
                   <td className="px-3 py-2">
                     <span className={`rounded-full px-2 py-0.5 text-xs font-medium ${
                       m.enabled ? 'bg-green-500/15 text-green-600' : 'bg-surface-3 text-ink-400'
@@ -803,20 +814,25 @@ function ModelEditor({ model, onDone }: { model: AdminModel | 'new'; onDone: () 
   const [streaming, setStreaming] = useState(model === 'new' ? true : model.supports_streaming)
   const [tools, setTools] = useState(model === 'new' ? false : model.supports_tools)
   const [sortOrder, setSortOrder] = useState<number>(model === 'new' ? modelsSortNext() : model.sort_order)
+  const [manualStrength, setManualStrength] = useState<string>(
+    model === 'new' ? '' : (model.manual_strength ?? '').toString(),
+  )
   const [err, setErr] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
 
   const submit = async () => {
     const ctxNum = ctx.trim() === '' ? null : Number(ctx)
     const outNum = maxOut.trim() === '' ? null : Number(maxOut)
+    const strengthNum = manualStrength.trim() === '' ? null : Number(manualStrength)
     if (ctx.trim() !== '' && (!Number.isInteger(ctxNum) || (ctxNum as number) <= 0)) { setErr('Context window must be a positive integer'); return }
     if (maxOut.trim() !== '' && (!Number.isInteger(outNum) || (outNum as number) <= 0)) { setErr('Max output tokens must be a positive integer'); return }
+    if (manualStrength.trim() !== '' && (Number.isNaN(strengthNum as number) || (strengthNum as number) < 0 || (strengthNum as number) > 100)) { setErr('Strength must be between 0 and 100 (leave empty for auto)'); return }
     setErr(null); setBusy(true)
     try {
       if (isNew) {
-        await adminApi.createModel({ provider, model_identifier: identifier.trim(), display_name: displayName.trim(), endpoint_operation: endpointOp, endpoint_operations: ops, enabled, input_modalities: inputMods, output_modalities: outputMods, context_window: ctxNum, max_output_tokens: outNum, supports_streaming: streaming, supports_tools: tools, sort_order: sortOrder })
+        await adminApi.createModel({ provider, model_identifier: identifier.trim(), display_name: displayName.trim(), endpoint_operation: endpointOp, endpoint_operations: ops, enabled, input_modalities: inputMods, output_modalities: outputMods, context_window: ctxNum, max_output_tokens: outNum, supports_streaming: streaming, supports_tools: tools, sort_order: sortOrder, manual_strength: strengthNum })
       } else if (typeof model !== 'string') {
-        await adminApi.updateModel(model.id, { display_name: displayName.trim(), endpoint_operation: endpointOp, endpoint_operations: ops, input_modalities: inputMods, output_modalities: outputMods, context_window: ctxNum, max_output_tokens: outNum, supports_streaming: streaming, supports_tools: tools })
+        await adminApi.updateModel(model.id, { display_name: displayName.trim(), endpoint_operation: endpointOp, endpoint_operations: ops, input_modalities: inputMods, output_modalities: outputMods, context_window: ctxNum, max_output_tokens: outNum, supports_streaming: streaming, supports_tools: tools, manual_strength: strengthNum })
       }
       onDone()
     } catch (e) {
@@ -884,6 +900,16 @@ function ModelEditor({ model, onDone }: { model: AdminModel | 'new'; onDone: () 
 
         <MultiSelect label="Supported input modalities" options={['text', 'image', 'video']} value={inputMods} onChange={setInputMods} />
         <MultiSelect label="Supported output modalities" options={['text', 'image', 'video', 'audio']} value={outputMods} onChange={setOutputMods} />
+
+        <label className="mb-3 block">
+          <span className="mb-1 block text-sm font-medium text-ink-700">Strength score (0–100, optional)</span>
+          <input value={manualStrength} onChange={(e) => setManualStrength(e.target.value)} className={inputCls} placeholder="e.g. 82 (leave empty for auto)" inputMode="decimal" />
+          <span className="mt-1 block text-xs text-ink-400">
+            Your own capability ranking copied from the provider (e.g. OpenRouter). This is the
+            ONLY source of "how good the model is" — probes never measure strength, only speed and
+            reliability. Leave empty for 0. In "strong" Auto mode this score drives most of the pick.
+          </span>
+        </label>
 
         <div className="mb-4 grid grid-cols-3 gap-3">
           <Toggle label="Streaming" checked={streaming} onChange={setStreaming} />

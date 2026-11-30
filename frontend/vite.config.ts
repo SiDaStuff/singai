@@ -6,6 +6,23 @@ import { defineConfig } from 'vitest/config'
 // In development, API requests are proxied to the local Axum backend.
 export default defineConfig({
   plugins: [react(), tailwindcss()],
+  // Desktop regression tests import workspace modules; keep hooks and the test
+  // renderer on one React instance despite the desktop's separate dependencies.
+  resolve: { dedupe: ['react', 'react-dom', 'lucide-react'] },
+  optimizeDeps: {
+    include: [
+      'react',
+      'react-dom',
+      'react-dom/client',
+      'lucide-react',
+      'idb',
+      'react-markdown',
+      'remark-gfm',
+      'remark-math',
+      'rehype-katex',
+      'katex',
+    ],
+  },
   server: {
     port: 5173,
     proxy: {

@@ -1,10 +1,10 @@
 // API client for Sing AI.
 //
 // Functions here talk to the backend. Session auth is carried by an HttpOnly
-// cookie (set by the backend). Desktop (Workspace/Tauri): the WebView origin
-// differs from the API origin, so every request sends `credentials: 'include'`
-// and the backend's CORS allow-list must include the WebView origin. Web: the
-// same-origin Vite proxy keeps the unchanged cookie flow.
+// cookie (set by the backend) plus `credentials: 'include'` is not needed for
+// same-origin (Vite proxies `/api`). For cross-origin (Cloudflare Pages →
+// api.singdevelopments.com) the backend's CORS handles credentials and the
+// browser sends the cookie automatically for the same-site request.
 
 export interface User {
   id: number
@@ -78,13 +78,8 @@ export class ApiError extends Error {
 }
 
 // Base for API requests.
-//   * Web (unchanged): leave `VITE_API_BASE_URL` unset → same-origin `/api`
-//     (Vite proxies to :8080).
-//   * Desktop (Workspace/Tauri): set `VITE_API_BASE_URL` to the Sing AI API
-//     origin (dev: http://127.0.0.1:8080). The desktop WebView origin differs
-//     from the API origin, so cookies are sent with `credentials: 'include'`
-//     (see below) and the backend's CORS allow-list must include the WebView
-//     origin (tauri://localhost or http://127.0.0.1:1420).
+//   * Dev: leave `VITE_API_BASE_URL` unset → same-origin `/api` (Vite proxies to :8080).
+//   * Prod: set `VITE_API_BASE_URL` to the API origin (e.g. https://api.singdevelopments.com).
 //
 // Vite only injects `VITE_`-prefixed variables, so this can never leak a
 // non-prefixed secret into the client bundle.
@@ -96,7 +91,7 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   if (options.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json')
   }
-  const res = await fetch(`${BASE}${path}`, { ...options, headers, credentials: 'include' })
+  const res = await fetch(`${BASE}${path}`, { ...options, headers, credentials: 'same-origin' })
   if (!res.ok) {
     let code = 'error'
     let message = `Request failed (${res.status})`
@@ -283,6 +278,9 @@ export interface AdminModel {
   is_default: boolean
   sort_order: number
   provider_metadata?: string | null
+  /** Owner-set capability score (0–100) copied from the provider's own ranking
+   *  (e.g. OpenRouter). Overrides the probe-graded strength in Auto routing. */
+  manual_strength?: number | null
 }
 
 export interface AdminTool {
@@ -329,7 +327,7 @@ export interface LimitPatch {
 }
 
 export interface AutoRouterConfig {
-  effort_profile: 'balanced' | 'fast' | 'reasoning'
+  effort_profile: 'auto' | 'strong' | 'fast'
   vision_bonus: number
   tool_supported_bonus: number
   tool_missing_penalty: number
@@ -367,6 +365,53 @@ export interface AutoRouterConfig {
   enforce_context_limits: boolean
   /** Output tokens reserved when checking that a model's window fits the turn. */
   context_reserve_output: number
+  // ---- Measured (benchmark) signals ----
+  /** Add benchmark-derived contributions (strength/speed/reliability) to ranking. */
+  use_measured_scores: boolean
+  /** Weight (points at score 100) for the model's MANUAL strength score. */
+  strength_weight: number
+  /** Weight (points at score 100) for measured throughput. */
+  speed_weight: number
+  /** Weight (points at score 100) for measured reliability. */
+  reliability_weight: number
+  /** Minimum probe samples required before a measured score is trusted. */
+  min_samples_for_measured: number
+  /** Hard cap on the automatic context budget for routing (tokens). Default 500k. */
+  context_limit_tokens: number
+}
+
+/** A model's rolled-up benchmark scores (0..100 per axis). */
+export interface BenchmarkScoreEntry {
+  model_id: number
+  speed: number
+  reliability: number
+  samples: number
+  avg_latency_ms: number | null
+  avg_tokens_per_sec: number | null
+  updated_at: number
+}
+
+/** One raw probe sample. */
+export interface BenchmarkProbeResult {
+  id: number
+  model_id: number
+  probe_id: string
+  responded: boolean
+  passed: boolean
+  latency_ms: number | null
+  output_tokens: number | null
+  tokens_per_sec: number | null
+  error_class: string | null
+  created_at: number
+}
+
+/** Summary returned after a manual probe sweep. */
+export interface BenchmarkRunSummary {
+  models: number
+  probes: number
+  responded: number
+  passed: number
+  failures: number
 }
 
 /** One admin-managed inference endpoint (secret-free view). */
@@ -383,6 +428,8 @@ export interface AdminEndpoint {
   extra_headers: string
   /** Per-operation request paths as a JSON object string (empty = defaults). */
   operation_paths: string
+  /** Chat API wire protocol selected for this endpoint. */
+  chat_protocol: 'chat_completions' | 'responses'
   api_key_configured: boolean
   configured: boolean
   /** Number of extra rotation keys stored (beyond the primary endpoint key). */
@@ -445,6 +492,8 @@ export const adminApi = {
     supports_streaming: boolean
     supports_tools: boolean
     sort_order: number
+    /** Optional owner-set capability score (0–100). */
+    manual_strength?: number | null
   }): Promise<{ id: number }> {
     return request('/admin/models', { method: 'POST', body: JSON.stringify(body) })
   },
@@ -460,6 +509,8 @@ export const adminApi = {
       max_output_tokens?: number | null
       supports_streaming: boolean
       supports_tools: boolean
+      /** `null` clears the manual score; 0–100 sets it. */
+      manual_strength?: number | null
     },
   ): Promise<void> {
     await request(`/admin/models/${id}`, { method: 'PATCH', body: JSON.stringify(body) })
@@ -537,6 +588,64 @@ export const adminApi = {
       method: 'PUT',
       body: JSON.stringify({ model_ids: modelIds }),
     })
+  },
+  // ---- Benchmark (auto probe) ----
+  /** Rolled-up benchmark scores for every model. */
+  async getBenchmarkScores(): Promise<BenchmarkScoreEntry[]> {
+    return request('/admin/auto/scores')
+  },
+  /** Recent raw probe samples, optionally filtered to one model. */
+  async getBenchmarkProbeResults(modelId?: number): Promise<BenchmarkProbeResult[]> {
+    const qs = modelId != null ? `?model_id=${modelId}` : ''
+    return request(`/admin/auto/probe-results${qs}`)
+  },
+  /** Manually trigger a full probe sweep. Runs immediately and returns a summary. */
+  async runBenchmarkNow(): Promise<BenchmarkRunSummary> {
+    return request('/admin/auto/probe', { method: 'POST' })
+  },
+  /** Stream a full probe sweep with live progress + a ranked result.
+   *  `onProbe` fires per finished (model, probe); `onComplete` fires once with
+   *  the ranked per-model scores when the sweep finishes. Returns a cancel fn. */
+  streamBenchmarkNow(handlers: {
+    onStart?: (models: { model_id: number; provider: string; identifier: string }[]) => void
+    onProbe?: (p: { model_ref: string; probe_id: string; responded: boolean; passed: boolean }) => void
+    onComplete?: (r: {
+      summary: BenchmarkRunSummary
+      ranking: Array<{ model_id: number; strength: number; speed: number; reliability: number; samples: number; avg_latency_ms: number | null; avg_tokens_per_sec: number | null }>
+    }) => void
+    onError?: (e: Error) => void
+  }): () => void {
+    const controller = new AbortController()
+    ;(async () => {
+      try {
+        const res = await fetch(`${BASE}/admin/auto/probe`, {
+          credentials: 'same-origin',
+          signal: controller.signal,
+        })
+        if (!res.ok) throw new ApiError(res.status, 'stream', `Benchmark stream failed (${res.status})`)
+        const reader = res.body?.getReader()
+        if (!reader) throw new Error('No response body for benchmark stream')
+        const decoder = new TextDecoder()
+        let buffer = ''
+        while (true) {
+          const { value, done } = await reader.read()
+          if (done) break
+          buffer += decoder.decode(value, { stream: true })
+          // Emit whole LF (or CRLF) frames as they arrive.
+          let boundary = buffer.search(/\r\n\r\n|\n\n/)
+          while (boundary !== -1) {
+            const frame = buffer.slice(0, boundary)
+            buffer = buffer.slice(boundary + (buffer.slice(boundary, boundary + 4) === '\r\n\r\n' ? 4 : 2))
+            handleStreamFrame(frame, handlers)
+            boundary = buffer.search(/\r\n\r\n|\n\n/)
+          }
+        }
+        if (buffer.trim()) handleStreamFrame(buffer, handlers)
+      } catch (e) {
+        if (!controller.signal.aborted) handlers.onError?.(e instanceof Error ? e : new Error(String(e)))
+      }
+    })()
+    return () => controller.abort()
   },
   // ---- Inference endpoints (unified provider administration) ----
   async endpoints(): Promise<AdminEndpoint[]> {
@@ -668,7 +777,7 @@ export function streamChat(
   content: string,
   onEvent: (u: StreamUpdate) => void,
   onError: (e: Error) => void,
-  opts?: { thinking_level?: string; think_more?: boolean; attachments?: AttachmentInput[] },
+  opts?: { thinking_level?: string; auto_variant?: string; think_more?: boolean; attachments?: AttachmentInput[] },
 ): () => void {
   return streamSse(
     '/chat/stream',
@@ -677,6 +786,7 @@ export function streamChat(
       model,
       content,
       thinking_level: opts?.thinking_level,
+      auto_variant: opts?.auto_variant,
       think_more: opts?.think_more ?? false,
       attachments: opts?.attachments?.length ? opts.attachments : undefined,
     },
@@ -709,7 +819,7 @@ export function inferChat(
   context: ContextMsg[],
   onEvent: (u: StreamUpdate) => void,
   onError: (e: Error) => void,
-  opts?: { thinking_level?: string; attachments?: AttachmentInput[] },
+  opts?: { thinking_level?: string; auto_variant?: string; attachments?: AttachmentInput[] },
 ): () => void {
   return streamSse(
     '/chat/infer',
@@ -718,6 +828,7 @@ export function inferChat(
       model,
       content,
       thinking_level: opts?.thinking_level,
+      auto_variant: opts?.auto_variant,
       context,
       attachments: opts?.attachments?.length ? opts.attachments : undefined,
     },
@@ -730,6 +841,52 @@ export function inferChat(
  * Shared SSE streaming driver: POST `body` to `${BASE}${path}`, parse the SSE
  * lines incrementally into `StreamUpdate`s, and abort via the returned cancel fn.
  */
+/** Parse one SSE frame of the benchmark stream and route it to the handlers.
+ *  Frames are `event: <name>\ndata: <json>\n\n`. */
+function handleStreamFrame(
+  frame: string,
+  handlers: {
+    onStart?: (models: { model_id: number; provider: string; identifier: string }[]) => void
+    onProbe?: (p: { model_ref: string; probe_id: string; responded: boolean; passed: boolean }) => void
+    onComplete?: (r: {
+      summary: BenchmarkRunSummary
+      ranking: Array<{ model_id: number; strength: number; speed: number; reliability: number; samples: number; avg_latency_ms: number | null; avg_tokens_per_sec: number | null }>
+    }) => void
+    onError?: (e: Error) => void
+  },
+): void {
+  const lines = frame.split('\n')
+  let event = ''
+  let data = ''
+  for (const line of lines) {
+    if (line.startsWith('event:')) event = line.slice(6).trim()
+    else if (line.startsWith('data:')) data += line.slice(5).trim()
+  }
+  if (!event || !data) return
+  try {
+    const json = JSON.parse(data)
+    if (event === 'start' && handlers.onStart && Array.isArray(json.models)) {
+      handlers.onStart(json.models)
+    } else if (event === 'probe' && handlers.onProbe) {
+      handlers.onProbe({
+        model_ref: json.model_ref,
+        probe_id: json.probe_id,
+        responded: Boolean(json.responded),
+        passed: Boolean(json.passed),
+      })
+    } else if (event === 'complete' && handlers.onComplete) {
+      handlers.onComplete({
+        summary: json.summary,
+        ranking: json.ranking ?? [],
+      })
+    } else if (event === 'error' && handlers.onError) {
+      handlers.onError(new Error(json.message ?? 'benchmark failed'))
+    }
+  } catch {
+    /* ignore a malformed frame */
+  }
+}
+
 function streamSse(
   path: string,
   body: Record<string, unknown>,
@@ -743,7 +900,7 @@ function streamSse(
     try {
       const res = await fetch(`${BASE}${path}`, {
         method: 'POST',
-        credentials: 'include',
+        credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
         signal: controller.signal,
@@ -851,6 +1008,7 @@ function streamSse(
  */
 export interface LocalToolRequest {
   request_id: string
+  tool_call_id?: string
   tool_id: string
   args: Record<string, unknown>
 }
@@ -861,8 +1019,7 @@ export function setLocalToolHandler(fn: ((req: LocalToolRequest) => void) | null
   localToolHandler = fn
 }
 
-/** The currently registered local tool handler (Workspace chains its project
- *  tools in front of it). Additive for the desktop shell; unused on the web. */
+/** The currently registered local tool handler. */
 export function getLocalToolHandler(): ((req: LocalToolRequest) => void) | null {
   return localToolHandler
 }
@@ -872,7 +1029,7 @@ export async function postToolResult(requestId: string, result: unknown): Promis
   try {
     const res = await fetch(`${BASE}/chat/tool-result`, {
       method: 'POST',
-      credentials: 'include',
+      credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ request_id: requestId, result }),
     })
@@ -977,10 +1134,11 @@ function handleFrame(frame: string, onEvent: (u: StreamUpdate) => void): boolean
     try {
       const parsed = JSON.parse(payload)
       const reqId = parsed.request_id as string
+      const toolCallId = typeof parsed.tool_call_id === 'string' ? parsed.tool_call_id : undefined
       const toolId = parsed.tool_id as string
       const args = parsed.args ?? {}
       if (reqId && toolId && typeof localToolHandler === 'function') {
-        void localToolHandler({ request_id: reqId, tool_id: toolId, args })
+        void localToolHandler({ request_id: reqId, tool_call_id: toolCallId, tool_id: toolId, args })
       }
     } catch {
       /* ignore malformed event */

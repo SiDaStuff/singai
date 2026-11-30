@@ -3,11 +3,18 @@
 //! grants access directly.
 
 use serde::Serialize;
-use tauri::State;
+use tauri::{Manager, State};
 
+use crate::agent_mode::AgentMode;
 use crate::scope;
+use crate::safety::{self, Decision};
 use crate::tree::{self, TreeNode};
 use crate::WorkspaceState;
+
+/// The current agent permission mode, held in app state (default Ask).
+#[derive(Default)]
+#[allow(dead_code)]
+pub struct AgentModeState(std::sync::Mutex<Option<AgentMode>>);
 
 /// A small text file opened in the editor.
 #[derive(Serialize)]
@@ -35,7 +42,10 @@ pub struct WorkspaceInfo {
 /// chosen path is canonicalized and stored as the root; every later command is
 /// scoped to it. Returns the workspace info, or `None` when the user cancels.
 #[tauri::command]
-pub async fn open_folder(app: tauri::AppHandle) -> Result<Option<WorkspaceInfo>, String> {
+pub async fn open_folder(
+    app: tauri::AppHandle,
+    state: State<'_, WorkspaceState>,
+) -> Result<Option<WorkspaceInfo>, String> {
     use tauri_plugin_dialog::DialogExt;
 
     // The dialog callback drives the result through a channel; the bounded
@@ -63,15 +73,35 @@ pub async fn open_folder(app: tauri::AppHandle) -> Result<Option<WorkspaceInfo>,
     let path = path?;
 
     let canonical = scope::set_root(&path)?;
+    persist_workspace(&app, &state, &canonical);
     Ok(Some(workspace_info_from(&canonical)))
 }
 
 /// Keep the given path as the current workspace (used when restoring a prior
 /// selection). The path is canonicalized and must be a directory.
 #[tauri::command]
-pub async fn set_workspace(path: String) -> Result<WorkspaceInfo, String> {
+pub async fn set_workspace(
+    app: tauri::AppHandle,
+    state: State<'_, WorkspaceState>,
+    path: String,
+) -> Result<WorkspaceInfo, String> {
     let canonical = scope::set_root(std::path::Path::new(&path))?;
+    persist_workspace(&app, &state, &canonical);
     Ok(workspace_info_from(&canonical))
+}
+
+fn persist_workspace(
+    app: &tauri::AppHandle,
+    state: &State<'_, WorkspaceState>,
+    canonical: &std::path::Path,
+) {
+    if let Ok(mut guard) = state.root.lock() {
+        *guard = Some(canonical.to_path_buf());
+    }
+    if let Ok(dir) = app.path().app_config_dir() {
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join("last_workspace.txt"), canonical.to_string_lossy().as_bytes());
+    }
 }
 
 /// Information about the current workspace (name + full path).
@@ -205,5 +235,307 @@ fn run_tool_sync(name: &str, args: &serde_json::Value) -> ToolEnvelope {
     match result {
         Ok(value) => ToolEnvelope { ok: true, result: Some(value), error: None },
         Err(e) => ToolEnvelope { ok: false, result: None, error: Some(e) },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// File editing (full Codex-style write access inside the workspace scope)
+// ---------------------------------------------------------------------------
+
+/// Result of a mutating file operation.
+#[derive(Serialize)]
+pub struct WriteResult {
+    pub ok: bool,
+    /// Canonical absolute path written.
+    pub path: String,
+    /// New file size in bytes (after the write).
+    pub bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub change: Option<crate::edit_review::Change>,
+}
+
+/// Maximum bytes a single write may produce (50 MB — generous for source work).
+const MAX_WRITE_BYTES: u64 = 50 * 1024 * 1024;
+
+/// Create or overwrite a text file inside the workspace. `.env` and credential
+/// files are refused (same policy as reading). `create_only` fails when the
+/// file already exists (used for "create new file" UX).
+#[tauri::command]
+pub async fn write_file(
+    rel: String,
+    content: String,
+    create_only: Option<bool>,
+    review_run: Option<String>,
+) -> Result<WriteResult, String> {
+    let path = resolve_writable(&rel)?;
+    if let Some(run) = review_run {
+        let change = crate::edit_review::mutate(scope::root()?, path.clone(), run, |before| {
+            if create_only.unwrap_or(false) && before.is_some() { return Err(format!("\"{rel}\" already exists")); }
+            Ok(Some(content.clone()))
+        })?;
+        return Ok(WriteResult { ok: true, path: path.to_string_lossy().into(), bytes: content.len() as u64, change: Some(change) });
+    }
+    if create_only.unwrap_or(false) && path.exists() {
+        return Err(format!("\"{rel}\" already exists"));
+    }
+    if path.is_dir() {
+        return Err(format!("\"{rel}\" is a directory"));
+    }
+    let bytes = content.len() as u64;
+    if bytes > MAX_WRITE_BYTES {
+        return Err("content exceeds the 50 MB write limit".into());
+    }
+    // Ensure the parent directory exists (new subfolders from the agent are fine).
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("could not create parent folder: {e}"))?;
+    }
+    std::fs::write(&path, content.as_bytes()).map_err(|e| format!("could not write file: {e}"))?;
+    Ok(WriteResult {
+        ok: true,
+        path: path.to_string_lossy().to_string(),
+        bytes,
+        change: None,
+    })
+}
+
+/// Apply a Codex-style search/replace edit to a text file: `search` must occur
+/// exactly once in the current content; it is replaced with `replace` (empty
+/// string deletes the match). Atomic: read → verify → write.
+#[tauri::command]
+pub async fn edit_file(rel: String, search: String, replace: String, review_run: Option<String>) -> Result<WriteResult, String> {
+    if search.is_empty() { return Err("search must be non-empty".into()); }
+    let path = resolve_writable(&rel)?;
+    if let Some(run) = review_run {
+        let change = crate::edit_review::mutate(scope::root()?, path.clone(), run, |before| {
+            let current = before.ok_or("file does not exist")?;
+            if current.matches(&search).count() != 1 { return Err("search must occur exactly once; copy the exact text from read_project_file".into()); }
+            Ok(Some(current.replacen(&search, &replace, 1)))
+        })?;
+        return Ok(WriteResult { ok: true, bytes: std::fs::metadata(&path).map_err(|e| e.to_string())?.len(), path: path.to_string_lossy().into(), change: Some(change) });
+    }
+    let current = std::fs::read_to_string(&path)
+        .map_err(|_| "could not read the file as UTF-8 text".to_string())?;
+    let count = current.matches(&search).count();
+    if count == 0 {
+        return Err("the search text does not appear in the file (copy it exactly from read_file)".into());
+    }
+    if count > 1 {
+        return Err(format!(
+            "the search text occurs {count} times — it must occur exactly once; include more surrounding lines"
+        ));
+    }
+    let updated = current.replacen(&search, &replace, 1);
+    std::fs::write(&path, updated.as_bytes()).map_err(|e| format!("could not write file: {e}"))?;
+    Ok(WriteResult {
+        ok: true,
+        path: path.to_string_lossy().to_string(),
+        bytes: updated.len() as u64,
+        change: None,
+    })
+}
+
+/// Delete a file (or an empty directory) inside the workspace.
+#[tauri::command]
+pub async fn delete_path(rel: String, review_run: Option<String>) -> Result<WriteResult, String> {
+    let path = resolve_writable(&rel)?;
+    if let Some(run) = review_run {
+        let change = crate::edit_review::mutate(scope::root()?, path.clone(), run, |before| {
+            if before.is_none() { return Err("file does not exist".into()); }
+            Ok(None)
+        })?;
+        return Ok(WriteResult { ok: true, path: path.to_string_lossy().into(), bytes: 0, change: Some(change) });
+    }
+    if path == scope::root()? {
+        return Err("cannot delete the workspace root".into());
+    }
+    if path.is_dir() {
+        std::fs::remove_dir(&path).map_err(|e| format!("could not delete folder (is it empty?): {e}"))?;
+    } else {
+        std::fs::remove_file(&path).map_err(|e| format!("could not delete file: {e}"))?;
+    }
+    Ok(WriteResult { ok: true, path: path.to_string_lossy().to_string(), bytes: 0, change: None })
+}
+
+/// Create a directory inside the workspace.
+#[tauri::command]
+pub async fn make_dir(rel: String) -> Result<WriteResult, String> {
+    let path = resolve_writable(&rel)?;
+    std::fs::create_dir_all(&path).map_err(|e| format!("could not create folder: {e}"))?;
+    Ok(WriteResult { ok: true, path: path.to_string_lossy().to_string(), bytes: 0, change: None })
+}
+
+/// Resolve a relative path and verify it is writable: inside the workspace,
+/// not a forbidden (.env / credential) file, and the mode permits writes.
+fn resolve_writable(rel: &str) -> Result<std::path::PathBuf, String> {
+    let path = scope::resolve_writable_path(rel)?;
+    if path.is_file() || !path.exists() {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if scope::is_forbidden_file(&name) {
+            return Err(format!(
+                "\"{name}\" is not editable: it may contain credentials or environment secrets."
+            ));
+        }
+    }
+    Ok(path)
+}
+
+/// Review endpoints are called only by explicit user controls, never model tools.
+#[tauri::command]
+pub async fn list_edit_changes(scope_prefix: String) -> Result<Vec<crate::edit_review::Change>, String> {
+    crate::edit_review::list(&scope::root()?, &scope_prefix)
+}
+#[tauri::command]
+pub async fn review_edits(run_id: String, ids: Option<Vec<String>>, action: String) -> Result<(), String> {
+    crate::edit_review::review(&scope::root()?, &run_id, ids, &action)
+}
+
+// ---------------------------------------------------------------------------
+// Command execution with modes + safety checker
+// ---------------------------------------------------------------------------
+
+/// Result of running a shell command inside the workspace root.
+#[derive(Serialize)]
+pub struct CommandResult {
+    pub ok: bool,
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    /// Risk classification the checker assigned before running.
+    pub risk: String,
+    /// True when the user was asked before this command ran.
+    pub required_approval: bool,
+}
+
+/// Outcome for the FRONTEND: either the command ran, or it needs approval, or
+/// it was refused by the checker / mode.
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum CommandGate {
+    /// The command already ran (Auto/YOLO + Safe, or after prior approval).
+    Ran(CommandResult),
+    /// Ask the user; if they approve, call `run_command(approved: true)`.
+    NeedsApproval { risk: String, command: String },
+    /// Refused outright.
+    Refused { reason: String },
+}
+
+/// Classify a command WITHOUT running it (the frontend shows the risk badge).
+#[tauri::command]
+pub async fn check_command(mode: String, command: String) -> Result<CommandGate, String> {
+    let m = AgentMode::parse(Some(&mode));
+    Ok(match safety::gate(m, &command) {
+        Decision::Allow => CommandGate::Ran(CommandResult {
+            ok: true,
+            exit_code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            risk: "safe".into(),
+            required_approval: false,
+        }),
+        Decision::RequireApproval => CommandGate::NeedsApproval {
+            risk: safety::classify(&command).risk_string(),
+            command,
+        },
+        Decision::Refuse(reason) => CommandGate::Refused { reason },
+    })
+}
+
+/// Run one shell command inside the workspace root.
+///
+/// `approved` must be `true` when the gate said `NeedsApproval` and the user
+/// clicked Approve; the gate re-validates and only proceeds for Elevated risk.
+#[tauri::command]
+pub async fn run_command(
+    mode: String,
+    command: String,
+    approved: Option<bool>,
+) -> Result<CommandGate, String> {
+    let m = AgentMode::parse(Some(&mode));
+    let risk = safety::classify(&command);
+
+    match safety::gate(m, &command) {
+        Decision::Allow => run_in_root(&command, risk.risk_string(), false).await,
+        Decision::RequireApproval => {
+            if approved.unwrap_or(false) && risk == crate::agent_mode::Risk::Elevated {
+                // Explicit human approval unlocks exactly Elevated risk.
+                run_in_root(&command, risk.risk_string(), true).await
+            } else {
+                Ok(CommandGate::NeedsApproval {
+                    risk: risk.risk_string(),
+                    command,
+                })
+            }
+        }
+        Decision::Refuse(reason) => Ok(CommandGate::Refused { reason }),
+    }
+}
+
+async fn run_in_root(
+    command: &str,
+    risk: String,
+    required_approval: bool,
+) -> Result<CommandGate, String> {
+    let root = scope::root()?;
+    let cmd = command.to_string();
+    let output = tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(target_os = "windows")]
+        {
+            // PowerShell covers both classic and modern commands on Windows.
+            std::process::Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &cmd])
+                .current_dir(&root)
+                .output()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            std::process::Command::new("bash")
+                .args(["-lc", &cmd])
+                .current_dir(&root)
+                .output()
+        }
+    })
+    .await
+    .map_err(|e| format!("command execution failed: {e}"))?
+    .map_err(|e| format!("could not spawn the shell: {e}"))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    // Bound the returned output so a chatty build never floods the chat.
+    const MAX_OUTPUT: usize = 64 * 1024;
+    let stdout = truncate(&stdout, MAX_OUTPUT);
+    let stderr = truncate(&stderr, MAX_OUTPUT);
+    let exit_code = output.status.code();
+
+    Ok(CommandGate::Ran(CommandResult {
+        ok: output.status.success(),
+        exit_code,
+        stdout,
+        stderr,
+        risk,
+        required_approval,
+    }))
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut cut = max;
+    while cut > 0 && !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}\n… (output truncated)", &s[..cut])
+}
+
+impl crate::agent_mode::Risk {
+    fn risk_string(&self) -> String {
+        match self {
+            crate::agent_mode::Risk::Safe => "safe".into(),
+            crate::agent_mode::Risk::Elevated => "elevated".into(),
+            crate::agent_mode::Risk::Dangerous => "dangerous".into(),
+        }
     }
 }

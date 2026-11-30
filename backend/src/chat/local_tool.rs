@@ -24,7 +24,9 @@ use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
 /// How long a `client_tool_request` may go unresolved before it expires.
-const REQUEST_TTL: Duration = Duration::from_secs(45);
+/// Shell commands (e.g. Gradle/Cargo/npm builds) and user approval prompts can
+/// legitimately run for up to a few minutes.
+const REQUEST_TTL: Duration = Duration::from_secs(300);
 
 /// An outstanding client-tool request awaiting a result.
 struct PendingLocalTool {

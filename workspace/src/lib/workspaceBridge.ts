@@ -21,10 +21,48 @@ export interface WorkspaceInfo {
   path: string
 }
 
+/** The agent permission mode (Codex-style): Plan is audit-only, Ask approves
+ *  every action, Auto runs safe commands + file edits and verifies commands
+ *  through the safety checker, Yolo auto-runs everything except destructive. */
+export type AgentMode = 'plan' | 'ask' | 'auto' | 'yolo'
+
+export interface CommandResult {
+  ok: boolean
+  exit_code: number | null
+  stdout: string
+  stderr: string
+  risk: string
+  required_approval: boolean
+}
+
+/** Discriminated union returned by the Rust command gate. */
+export type CommandGate =
+  | { kind: 'ran'; ok: boolean; exit_code: number | null; stdout: string; stderr: string; risk: string; required_approval: boolean }
+  | { kind: 'needsApproval'; risk: string; command: string }
+  | { kind: 'refused'; reason: string }
+
+export interface FileChange {
+  id: string
+  run_id: string
+  path: string
+  status: 'pending' | 'kept' | 'reverted'
+  start_line: number
+  removed: number
+  added: number
+  before: string
+  after: string
+  preview_truncated: boolean
+}
+export interface WriteResult { ok: boolean; path: string; bytes: number; change?: FileChange }
+
 export const workspaceApi = {
   async openFolder(): Promise<WorkspaceInfo | null> {
     const { invoke } = await import('@tauri-apps/api/core')
     return invoke<WorkspaceInfo | null>('open_folder')
+  },
+  async setWorkspace(path: string): Promise<WorkspaceInfo> {
+    const { invoke } = await import('@tauri-apps/api/core')
+    return invoke<WorkspaceInfo>('set_workspace', { path })
   },
   async getWorkspace(): Promise<WorkspaceInfo | null> {
     const { invoke } = await import('@tauri-apps/api/core')
@@ -37,6 +75,44 @@ export const workspaceApi = {
   async readFile(rel: string): Promise<FileContent> {
     const { invoke } = await import('@tauri-apps/api/core')
     return invoke<FileContent>('read_file', { rel })
+  },
+  /** Create or overwrite a text file inside the workspace. */
+  async writeFile(rel: string, content: string, createOnly = false, reviewRun?: string): Promise<WriteResult> {
+    const { invoke } = await import('@tauri-apps/api/core')
+    return invoke('write_file', { rel, content, createOnly, reviewRun })
+  },
+  /** Codex-style search/replace edit: `search` must occur exactly once. */
+  async editFile(rel: string, search: string, replace: string, reviewRun?: string): Promise<WriteResult> {
+    const { invoke } = await import('@tauri-apps/api/core')
+    return invoke('edit_file', { rel, search, replace, reviewRun })
+  },
+  /** Delete a file or empty directory inside the workspace. */
+  async deletePath(rel: string, reviewRun?: string): Promise<WriteResult> {
+    const { invoke } = await import('@tauri-apps/api/core')
+    return invoke('delete_path', { rel, reviewRun })
+  },
+  /** Create a directory inside the workspace. */
+  async makeDir(rel: string): Promise<{ ok: boolean; path: string }> {
+    const { invoke } = await import('@tauri-apps/api/core')
+    return invoke('make_dir', { rel })
+  },
+  async listChanges(scopePrefix: string): Promise<FileChange[]> {
+    const { invoke } = await import('@tauri-apps/api/core')
+    return invoke('list_edit_changes', { scopePrefix })
+  },
+  async reviewEdits(runId: string, action: 'keep' | 'revert', ids?: string[]): Promise<void> {
+    const { invoke } = await import('@tauri-apps/api/core')
+    return invoke('review_edits', { runId, action, ids })
+  },
+  /** Run a shell command (PowerShell on Windows, bash elsewhere). */
+  async runCommand(mode: AgentMode, command: string, approved = false): Promise<CommandGate> {
+    const { invoke } = await import('@tauri-apps/api/core')
+    return invoke<CommandGate>('run_command', { mode, command, approved })
+  },
+  /** Classify a command without running it. */
+  async checkCommand(mode: AgentMode, command: string): Promise<CommandGate> {
+    const { invoke } = await import('@tauri-apps/api/core')
+    return invoke<CommandGate>('check_command', { mode, command })
   },
 }
 

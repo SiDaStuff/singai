@@ -13,11 +13,11 @@ import {
   PinOff,
   Archive,
   ArchiveRestore,
-  Home,
   X,
 } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { SingAIMark } from './SingAILogo'
+import { SidebarSkeleton } from './ChatSkeleton'
 import { useAuth } from '../lib/auth'
 import { useTheme } from '../lib/theme'
 import { useToast } from '../lib/toast'
@@ -44,6 +44,8 @@ interface SidebarProps {
   onPin?: (id: number | string, pinned: boolean) => void
   onArchive?: (id: number | string, archived: boolean) => void
   onOpenSettings: () => void
+  /** True while conversations are hydrating from local storage. */
+  loading?: boolean
 }
 
 export function Sidebar({
@@ -58,6 +60,7 @@ export function Sidebar({
   onPin,
   onArchive,
   onOpenSettings,
+  loading,
 }: SidebarProps) {
   const { user, logout } = useAuth()
   const { theme, toggle } = useTheme()
@@ -140,16 +143,6 @@ export function Sidebar({
             <Plus size={16} />
             New chat
           </button>
-          <button
-            onClick={() => {
-              window.location.hash = '#/home'
-              if (window.innerWidth < 1024) onClose()
-            }}
-            className="mt-1.5 inline-flex w-full items-center justify-center gap-2 rounded-lg border border-surface-3 px-3 py-2 text-sm font-medium text-ink-600 transition-colors hover:bg-surface-2"
-          >
-            <Home size={15} />
-            About Sing AI
-          </button>
         </div>
 
         <div className="px-3 py-2">
@@ -165,7 +158,9 @@ export function Sidebar({
         </div>
 
         <nav className="flex-1 overflow-y-auto px-2 py-1">
-          {filtered.length === 0 ? (
+          {loading && conversations.length === 0 ? (
+            <SidebarSkeleton />
+          ) : filtered.length === 0 ? (
             <div className="px-3 py-6 text-center text-sm text-ink-400">
               {conversations.length === 0 ? 'No conversations yet' : 'No matches'}
             </div>

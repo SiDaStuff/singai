@@ -589,6 +589,7 @@ async fn auto_routing_never_selects_an_image_generation_model() {
         uid,
         false,
         Some("low"),
+        None,
         "hello there",
         None,
     )
@@ -757,14 +758,16 @@ async fn admin_manual_strength_round_trips_and_validates() {
     );
 }
 
-/// A manual strength score ranks a model in Auto even before any probe samples
-/// exist: `load_measured_scores` synthesizes the row so the hand-set score is
-/// trusted immediately.
+/// A manual strength score is the ONLY source of "how good a model is" — probes
+/// measure speed + reliability, never strength. This test verifies that `strong`
+/// mode ranks a model by its admin-set `manual_strength` even with no probe
+/// samples (strength is read straight from the catalog row, not synthesized).
 #[tokio::test]
 async fn manual_strength_is_trusted_by_auto_without_samples() {
     let srv = TestServer::new().await;
     let (token, _admin) = make_admin(&srv, "strengthtrust").await;
 
+    // Two chat-capable models: one with an admin-set strength, one without.
     let (status, created) = srv
         .json(
             reqwest::Method::POST,
@@ -787,18 +790,65 @@ async fn manual_strength_is_trusted_by_auto_without_samples() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "create: {created:?}");
-    let id = created["id"].as_i64().expect("new model id");
+    let manual_id = created["id"].as_i64().expect("new model id");
 
+    let (status, created2) = srv
+        .json(
+            reqwest::Method::POST,
+            "/api/admin/models",
+            Some(&token),
+            Some(serde_json::json!({
+                "provider": "mock",
+                "model_identifier": "no-strength",
+                "display_name": "No Strength",
+                "endpoint_operation": "chat",
+                "endpoint_operations": ["chat"],
+                "enabled": true,
+                "input_modalities": ["text"],
+                "output_modalities": ["text"],
+                "supports_streaming": true,
+                "supports_tools": false,
+                "sort_order": 1
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "create2: {created2:?}");
+    let no_strength_id = created2["id"].as_i64().expect("new model id 2");
+
+    // Load the full catalog and rank with the `strong` variant and no probe data.
+    let all = sing_ai_backend::models::all_models(&srv.state.db)
+        .await
+        .expect("load models");
+    let manual_model = all
+        .iter()
+        .find(|m| m.id == manual_id)
+        .expect("manual model");
+    let no_strength_model = all
+        .iter()
+        .find(|m| m.id == no_strength_id)
+        .expect("no-strength model");
+
+    // `load_measured_scores` no longer synthesizes manual strength rows: probes
+    // only carry speed + reliability. Manual strength lives on the catalog row.
     let measured = sing_ai_backend::auto_probe::load_measured_scores(&srv.state.db).await;
-    let score = measured
-        .get(&id)
-        .expect("a manual-strength model must be present without probe samples");
-    assert_eq!(score.manual_strength, Some(91.0));
     assert!(
-        score.is_trusted(5),
-        "a hand-set score needs no samples to be trusted"
+        !measured.contains_key(&manual_id),
+        "manual strength is not a probe measure — it must not appear in model_scores"
     );
-    assert_eq!(score.effective_strength(), 91.0);
+
+    let mut cfg = sing_ai_backend::auto_router::AutoRouterConfig::default();
+    cfg.effort_profile = "strong".into();
+    // `strong` prefers the high manual strength even with zero probe samples.
+    let ctx = sing_ai_backend::auto_router::AutoContext {
+        effort: Some("medium".into()),
+        ..Default::default()
+    };
+    let ranked_models = [no_strength_model.clone(), manual_model.clone()];
+    let ranked = sing_ai_backend::auto_router::rank_with_config(&ranked_models, &ctx, &cfg);
+    assert_eq!(
+        ranked[0].id, manual_id,
+        "a high manual strength must win in strong mode with no probe data"
+    );
 }
 
 #[tokio::test]
@@ -1279,6 +1329,83 @@ async fn auto_respects_permissions_and_never_reaches_an_ungranted_model() {
 // client_tool_request; posting a result resumes inference.
 // --------------------------------------------------------------------------
 #[tokio::test]
+async fn desktop_tool_bridge_normalizes_arguments_and_rejects_missing_paths_before_dispatch() {
+    let srv = TestServer::new().await;
+    let token = srv.register_and_login("projectargs").await;
+    for (content, should_dispatch) in [("projectargtest", true), ("projectmissingtest", false)] {
+        let response = srv
+            .client
+            .post(format!("{}/api/chat/infer", srv.base))
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({
+                "conversation_id": "isolated-project-arguments",
+                "model": "logfare/auto", "thinking_level": "low",
+                "content": content,
+                "context": [{"role":"user","content":"[Desktop workspace open: test fixture]"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut stream = response.bytes_stream();
+        let mut buffer = String::new();
+        let mut dispatched = false;
+        let mut saw_validation_error = false;
+        let mut done = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        while let Ok(Some(chunk)) = tokio::time::timeout_at(deadline, stream.next()).await {
+            buffer.push_str(&String::from_utf8_lossy(&chunk.unwrap()));
+            while let Some(end) = buffer.find("\n\n") {
+                let frame = buffer[..end].to_string();
+                buffer.drain(..end + 2);
+                let event = frame
+                    .lines()
+                    .find_map(|line| line.strip_prefix("event:"))
+                    .unwrap_or("")
+                    .trim();
+                let data = frame
+                    .lines()
+                    .find_map(|line| line.strip_prefix("data:"))
+                    .unwrap_or("")
+                    .trim();
+                if event == "client_tool_request" {
+                    assert!(should_dispatch, "an invalid call must not reach the client");
+                    let request: serde_json::Value = serde_json::from_str(data).unwrap();
+                    assert_eq!(request["tool_id"], "read_project_file");
+                    assert_eq!(request["args"], serde_json::json!({"path":"src/main.rs"}));
+                    let (status, _) = srv.json(reqwest::Method::POST, "/api/chat/tool-result", Some(&token), Some(serde_json::json!({
+                        "request_id":request["request_id"], "result":{"ok":true,"result":{"content":"fn main() {}"}}
+                    }))).await;
+                    assert_eq!(status, StatusCode::NO_CONTENT);
+                    dispatched = true;
+                }
+                if event == "tool" {
+                    let result: serde_json::Value = serde_json::from_str(data).unwrap();
+                    if result["status"] == "error"
+                        && result["result"].as_str().unwrap_or("").contains("path")
+                    {
+                        saw_validation_error = true;
+                    }
+                }
+                if event == "done" {
+                    done = true;
+                    break;
+                }
+            }
+            if done {
+                break;
+            }
+        }
+        assert!(
+            done,
+            "bridge must finish without waiting for an invalid client request"
+        );
+        assert_eq!(dispatched, should_dispatch);
+        assert_eq!(saw_validation_error, !should_dispatch);
+    }
+}
+
+#[tokio::test]
 async fn local_tool_bridge_stateless_round_trip_resumes_inference() {
     let srv = TestServer::new().await;
     let token = srv.register_and_login("bridge").await;
@@ -1557,6 +1684,17 @@ async fn plain_greeting_does_not_activate_capabilities() {
 async fn activates_group_then_runs_tool_to_done() {
     let srv = TestServer::new().await;
     let token = srv.register_and_login("lazymem").await;
+    // Lazy activation end-to-end with a GATED tool: "delegatetest" asks for
+    // delegate_to_agent (the `subagents` group). The turn must emit exactly ONE
+    // activate_capabilities event, then run the real tool, then reach done.
+    // (personal_memory moved into CORE_TOOLS, so the bridge round-trip is
+    // covered by memory_runs_without_activation instead.)
+    // delegate_to_agent is disabled by policy in migration 0026 — enable it
+    // explicitly so the mechanism (not the policy) is what's under test.
+    sqlx::query("UPDATE tools SET enabled = 1 WHERE tool_id = 'delegate_to_agent'")
+        .execute(&srv.state.db)
+        .await
+        .unwrap();
     let resp = srv
         .client
         .post(format!("{}/api/chat/infer", srv.base))
@@ -1564,7 +1702,7 @@ async fn activates_group_then_runs_tool_to_done() {
         .json(&serde_json::json!({
             "conversation_id": "c-mem",
             "model": "logfare/auto",
-            "content": "searchmem find my favorite color",
+            "content": "delegatetest research the three most important facts about Paris",
             "thinking_level": "low",
             "context": []
         }))
@@ -1576,7 +1714,7 @@ async fn activates_group_then_runs_tool_to_done() {
     let mut stream = resp.bytes_stream();
     let mut buffer = String::new();
     let mut activations = 0usize;
-    let mut resolved = false;
+    let mut tool_ran = false;
     let mut saw_done = false;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     loop {
@@ -1615,8 +1753,13 @@ async fn activates_group_then_runs_tool_to_done() {
                         )
                         .await;
                     assert_eq!(st, StatusCode::NO_CONTENT, "tool-result should resolve");
-                    resolved = true;
                 }
+            }
+            if event == "tool"
+                && data.contains("delegate_to_agent")
+                && data.contains("\"status\":\"success\"")
+            {
+                tool_ran = true;
             }
             if event == "done" {
                 saw_done = true;
@@ -1630,8 +1773,47 @@ async fn activates_group_then_runs_tool_to_done() {
     }
 
     assert_eq!(activations, 1, "exactly one activation, then the tool ran");
-    assert!(resolved, "activated tool must run through the bridge");
+    assert!(tool_ran, "the activated tool must actually run");
     assert!(saw_done, "turn must reach done");
+}
+
+/// Personal-memory tools are in the CORE set: a "remember / recall" request must
+/// run personal_memory through the local bridge with ZERO activation events —
+/// the model never has to make a capability hop to use memory (the reported
+/// "it never uses tools like memory" issue).
+#[tokio::test]
+async fn memory_runs_without_activation() {
+    let srv = TestServer::new().await;
+    let token = srv.register_and_login("coremem").await;
+    let resp = srv
+        .client
+        .post(format!("{}/api/chat/infer", srv.base))
+        .header("Authorization", format!("Bearer {token}"))
+        .json(&serde_json::json!({
+            "conversation_id": "c-coremem",
+            "model": "logfare/auto",
+            "content": "searchmem find my favorite color",
+            "thinking_level": "low",
+            "context": []
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let text = String::from_utf8_lossy(&resp.bytes().await.unwrap()).to_string();
+    assert!(
+        !text.contains("activate_capabilities"),
+        "memory must be core: no activation events; got: {text}"
+    );
+    assert!(
+        text.contains("client_tool_request") && text.contains("personal_memory"),
+        "personal_memory must run through the bridge; got: {text}"
+    );
+    assert!(
+        text.contains("status\":\"success") || text.contains(r#""status":"success""#),
+        "turn must succeed; got: {text}"
+    );
 }
 
 /// A pathological model that ONLY requests capability groups (never runs a real
@@ -2323,6 +2505,42 @@ async fn thinking_without_answer_is_not_reported_as_empty() {
     assert_eq!(
         done_json["status"], "thinking_only",
         "a reasoning-only turn must not be reported as empty: {done_json}"
+    );
+}
+
+#[tokio::test]
+async fn thinking_only_pass_automatically_nudges_and_recovers() {
+    let srv = TestServer::new().await;
+    let token = srv.register_and_login("thinkrecover").await;
+
+    let frames = infer_frames(
+        &srv,
+        &token,
+        serde_json::json!({
+            "conversation_id": "c-thinkrecover",
+            "model": "logfare/auto",
+            "content": "thinkrecover build a sample website",
+            "thinking_level": "low",
+            "context": []
+        }),
+    )
+    .await;
+
+    let done = frames
+        .iter()
+        .find(|(e, _)| e == "done")
+        .expect("turn must reach done");
+    let done_json: serde_json::Value = serde_json::from_str(&done.1).unwrap();
+    assert_eq!(
+        done_json["status"], "success",
+        "thinking-only stall must auto-nudge into a real answer: {done_json}"
+    );
+    assert!(
+        done_json["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Recovered after thinking-only pass"),
+        "expected recovered answer content: {done_json}"
     );
 }
 
@@ -4273,9 +4491,9 @@ async fn benchmark_stream_emits_start_probe_and_complete_for_admin() {
             ranking.len(),
             start["models"].as_array().unwrap().len());
     }
-    assert!(ranking.iter().all(|r| r["strength"].is_number()
-        && r["speed"].is_number()
-        && r["reliability"].is_number()));
+    assert!(ranking
+        .iter()
+        .all(|r| r["speed"].is_number() && r["reliability"].is_number()));
 
     // A non-admin cannot stream the sweep.
     let user_token = srv.register_and_login("notadmin-bench").await;

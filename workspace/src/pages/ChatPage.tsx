@@ -163,7 +163,7 @@ export function ChatPage() {
     }
   }
 
-  const sendMessage = async (content: string, level: string, attachments?: PendingAttachment[]) => {
+  const sendMessage = async (content: string, level: string, autoVariant?: string, attachments?: PendingAttachment[]) => {
     lastEffortRef.current = level
     const convId = activeRef.current
     // Image-only sends have no text: give the message a placeholder so the bubble
@@ -185,19 +185,20 @@ export function ChatPage() {
         skipNextMessagesLoad.current = true
         setActiveId(conv.id)
         setMessages(existing as LocalMessage[])
-        sendIn(conv.id, text, { thinking_level: level, attachments })
+        sendIn(conv.id, text, { thinking_level: level, auto_variant: autoVariant, attachments })
       } catch (e) {
         setError(errorMessage(e))
         toast.error(errorMessage(e))
       }
       return
     }
-    sendIn(convId, text, { thinking_level: level, attachments })
+    sendIn(convId, text, { thinking_level: level, auto_variant: autoVariant, attachments })
   }
-  const sendIn = (convId: number, content: string, opts?: { appendUser?: boolean; thinking_level?: string; attachments?: PendingAttachment[] }) => {
+  const sendIn = (convId: number, content: string, opts?: { appendUser?: boolean; thinking_level?: string; auto_variant?: string; attachments?: PendingAttachment[] }) => {
     const appendUser = opts?.appendUser ?? true
     // Follow-up turns inherit the user's selected effort (never silently Medium).
     const thinkingLevel = opts?.thinking_level ?? lastEffortRef.current
+    const autoVariant = opts?.auto_variant
     const attachments = opts?.attachments
     setError(null)
     setStreaming(true)
@@ -418,7 +419,7 @@ export function ChatPage() {
           ),
         )
       },
-      { thinking_level: thinkingLevel, attachments },
+      { thinking_level: thinkingLevel, auto_variant: autoVariant, attachments },
     )
 
     // Stash the cancel function for the Stop button.
@@ -577,7 +578,7 @@ export function ChatPage() {
           models={models}
           model={model}
           onModelChange={setModel}
-          onSend={(c, t, a) => void sendMessage(c, t, a)}
+          onSend={(c, t, v, a) => void sendMessage(c, t, v, a)}
           onStop={stop}
           streaming={streaming}
           limits={limits}

@@ -24,7 +24,7 @@ interface ComposerProps {
   models: ModelInfo[]
   model: string
   onModelChange: (m: string) => void
-  onSend: (content: string, thinkingLevel: string, attachments?: PendingAttachment[]) => void
+  onSend: (content: string, thinkingLevel: string, autoVariant: string, attachments?: PendingAttachment[]) => void
   onStop: () => void
   streaming: boolean
   /** Another conversation is generating. Sending is blocked (one turn at a time),
@@ -143,6 +143,15 @@ export function Composer({
   const [text, setText] = useState('')
   // Default effort is LOW: fast, minimal tool use. The user can raise it per turn.
   const [thinkingLevel, setThinkingLevel] = useState('low')
+  // Auto variant chosen in the model dropdown: auto (balanced) | strong | fast.
+  // Persisted per session so a revisit keeps the user's preference.
+  const [autoVariant, setAutoVariant] = useState<string>(() => {
+    try {
+      return localStorage.getItem('singai:autovariant') || 'auto'
+    } catch {
+      return 'auto'
+    }
+  })
   const [attachments, setAttachments] = useState<PendingAttachment[]>([])
   const [fileErr, setFileErr] = useState<string | null>(null)
   const fileRef = useRef<HTMLInputElement>(null)
@@ -272,7 +281,7 @@ export function Composer({
       ...a,
       size: a.size > 0 ? a.size : dataUrlByteSize(a.dataUrl),
     }))
-    onSend(value, thinkingLevel, normalized.length ? normalized : undefined)
+    onSend(value, thinkingLevel, autoVariant, normalized.length ? normalized : undefined)
     setText('')
     setAttachments([])
     setFileErr(null)
@@ -286,9 +295,9 @@ export function Composer({
   }
 
   return (
-    <div className="border-t border-surface-2 bg-surface-0/90 px-3 pb-3 pt-2 backdrop-blur sm:px-6">
+    <div className="bg-gradient-to-t from-surface-0 via-surface-0/95 to-surface-0/0 px-3 pb-3.5 pt-2 sm:px-6">
       <div className="mx-auto max-w-3xl">
-        <div className="rounded-2xl border border-surface-3 bg-surface-1 shadow-sm transition-colors focus-within:border-brand-400">
+        <div className="rounded-2xl border border-surface-3/90 bg-surface-1 shadow-[0_2px_12px_rgba(0,0,0,0.05)] transition-all duration-150 focus-within:border-brand-400/80 focus-within:ring-2 focus-within:ring-brand-500/15 dark:shadow-[0_4px_20px_rgba(0,0,0,0.32)]">
           {/* Attachments sit ABOVE the message text, exactly where they will appear
               once sent, so the composer previews the final message layout. */}
           {(attachments.length > 0 || fileErr) && (
@@ -346,7 +355,23 @@ export function Composer({
           />
           <div className="flex items-center justify-between px-3 pb-2 pt-1">
             <div className="flex min-w-0 items-center gap-2">
-              <ModelSelect models={models} value={model} onChange={onModelChange} disabled={!available} />
+              <ModelSelect
+                  models={models}
+                  value={model}
+                  onChange={onModelChange}
+                  disabled={!available}
+                  autoVariant={autoVariant}
+                  onAutoVariant={(v) => {
+                    setAutoVariant(v)
+                    try {
+                      localStorage.setItem('singai:autovariant', v)
+                    } catch {
+                      /* storage optional */
+                    }
+                  }}
+                  thinkingLevel={thinkingLevel}
+                  onThinkingLevel={setThinkingLevel}
+                />
               {!streaming && (
                 <button
                   onClick={() => fileRef.current?.click()}
@@ -364,58 +389,6 @@ export function Composer({
                   {acceptsMedia ? <Image size={14} /> : <Paperclip size={14} />}
                   <span className="hidden sm:inline">Attach</span>
                 </button>
-              )}
-              {!streaming && (
-                <div
-                  className="group/think relative flex items-center gap-0.5 rounded-full border border-surface-3 bg-surface-1 p-0.5"
-                  title="Effort mode — how thoroughly the agent works. Low: fast, minimal tools. Medium: tools when useful, verify important results. High: plan + research + delegate independent subtasks. Ultra: multi-stage — plan, execute, verify, final review."
-                >
-                  {(
-                    [
-                      { v: 'low', label: 'Low', dot: 'bg-ink-400' },
-                      { v: 'medium', label: 'Medium', dot: 'bg-brand-400' },
-                      { v: 'high', label: 'High', dot: 'bg-brand-500' },
-                      { v: 'ultra', label: 'Ultra', dot: 'bg-red-500' },
-                    ] as const
-                  ).map((o) => {
-                    const active = thinkingLevel === o.v
-                    const hint =
-                      o.v === 'low'
-                        ? '• fast'
-                        : o.v === 'medium'
-                          ? '• balanced'
-                          : o.v === 'high'
-                            ? '• thorough'
-                            : '• multi-stage'
-                    return (
-                      <button
-                        key={o.v}
-                        onClick={() => setThinkingLevel(o.v)}
-                        disabled={!available}
-                        aria-pressed={active}
-                        title={`${o.label} effort${o.v === 'ultra' ? ' — plan, execute, verify, final review' : ''}`}
-                        className={`relative flex items-center gap-1 rounded-full px-2 py-1 text-[11px] font-medium transition-all ${
-                          active
-                            ? 'bg-ink-900/90 text-white shadow-sm'
-                            : 'text-ink-500 hover:bg-surface-2 hover:text-ink-700'
-                        } disabled:opacity-50`}
-                      >
-                        <span
-                          className={`h-1.5 w-1.5 rounded-full ${active ? o.dot : 'bg-ink-400/60'}`}
-                        />
-                        {o.label}
-                        {o.v === 'ultra' && (
-                          <span className="hidden text-[10px] font-semibold sm:inline">✦</span>
-                        )}
-                        {active && (
-                          <span className="hidden text-[9px] font-normal opacity-80 sm:inline">
-                            {hint}
-                          </span>
-                        )}
-                      </button>
-                    )
-                  })}
-                </div>
               )}
               {limits && !limits.unlimited && (
                 <span className="hidden shrink-0 text-[12px] text-ink-400 sm:inline">
@@ -495,23 +468,47 @@ function ModelSelect({
   value,
   onChange,
   disabled,
+  autoVariant,
+  onAutoVariant,
+  thinkingLevel,
+  onThinkingLevel,
 }: {
   models: ModelInfo[]
   value: string
   onChange: (m: string) => void
   disabled?: boolean
+  autoVariant: string
+  onAutoVariant: (v: string) => void
+  thinkingLevel: string
+  onThinkingLevel: (v: string) => void
 }) {
   const [open, setOpen] = useState(false)
   const current = models.find((m) => m.full_id === value)
+  const isAuto = value === 'auto' || value === ''
+  const variantMeta: Record<string, { label: string; hint: string }> = {
+    auto: { label: 'Auto', hint: 'Balances speed, strength and reliability.' },
+    strong: { label: 'Strong', hint: 'Prioritizes quality & capability (strength) over speed.' },
+    fast: { label: 'Fast', hint: 'Prioritizes speed and reliability over raw capability.' },
+  }
+  const variant = variantMeta[autoVariant] ?? variantMeta.auto
+  const efforts: { v: string; label: string; hint: string; dot: string }[] = [
+    { v: 'low', label: 'Low', hint: 'fast, minimal tools', dot: 'bg-ink-400' },
+    { v: 'medium', label: 'Medium', hint: 'balanced', dot: 'bg-brand-400' },
+    { v: 'high', label: 'High', hint: 'thorough', dot: 'bg-brand-500' },
+    { v: 'ultra', label: 'Ultra', hint: 'multi-stage', dot: 'bg-red-500' },
+  ]
 
   return (
     <div className="relative">
       <button
         onClick={() => !disabled && setOpen((o) => !o)}
         disabled={disabled}
-        className="inline-flex max-w-44 items-center gap-1.5 rounded-lg px-2 py-1.5 text-[13px] font-medium text-ink-700 transition-colors hover:bg-surface-2 disabled:opacity-50"
+        className="inline-flex max-w-56 items-center gap-1.5 rounded-lg px-2 py-1.5 text-[13px] font-medium text-ink-700 transition-colors hover:bg-surface-2 disabled:opacity-50"
+        data-testid="model-select-toggle"
       >
-        <span className="truncate">{current?.display_name ?? value}</span>
+        <span className="truncate">
+          {isAuto ? `Auto · ${variant.label}` : (current?.display_name ?? value)}
+        </span>
         <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
           <path d="m6 9 6 6 6-6" />
         </svg>
@@ -519,25 +516,100 @@ function ModelSelect({
       {open && (
         <>
           <div className="fixed inset-0 z-10" onClick={() => setOpen(false)} />
-          <div className="absolute bottom-full left-0 z-20 mb-1 w-64 overflow-hidden rounded-xl border border-surface-3 bg-surface-1 py-1 shadow-lg">
-            {models.length === 0 ? (
-              <div className="px-3 py-2 text-sm text-ink-400">No models available</div>
-            ) : (
-              models.map((m) => (
-                <button
-                  key={m.id}
-                  onClick={() => {
-                    onChange(m.full_id)
-                    setOpen(false)
-                  }}
-                  className={`block w-full px-3 py-2 text-left text-[13px] hover:bg-surface-2 ${
-                    m.full_id === value ? 'text-brand-600' : 'text-ink-700'
-                  }`}
-                >
-                  {m.display_name}
-                </button>
-              ))
-            )}
+          <div
+            className="absolute bottom-full left-0 z-20 mb-1 w-72 overflow-hidden rounded-xl border border-surface-3 bg-surface-1 py-1 shadow-lg"
+            data-testid="model-panel"
+          >
+            {/* Auto variant selector with explainers */}
+            <div className="px-3 pb-1 pt-2 text-[10px] font-semibold uppercase tracking-wide text-ink-400">
+              Auto mode
+            </div>
+            <div className="px-1.5">
+              {Object.entries(variantMeta).map(([key, meta]) => {
+                const active = autoVariant === key
+                return (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => onAutoVariant(key)}
+                    className={`block w-full rounded-lg px-2.5 py-1.5 text-left transition-colors ${
+                      active ? 'bg-brand-500/10' : 'hover:bg-surface-2'
+                    }`}
+                    data-testid={`variant-${key}`}
+                  >
+                    <span className={`text-[13px] font-medium ${active ? 'text-brand-600' : 'text-ink-800'}`}>
+                      {meta.label}
+                    </span>
+                    <span className="block text-[11px] leading-snug text-ink-500">{meta.hint}</span>
+                  </button>
+                )
+              })}
+            </div>
+
+            {/* Effort selector — moved from the inline pill into the model panel */}
+            <div className="px-3 pb-1 pt-2 text-[10px] font-semibold uppercase tracking-wide text-ink-400">
+              Effort
+            </div>
+            <div className="px-1.5">
+              {efforts.map((o) => {
+                const active = thinkingLevel === o.v
+                return (
+                  <button
+                    key={o.v}
+                    type="button"
+                    onClick={() => onThinkingLevel(o.v)}
+                    className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors ${
+                      active ? 'bg-ink-900/90 text-white' : 'text-ink-700 hover:bg-surface-2'
+                    }`}
+                    data-testid={`effort-${o.v}`}
+                  >
+                    <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${active ? 'bg-white' : o.dot}`} />
+                    <span className="text-[13px] font-medium">{o.label}</span>
+                    <span className={`ml-auto text-[11px] ${active ? 'text-white/70' : 'text-ink-400'}`}>
+                      {o.hint}
+                    </span>
+                  </button>
+                )
+              })}
+            </div>
+
+            {/* Concrete model list (below the variant + effort controls) */}
+            <div className="border-t border-surface-2 px-3 pb-1 pt-2 text-[10px] font-semibold uppercase tracking-wide text-ink-400">
+              Model
+            </div>
+            <div className="max-h-48 overflow-y-auto px-1.5 pb-1.5">
+              <button
+                onClick={() => {
+                  onChange('auto')
+                  setOpen(false)
+                }}
+                className={`block w-full rounded-lg px-2.5 py-2 text-left text-[13px] hover:bg-surface-2 ${
+                  isAuto ? 'text-brand-600' : 'text-ink-700'
+                }`}
+                data-testid="model-auto"
+              >
+                Auto (routed)
+              </button>
+              {models
+                .filter((m) => m.full_id !== 'auto')
+                .map((m) => (
+                  <button
+                    key={m.id}
+                    onClick={() => {
+                      onChange(m.full_id)
+                      setOpen(false)
+                    }}
+                    className={`block w-full rounded-lg px-2.5 py-2 text-left text-[13px] hover:bg-surface-2 ${
+                      m.full_id === value ? 'text-brand-600' : 'text-ink-700'
+                    }`}
+                  >
+                    {m.display_name}
+                  </button>
+                ))}
+              {models.length === 0 && (
+                <div className="px-3 py-2 text-sm text-ink-400">No models available</div>
+              )}
+            </div>
           </div>
         </>
       )}

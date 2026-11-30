@@ -1,0 +1,76 @@
+import 'fake-indexeddb/auto'
+import { act, render, screen, waitFor, fireEvent } from '@testing-library/react'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { ChatPageLocal } from '../../../../workspace/src/pages/ChatPageLocal'
+import { ThemeProvider } from '../../../../workspace/src/lib/theme'
+import { ToastProvider } from '../../../../workspace/src/lib/toast'
+import { ConfirmProvider } from '../../../../workspace/src/lib/confirm'
+import { closeDB, openDB, DB_NAME } from '../../../../workspace/src/lib/storage/database'
+import { putConversation } from '../../../../workspace/src/lib/storage/conversations'
+import { putMessage } from '../../../../workspace/src/lib/storage/messages'
+import { inferChat, metaApi, getLocalToolHandler, type StreamUpdate } from '../../../../workspace/src/lib/api'
+
+vi.mock('../../../../workspace/src/lib/auth', () => ({
+  useAuth: () => ({ user: { id: 7, username: 'fixture', role: 'user' }, logout: vi.fn() }),
+}))
+vi.mock('../../../../workspace/src/lib/workspaceBridge', () => ({
+  isDesktop: () => true,
+  workspaceApi: { setWorkspace: vi.fn() },
+}))
+vi.mock('../../../../workspace/src/lib/api', async (original) => ({
+  ...await original<typeof import('../../../../workspace/src/lib/api')>(),
+  metaApi: { models: vi.fn(), limits: vi.fn() },
+  convApi: { list: vi.fn().mockResolvedValue([]) },
+  inferChat: vi.fn(() => vi.fn()),
+}))
+// The app owns the actual bridge and IndexedDB lifecycle; keep unrelated UI light.
+vi.mock('../../../../workspace/src/components/Markdown', () => ({ Markdown: ({ content }: { content: string }) => <span>{content}</span> }))
+vi.mock('../../../../workspace/src/components/Composer', () => ({
+  Composer: ({ onSend }: { onSend: (content: string, effort: string) => void }) => <button onClick={() => onSend('hello', 'low')}>Send fixture</button>,
+}))
+vi.mock('../../../../workspace/src/components/Sidebar', () => ({
+  Sidebar: ({ onNew, onSelect }: { onNew: () => void; onSelect: (id: string) => void }) => <><button onClick={onNew}>New fixture</button><button onClick={() => onSelect('second')}>Other fixture</button></>,
+}))
+
+beforeEach(async () => {
+  await closeDB()
+  await new Promise<void>((resolve) => {
+    const request = indexedDB.deleteDatabase(DB_NAME)
+    request.onsuccess = () => resolve()
+    request.onerror = () => resolve()
+  })
+  await openDB()
+  localStorage.clear()
+  vi.mocked(inferChat).mockClear()
+  vi.mocked(metaApi.models).mockResolvedValue([{ id: 1, display_name: 'auto', full_id: 'auto' }])
+  vi.mocked(metaApi.limits).mockResolvedValue({ unlimited: true, max_concurrent_generations: 1 })
+})
+function mount() {
+  return render(<ThemeProvider><ToastProvider><ConfirmProvider><ChatPageLocal /></ConfirmProvider></ToastProvider></ThemeProvider>)
+}
+
+describe('desktop chat startup and bridge ownership', () => {
+  it('restores local text while model metadata and limits are still pending', async () => {
+    vi.mocked(metaApi.models).mockReturnValue(new Promise(() => {}))
+    vi.mocked(metaApi.limits).mockReturnValue(new Promise(() => {}))
+    await putConversation('7', { id: 'saved', accountId: '7', title: 'Saved', createdAt: 1, updatedAt: 1, pinned: false, archived: false })
+    await putMessage('7', { id: 'message', accountId: '7', conversationId: 'saved', role: 'assistant', content: 'Restored without API metadata', createdAt: 1 })
+    localStorage.setItem('singai:localactive:7', 'saved')
+    mount()
+    expect(await screen.findByText('Restored without API metadata')).toBeInTheDocument()
+  })
+
+  it('keeps the complete per-turn tool handler after a new chat gets its id and after navigation', async () => {
+    mount()
+    fireEvent.click(screen.getByText('Send fixture'))
+    await waitFor(() => expect(inferChat).toHaveBeenCalledOnce())
+    const handler = getLocalToolHandler()
+    expect(handler).toBeTypeOf('function')
+    fireEvent.click(screen.getByText('Other fixture'))
+    await act(async () => {})
+    expect(getLocalToolHandler()).toBe(handler)
+    // Terminate the synthetic stream before unmount so test timers drain normally.
+    const onEvent = vi.mocked(inferChat).mock.calls[0][4]
+    act(() => onEvent({ type: 'done', status: 'success', content: 'Finished.' } as StreamUpdate))
+  })
+})

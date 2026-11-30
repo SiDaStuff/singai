@@ -32,6 +32,26 @@ describe('MessageBubble — output-limit (Continue) handling', () => {
     expect(onContinue).toHaveBeenCalled()
   })
 
+  it('renders a distinct thinking_only pause notice instead of "interrupted"', () => {
+    const onContinue = vi.fn()
+    renderMsg({ content: '', outputTruncated: true, incompleteReason: 'thinking_only' }, { onContinue })
+    expect(screen.getByText(/paused after thinking/i)).toBeInTheDocument()
+    expect(screen.queryByText(/interrupted and is incomplete/i)).not.toBeInTheDocument()
+    screen.getByRole('button', { name: /continue generating/i }).click()
+    expect(onContinue).toHaveBeenCalled()
+  })
+
+  it('renders skeleton loading when an assistant message is pending with no segments yet', () => {
+    renderMsg({ content: '', pending: true })
+    expect(screen.getByTestId('assistant-loading')).toBeInTheDocument()
+    expect(screen.getByTestId('assistant-skeleton')).toBeInTheDocument()
+  })
+
+  it('renders image-generating skeleton while imaging is active', () => {
+    renderMsg({ content: '', imaging: true, outputImages: [] })
+    expect(screen.getByTestId('image-generating-skeleton')).toBeInTheDocument()
+  })
+
   it('does not offer Continue for a normal completed message', () => {
     renderMsg({ content: 'A complete answer.' })
     expect(screen.queryByText(/continue generating/i)).not.toBeInTheDocument()

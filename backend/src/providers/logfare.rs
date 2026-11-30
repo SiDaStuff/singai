@@ -752,6 +752,7 @@ fn stream_openai_events(
         let mut terminal_completed = false;
         let mut tool_assembler = ToolCallAssembler::default();
         let mut response_tool_assembler = ResponseToolCallAssembler::default();
+        let mut dsml_filter = DsmlContentFilter::default();
         let mut saw_response_text_delta = false;
         let mut first_upstream_bytes = true;
         let mut first_content_event = true;
@@ -828,11 +829,17 @@ fn stream_openai_events(
                 for outcome in parsed.events {
                 match outcome {
                     LineOutcome::Delta(text) => {
-                        if first_content_event {
-                            first_content_event = false;
-                            tracing::debug!(provider, step = "first_content_event_parsed", "stream diag");
+                        let (visible, dsml_calls) = dsml_filter.push(&text);
+                        if !visible.is_empty() {
+                            if first_content_event {
+                                first_content_event = false;
+                                tracing::debug!(provider, step = "first_content_event_parsed", "stream diag");
+                            }
+                            yield StreamEvent::Delta(visible);
                         }
-                        yield StreamEvent::Delta(text);
+                        for call in dsml_calls {
+                            yield StreamEvent::ToolCall(call);
+                        }
                     }
                     LineOutcome::Thinking(text) => {
                         yield StreamEvent::Thinking(text);
@@ -851,6 +858,13 @@ fn stream_openai_events(
                         terminal_completed = true;
                     }
                     LineOutcome::Done => {
+                        let (tail, dsml_calls) = dsml_filter.finish();
+                        if !tail.is_empty() {
+                            yield StreamEvent::Delta(tail);
+                        }
+                        for call in dsml_calls {
+                            yield StreamEvent::ToolCall(call);
+                        }
                         yield StreamEvent::Done {
                             input_tokens,
                             output_tokens,
@@ -879,6 +893,13 @@ fn stream_openai_events(
         // cleanly, whether or not it emitted `[DONE]`. A silent EOF with no finish
         // reason is an interrupted stream → `Incomplete` (so the caller keeps the
         // partial but does not present it as a completed answer).
+        let (tail, dsml_calls) = dsml_filter.finish();
+        if !tail.is_empty() {
+            yield StreamEvent::Delta(tail);
+        }
+        for call in dsml_calls {
+            yield StreamEvent::ToolCall(call);
+        }
         let finish = if terminal_completed {
             finish_reason.unwrap_or(crate::providers::traits::FinishReason::Stop)
         } else {
@@ -954,41 +975,102 @@ impl ToolCallAssembler {
     /// `arguments` in follow-up fragments, and emitting too early truncates the
     /// arguments (which made tools fail with ✕). Calls are emitted via
     /// [`Self::finish_calls`] when the provider signals `finish_reason="tool_calls"`.
+    ///
+    /// Handles OpenAI-compatible provider quirks (notably Gemini relays):
+    /// - Missing or `null` `index`: starts a new slot when a new `id` or `name`
+    ///   arrives after an existing named call, otherwise appends to the latest slot.
+    /// - JSON-object `arguments` instead of a JSON string.
     fn absorb(&mut self, entry: &serde_json::Value) {
-        let Some(index) = entry
-            .get("index")
-            .and_then(|v| v.as_u64())
-            .map(|v| v as usize)
-        else {
-            return;
+        let entry_id = entry
+            .get("id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty() && *s != "null");
+        let entry_name = entry
+            .get("function")
+            .and_then(|f| f.get("name"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty());
+
+        let index = match entry.get("index").and_then(|v| v.as_u64()) {
+            Some(i) => i as usize,
+            None => {
+                // Provider omitted `index` (common on Gemini / DeepSeek OpenAI-compat relays).
+                // IMPORTANT: Some relays echo the SAME `id` and/or `function.name` on
+                // every argument delta for a call. Only start a new slot when:
+                //   * a DIFFERENT non-empty `id` arrives, OR
+                //   * a new `name` arrives after the previous slot already accumulated
+                //     a complete JSON object/array (or when the name differs).
+                if self.calls.is_empty() {
+                    0
+                } else if let Some(id) = entry_id {
+                    if let Some(existing) = self.calls.iter().position(|c| c.id == id) {
+                        existing
+                    } else if self.calls.last().unwrap().id.is_empty() {
+                        self.calls.len() - 1
+                    } else {
+                        self.calls.len()
+                    }
+                } else {
+                    let last = self.calls.last().unwrap();
+                    let last_args_complete = !last.arguments.trim().is_empty()
+                        && serde_json::from_str::<serde_json::Value>(last.arguments.trim())
+                            .map(|v| v.is_object() || v.is_array())
+                            .unwrap_or(false);
+                    let is_new_call = match entry_name {
+                        Some(n) if !last.name.is_empty() => n != last.name || last_args_complete,
+                        _ => false,
+                    };
+                    if is_new_call {
+                        self.calls.len()
+                    } else {
+                        self.calls.len() - 1
+                    }
+                }
+            }
         };
         while self.calls.len() <= index {
             self.calls.push(InProgressCall::default());
         }
         let call = &mut self.calls[index];
-        if let Some(id) = entry.get("id").and_then(|v| v.as_str()) {
-            call.id.push_str(id);
+        if let Some(id) = entry_id {
+            if call.id.is_empty() || (call.id != id && !call.id.ends_with(id)) {
+                call.id.push_str(id);
+            }
         }
         if let Some(f) = entry.get("function") {
-            if let Some(name) = f.get("name").and_then(|v| v.as_str()) {
-                call.name.push_str(name);
+            if let Some(name) = entry_name {
+                if call.name.is_empty() || (call.name != name && !call.name.ends_with(name)) {
+                    call.name.push_str(name);
+                }
             }
-            if let Some(args) = f.get("arguments").and_then(|v| v.as_str()) {
-                call.arguments.push_str(args);
+            if let Some(args_val) = f
+                .get("arguments")
+                .or_else(|| f.get("parameters"))
+                .or_else(|| entry.get("arguments"))
+            {
+                if let Some(args) = args_val.as_str() {
+                    call.arguments.push_str(args);
+                } else if args_val.is_object() || args_val.is_array() {
+                    call.arguments.push_str(&args_val.to_string());
+                }
             }
         }
     }
 
-    /// Emit every fully-assembled call (has an id + name). Clears the assembler
-    /// so a subsequent turn can reuse it. Callers invoke this when the choice's
-    /// `finish_reason` is `"tool_calls"`, which is the only reliable signal that
-    /// argument streaming is complete.
+    /// Emit every fully-assembled call (has a non-empty name; synthesizes a stable
+    /// id if the provider omitted `id`, as some Gemini relays do). Clears the
+    /// assembler so a subsequent turn can reuse it.
     fn finish_calls(&mut self) -> Vec<ProviderToolCall> {
         let mut out = Vec::new();
-        for call in std::mem::take(&mut self.calls) {
-            if !call.id.is_empty() && !call.name.is_empty() && call.id != "null" {
+        for (idx, call) in std::mem::take(&mut self.calls).into_iter().enumerate() {
+            if !call.name.is_empty() {
+                let id = if call.id.is_empty() || call.id == "null" {
+                    format!("call_{idx}")
+                } else {
+                    call.id
+                };
                 out.push(ProviderToolCall {
-                    id: call.id,
+                    id,
                     name: call.name,
                     arguments: call.arguments,
                 });
@@ -996,6 +1078,197 @@ impl ToolCallAssembler {
         }
         out
     }
+}
+
+/// Streaming filter for DeepSeek-style DSML tool-call markup leaked into
+/// `delta.content` (e.g. `<｜DSML｜tool_calls><｜DSML｜invoke name="edit_file">...`).
+///
+/// Normal text without `<` streams with zero delay; when `<` appears, only a
+/// strict prefix of `<｜DSML｜` or `<|DSML|` is held until disambiguated. Any
+/// leaked DSML block is stripped from visible text and converted into real
+/// `ProviderToolCall`s so the tool loop validates/executes them instead of
+/// dumping raw markup and terminating the run.
+#[derive(Debug, Default)]
+struct DsmlContentFilter {
+    pending: String,
+    in_block: bool,
+    next_call_idx: usize,
+}
+
+const DSML_OPEN_FULL: &str = "<\u{ff5c}DSML\u{ff5c}";
+const DSML_OPEN_ASCII: &str = "<|DSML|";
+
+impl DsmlContentFilter {
+    fn push(&mut self, chunk: &str) -> (String, Vec<ProviderToolCall>) {
+        self.pending.push_str(chunk);
+        let mut visible = String::new();
+        let mut calls = Vec::new();
+        loop {
+            if !self.in_block {
+                let Some(lt) = self.pending.find('<') else {
+                    visible.push_str(&self.pending);
+                    self.pending.clear();
+                    break;
+                };
+                if lt > 0 {
+                    visible.push_str(&self.pending[..lt]);
+                    self.pending.drain(..lt);
+                }
+                if self.pending.starts_with(DSML_OPEN_FULL)
+                    || self.pending.starts_with(DSML_OPEN_ASCII)
+                {
+                    self.in_block = true;
+                    continue;
+                }
+                if DSML_OPEN_FULL.starts_with(&self.pending)
+                    || DSML_OPEN_ASCII.starts_with(&self.pending)
+                {
+                    // Potential DSML opener split across SSE chunks; wait for next bytes.
+                    break;
+                }
+                // Ordinary `<` (HTML, comparison, etc.) — flush it immediately.
+                visible.push('<');
+                self.pending.drain(..1);
+            } else {
+                let closes_with_tool_calls = self
+                    .pending
+                    .starts_with(&format!("{DSML_OPEN_FULL}tool_calls"))
+                    || self
+                        .pending
+                        .starts_with(&format!("{DSML_OPEN_ASCII}tool_calls"));
+                let close_tag = if closes_with_tool_calls {
+                    find_dsml_tag(&self.pending, true, "tool_calls")
+                } else {
+                    find_dsml_tag(&self.pending, true, "invoke")
+                        .or_else(|| find_dsml_tag(&self.pending, true, "tool_calls"))
+                };
+                if let Some((_, end)) = close_tag {
+                    let block: String = self.pending.drain(..end).collect();
+                    calls.extend(self.parse_invokes(&block));
+                    self.in_block = false;
+                    continue;
+                }
+                break;
+            }
+        }
+        (visible, calls)
+    }
+
+    fn finish(&mut self) -> (String, Vec<ProviderToolCall>) {
+        if !self.in_block {
+            return (std::mem::take(&mut self.pending), Vec::new());
+        }
+        let block = std::mem::take(&mut self.pending);
+        self.in_block = false;
+        let calls = self.parse_invokes(&block);
+        (String::new(), calls)
+    }
+
+    fn parse_invokes(&mut self, block: &str) -> Vec<ProviderToolCall> {
+        let mut out = Vec::new();
+        let mut rest = block;
+        while let Some((open_start, open_end)) = find_dsml_tag(rest, false, "invoke") {
+            let open_tag = &rest[open_start..open_end];
+            let after_open = &rest[open_end..];
+            let (body, advance) =
+                if let Some((close_start, close_end)) = find_dsml_tag(after_open, true, "invoke") {
+                    (&after_open[..close_start], open_end + close_end)
+                } else {
+                    (after_open, rest.len())
+                };
+            if let Some(name) = extract_xml_attr(open_tag, "name") {
+                if !name.is_empty() {
+                    let mut map = serde_json::Map::new();
+                    let mut p_rest = body;
+                    while let Some((ps, pe)) = find_dsml_tag(p_rest, false, "parameter") {
+                        let p_open = &p_rest[ps..pe];
+                        let p_after = &p_rest[pe..];
+                        let Some((pcs, pce)) = find_dsml_tag(p_after, true, "parameter") else {
+                            break;
+                        };
+                        let raw_val = &p_after[..pcs];
+                        if let Some(key) = extract_xml_attr(p_open, "name") {
+                            let is_string =
+                                extract_xml_attr(p_open, "string").as_deref() != Some("false");
+                            let val = if !is_string {
+                                serde_json::from_str::<serde_json::Value>(raw_val.trim())
+                                    .unwrap_or_else(|_| {
+                                        serde_json::Value::String(raw_val.to_string())
+                                    })
+                            } else {
+                                serde_json::Value::String(raw_val.to_string())
+                            };
+                            map.insert(key, val);
+                        }
+                        p_rest = &p_after[pce..];
+                    }
+                    let id = format!("dsml_call_{}", self.next_call_idx);
+                    self.next_call_idx += 1;
+                    out.push(ProviderToolCall {
+                        id,
+                        name,
+                        arguments: serde_json::Value::Object(map).to_string(),
+                    });
+                }
+            }
+            rest = &rest[advance..];
+        }
+        out
+    }
+}
+
+/// Find the byte span `(start, end_exclusive)` of `<｜DSML｜{tag}...>` or
+/// `</｜DSML｜{tag}>` (fullwidth `｜` or ASCII `|`).
+fn find_dsml_tag(s: &str, closing: bool, tag: &str) -> Option<(usize, usize)> {
+    let prefixes = if closing {
+        [
+            format!("</\u{ff5c}DSML\u{ff5c}{tag}"),
+            format!("</|DSML|{tag}"),
+        ]
+    } else {
+        [
+            format!("<\u{ff5c}DSML\u{ff5c}{tag}"),
+            format!("<|DSML|{tag}"),
+        ]
+    };
+    let mut best: Option<(usize, usize)> = None;
+    for prefix in &prefixes {
+        let mut offset = 0;
+        while let Some(rel) = s[offset..].find(prefix.as_str()) {
+            let start = offset + rel;
+            let after_name = start + prefix.len();
+            let boundary_ok = s[after_name..]
+                .chars()
+                .next()
+                .map(|c| c.is_whitespace() || c == '>' || c == '/')
+                .unwrap_or(false);
+            if boundary_ok {
+                if let Some(gt) = s[after_name..].find('>') {
+                    let end = after_name + gt + 1;
+                    if best.map(|(b, _)| start < b).unwrap_or(true) {
+                        best = Some((start, end));
+                    }
+                    break;
+                }
+            }
+            offset = after_name;
+        }
+    }
+    best
+}
+
+/// Extract `attr="value"` or `attr='value'` from an XML-like opening tag.
+fn extract_xml_attr(tag: &str, attr: &str) -> Option<String> {
+    for quote in ['"', '\''] {
+        let needle = format!("{attr}={quote}");
+        if let Some(pos) = tag.find(&needle) {
+            let start = pos + needle.len();
+            if let Some(end) = tag[start..].find(quote) {
+                return Some(tag[start..start + end].to_string());
+            }
+        }
+    }
+    None
 }
 
 /// What a single SSE `data:` line produced. A line may contain several output
@@ -1312,6 +1585,10 @@ fn parse_data_line(
     }
     let data = trim_leading_spaces(&line[b"data:".len()..]);
     if data == b"[DONE]" {
+        let calls = tools.finish_calls();
+        if !calls.is_empty() {
+            out.push(LineOutcome::ToolCalls(calls));
+        }
         out.push(LineOutcome::Done);
         return out;
     }
@@ -1348,15 +1625,26 @@ fn parse_data_line(
         }
     }
     // Streaming tool calls: accumulate argument fragments; emit only when the
-    // provider signals the call(s) are complete via `finish_reason="tool_calls"`.
-    // Emitting earlier (e.g. right after id+name) truncates the arguments.
+    // provider signals the call(s) are complete via `finish_reason="tool_calls"`
+    // (or `"stop"` / `[DONE]`). Also accept `choices[0].message.tool_calls`
+    // (non-delta relays) and legacy `delta.function_call`.
     if let Some(tc) = delta
         .and_then(|d| d.get("tool_calls"))
+        .or_else(|| {
+            parsed
+                .get("choices")
+                .and_then(|c| c.get(0))
+                .and_then(|c| c.get("message"))
+                .and_then(|m| m.get("tool_calls"))
+        })
         .and_then(|v| v.as_array())
     {
         for entry in tc {
             tools.absorb(entry);
         }
+    }
+    if let Some(fc) = delta.and_then(|d| d.get("function_call")) {
+        tools.absorb(&serde_json::json!({ "index": 0, "function": fc }));
     }
     // Normal answer content → Delta event (never dropped because reasoning was
     // present in the same chunk).
@@ -1372,7 +1660,7 @@ fn parse_data_line(
     let finish_reason = choice
         .and_then(|c| c.get("finish_reason"))
         .and_then(|v| v.as_str());
-    if finish_reason == Some("tool_calls") {
+    if matches!(finish_reason, Some("tool_calls" | "function_call")) {
         let calls = tools.finish_calls();
         if !calls.is_empty() {
             out.push(LineOutcome::ToolCalls(calls));
@@ -1790,6 +2078,53 @@ mod tests {
             ev.iter().all(|e| !matches!(e, LineOutcome::ToolCalls(_))),
             "partial call must be dropped: {ev:?}"
         );
+    }
+
+    #[test]
+    fn tool_calls_flushed_on_done_without_finish_reason() {
+        let mut tokens = None;
+        let mut asm = ToolCallAssembler::default();
+        let _ = parse(
+            br#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_done","function":{"name":"activate_capabilities","arguments":"{\"groups\":[\"artifacts\"]}"}}]}}]}"#,
+            &mut tokens,
+            &mut asm,
+        );
+        let ev = parse(b"data: [DONE]", &mut tokens, &mut asm);
+        let calls = ev.iter().find_map(|e| match e {
+            LineOutcome::ToolCalls(c) => Some(c.clone()),
+            _ => None,
+        });
+        let calls = calls.expect("complete tool call must flush on [DONE]");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "activate_capabilities");
+        assert!(ev.iter().any(|e| matches!(e, LineOutcome::Done)));
+    }
+
+    #[test]
+    fn gemini_style_tool_calls_without_index_or_id_are_preserved() {
+        // Gemini OpenAI-compat relays frequently omit `index` and/or `id` on
+        // `delta.tool_calls` entries. Both must still assemble and emit cleanly.
+        let mut tokens = None;
+        let mut asm = ToolCallAssembler::default();
+        let _ = parse(
+            br#"data: {"choices":[{"delta":{"tool_calls":[{"type":"function","function":{"name":"activate_capabilities","arguments":"{\"groups\":[\"artifacts\"]}"}}]}}]}"#,
+            &mut tokens,
+            &mut asm,
+        );
+        let ev = parse(
+            br#"data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+            &mut tokens,
+            &mut asm,
+        );
+        let calls = ev.iter().find_map(|e| match e {
+            LineOutcome::ToolCalls(c) => Some(c.clone()),
+            _ => None,
+        });
+        let calls = calls.expect("tool call without index/id must not be dropped");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "activate_capabilities");
+        assert_eq!(calls[0].arguments, r#"{"groups":["artifacts"]}"#);
+        assert!(!calls[0].id.is_empty());
     }
 
     #[test]
@@ -2713,6 +3048,70 @@ mod http_tests {
         assert_eq!(out, Some(41));
         assert_eq!(reasoning, Some(27));
         assert!(ev.iter().any(|o| matches!(o, LineOutcome::Finish(_))));
+    }
+
+    #[test]
+    fn dsml_filter_recovers_leaked_tool_calls_and_strips_markup() {
+        let mut f = DsmlContentFilter::default();
+        // Normal prose + HTML passes through immediately without buffering.
+        let (v0, c0) = f.push("Check a < b and <div>ok</div>.\n");
+        assert_eq!(v0, "Check a < b and <div>ok</div>.\n");
+        assert!(c0.is_empty());
+
+        // Split across chunks, matching the reported DeepSeek DSML leak.
+        let (v1, c1) = f.push("Now update getHoldings.\n\n<\u{ff5c}DS");
+        assert_eq!(v1, "Now update getHoldings.\n\n");
+        assert!(c1.is_empty());
+        let (v2, c2) = f.push(
+            "ML\u{ff5c}tool_calls> <\u{ff5c}DSML\u{ff5c}invoke name=\"edit_file\">\n\n\
+             </\u{ff5c}DSML\u{ff5c}invoke> </\u{ff5c}DSML\u{ff5c}tool_calls>",
+        );
+        assert_eq!(v2, "");
+        assert_eq!(c2.len(), 1);
+        assert_eq!(c2[0].name, "edit_file");
+        assert_eq!(c2[0].arguments, "{}");
+
+        // DSML with real parameters parses into JSON arguments.
+        let (v3, c3) = f.push(
+            "<|DSML|tool_calls><|DSML|invoke name=\"edit_file\">\
+             <|DSML|parameter name=\"path\" string=\"true\">src/holdings.ts</|DSML|parameter>\
+             <|DSML|parameter name=\"search\">old</|DSML|parameter>\
+             <|DSML|parameter name=\"replace\">new</|DSML|parameter>\
+             </|DSML|invoke></|DSML|tool_calls>",
+        );
+        assert_eq!(v3, "");
+        assert_eq!(c3.len(), 1);
+        assert_eq!(c3[0].name, "edit_file");
+        let args: serde_json::Value = serde_json::from_str(&c3[0].arguments).unwrap();
+        assert_eq!(args["path"], "src/holdings.ts");
+        assert_eq!(args["search"], "old");
+        assert_eq!(args["replace"], "new");
+
+        let (tail, c4) = f.finish();
+        assert_eq!(tail, "");
+        assert!(c4.is_empty());
+    }
+
+    #[test]
+    fn omitted_index_repeating_function_name_across_fragments_merges_into_one_call() {
+        let mut asm = ToolCallAssembler::default();
+        // Relay omits `index` and echoes `function.name` on every argument delta.
+        asm.absorb(&serde_json::json!({
+            "id": "call_read",
+            "function": { "name": "read_project_file", "arguments": "" }
+        }));
+        asm.absorb(&serde_json::json!({
+            "id": "call_read",
+            "function": { "name": "read_project_file", "arguments": "{\"path\":" }
+        }));
+        asm.absorb(&serde_json::json!({
+            "function": { "name": "read_project_file", "arguments": "\"src/App.tsx\"}" }
+        }));
+        let calls = asm.finish_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, "call_read");
+        assert_eq!(calls[0].name, "read_project_file");
+        assert_eq!(calls[0].arguments, r#"{"path":"src/App.tsx"}"#);
     }
 }
 

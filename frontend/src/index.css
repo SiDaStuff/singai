@@ -229,7 +229,10 @@ body {
 @media (prefers-reduced-motion: reduce) {
   .animate-star-breathe,
   .animate-fade-in,
-  .message-fade {
+  .message-fade,
+  .skeleton-shimmer,
+  .thinking-shimmer-text,
+  .activity-ring-spin {
     animation: none !important;
   }
   .streaming-cursor::after {
@@ -243,82 +246,199 @@ body {
     transform: none !important;
     filter: none !important;
   }
+  .singai-generating [data-arm],
   .singai-generating [data-role="blob"] {
     animation: none !important;
   }
 }
 
 /* ---------------------------------------------------------------------------
-   Sing AI official logo animations (component lib/singai-logo)
-   These animate SVG transforms ONLY (no filter, no glow, no layout shift).
-   Using CSS `filter` on an SVG with a clipped gradient body is unreliable
-   across renderers and caused visual glitches, so the mark is clean flat SVG
-   with a gentle transform-only breathe.
+   Skeleton shimmer & calm status pulse (Claude / ChatGPT-grade loading)
+--------------------------------------------------------------------------- */
+.skeleton-shimmer {
+  background: linear-gradient(
+    90deg,
+    var(--color-surface-2) 0%,
+    var(--color-surface-3) 45%,
+    var(--color-surface-2) 90%
+  );
+  background-size: 220% 100%;
+  animation: skeleton-sweep 1.65s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+.dark .skeleton-shimmer {
+  background: linear-gradient(
+    90deg,
+    var(--color-surface-2) 0%,
+    #2c313d 45%,
+    var(--color-surface-2) 90%
+  );
+  background-size: 220% 100%;
+}
+@keyframes skeleton-sweep {
+  0% {
+    background-position: 120% 0;
+  }
+  100% {
+    background-position: -120% 0;
+  }
+}
+
+/* Subtle neutral shimmer across "Thinking…" text (Claude/ChatGPT style). */
+.thinking-shimmer-text {
+  background: linear-gradient(
+    90deg,
+    var(--color-ink-500) 0%,
+    var(--color-ink-500) 38%,
+    var(--color-ink-900) 50%,
+    var(--color-ink-500) 62%,
+    var(--color-ink-500) 100%
+  );
+  background-size: 240% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: skeleton-sweep 2.1s ease-in-out infinite;
+}
+
+/* Understated monochrome arc indicator for active activity rows. */
+.activity-ring-spin {
+  animation: activity-ring-rotate 1.05s linear infinite;
+}
+@keyframes activity-ring-rotate {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Compact, calm markdown styling inside collapsible thinking blocks. */
+.md-thinking {
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--color-ink-500);
+}
+.md-thinking p {
+  margin: 0.35rem 0;
+}
+.md-thinking p:first-child {
+  margin-top: 0;
+}
+.md-thinking p:last-child {
+  margin-bottom: 0;
+}
+.md-thinking strong {
+  font-weight: 600;
+  color: var(--color-ink-700);
+}
+.md-thinking ul,
+.md-thinking ol {
+  margin: 0.3rem 0;
+  padding-left: 1.15rem;
+}
+.md-thinking ul {
+  list-style: disc;
+}
+.md-thinking ol {
+  list-style: decimal;
+}
+.md-thinking code:not(pre code) {
+  font-family: var(--font-mono);
+  font-size: 0.88em;
+  background: var(--color-surface-2);
+  color: var(--color-ink-700);
+  padding: 0.08em 0.32em;
+  border-radius: 4px;
+}
+.md-thinking h1,
+.md-thinking h2,
+.md-thinking h3 {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--color-ink-700);
+  margin: 0.5rem 0 0.25rem;
+}
+
+/* ---------------------------------------------------------------------------
+   Sing AI official logo — 2D-to-3D dimensional motion
+   GPU-composited 3D perspective transforms only (no layout shift, crisp on
+   both light and dark themes). Replaces the flat spin with a smooth 2D → 3D
+   orbital tilt + clockwise brand-color energy wave across the four arms.
 --------------------------------------------------------------------------- */
 
-/* --- Idle: gentle breathing -------------------------------------------- */
+/* --- Idle: subtle 2D → 3D living shimmer -------------------------------- */
 .singai-idle {
   transform-origin: 50% 50%;
-  animation: singai-idle-breathe 3.2s ease-in-out infinite;
+  will-change: transform;
+  animation: singai-idle-3d 5.4s ease-in-out infinite;
 }
-@keyframes singai-idle-breathe {
+@keyframes singai-idle-3d {
   0%,
   100% {
-    transform: scale(0.985);
+    transform: perspective(260px) rotateX(0deg) rotateY(0deg) scale3d(0.99, 0.99, 1);
   }
-  50% {
-    transform: scale(1.015);
+  33% {
+    transform: perspective(260px) rotateX(7deg) rotateY(-9deg) scale3d(1.02, 1.02, 1);
+  }
+  66% {
+    transform: perspective(260px) rotateX(-5deg) rotateY(8deg) scale3d(1.01, 1.01, 1);
   }
 }
 
-/* --- Hover: subtle rotation + slight scale-up -------------------------- */
+/* --- Hover: tactile 2D → 3D lift & tilt --------------------------------- */
 .singai-hover {
   transform-origin: 50% 50%;
-  transition: transform 0.35s ease;
+  will-change: transform;
+  transition: transform 0.42s cubic-bezier(0.22, 1, 0.36, 1);
 }
 .singai-hover:hover {
-  transform: rotate(-8deg) scale(1.06);
+  transform: perspective(220px) rotateX(-14deg) rotateY(18deg) rotateZ(-4deg) scale3d(1.1, 1.1, 1.1);
 }
 
-/* --- Generating: continuous rotation ------------------------------------ */
+/* --- Generating: choreographed 2D → 3D crystal orbit -------------------- */
 .singai-generating {
   transform-origin: 50% 50%;
-  animation: singai-generating-spin 2.4s linear infinite;
+  will-change: transform;
+  animation: singai-generating-3d 2.8s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
 }
-@keyframes singai-generating-spin {
-  from {
-    transform: rotate(0deg) scale(1);
+@keyframes singai-generating-3d {
+  0% {
+    transform: perspective(200px) rotateX(0deg) rotateY(0deg) rotateZ(0deg) scale3d(1, 1, 1);
+  }
+  22% {
+    transform: perspective(200px) rotateX(24deg) rotateY(-36deg) rotateZ(10deg) scale3d(1.07, 1.07, 1.07);
   }
   50% {
-    transform: rotate(8deg) scale(1.06);
+    transform: perspective(200px) rotateX(-20deg) rotateY(180deg) rotateZ(-8deg) scale3d(0.95, 0.95, 0.95);
   }
-  to {
-    transform: rotate(360deg) scale(1);
+  78% {
+    transform: perspective(200px) rotateX(18deg) rotateY(324deg) rotateZ(8deg) scale3d(1.06, 1.06, 1.06);
+  }
+  100% {
+    transform: perspective(200px) rotateX(0deg) rotateY(360deg) rotateZ(0deg) scale3d(1, 1, 1);
   }
 }
 
-/* Staggered, subtle color pulses across the four mesh blobs while generating. */
-.singai-generating [data-role="blob"] {
-  animation: singai-point-pulse 1.6s ease-in-out infinite;
+/* Clockwise energy wave across the four brand-color arms while generating. */
+.singai-generating [data-arm] {
+  animation: singai-arm-wave 1.8s ease-in-out infinite;
 }
-.singai-generating [data-blob="green"] {
+.singai-generating [data-arm="0"] {
   animation-delay: 0s;
 }
-.singai-generating [data-blob="blue"] {
-  animation-delay: 0.4s;
+.singai-generating [data-arm="1"] {
+  animation-delay: 0.45s;
 }
-.singai-generating [data-blob="yellow"] {
-  animation-delay: 0.8s;
+.singai-generating [data-arm="2"] {
+  animation-delay: 0.9s;
 }
-.singai-generating [data-blob="red"] {
-  animation-delay: 1.2s;
+.singai-generating [data-arm="3"] {
+  animation-delay: 1.35s;
 }
-@keyframes singai-point-pulse {
+@keyframes singai-arm-wave {
   0%,
   100% {
-    opacity: 0.78;
+    stroke-opacity: 0.52;
   }
-  50% {
-    opacity: 1;
+  45% {
+    stroke-opacity: 1;
   }
 }

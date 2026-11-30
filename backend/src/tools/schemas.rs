@@ -25,7 +25,7 @@ pub struct Param {
     pub custom_schema: Option<Value>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ParamType {
     String,
     Number,
@@ -88,10 +88,65 @@ pub fn schema_from_params(params: &[Param]) -> serde_json::Value {
 /// Validate a tool-call arguments object against its declared params.
 ///
 /// Rejects unknown keys, wrong types for known keys, and missing required keys.
+///
+/// Models frequently emit a single string instead of an object (the whole
+/// arguments payload as `"{\"path\": \"src/main.rs\"}"`-style text, or just the
+/// value of the only required argument). To keep the agent usable, this
+/// validator COERCES that case: when a call passes a bare JSON string and the
+/// tool has exactly one required string parameter, the string is wrapped into
+/// `{param: value}`. Same for a bare value matching a single param.
 pub fn validate_args(args: &Value, params: &[Param]) -> Result<Value, ToolError> {
-    let obj = args
-        .as_object()
-        .ok_or_else(|| ToolError::validation("tool call arguments must be a JSON object"))?;
+    // Recover only unambiguous transport shapes, never guess a missing value.
+    // Some providers double-encode their argument object or wrap it in `args`.
+    // Bound decoding so pathological strings cannot recurse indefinitely.
+    let mut normalized = args.clone();
+    for _ in 0..3 {
+        match &normalized {
+            Value::String(s) => {
+                if let Ok(decoded) = serde_json::from_str::<Value>(s) {
+                    if decoded.is_object() || decoded.is_string() {
+                        normalized = decoded;
+                        continue;
+                    }
+                }
+            }
+            Value::Object(obj) if obj.len() == 1 => {
+                let (key, value) = obj.iter().next().unwrap();
+                if !params.iter().any(|p| p.name == key)
+                    && matches!(key.as_str(), "args" | "arguments" | "parameters" | "input")
+                    && (value.is_object() || value.is_string())
+                {
+                    normalized = value.clone();
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        break;
+    }
+    let args = &normalized;
+    if !args.is_object() {
+        let required: Vec<_> = params.iter().filter(|p| p.required).collect();
+        if let ([only], Value::String(s)) = (required.as_slice(), args) {
+            if only.ty == ParamType::String {
+                let mut map = serde_json::Map::new();
+                map.insert(only.name.to_string(), Value::String(s.clone()));
+                // Re-enter only with an object containing a real schema key.
+                return validate_args(&Value::Object(map), params);
+            }
+        }
+        if params.iter().all(|p| !p.required) {
+            // A bare scalar for a tool with no required params: treat as {}.
+            if args.is_null() || args.is_boolean() || args.is_number() {
+                return validate_args(&Value::Object(serde_json::Map::new()), params);
+            }
+        }
+        return Err(ToolError::validation(
+            "tool call arguments must be a JSON object",
+        ));
+    }
+
+    let obj = args.as_object().unwrap();
 
     // Reject unknown keys (prevents model-driven schema abuse).
     for key in obj.keys() {
@@ -178,6 +233,42 @@ mod tests {
         assert!(validate_args(&serde_json::json!({"foo": 1}), &params).is_err());
         assert!(validate_args(&serde_json::json!({"query": 1}), &params).is_err());
         assert!(validate_args(&serde_json::json!({}), &params).is_err());
+    }
+
+    #[test]
+    fn argument_transport_recovery_is_unambiguous_and_still_validates() {
+        let path = vec![super::super::definitions::params::string(
+            "path", "file", true,
+        )];
+        for args in [
+            serde_json::json!("src/main.rs"),
+            serde_json::json!(r#"{"path":"src/main.rs"}"#),
+            serde_json::json!({"args": {"path": "src/main.rs"}}),
+            serde_json::json!({"arguments": r#"{"path":"src/main.rs"}"#}),
+        ] {
+            assert_eq!(validate_args(&args, &path).unwrap()["path"], "src/main.rs");
+        }
+        for invalid in [
+            serde_json::json!({}),
+            serde_json::json!({"file": "src/main.rs"}),
+            serde_json::json!({"path": 5}),
+            serde_json::json!({"args": {"path": "src/main.rs"}, "extra": true}),
+        ] {
+            assert!(validate_args(&invalid, &path).is_err(), "{invalid}");
+        }
+        let two_required = vec![
+            super::super::definitions::params::string("path", "file", true),
+            super::super::definitions::params::string("content", "text", true),
+        ];
+        assert!(validate_args(&serde_json::json!("file.rs"), &two_required).is_err());
+        // A real schema argument called `input` is never unwrapped.
+        let input = vec![super::super::definitions::params::string(
+            "input", "text", true,
+        )];
+        assert_eq!(
+            validate_args(&serde_json::json!({"input":"hello"}), &input).unwrap()["input"],
+            "hello"
+        );
     }
 
     #[test]

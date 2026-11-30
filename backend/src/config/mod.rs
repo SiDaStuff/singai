@@ -318,7 +318,10 @@ impl Config {
         });
 
         let allowed_origins: Vec<String> = env::var("SING_ALLOWED_ORIGINS")
-            .unwrap_or_else(|_| "http://localhost:5173,http://127.0.0.1:5173".to_string())
+            .unwrap_or_else(|_| {
+                "http://localhost:5173,http://127.0.0.1:5173,http://localhost:1420,http://127.0.0.1:1420,http://tauri.localhost,tauri://localhost"
+                    .to_string()
+            })
             .split(',')
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())

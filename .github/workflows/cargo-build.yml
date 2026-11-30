@@ -1,0 +1,167 @@
+# Cargo builds for the Sing AI backend across Linux, Windows, and Android targets.
+#
+# Jobs:
+#   - linux    : native build, clippy, fmt, and tests (x86_64-unknown-linux-gnu)
+#   - windows  : native build + clippy (x86_64-pc-windows-msvc)
+#   - android  : cross-compile the backend for aarch64-linux-android,
+#                armv7-linux-androideabi, and x86_64-linux-android via
+#                cargo-ndk + the Android NDK.
+#
+# The Android job uses a released NDK so bundled C dependencies
+# (libsqlite3-sys, ring, etc.) are built with the target's clang.
+
+name: Cargo Build (Linux / Windows / Android)
+
+on:
+  push:
+    paths:
+      - 'backend/**'
+      - '.github/workflows/cargo-build.yml'
+  pull_request:
+    paths:
+      - 'backend/**'
+      - '.github/workflows/cargo-build.yml'
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  linux:
+    name: Linux (x86_64-unknown-linux-gnu)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend
+
+      - name: Install system SQLite headers (bundled fallback build)
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev libssl-dev pkg-config
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (all targets)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Build (debug + release)
+        run: |
+          cargo build --bin sing-ai-backend
+          cargo build --bin admin_cli
+          cargo build --release --bin sing-ai-backend
+
+      - name: Run tests
+        run: cargo test
+
+      - name: Upload release binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: sing-ai-backend-linux-x86_64
+          path: backend/target/release/sing-ai-backend
+
+  windows:
+    name: Windows (x86_64-pc-windows-msvc)
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend
+
+      # Windows MSVC needs no extra system libs: bundled SQLite, rustls/ring,
+      # and the rest are all built from source by the MSVC toolchain.
+
+      - name: Clippy (all targets)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Build (debug + release)
+        run: |
+          cargo build --bin sing-ai-backend
+          cargo build --bin admin_cli
+          cargo build --release --bin sing-ai-backend
+
+      - name: Run tests
+        run: cargo test
+
+      - name: Upload release binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: sing-ai-backend-windows-x86_64
+          path: backend/target/release/sing-ai-backend.exe
+
+  android:
+    name: Android (cargo-ndk cross-compile)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    strategy:
+      matrix:
+        include:
+          - target: aarch64-linux-android
+            ndk-abi: arm64-v8a
+          - target: armv7-linux-androideabi
+            ndk-abi: armeabi-v7a
+          - target: x86_64-linux-android
+            ndk-abi: x86_64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@cargo-ndk
+
+      # A pinned NDK keeps clang ABI stable and avoids network flakiness.
+      # setup-android exports ANDROID_NDK_HOME / ANDROID_NDK_ROOT, which
+      # cargo-ndk reads directly.
+      - name: Set up Android NDK
+        id: ndk
+        uses: android-actions/setup-android@v3
+        with:
+          ndk-version: '26.3.11579264'
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend
+          cache-on-failure: true
+
+      # Only the server binary needs to run on-device; admin_cli is built too
+      # to surface any codegen or dependency issues for the target.
+      - name: Build for ${{ matrix.target }}
+        run: |
+          cargo ndk -t ${{ matrix.ndk-abi }} -o target/android/${{ matrix.ndk-abi }} \
+            build --release --bin sing-ai-backend
+          cargo ndk -t ${{ matrix.ndk-abi }} -o target/android/${{ matrix.ndk-abi }} \
+            build --release --bin admin_cli
+
+      - name: Upload Android binary (${{ matrix.ndk-abi }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: sing-ai-backend-android-${{ matrix.ndk-abi }}
+          path: backend/target/android/${{ matrix.ndk-abi }}/sing-ai-backend

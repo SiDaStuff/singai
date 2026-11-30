@@ -156,6 +156,44 @@ pub fn resolve_inside(rel: &str) -> Result<PathBuf, String> {
     Err("path is outside the workspace".into())
 }
 
+/// Resolve an existing OR new file against the current workspace root.
+pub fn resolve_writable_path(rel: &str) -> Result<PathBuf, String> {
+    let root = root()?;
+    resolve_writable_in(&root, rel)
+}
+
+/// Resolve an existing OR new file inside `root` without weakening traversal or
+/// symlink checks. For a new file, canonicalize its nearest existing ancestor
+/// before appending the missing components. Refuse secret names and excluded directories.
+pub fn resolve_writable_in(root: &Path, rel: &str) -> Result<PathBuf, String> {
+    if rel.trim().is_empty() { return Err("missing file path".into()); }
+    let input = Path::new(rel);
+    if input.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return Err("path traversal is not permitted".into());
+    }
+    let candidate = if input.is_absolute() { input.to_path_buf() } else { root.join(input) };
+    let mut ancestor = candidate.clone();
+    let mut missing = Vec::new();
+    while !ancestor.exists() {
+        // Dangling symlinks must not be treated as new regular files.
+        if std::fs::symlink_metadata(&ancestor).is_ok() { return Err("unresolved symlink".into()); }
+        missing.push(ancestor.file_name().ok_or("invalid path")?.to_os_string());
+        if !ancestor.pop() { return Err("invalid file path".into()); }
+    }
+    let mut resolved = ancestor.canonicalize().map_err(|e| e.to_string())?;
+    if !resolved.starts_with(root) { return Err("path is outside the workspace".into()); }
+    for component in missing.into_iter().rev() { resolved.push(component); }
+    let relative = resolved.strip_prefix(root).map_err(|_| "path outside workspace")?;
+    if relative.as_os_str().is_empty() { return Err("cannot edit the workspace root".into()); }
+    for component in relative.components() {
+        let name = component.as_os_str().to_string_lossy();
+        if is_forbidden_file(&name) || is_excluded_dir(&name) {
+            return Err("path is not editable: protected file or directory".into());
+        }
+    }
+    Ok(resolved)
+}
+
 /// Read a text file inside the workspace. Forbidden files (.env, keys) are
 /// refused before any bytes are read.
 pub fn read_file_scoped(rel: &str, max_bytes: u64) -> Result<String, String> {

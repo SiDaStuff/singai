@@ -146,7 +146,9 @@ impl Provider for MockProvider {
         let nudged = request.messages.iter().any(|m| {
             m.role == ChatRole::System
                 && (m.content.contains("may still be incomplete")
-                    || m.content.contains("COMPLETE final answer"))
+                    || m.content.contains("COMPLETE final answer")
+                    || m.content
+                        .contains("finished reasoning without calling a tool"))
         });
         // "thinkonly" sentinel: reason visibly but never produce an answer, so the
         // turn must terminalize as `thinking_only`, not `empty`.
@@ -154,6 +156,12 @@ impl Provider for MockProvider {
             .messages
             .iter()
             .any(|m| m.content.to_lowercase().contains("thinkonly"));
+        // "thinkrecover" sentinel: first pass reasons without text/tools; once the
+        // backend nudges it, the second pass delivers the complete answer.
+        let think_recover = request
+            .messages
+            .iter()
+            .any(|m| m.content.to_lowercase().contains("thinkrecover"));
         let finish_reason = if length_limited {
             crate::providers::traits::FinishReason::Length
         } else {
@@ -163,8 +171,10 @@ impl Provider for MockProvider {
         // A nudged pass must not re-propose the tool (it would loop).
         let tool_calls = if nudged { Vec::new() } else { tool_calls };
         let stream = stream_reply(
-            if empty_turn || think_only {
+            if empty_turn || think_only || (think_recover && !nudged) {
                 String::new()
+            } else if think_recover && nudged {
+                "Recovered after thinking-only pass: here is the complete final answer.".to_string()
             } else if ultra_restate {
                 ultra_answer()
             } else if nudge_test {
@@ -195,7 +205,7 @@ impl Provider for MockProvider {
             },
             if empty_turn {
                 String::new()
-            } else if think_only {
+            } else if think_only || (think_recover && !nudged) {
                 "Let me reason about this carefully before answering.".to_string()
             } else {
                 thinking
@@ -290,6 +300,18 @@ fn wanted_tool(content_lower: &str) -> Option<ProviderToolCall> {
             name: "web_search".into(),
             arguments: r#"{"query":"sing ai release notes"}"#.into(),
         })
+    } else if content_lower.contains("projectargtest") {
+        Some(ProviderToolCall {
+            id: "call_mock_project_args".into(),
+            name: "read_project_file".into(),
+            arguments: r#"{"arguments":"{\"path\":\"src/main.rs\"}"}"#.into(),
+        })
+    } else if content_lower.contains("projectmissingtest") {
+        Some(ProviderToolCall {
+            id: "call_mock_project_missing".into(),
+            name: "read_project_file".into(),
+            arguments: "{}".into(),
+        })
     } else if content_lower.contains("searchmem") {
         // Local-data bridge test: propose a personal_memory search, which is
         // routed to the browser's IndexedDB via the client_tool_request protocol.
@@ -303,6 +325,15 @@ fn wanted_tool(content_lower: &str) -> Option<ProviderToolCall> {
             id: "call_mock_research".into(),
             name: "personal_memory".into(),
             arguments: r#"{"operation":"search","query":"benchmark source evidence"}"#.into(),
+        })
+    } else if content_lower.contains("websearchtest") {
+        // Lazy-activation test: propose web_search, a GATED tool (the `research`
+        // group). The first pass must emit activate_capabilities; the tool then
+        // runs on the post-activation pass through the bridge.
+        Some(ProviderToolCall {
+            id: "call_mock_websearch".into(),
+            name: "web_search".into(),
+            arguments: r#"{"query":"sing ai release notes"}"#.into(),
         })
     } else if content_lower.contains("trailtask") {
         // Reproduce a real model proposing a local TASK tool (not a local-data one)

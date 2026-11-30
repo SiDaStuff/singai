@@ -177,6 +177,10 @@ struct StreamChatReq {
     /// Reasoning effort: "low" | "medium" | "high" | "ultra" (default medium).
     #[serde(default)]
     thinking_level: Option<String>,
+    /// Per-request auto variant override for Auto routing: `auto` | `strong` |
+    /// `fast`. Omitted/empty uses the admin-configured default.
+    #[serde(default)]
+    auto_variant: Option<String>,
     /// Optional media attachments from the composer (image/video PDFs etc.).
     /// The backend validates MIME + size independently of the client.
     #[serde(default)]
@@ -706,6 +710,7 @@ pub async fn resolve_auto_candidates(
     user_id: i64,
     has_images: bool,
     effort: Option<&str>,
+    auto_variant: Option<&str>,
     prompt: &str,
     prompt_tokens_estimate: Option<i64>,
 ) -> Result<AutoResolution, ApiError> {
@@ -737,6 +742,7 @@ pub async fn resolve_auto_candidates(
     let ctx = crate::auto_router::AutoContext {
         has_images,
         effort: effort.map(str::to_string),
+        auto_variant: auto_variant.map(str::to_string),
         prompt_chars: prompt.chars().count(),
         looks_technical: crate::auto_router::looks_technical(prompt),
         // Token estimate for the context-limit eligibility gate. Callers pass the
@@ -895,6 +901,7 @@ async fn stream_chat(
             user.id,
             has_images,
             body.thinking_level.as_deref(),
+            body.auto_variant.as_deref(),
             &body.content,
             Some(estimate_prompt_tokens(body.content.chars().count())),
         )
@@ -1042,6 +1049,9 @@ struct InferChatReq {
     content: String,
     #[serde(default)]
     thinking_level: Option<String>,
+    /// Per-request auto variant override: `auto` | `strong` | `fast`.
+    #[serde(default)]
+    auto_variant: Option<String>,
     /// Prior conversation messages supplied by the client (IndexedDB-backed).
     #[serde(default)]
     context: Vec<ContextMsg>,
@@ -1103,6 +1113,7 @@ async fn infer_chat(
             user.id,
             has_images,
             body.thinking_level.as_deref(),
+            body.auto_variant.as_deref(),
             &body.content,
             Some(estimate_prompt_tokens(full_prompt_chars)),
         )

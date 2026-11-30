@@ -37,6 +37,18 @@ export async function listMessages(
     .sort((a, b) => a.createdAt - b.createdAt)
 }
 
+/** Every message this account owns, newest first. Used by conversation-wide
+ *  search tools; scans the store directly so messages whose conversation header
+ *  is missing (deleted/legacy) are still searchable. */
+export async function listAccountMessages(
+  accountId: string | number,
+): Promise<LocalMessage[]> {
+  const db = await openDB()
+  const all = (await db.getAll('messages')) as LocalMessage[]
+  const aid = String(accountId)
+  return all.filter((m) => m.accountId === aid).sort((a, b) => b.createdAt - a.createdAt)
+}
+
 export async function deleteConversationMessages(
   accountId: string | number,
   conversationId: string,

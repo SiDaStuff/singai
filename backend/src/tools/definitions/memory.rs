@@ -26,7 +26,7 @@ pub fn register(reg: &mut ToolRegistry) {
     reg.register(ToolExecution {
         id: "personal_memory",
         display_name: "Personal memory",
-        description: "Save, search, recall, edit and delete the user's own memories.",
+        description: "Persist or recall this user's durable facts and preferences. Use save (key + value) when asked to remember, search (query) or get (key) before relying on a saved fact, edit (key + value) to correct an existing memory, list to review, and delete (key) to forget. Do not claim a save or recall without a successful result; do not store credentials or transient task details.",
         params: p,
         timeout: std::time::Duration::from_secs(10),
         run: |ctx: &ToolContext, args: Value| {

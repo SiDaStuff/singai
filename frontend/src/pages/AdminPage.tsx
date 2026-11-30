@@ -630,12 +630,12 @@ function ModelsTab() {
                   <td className="px-3 py-2 text-ink-500">{safeList(m.output_modalities).join(', ') || '—'}</td>
                   <td className="px-3 py-2">
                     {m.manual_strength != null ? (
-                      <span title="Owner-set strength (overrides probe-graded strength)">
+                      <span title="Owner-set strength (the model's quality ranking, used by Strong Auto mode)">
                         <span className="font-medium text-ink-900">{m.manual_strength}</span>
                         <span className="text-ink-400">/100</span>
                       </span>
                     ) : (
-                      <span className="text-ink-400" title="No manual score; Auto uses probe-graded strength">auto</span>
+                      <span className="text-ink-400" title="No manual score set; treat as strength 0">—</span>
                     )}
                   </td>
                   <td className="px-3 py-2">
@@ -905,9 +905,9 @@ function ModelEditor({ model, onDone }: { model: AdminModel | 'new'; onDone: () 
           <span className="mb-1 block text-sm font-medium text-ink-700">Strength score (0–100, optional)</span>
           <input value={manualStrength} onChange={(e) => setManualStrength(e.target.value)} className={inputCls} placeholder="e.g. 82 (leave empty for auto)" inputMode="decimal" />
           <span className="mt-1 block text-xs text-ink-400">
-            Your own capability ranking copied from the provider (e.g. OpenRouter). Overrides the
-            probe-graded strength in Auto routing and is trusted without samples. Speed and
-            reliability are always measured, never set here.
+            Your own capability ranking copied from the provider (e.g. OpenRouter). This is the
+            ONLY source of "how good the model is" — probes never measure strength, only speed and
+            reliability. Leave empty for 0. In "strong" Auto mode this score drives most of the pick.
           </span>
         </label>
 
