@@ -2957,7 +2957,14 @@ async fn failing_tool_loop_terminates_within_budget() {
 // --------------------------------------------------------------------------
 #[tokio::test]
 async fn unavailable_tool_error_carries_non_retryable_note() {
-    let srv = TestServer::new().await;
+    let srv = TestServer::with_config(|config| {
+        // Keep web_search offered without relying on a developer's Tavily key.
+        // The seeded quota must reject the call before any network request.
+        config.tavily.api_key = Some("sk-test-key".into());
+        config.tavily.base_url = "http://127.0.0.1:1".into();
+        config.tavily.per_user_credit_limit = 50;
+    })
+    .await;
     let token = srv.register_and_login("noRetry").await;
     let (_, conv) = srv
         .json(

@@ -29,6 +29,10 @@ impl Server {
         if !live {
             config.logfare.api_key = None;
             config.freeinference.api_key = None;
+            // Match the API test fixture: provider-registry setup requires an
+            // encryption key even when the fresh database uses dev mock fallbacks.
+            // Never depend on a developer's local credentials in mock mode.
+            config.credential_master_key = Some([7u8; 32]);
         } else if config.logfare.api_key.as_deref().unwrap_or("").is_empty()
             && config
                 .freeinference
@@ -231,7 +235,11 @@ async fn run_infer(
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
+    if resp.status() != StatusCode::OK {
+        let status = resp.status();
+        let body = resp.text().await.expect("read inference error response");
+        panic!("benchmark inference failed for {conversation_id} with {model}: {status}: {body}");
+    }
 
     let mut stream = resp.bytes_stream();
     let mut buffer = String::new();
