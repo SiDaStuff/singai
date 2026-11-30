@@ -36,8 +36,9 @@ SIGNING_BLOCK = """android {
     signingConfigs {
         create("release") {
             val keystorePropsFile = rootProject.file("keystore.properties")
-            val keystoreProps = java.util.Properties().apply {
-                if (keystorePropsFile.exists()) keystorePropsFile.inputStream().use { load(it) }
+            val keystoreProps = Properties()
+            if (keystorePropsFile.exists()) {
+                keystorePropsFile.inputStream().use { keystoreProps.load(it) }
             }
             storeFile = file(keystoreProps.getProperty("storeFile"))
             storePassword = keystoreProps.getProperty("storePassword")
@@ -46,6 +47,10 @@ SIGNING_BLOCK = """android {
         }
     }
 """
+
+# The generated script already imports java.util.Properties, but keep the
+# injection self-sufficient: if that import is ever dropped, add it.
+PROPERTIES_IMPORT = "import java.util.Properties\n"
 
 
 def require_env(name: str) -> str:
@@ -100,6 +105,12 @@ def main() -> int:
 
     if not re.search(r"^android \{", src, re.M):
         sys.exit("error: could not find `android {` in app/build.gradle.kts")
+
+    # `Properties` must be imported; the generated template imports it, but add
+    # it if a future template drops the import (else `Properties()` is unresolved).
+    if not re.search(r"^import java\.util\.Properties$", src, re.M):
+        src = PROPERTIES_IMPORT + src
+
     src = re.sub(r"^android \{", SIGNING_BLOCK, src, count=1, flags=re.M)
 
     if not re.search(r'getByName\("release"\)', src):
