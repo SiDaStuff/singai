@@ -54,6 +54,19 @@ body,
   height: 100%;
 }
 
+/* Keep the app clear of the Android status bar and gesture/nav bar. Tauri's
+   Android webview is edge-to-edge, so without these insets the top of the UI
+   slides under the clock/battery. `viewport-fit=cover` (index.html) is required
+   for env(safe-area-inset-*) to report real values; on the web/desktop these
+   env() values are 0, so this is a no-op there. */
+#root {
+  padding-top: env(safe-area-inset-top);
+  padding-bottom: env(safe-area-inset-bottom);
+  padding-left: env(safe-area-inset-left);
+  padding-right: env(safe-area-inset-right);
+  box-sizing: border-box;
+}
+
 body {
   margin: 0;
   background-color: var(--color-surface-0);

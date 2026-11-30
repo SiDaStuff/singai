@@ -168,6 +168,14 @@ jobs:
           ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
         run: npm run tauri -- android init --ci --skip-targets-install
 
+      # `tauri android init` writes its OWN bundled default icons (the Tauri
+      # logo) into the generated res/ tree and ignores src-tauri/icons/android/,
+      # so the installed app would show the wrong icon. Copy our real launcher
+      # icons (incl. the adaptive-icon XML + background layers) over the
+      # generated ones.
+      - name: Apply Workspace launcher icons
+        run: python3 scripts/sync-android-icons.py
+
       # Align the compile/target SDK with a platform the runner image already
       # ships. The generated template bakes in the CLI release's newest
       # compileSdk, which may not be present in the preinstalled SDK, so we pin
