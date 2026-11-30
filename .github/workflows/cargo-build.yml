@@ -117,15 +117,27 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK command-line tools
+      - name: Accept Android SDK licenses
         run: |
+          ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [ -z "$ANDROID_HOME" ]; then
+            echo "Android SDK not found (set ANDROID_HOME or ANDROID_SDK_ROOT)" >&2
+            exit 1
+          fi
           SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
           if [ ! -x "$SDKMANAGER" ]; then
             echo "Android SDK manager not found at ${SDKMANAGER}" >&2
             exit 1
           fi
           yes | "$SDKMANAGER" --licenses >/dev/null
-          "$SDKMANAGER" --install "platform-tools" "platforms;android-37"
+          # Install a guaranteed-published Android platform plus platform-tools.
+          # The Tauri template's compileSdk can be newer than sdkmanager can
+          # resolve in CI; the "Align" step below then points the build at the
+          # highest platform actually installed, so we never depend on a package
+          # that may not be published. Failures are tolerated here because the
+          # align step fails loudly if no platform ends up installed.
+          "$SDKMANAGER" --install "platform-tools" "platforms;android-36" \
+            || echo "warn: android-36 install failed; relying on an image platform"
 
       - name: Set up Android NDK
         id: setup-ndk
@@ -155,6 +167,34 @@ jobs:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
           ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
         run: npm run tauri -- android init --ci --skip-targets-install
+
+      # Align the compile/target SDK with a platform the runner image already
+      # ships. The generated template bakes in the CLI release's newest
+      # compileSdk, which may not be present in the preinstalled SDK, so we pin
+      # to the highest locally-available platform instead of assuming it can be
+      # downloaded mid-build.
+      - name: Align Android SDK level to an installed platform
+        run: |
+          ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [ -z "$ANDROID_HOME" ]; then
+            echo "Android SDK not found (set ANDROID_HOME or ANDROID_SDK_ROOT)" >&2
+            exit 1
+          fi
+          CKDIR="${ANDROID_HOME}/platforms"
+          if [ ! -d "$CKDIR" ]; then
+            echo "No Android platforms installed under ${CKDIR}" >&2
+            exit 1
+          fi
+          LEVEL=$(find "$CKDIR" -maxdepth 1 -type d -name 'android-*' | sed 's#.*android-##' | sort -n | tail -1)
+          if [ -z "$LEVEL" ]; then
+            echo "Could not determine an installed Android platform under ${CKDIR}" >&2
+            exit 1
+          fi
+          echo "Pinning compileSdk/targetSdk to android-${LEVEL}"
+          APP_KTS="src-tauri/gen/android/app/build.gradle.kts"
+          sed -i "s/^[[:space:]]*compileSdk[[:space:]]*=[[:space:]]*[0-9][0-9]*/    compileSdk = ${LEVEL}/" "$APP_KTS"
+          sed -i "s/^[[:space:]]*targetSdk[[:space:]]*=[[:space:]]*[0-9][0-9]*/    targetSdk = ${LEVEL}/" "$APP_KTS"
+          grep -E 'compileSdk|targetSdk' "$APP_KTS"
 
       - name: Build release APKs and Play AAB
         env:
