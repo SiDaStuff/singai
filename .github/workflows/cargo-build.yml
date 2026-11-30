@@ -23,9 +23,11 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
-  # The packaged app talks to Sing AI's hosted API. A repository variable can
-  # override the default for staging or another production deployment.
-  VITE_API_BASE_URL: ${{ vars.SING_AI_API_BASE_URL || 'https://api.singdevelopments.com' }}
+  # The packaged app bakes in the Sing AI API origin at build time. Prefer a
+  # project SECRET (so the URL is not visible in the repo), then a repository
+  # VARIABLE, then the production default. `secrets` is allowed here in a
+  # workflow-level `env:` (just not in a step-level `if:`).
+  VITE_API_BASE_URL: ${{ secrets.SING_AI_API_BASE_URL || vars.SING_AI_API_BASE_URL || 'https://api.singdevelopments.com' }}
 
 jobs:
   desktop:

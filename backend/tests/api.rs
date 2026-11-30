@@ -556,10 +556,10 @@ async fn admin_controls_the_approved_auto_model_list() {
 // may pick it. Regression tests for a real mis-routing bug.
 // --------------------------------------------------------------------------
 async fn grant_image_model(srv: &TestServer, uid: i64) -> i64 {
-    // `logfare/flux-2-dev` is seeded by migration 0009 with
+    // `logfare/other-flow2` is seeded by migration 0009 with
     // endpoint_operations = ["image_generation"] and no `chat`.
     let mid: i64 =
-        sqlx::query_scalar("SELECT id FROM models WHERE model_identifier = 'flux-2-dev'")
+        sqlx::query_scalar("SELECT id FROM models WHERE model_identifier = 'other-flow2'")
             .fetch_one(&srv.state.db)
             .await
             .unwrap();
@@ -597,13 +597,13 @@ async fn auto_routing_never_selects_an_image_generation_model() {
     .expect("auto resolution");
 
     assert!(
-        !resolved.primary_ref.contains("flux-2-dev"),
+        !resolved.primary_ref.contains("other-flow2"),
         "an image-generation model must never be the Auto primary: {}",
         resolved.primary_ref
     );
     for (model_ref, _) in &resolved.candidates {
         assert!(
-            !model_ref.contains("flux-2-dev"),
+            !model_ref.contains("other-flow2"),
             "image-generation model leaked into the Auto failover chain: {model_ref}"
         );
     }
@@ -3964,7 +3964,7 @@ async fn chat_selector_hides_image_models_but_keeps_them_granted() {
 
     // Grant an image-only model to the user.
     let img_id: i64 = sqlx::query_scalar(
-        "SELECT id FROM models WHERE provider = 'logfare' AND model_identifier = 'flux-2-dev'",
+        "SELECT id FROM models WHERE provider = 'logfare' AND model_identifier = 'other-flow2'",
     )
     .fetch_one(&srv.state.db)
     .await
@@ -3982,7 +3982,7 @@ async fn chat_selector_hides_image_models_but_keeps_them_granted() {
     assert_eq!(status, StatusCode::OK);
     let names = body.to_string();
     assert!(
-        !names.contains("flux-2-dev"),
+        !names.contains("other-flow2"),
         "image models must not appear in the chat selector"
     );
     assert!(names.contains("auto"), "chat models must still be listed");

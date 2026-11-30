@@ -2,7 +2,7 @@
 //!
 //! Creates an image via a configured image-generation model. The model is a
 //! regular catalog entry with `endpoint_operation = 'image_generation'` (e.g.
-//! `logfare` / `flux-2-dev`). The generation request goes to the provider's
+//! `logfare` / `other-flow2`). The generation request goes to the provider's
 //! OpenAI-compatible `/images/generations` endpoint using the provider's
 //! configured base URL + API key (kept server-side). No image bytes are ever
 //! persisted by Sing AI — generated images are returned to the client and held
@@ -135,7 +135,7 @@ mod test_mocked_http {
         let app = Router::new().route(
             "/images/generations",
             post(|body: Json<Value>| async move {
-                assert_eq!(body.0["model"], "flux-2-dev");
+                assert_eq!(body.0["model"], "other-flow2");
                 assert_eq!(body.0["prompt"], "a red panda");
                 assert_eq!(body.0["n"], 1);
                 Json(json!({
@@ -158,7 +158,7 @@ mod test_mocked_http {
         .await
         .unwrap();
         let img_model: i64 = sqlx::query_scalar(
-            "SELECT id FROM models WHERE provider='logfare' AND model_identifier='flux-2-dev'",
+            "SELECT id FROM models WHERE provider='logfare' AND model_identifier='other-flow2'",
         )
         .fetch_one(&db)
         .await

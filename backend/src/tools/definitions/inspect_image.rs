@@ -182,10 +182,10 @@ mod test_mocked_http {
         .await
         .unwrap();
         // Make a model vision-capable + granted so the resolver finds one.
-        sqlx::query("UPDATE models SET enabled = 1, endpoint_operations = '[\"vision\"]' WHERE model_identifier = 'flux-2-dev'")
+        sqlx::query("UPDATE models SET enabled = 1, endpoint_operations = '[\"vision\"]' WHERE model_identifier = 'other-flow2'")
             .execute(&db).await.unwrap();
         let vid: i64 =
-            sqlx::query_scalar("SELECT id FROM models WHERE model_identifier = 'flux-2-dev'")
+            sqlx::query_scalar("SELECT id FROM models WHERE model_identifier = 'other-flow2'")
                 .fetch_one(&db)
                 .await
                 .unwrap();

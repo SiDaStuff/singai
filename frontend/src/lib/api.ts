@@ -1145,12 +1145,13 @@ function handleFrame(frame: string, onEvent: (u: StreamUpdate) => void): boolean
     }
     return false
   } else if (event === 'image') {
-    // Payload is either a bare URL or {"b64": "<base64>"}.
+    // Payload is either a bare URL or {"b64": "<base64>", "mime": "image/jpeg"}.
     let src = payload
     if (payload.startsWith('{')) {
       try {
         const parsed = JSON.parse(payload)
-        src = `data:image/png;base64,${parsed.b64 ?? ''}`
+        const mime = typeof parsed.mime === 'string' ? parsed.mime : 'image/png'
+        src = `data:${mime};base64,${parsed.b64 ?? ''}`
       } catch {
         /* ignore */
       }

@@ -235,7 +235,17 @@ pub fn media_client() -> Result<reqwest::Client, ToolError> {
 }
 
 /// Extract generated image refs (url or b64_json) from a provider response `data`.
+///
+/// Each entry carries a `mime` so the client can build a correct data URL. The
+/// provider reports the encoded format in `output_format` (e.g. `jpeg`); when it
+/// is absent we sniff the base64 magic bytes, then fall back to PNG. Labelling a
+/// JPEG payload as `image/png` makes browsers render a blank/broken image, so
+/// getting this right matters.
 pub fn extract_images(payload: &Value) -> Vec<Value> {
+    let declared = payload
+        .get("output_format")
+        .and_then(Value::as_str)
+        .map(str::to_ascii_lowercase);
     payload
         .get("data")
         .and_then(|d| d.as_array())
@@ -247,12 +257,41 @@ pub fn extract_images(payload: &Value) -> Vec<Value> {
                 .and_then(Value::as_str)
                 .map(|u| json!({ "url": u }))
                 .or_else(|| {
-                    img.get("b64_json")
-                        .and_then(Value::as_str)
-                        .map(|b64| json!({ "b64_json": b64 }))
+                    img.get("b64_json").and_then(Value::as_str).map(|b64| {
+                        let mime = declared
+                            .as_deref()
+                            .map(mime_for_format)
+                            .unwrap_or_else(|| sniff_b64_mime(b64));
+                        json!({ "b64_json": b64, "mime": mime })
+                    })
                 })
         })
         .collect()
+}
+
+/// Map a provider `output_format` value to a MIME type.
+fn mime_for_format(format: &str) -> &'static str {
+    match format {
+        "jpeg" | "jpg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        _ => "image/png",
+    }
+}
+
+/// Best-effort MIME sniff from the first bytes of a base64 image payload.
+fn sniff_b64_mime(b64: &str) -> &'static str {
+    if b64.starts_with("iVBORw0KGgo") {
+        "image/png"
+    } else if b64.starts_with("/9j/") {
+        "image/jpeg"
+    } else if b64.starts_with("UklGR") {
+        "image/webp"
+    } else if b64.starts_with("R0lGOD") {
+        "image/gif"
+    } else {
+        "image/png"
+    }
 }
 
 /// Error message from a provider error payload if present.
@@ -274,6 +313,27 @@ mod tests {
         assert!(!modalities_include_image(r#"["text"]"#));
         assert!(!modalities_include_image(""));
         assert!(!modalities_include_image("not json"));
+    }
+
+    #[test]
+    fn extract_images_carries_the_right_mime() {
+        // Declared output_format wins.
+        let jpeg = json!({
+            "output_format": "jpeg",
+            "data": [{ "b64_json": "iVBORw0KGgoAAAA" }]
+        });
+        let imgs = extract_images(&jpeg);
+        assert_eq!(imgs[0]["mime"], "image/jpeg");
+
+        // No declared format: sniff from the base64 magic bytes.
+        let png = json!({ "data": [{ "b64_json": "iVBORw0KGgoAAAA" }] });
+        assert_eq!(extract_images(&png)[0]["mime"], "image/png");
+        let snif_jpeg = json!({ "data": [{ "b64_json": "/9j/4AAQSkZJRg" }] });
+        assert_eq!(extract_images(&snif_jpeg)[0]["mime"], "image/jpeg");
+
+        // URL images carry no mime (the client fetches them directly).
+        let url = json!({ "data": [{ "url": "https://example.invalid/a.png" }] });
+        assert!(extract_images(&url)[0].get("mime").is_none());
     }
 
     #[tokio::test]

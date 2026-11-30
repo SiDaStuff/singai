@@ -113,23 +113,13 @@ async fn run_edit(
         )));
     }
 
-    let images: Vec<Value> = payload
-        .get("data")
-        .and_then(|d| d.as_array())
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .flat_map(|img| {
-            img.get("url")
-                .and_then(Value::as_str)
-                .map(|u| json!({ "url": u }))
-                .or_else(|| {
-                    img.get("b64_json")
-                        .and_then(Value::as_str)
-                        .map(|b64| json!({ "b64_json": b64 }))
-                })
-        })
-        .collect();
+    let images = super::image_common::extract_images(&payload);
+
+    if images.is_empty() {
+        return Err(ToolError::failure(
+            "Image provider returned no edited image.",
+        ));
+    }
 
     if images.is_empty() {
         return Err(ToolError::failure(
@@ -185,7 +175,7 @@ mod test_mocked_http {
             .await
             .unwrap();
         let model_id: i64 =
-            sqlx::query_scalar("SELECT id FROM models WHERE model_identifier='flux-2-dev'")
+            sqlx::query_scalar("SELECT id FROM models WHERE model_identifier='other-flow2'")
                 .fetch_one(&db)
                 .await
                 .unwrap();

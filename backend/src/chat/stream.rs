@@ -2167,7 +2167,15 @@ fn run_tool_loop(
                                 if let Some(u) = url {
                                     yield Ok(Event::default().event("image").data(u));
                                 } else if let Some(b) = b64 {
-                                    yield Ok(Event::default().event("image").data(serde_json::json!({ "b64": b }).to_string()));
+                                    // Carry the MIME so the client builds a correct
+                                    // data URL (the provider may return JPEG, not PNG).
+                                    let mime = img
+                                        .get("mime")
+                                        .and_then(serde_json::Value::as_str)
+                                        .unwrap_or("image/png");
+                                    yield Ok(Event::default().event("image").data(
+                                        serde_json::json!({ "b64": b, "mime": mime }).to_string(),
+                                    ));
                                 }
                             }
                         }

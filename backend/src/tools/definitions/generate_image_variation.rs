@@ -147,11 +147,11 @@ mod test_mocked_http {
         .fetch_one(&db)
         .await
         .unwrap();
-        // Mark flux-2-dev as variation-capable + grant it.
-        sqlx::query("UPDATE models SET enabled=1, endpoint_operations='[\"image_variation\"]' WHERE model_identifier='flux-2-dev'")
+        // Mark other-flow2 as variation-capable + grant it.
+        sqlx::query("UPDATE models SET enabled=1, endpoint_operations='[\"image_variation\"]' WHERE model_identifier='other-flow2'")
             .execute(&db).await.unwrap();
         let mid: i64 =
-            sqlx::query_scalar("SELECT id FROM models WHERE model_identifier='flux-2-dev'")
+            sqlx::query_scalar("SELECT id FROM models WHERE model_identifier='other-flow2'")
                 .fetch_one(&db)
                 .await
                 .unwrap();
