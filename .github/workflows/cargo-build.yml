@@ -172,7 +172,10 @@ jobs:
       # ships. The generated template bakes in the CLI release's newest
       # compileSdk, which may not be present in the preinstalled SDK, so we pin
       # to the highest locally-available platform instead of assuming it can be
-      # downloaded mid-build.
+      # downloaded mid-build. Both Gradle modules must agree: the app and the
+      # tauri-android library each declare compileSdk, and AGP fails assembly
+      # ("3 errors"/BUILD FAILED) if the library still asks for a platform that
+      # isn't installed while the app uses a lower one.
       - name: Align Android SDK level to an installed platform
         run: |
           ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
@@ -190,11 +193,20 @@ jobs:
             echo "Could not determine an installed Android platform under ${CKDIR}" >&2
             exit 1
           fi
-          echo "Pinning compileSdk/targetSdk to android-${LEVEL}"
-          APP_KTS="src-tauri/gen/android/app/build.gradle.kts"
-          sed -i "s/^[[:space:]]*compileSdk[[:space:]]*=[[:space:]]*[0-9][0-9]*/    compileSdk = ${LEVEL}/" "$APP_KTS"
-          sed -i "s/^[[:space:]]*targetSdk[[:space:]]*=[[:space:]]*[0-9][0-9]*/    targetSdk = ${LEVEL}/" "$APP_KTS"
-          grep -E 'compileSdk|targetSdk' "$APP_KTS"
+          echo "Pinning compileSdk to android-${LEVEL} for all Gradle modules"
+          for MODULE_KTS in \
+            "src-tauri/gen/android/app/build.gradle.kts" \
+            "src-tauri/gen/android/.tauri/tauri-api/build.gradle.kts" \
+          ; do
+            if [ -f "$MODULE_KTS" ]; then
+              sed -i "s/^[[:space:]]*compileSdk[[:space:]]*=[[:space:]]*[0-9][0-9]*/    compileSdk = ${LEVEL}/" "$MODULE_KTS"
+              sed -i "s/^[[:space:]]*targetSdk[[:space:]]*=[[:space:]]*[0-9][0-9]*/    targetSdk = ${LEVEL}/" "$MODULE_KTS"
+              echo "--- ${MODULE_KTS} ---"
+              grep -E 'compileSdk|targetSdk' "$MODULE_KTS"
+            else
+              echo "warn: ${MODULE_KTS} not found (skipped)"
+            fi
+          done
 
       - name: Build release APKs and Play AAB
         env:
