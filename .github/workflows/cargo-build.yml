@@ -222,17 +222,22 @@ jobs:
       # Sign the release APK/AAB so Android will install it. Without a signing
       # config, `tauri android build` produces an UNSIGNED release APK, which
       # Android rejects with "App not installed as package appears to be
-      # invalid". The keystore + credentials come from repo secrets; when they
-      # are absent this step is skipped and the build stays unsigned (still
-      # useful for CI) rather than failing.
+      # invalid". The keystore + credentials come from repo secrets. NOTE: the
+      # `secrets` context is NOT allowed in a step-level `if:`, so this step
+      # always runs and the script itself no-ops when the secret is absent (the
+      # build then stays unsigned instead of failing).
       - name: Configure Android release signing
-        if: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
         run: |
+          if [ -z "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            echo "No ANDROID_KEYSTORE_BASE64 secret set — building an UNSIGNED APK."
+            echo "Add the signing secrets to produce an installable release build."
+            exit 0
+          fi
           python3 scripts/android-signing.py --gen-dir src-tauri/gen/android
           echo "--- signing config in app/build.gradle.kts ---"
           grep -nE 'signingConfig|signingConfigs' src-tauri/gen/android/app/build.gradle.kts
