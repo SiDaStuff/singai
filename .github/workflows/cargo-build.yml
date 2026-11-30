@@ -219,6 +219,24 @@ jobs:
           fi
           echo "All modules aligned to compileSdk ${LEVEL}"
 
+      # Sign the release APK/AAB so Android will install it. Without a signing
+      # config, `tauri android build` produces an UNSIGNED release APK, which
+      # Android rejects with "App not installed as package appears to be
+      # invalid". The keystore + credentials come from repo secrets; when they
+      # are absent this step is skipped and the build stays unsigned (still
+      # useful for CI) rather than failing.
+      - name: Configure Android release signing
+        if: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          python3 scripts/android-signing.py --gen-dir src-tauri/gen/android
+          echo "--- signing config in app/build.gradle.kts ---"
+          grep -nE 'signingConfig|signingConfigs' src-tauri/gen/android/app/build.gradle.kts
+
       - name: Build release APKs and Play AAB
         env:
           NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}

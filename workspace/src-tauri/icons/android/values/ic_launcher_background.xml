@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-  <color name="ic_launcher_background">#FFFFFF</color>
+  <!-- Dark slate to match the app tile. The adaptive icon uses the mipmap
+       background PNG, but this color is kept as the correct fallback. -->
+  <color name="ic_launcher_background">#0f1115</color>
 </resources>
