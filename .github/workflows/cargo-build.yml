@@ -137,14 +137,15 @@ jobs:
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
 
-      # A pinned NDK keeps clang ABI stable and avoids network flakiness.
-      # setup-android exports ANDROID_NDK_HOME / ANDROID_NDK_ROOT, which
-      # cargo-ndk reads directly.
+      # Install a specific NDK. nttld/setup-ndk is the standard installer for
+      # cargo-ndk CI; it avoids the broken `tools` package lookup in
+      # android-actions/setup-android@v3 on current runner images.
       - name: Set up Android NDK
-        id: ndk
-        uses: android-actions/setup-android@v3
+        id: setup-ndk
+        uses: nttld/setup-ndk@v1
         with:
-          ndk-version: '26.3.11579264'
+          ndk-version: r26d
+          add-to-path: false
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -154,6 +155,9 @@ jobs:
       # Only the server binary needs to run on-device; admin_cli is built too
       # to surface any codegen or dependency issues for the target.
       - name: Build for ${{ matrix.target }}
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
         run: |
           cargo ndk -t ${{ matrix.ndk-abi }} -o target/android/${{ matrix.ndk-abi }} \
             build --release --bin sing-ai-backend
