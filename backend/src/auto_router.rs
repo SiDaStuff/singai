@@ -582,7 +582,7 @@ pub fn rank_with_config<'a>(
                 .iter()
                 .copied()
                 .filter(|m| {
-                    m.context_window.map_or(true, |w| {
+                    m.context_window.is_none_or(|w| {
                         let effective_window = w.min(budget_limit);
                         effective_window >= required || w >= budget_limit
                     })
@@ -984,8 +984,10 @@ mod tests {
             effort: Some("medium".into()),
             ..Default::default()
         };
-        let mut cfg = AutoRouterConfig::default();
-        cfg.effort_profile = "strong".into();
+        let cfg = AutoRouterConfig {
+            effort_profile: "strong".into(),
+            ..Default::default()
+        };
         assert_eq!(
             rank_with_config(&models, &ctx, &cfg)[0].model_identifier,
             "deep-2"
@@ -1020,8 +1022,10 @@ mod tests {
             measured: measured_map,
             ..Default::default()
         };
-        let mut cfg = AutoRouterConfig::default();
-        cfg.effort_profile = "fast".into();
+        let cfg = AutoRouterConfig {
+            effort_profile: "fast".into(),
+            ..Default::default()
+        };
         assert_eq!(
             rank_with_config(&models, &ctx, &cfg)[0].model_identifier,
             "fast-1"
@@ -1135,8 +1139,10 @@ mod tests {
             measured: measured_map,
             ..Default::default()
         };
-        let mut cfg = AutoRouterConfig::default();
-        cfg.effort_profile = "strong".into();
+        let cfg = AutoRouterConfig {
+            effort_profile: "strong".into(),
+            ..Default::default()
+        };
         assert_eq!(
             rank_with_config(&models, &ctx, &cfg)[0].model_identifier,
             "set"
@@ -1179,8 +1185,10 @@ mod tests {
 
     #[test]
     fn legacy_profile_names_are_normalized() {
-        let mut cfg = AutoRouterConfig::default();
-        cfg.effort_profile = "balanced".into();
+        let mut cfg = AutoRouterConfig {
+            effort_profile: "balanced".into(),
+            ..Default::default()
+        };
         assert_eq!(cfg.clone().validated().unwrap().effort_profile, "auto");
         cfg.effort_profile = "reasoning".into();
         assert_eq!(cfg.clone().validated().unwrap().effort_profile, "strong");

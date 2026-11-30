@@ -9,7 +9,7 @@
 //! Two scores are derived and rolled up into `model_scores`:
 //!   * speed       — normalized output tokens/second;
 //!   * reliability — how often the model COMPLETED the probe within the retry
-//!                   budget without an error.
+//!     budget without an error.
 //!
 //! There is NO graded "strength" from probes: a model's strength ("how good it
 //! is") is set MANUALLY by the admin on the catalog row (`models.manual_strength`).

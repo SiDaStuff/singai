@@ -836,8 +836,10 @@ async fn manual_strength_is_trusted_by_auto_without_samples() {
         "manual strength is not a probe measure — it must not appear in model_scores"
     );
 
-    let mut cfg = sing_ai_backend::auto_router::AutoRouterConfig::default();
-    cfg.effort_profile = "strong".into();
+    let cfg = sing_ai_backend::auto_router::AutoRouterConfig {
+        effort_profile: "strong".into(),
+        ..Default::default()
+    };
     // `strong` prefers the high manual strength even with zero probe samples.
     let ctx = sing_ai_backend::auto_router::AutoContext {
         effort: Some("medium".into()),
@@ -4438,10 +4440,10 @@ async fn benchmark_stream_emits_start_probe_and_complete_for_admin() {
         let mut event = String::new();
         let mut data = String::new();
         for line in frame.lines() {
-            if line.starts_with("event:") {
-                event = line[6..].trim().to_string();
-            } else if line.starts_with("data:") {
-                data.push_str(line[5..].trim());
+            if let Some(rest) = line.strip_prefix("event:") {
+                event = rest.trim().to_string();
+            } else if let Some(rest) = line.strip_prefix("data:") {
+                data.push_str(rest.trim());
             }
         }
         if !event.is_empty() && !data.is_empty() {

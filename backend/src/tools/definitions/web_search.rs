@@ -439,7 +439,7 @@ mod test_mocked_http {
     async fn credit_limit_counts_paid_searches_not_rejected_retries() {
         let pool = db().await;
         let now = now_unix();
-        for status in std::iter::repeat("failed").take(50) {
+        for status in std::iter::repeat_n("failed", 50) {
             sqlx::query(
                 "INSERT INTO tool_usage (user_id, tool_id, status, started_at)
                  VALUES (7, 'web_search', ?, ?)",

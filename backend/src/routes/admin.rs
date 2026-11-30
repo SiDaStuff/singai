@@ -572,13 +572,13 @@ async fn benchmark_run_now(
 ///
 /// Events:
 ///   * `start`    — `{ models: [{model_id, provider, identifier}] }` (the chat-
-///       capable, configured models that will be probed).
+///     capable, configured models that will be probed).
 ///   * `probe`    — `{ model_ref, probe_id, passed, responded }` per finished
-///       probe, so the UI can tick each model's row as it is measured.
+///     probe, so the UI can tick each model's row as it is measured.
 ///   * `complete` — `{ summary: {...}, ranking: [{model_id, strength, speed,
-///       reliability, samples, avg_latency_ms, avg_tokens_per_sec}] }`
-///       sorted best→worst by the measured score, so the admin sees
-///       exactly which models rank how (and which is Auto's pick).
+///     reliability, samples, avg_latency_ms, avg_tokens_per_sec}] }`
+///     sorted best→worst by the measured score, so the admin sees
+///     exactly which models rank how (and which is Auto's pick).
 async fn benchmark_run_stream(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,

@@ -196,6 +196,9 @@ pub async fn spendable(db: &SqlitePool, user_id: i64) -> Result<i64, WalletError
 
 /// Append one immutable ledger row. Returns `false` when the idempotency key was
 /// already used (the event is a duplicate and nothing was written).
+// A single INSERT with one column per argument; a params struct would only add
+// indirection at every call site.
+#[allow(clippy::too_many_arguments)]
 async fn append_ledger<'e, E>(
     exec: E,
     user_id: i64,
@@ -1145,7 +1148,7 @@ mod tests {
         // 5 from the soonest-expiring lot, 1 from the later one.
         assert_eq!(allocs.len(), 2);
         assert_eq!(allocs[0].amount, 5 * C);
-        assert_eq!(allocs[1].amount, 1 * C);
+        assert_eq!(allocs[1].amount, C);
 
         let soonest: i64 = sqlx::query_scalar(
             "SELECT remaining FROM credit_lots WHERE user_id = ? AND expires_at = ?",

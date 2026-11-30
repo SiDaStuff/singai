@@ -704,6 +704,9 @@ pub struct AutoResolution {
 /// * No list → deterministic scoring order over every granted+enabled model.
 /// * An explicit fallback model and the canonical Auto default are appended as
 ///   last-resort candidates so a single failing upstream never hard-errors.
+// The candidate chain is resolved from several loosely-related request facts;
+// bundling them into a struct would obscure this read-only query helper.
+#[allow(clippy::too_many_arguments)]
 pub async fn resolve_auto_candidates(
     state: &AppState,
     providers: &crate::providers::ProviderRegistry,
