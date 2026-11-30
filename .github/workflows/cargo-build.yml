@@ -154,18 +154,19 @@ jobs:
 
       # Only the server binary needs to run on-device; admin_cli is built too
       # to surface any codegen or dependency issues for the target.
+      # Do not use cargo-ndk's -o: it copies JNI shared libraries, not executables.
+      # Pin Cargo's target directory to match the artifact upload path below.
       - name: Build for ${{ matrix.target }}
         env:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
           ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
         run: |
-          cargo ndk -t ${{ matrix.ndk-abi }} -o target/android/${{ matrix.ndk-abi }} \
-            build --release --bin sing-ai-backend
-          cargo ndk -t ${{ matrix.ndk-abi }} -o target/android/${{ matrix.ndk-abi }} \
-            build --release --bin admin_cli
+          cargo ndk -t ${{ matrix.ndk-abi }} \
+            build --release --target-dir target --bin sing-ai-backend --bin admin_cli
 
       - name: Upload Android binary (${{ matrix.ndk-abi }})
         uses: actions/upload-artifact@v4
         with:
           name: sing-ai-backend-android-${{ matrix.ndk-abi }}
-          path: backend/target/android/${{ matrix.ndk-abi }}/sing-ai-backend
+          path: backend/target/${{ matrix.target }}/release/sing-ai-backend
+          if-no-files-found: error
