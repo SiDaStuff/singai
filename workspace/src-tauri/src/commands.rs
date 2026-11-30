@@ -41,40 +41,56 @@ pub struct WorkspaceInfo {
 /// Uses the `tauri-plugin-dialog` so the picker is the OS-native one. The
 /// chosen path is canonicalized and stored as the root; every later command is
 /// scoped to it. Returns the workspace info, or `None` when the user cancels.
+///
+/// Desktop only: the `tauri-plugin-dialog` folder picker is not available on
+/// Android/iOS (there is no OS folder picker), so the command is compiled to a
+/// clear "not available on this platform" error on mobile. The frontend only
+/// calls it when `isDesktop()` (the Tauri shell), so mobile never hits it.
 #[tauri::command]
 pub async fn open_folder(
     app: tauri::AppHandle,
     state: State<'_, WorkspaceState>,
 ) -> Result<Option<WorkspaceInfo>, String> {
-    use tauri_plugin_dialog::DialogExt;
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        use tauri_plugin_dialog::DialogExt;
 
-    // The dialog callback drives the result through a channel; the bounded
-    // wait runs on a blocking thread so the async runtime is never pinned.
-    // `pick_folder` yields Option<Result<PathBuf, _>>: None = cancelled,
-    // Some(Err) = the plugin could not resolve the selection.
-    let (tx, rx) = std::sync::mpsc::channel::<Option<Result<std::path::PathBuf, String>>>();
-    app.dialog()
-        .file()
-        .pick_folder(move |folder| {
-            let path = folder.map(|f| f.into_path().map_err(|e| e.to_string()));
-            let _ = tx.send(path);
-        });
+        // The dialog callback drives the result through a channel; the bounded
+        // wait runs on a blocking thread so the async runtime is never pinned.
+        // `pick_folder` yields Option<Result<PathBuf, _>>: None = cancelled,
+        // Some(Err) = the plugin could not resolve the selection.
+        let (tx, rx) = std::sync::mpsc::channel::<Option<Result<std::path::PathBuf, String>>>();
+        app.dialog()
+            .file()
+            .pick_folder(move |folder| {
+                let path = folder.map(|f| f.into_path().map_err(|e| e.to_string()));
+                let _ = tx.send(path);
+            });
 
-    let picked = tauri::async_runtime::spawn_blocking(move || {
-        rx.recv_timeout(std::time::Duration::from_secs(600))
-            .map_err(|_| "folder picker closed".to_string())
-    })
-    .await
-    .map_err(|e| format!("folder picker failed: {e}"))??;
+        let picked = tauri::async_runtime::spawn_blocking(move || {
+            rx.recv_timeout(std::time::Duration::from_secs(600))
+                .map_err(|_| "folder picker closed".to_string())
+        })
+        .await
+        .map_err(|e| format!("folder picker failed: {e}"))??;
 
-    let Some(path) = picked else {
-        return Ok(None); // user cancelled
-    };
-    let path = path?;
+        let Some(path) = picked else {
+            return Ok(None); // user cancelled
+        };
+        let path = path?;
 
-    let canonical = scope::set_root(&path)?;
-    persist_workspace(&app, &state, &canonical);
-    Ok(Some(workspace_info_from(&canonical)))
+        let canonical = scope::set_root(&path)?;
+        persist_workspace(&app, &state, &canonical);
+        Ok(Some(workspace_info_from(&canonical)))
+    }
+
+    // Mobile: the workspace is a desktop-only coding environment; the folder
+    // picker does not exist on Android/iOS.
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (&app, &state);
+        Err("opening a project folder is not supported on this platform".to_string())
+    }
 }
 
 /// Keep the given path as the current workspace (used when restoring a prior
