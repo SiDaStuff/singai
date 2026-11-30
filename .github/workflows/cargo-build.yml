@@ -135,7 +135,7 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Install cargo-ndk
-        uses: taiki-e/install-action@cargo-ndk
+        run: cargo install cargo-ndk --locked
 
       # A pinned NDK keeps clang ABI stable and avoids network flakiness.
       # setup-android exports ANDROID_NDK_HOME / ANDROID_NDK_ROOT, which
