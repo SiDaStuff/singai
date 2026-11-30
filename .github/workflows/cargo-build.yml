@@ -1,172 +1,174 @@
-# Cargo builds for the Sing AI backend across Linux, Windows, and Android targets.
-#
-# Jobs:
-#   - linux    : native build, clippy, fmt, and tests (x86_64-unknown-linux-gnu)
-#   - windows  : native build + clippy (x86_64-pc-windows-msvc)
-#   - android  : cross-compile the backend for aarch64-linux-android,
-#                armv7-linux-androideabi, and x86_64-linux-android via
-#                cargo-ndk + the Android NDK.
-#
-# The Android job uses a released NDK so bundled C dependencies
-# (libsqlite3-sys, ring, etc.) are built with the target's clang.
-
-name: Cargo Build (Linux / Windows / Android)
+# Build the actual Workspace desktop and Android applications.
+# The frontend build is run by Tauri's beforeBuildCommand and bundled into each app.
+name: Workspace App Builds
 
 on:
   push:
     paths:
-      - 'backend/**'
+      - 'workspace/**'
       - '.github/workflows/cargo-build.yml'
   pull_request:
     paths:
-      - 'backend/**'
+      - 'workspace/**'
       - '.github/workflows/cargo-build.yml'
   workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: workspace-build-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # The packaged app talks to Sing AI's hosted API. A repository variable can
+  # override the default for staging or another production deployment.
+  VITE_API_BASE_URL: ${{ vars.SING_AI_API_BASE_URL || 'https://api.singdevelopments.com' }}
 
 jobs:
-  linux:
-    name: Linux (x86_64-unknown-linux-gnu)
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: backend
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-unknown-linux-gnu
-          components: clippy, rustfmt
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: backend
-
-      - name: Install system SQLite headers (bundled fallback build)
-        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev libssl-dev pkg-config
-
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-      - name: Clippy (all targets)
-        run: cargo clippy --all-targets -- -D warnings
-
-      - name: Build (debug + release)
-        run: |
-          cargo build --bin sing-ai-backend
-          cargo build --bin admin_cli
-          cargo build --release --bin sing-ai-backend
-
-      - name: Run tests
-        run: cargo test
-
-      - name: Upload release binary
-        uses: actions/upload-artifact@v4
-        with:
-          name: sing-ai-backend-linux-x86_64
-          path: backend/target/release/sing-ai-backend
-
-  windows:
-    name: Windows (x86_64-pc-windows-msvc)
-    runs-on: windows-latest
-    defaults:
-      run:
-        working-directory: backend
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-msvc
-          components: clippy, rustfmt
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: backend
-
-      # Windows MSVC needs no extra system libs: bundled SQLite, rustls/ring,
-      # and the rest are all built from source by the MSVC toolchain.
-
-      - name: Clippy (all targets)
-        run: cargo clippy --all-targets -- -D warnings
-
-      - name: Build (debug + release)
-        run: |
-          cargo build --bin sing-ai-backend
-          cargo build --bin admin_cli
-          cargo build --release --bin sing-ai-backend
-
-      - name: Run tests
-        run: cargo test
-
-      - name: Upload release binary
-        uses: actions/upload-artifact@v4
-        with:
-          name: sing-ai-backend-windows-x86_64
-          path: backend/target/release/sing-ai-backend.exe
-
-  android:
-    name: Android (cargo-ndk cross-compile)
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: backend
+  desktop:
+    name: Workspace (${{ matrix.platform }})
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - target: aarch64-linux-android
-            ndk-abi: arm64-v8a
-          - target: armv7-linux-androideabi
-            ndk-abi: armeabi-v7a
-          - target: x86_64-linux-android
-            ndk-abi: x86_64
+          - platform: Linux x64
+            runner: ubuntu-24.04
+            bundles: deb,appimage
+          - platform: Windows x64
+            runner: windows-latest
+            bundles: nsis
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        working-directory: workspace
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
         with:
-          targets: ${{ matrix.target }}
+          node-version: 22
+          cache: npm
+          cache-dependency-path: workspace/package-lock.json
 
-      - name: Install cargo-ndk
-        run: cargo install cargo-ndk --locked
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
 
-      # Install a specific NDK. nttld/setup-ndk is the standard installer for
-      # cargo-ndk CI; it avoids the broken `tools` package lookup in
-      # android-actions/setup-android@v3 on current runner images.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: workspace/src-tauri -> target
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes \
+            build-essential curl file libayatana-appindicator3-dev \
+            libssl-dev libwebkit2gtk-4.1-dev librsvg2-dev libxdo-dev patchelf wget
+
+      - name: Install locked frontend dependencies
+        run: npm ci
+
+      - name: Build production installers
+        run: npm run tauri -- build --ci --bundles ${{ matrix.bundles }}
+
+      - name: Upload Linux installers
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: workspace-linux-x64-unsigned
+          path: |
+            workspace/src-tauri/target/release/bundle/deb/*.deb
+            workspace/src-tauri/target/release/bundle/appimage/*.AppImage
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Upload Windows installer
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: workspace-windows-x64-unsigned
+          path: workspace/src-tauri/target/release/bundle/nsis/*-setup.exe
+          if-no-files-found: error
+          compression-level: 0
+
+  android:
+    name: Workspace (Android)
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: workspace
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: workspace/package-lock.json
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK command-line tools
+        run: |
+          SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            echo "Android SDK manager not found at ${SDKMANAGER}" >&2
+            exit 1
+          fi
+          yes | "$SDKMANAGER" --licenses >/dev/null
+          "$SDKMANAGER" --install "platform-tools" "platforms;android-37"
+
       - name: Set up Android NDK
         id: setup-ndk
         uses: nttld/setup-ndk@v1
         with:
-          ndk-version: r26d
+          ndk-version: r27d
           add-to-path: false
+
+      - name: Set up Android Rust targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: backend
-          cache-on-failure: true
+          workspaces: workspace/src-tauri -> target
 
-      # Only the server binary needs to run on-device; admin_cli is built too
-      # to surface any codegen or dependency issues for the target.
-      # Do not use cargo-ndk's -o: it copies JNI shared libraries, not executables.
-      # Pin Cargo's target directory to match the artifact upload path below.
-      - name: Build for ${{ matrix.target }}
+      - name: Set up Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install locked frontend dependencies
+        run: npm ci
+
+      - name: Initialize Tauri Android project
         env:
+          NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
           ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
-        run: |
-          cargo ndk -t ${{ matrix.ndk-abi }} \
-            build --release --target-dir target --bin sing-ai-backend --bin admin_cli
+        run: npm run tauri -- android init --ci --skip-targets-install
 
-      - name: Upload Android binary (${{ matrix.ndk-abi }})
+      - name: Build release APKs and Play AAB
+        env:
+          NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: npm run tauri -- android build --ci --target aarch64 armv7 x86_64 --apk --aab --split-per-abi
+
+      - name: Upload Android release packages
         uses: actions/upload-artifact@v4
         with:
-          name: sing-ai-backend-android-${{ matrix.ndk-abi }}
-          path: backend/target/${{ matrix.target }}/release/sing-ai-backend
+          name: workspace-android-release-unsigned
+          path: |
+            workspace/src-tauri/gen/android/app/build/outputs/**/*.apk
+            workspace/src-tauri/gen/android/app/build/outputs/**/*.aab
           if-no-files-found: error
+          compression-level: 0

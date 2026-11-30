@@ -83,15 +83,33 @@ export class ApiError extends Error {
 //
 // Vite only injects `VITE_`-prefixed variables, so this can never leak a
 // non-prefixed secret into the client bundle.
-const API_ORIGIN: string = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/+$/, '') ?? ''
+const API_ORIGIN: string = (
+  (import.meta.env.VITE_API_BASE_URL as string | undefined) ??
+  (import.meta.env.DEV ? '' : 'https://api.singdevelopments.com')
+).replace(/\/+$/, '')
 const BASE = `${API_ORIGIN}/api`
+
+// Session auth for the packaged app: the desktop WebView runs on a landing
+// origin (`http://tauri.localhost` / `tauri://localhost`), so its requests to
+// the Sing AI API are cross-site and must carry credentials explicitly. Real
+// browsers only send a credentialed cookie when the `SameSite=Lax` cookie and
+// the landing origin's `Origin:` are both allowances, so the backend must also
+// be production-secured and its `SING_ALLOWED_ORIGINS` must include both Tauri
+// hostnames. This mirrors the pre-existing frontend `credentials: 'include'`.
+function isDesktopShell(): boolean {
+  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
+}
 
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const headers = new Headers(options.headers)
   if (options.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json')
   }
-  const res = await fetch(`${BASE}${path}`, { ...options, headers, credentials: 'same-origin' })
+  const res = await fetch(`${BASE}${path}`, {
+    ...options,
+    headers,
+    credentials: isDesktopShell() ? 'include' : 'same-origin',
+  })
   if (!res.ok) {
     let code = 'error'
     let message = `Request failed (${res.status})`
@@ -619,7 +637,7 @@ export const adminApi = {
     ;(async () => {
       try {
         const res = await fetch(`${BASE}/admin/auto/probe`, {
-          credentials: 'same-origin',
+          credentials: isDesktopShell() ? 'include' : 'same-origin',
           signal: controller.signal,
         })
         if (!res.ok) throw new ApiError(res.status, 'stream', `Benchmark stream failed (${res.status})`)
@@ -900,7 +918,7 @@ function streamSse(
     try {
       const res = await fetch(`${BASE}${path}`, {
         method: 'POST',
-        credentials: 'same-origin',
+        credentials: isDesktopShell() ? 'include' : 'same-origin',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
         signal: controller.signal,
@@ -1029,7 +1047,7 @@ export async function postToolResult(requestId: string, result: unknown): Promis
   try {
     const res = await fetch(`${BASE}/chat/tool-result`, {
       method: 'POST',
-      credentials: 'same-origin',
+      credentials: isDesktopShell() ? 'include' : 'same-origin',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ request_id: requestId, result }),
     })
