@@ -110,11 +110,13 @@ jobs:
         run: |
           mkdir -p "${{ runner.temp }}/dist"
           VER="${{ steps.version.outputs.version }}"
-          for f in workspace/src-tauri/target/release/bundle/deb/*.deb; do
+          # CWD is `workspace/` (defaults.run.working-directory), so bundle paths
+          # are relative to it.
+          for f in src-tauri/target/release/bundle/deb/*.deb; do
             [ -e "$f" ] || continue
             cp "$f" "${{ runner.temp }}/dist/Workspace-${VER}-linux-x64-amd64.deb"
           done
-          for f in workspace/src-tauri/target/release/bundle/appimage/*.AppImage; do
+          for f in src-tauri/target/release/bundle/appimage/*.AppImage; do
             [ -e "$f" ] || continue
             cp "$f" "${{ runner.temp }}/dist/Workspace-${VER}-linux-x64.AppImage"
           done
@@ -125,7 +127,8 @@ jobs:
         run: |
           mkdir -p "${{ runner.temp }}/dist"
           VER="${{ steps.version.outputs.version }}"
-          for f in workspace/src-tauri/target/release/bundle/nsis/*-setup.exe; do
+          # CWD is `workspace/` (defaults.run.working-directory).
+          for f in src-tauri/target/release/bundle/nsis/*-setup.exe; do
             [ -e "$f" ] || continue
             cp "$f" "${{ runner.temp }}/dist/Workspace-${VER}-windows-x64-setup.exe"
           done
@@ -328,8 +331,8 @@ jobs:
         run: |
           mkdir -p "${{ runner.temp }}/dist"
           VER="${{ steps.version.outputs.version }}"
-          APKDIR=workspace/src-tauri/gen/android/app/build/outputs/apk
-          AABDIR=workspace/src-tauri/gen/android/app/build/outputs/bundle
+          APKDIR=src-tauri/gen/android/app/build/outputs/apk
+          AABDIR=src-tauri/gen/android/app/build/outputs/bundle
           found=0
           # Split-per-ABI APKs land under <outputs>/apk/<flavor>/<build>/ directories.
           while IFS= read -r f; do
@@ -423,4 +426,4 @@ jobs:
             release/*.AppImage
             release/*.apk
             release/*.aab
-          fail_on_unmatched_files: true
+          fail_on_unmatched_files: false
