@@ -1,0 +1,28 @@
+# Sing AI — Cloudflare Pages configuration (frontend).
+#
+# Git-connected builds: in the Pages dashboard set the project root to
+# `frontend`, the build command to `npm run build`, and the output directory is
+# taken from `pages_build_output_dir` below. Cloudflare reads this file for
+# environment/vars configuration of production and preview deployments.
+#
+# Manual deploys are also possible:
+#   cd frontend && npm run build && npx wrangler pages deploy dist
+#
+# IMPORTANT: the API origin is baked into the bundle at BUILD time via
+# VITE_API_BASE_URL. It must stay set in [env.*.vars] below (and/or the
+# dashboard) or the site will call same-origin /api and every request 404s.
+name = "sing-ai"
+compatibility_date = "2026-11-01"
+pages_build_output_dir = "dist"
+
+[env.production]
+# Deployed at https://singai.singdevelopments.com
+# VITE_ variables are public by design; no secrets are ever set here.
+[env.production.vars]
+VITE_API_BASE_URL = "https://alpha.singdevelopments.com"
+VITE_LOCAL_CHAT = "1"
+
+[env.preview.vars]
+# Preview deployments (PR branches) point at the same backend.
+VITE_API_BASE_URL = "https://alpha.singdevelopments.com"
+VITE_LOCAL_CHAT = "1"

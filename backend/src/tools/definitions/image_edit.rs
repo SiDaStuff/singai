@@ -5,7 +5,7 @@
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
-use super::image_common::{media_client, resolve_model_for};
+use super::image_common::{inline_image_urls, media_client, resolve_model_for};
 use super::params;
 use crate::config::Config;
 use crate::tools::errors::ToolError;
@@ -113,7 +113,8 @@ async fn run_edit(
         )));
     }
 
-    let images = super::image_common::extract_images(&payload);
+    let images = super::image_common::extract_images_with_base(&payload, Some(&model.base_url));
+    let images = inline_image_urls(&client, images, &model.api_key, &model.base_url).await?;
 
     if images.is_empty() {
         return Err(ToolError::failure(
@@ -145,20 +146,34 @@ mod test_mocked_http {
 
     #[tokio::test]
     async fn image_edit_posts_multipart_and_returns_edited_image() {
-        let app = Router::new().route(
-            "/images/edits",
-            post(|body: Body| async move {
-                // Consume to prove the request arrived (we can't easily parse
-                // multipart here, so just confirm we got a body).
-                let bytes = body.collect().await.unwrap().to_bytes();
-                assert!(!bytes.is_empty());
-                axum::Json(json!({
-                    "data": [{ "url": "https://example.invalid/edited1.png" }]
-                }))
-            }),
-        );
+        use base64::Engine as _;
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let png_bytes = base64::engine::general_purpose::STANDARD
+            .decode(png_b64)
+            .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let app = Router::new()
+            .route(
+                "/images/edits",
+                post(|body: Body| async move {
+                    // Consume to prove the request arrived (we can't easily parse
+                    // multipart here, so just confirm we got a body).
+                    let bytes = body.collect().await.unwrap().to_bytes();
+                    assert!(!bytes.is_empty());
+                    axum::Json(json!({
+                        "data": [{ "url": format!("{base}/edited1.png") }]
+                    }))
+                }),
+            )
+            .route(
+                "/edited1.png",
+                axum::routing::get(move || {
+                    let bytes = png_bytes.clone();
+                    async move { ([(axum::http::header::CONTENT_TYPE, "image/png")], bytes) }
+                }),
+            );
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         let db = crate::database::init("sqlite::memory:").await.unwrap();
@@ -213,9 +228,7 @@ mod test_mocked_http {
         )
         .await
         .unwrap();
-        assert_eq!(
-            out["images"][0]["url"],
-            "https://example.invalid/edited1.png"
-        );
+        assert_eq!(out["images"][0]["b64_json"], png_b64);
+        assert_eq!(out["images"][0]["mime"], "image/png");
     }
 }

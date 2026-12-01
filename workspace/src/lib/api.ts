@@ -3,7 +3,7 @@
 // Functions here talk to the backend. Session auth is carried by an HttpOnly
 // cookie (set by the backend) plus `credentials: 'include'` is not needed for
 // same-origin (Vite proxies `/api`). For cross-origin (Cloudflare Pages →
-// api.singdevelopments.com) the backend's CORS handles credentials and the
+// alpha.singdevelopments.com) the backend's CORS handles credentials and the
 // browser sends the cookie automatically for the same-site request.
 
 export interface User {
@@ -79,13 +79,13 @@ export class ApiError extends Error {
 
 // Base for API requests.
 //   * Dev: leave `VITE_API_BASE_URL` unset → same-origin `/api` (Vite proxies to :8080).
-//   * Prod: set `VITE_API_BASE_URL` to the API origin (e.g. https://api.singdevelopments.com).
+//   * Prod: set `VITE_API_BASE_URL` to the API origin (e.g. https://alpha.singdevelopments.com).
 //
 // Vite only injects `VITE_`-prefixed variables, so this can never leak a
 // non-prefixed secret into the client bundle.
 const API_ORIGIN: string = (
   (import.meta.env.VITE_API_BASE_URL as string | undefined) ??
-  (import.meta.env.DEV ? '' : 'https://api.singdevelopments.com')
+  (import.meta.env.DEV ? '' : 'https://alpha.singdevelopments.com')
 ).replace(/\/+$/, '')
 const BASE = `${API_ORIGIN}/api`
 
@@ -100,15 +100,53 @@ function isDesktopShell(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 }
 
+// The production web app is served from a different origin than the API
+// (e.g. singai.singdevelopments.com -> alpha.singdevelopments.com). They are
+// same-SITE (shared registrable domain), so `credentials: 'include'` lets the
+// SameSite=Lax session cookie ride along on the cross-origin XHR; same-origin
+// requests behave identically. The backend's CORS must allow-credentials the
+// site origin (see SING_ALLOWED_ORIGINS). The desktop shell always includes
+// credentials (its token auth rides as a Bearer header regardless).
+const CREDENTIALS: RequestCredentials =
+  isDesktopShell() ||
+  (API_ORIGIN && typeof window !== 'undefined' && API_ORIGIN !== window.location.origin)
+    ? 'include'
+    : 'same-origin'
+
+// Desktop/webview session token. Because the packaged app's requests are
+// cross-site, the HTTP-only `SameSite=Lax` session cookie is NOT sent on a
+// cross-site fetch, so the backend returns an explicit `token` to trusted
+// desktop origins (only — the web app stays HttpOnly-cookie-only). We store and
+// resend it as a Bearer header so the desktop shell stays authenticated.
+let sessionToken: string | null =
+  (typeof localStorage !== 'undefined' ? localStorage.getItem('singai:desktop:token') : null) ||
+  null
+
+/** Adopt a desktop token from a login/register/me response, if the backend sent one. */
+export function adoptSessionToken(token?: string | null): void {
+  sessionToken = token || null
+  if (typeof localStorage !== 'undefined') {
+    if (token) localStorage.setItem('singai:desktop:token', token)
+    else localStorage.removeItem('singai:desktop:token')
+  }
+}
+
+/** Drop the desktop token (logout). */
+export function clearSessionToken(): void {
+  sessionToken = null
+  if (typeof localStorage !== 'undefined') localStorage.removeItem('singai:desktop:token')
+}
+
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const headers = new Headers(options.headers)
   if (options.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json')
   }
+  if (sessionToken) headers.set('Authorization', `Bearer ${sessionToken}`)
   const res = await fetch(`${BASE}${path}`, {
     ...options,
     headers,
-    credentials: isDesktopShell() ? 'include' : 'same-origin',
+    credentials: CREDENTIALS,
   })
   if (!res.ok) {
     let code = 'error'
@@ -120,6 +158,8 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
     } catch {
       /* non-JSON error body */
     }
+    // A definitive 401 revokes a stale desktop token.
+    if (res.status === 401 && sessionToken) clearSessionToken()
     throw new ApiError(res.status, code, message)
   }
   if (res.status === 204) return undefined as T
@@ -135,21 +175,24 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
 // ----------------------------------------------------------------------
 export const authApi = {
   async me(): Promise<User> {
-    const r = await request<{ user: User }>('/auth/me')
+    const r = await request<{ user: User; token?: string | null }>('/auth/me')
+    adoptSessionToken(r.token)
     return r.user
   },
   async register(username: string, email: string, password: string): Promise<User> {
-    const r = await request<{ user: User }>('/auth/register', {
+    const r = await request<{ user: User; token?: string | null }>('/auth/register', {
       method: 'POST',
       body: JSON.stringify({ username, email, password }),
     })
+    adoptSessionToken(r.token)
     return r.user
   },
   async login(email: string, password: string): Promise<User> {
-    const r = await request<{ user: User }>('/auth/login', {
+    const r = await request<{ user: User; token?: string | null }>('/auth/login', {
       method: 'POST',
       body: JSON.stringify({ email, password }),
     })
+    adoptSessionToken(r.token)
     return r.user
   },
   async updateUsername(username: string): Promise<User> {
@@ -183,7 +226,11 @@ export const authApi = {
     return r.user
   },
   async logout(): Promise<void> {
-    await request('/auth/logout', { method: 'POST' })
+    try {
+      await request('/auth/logout', { method: 'POST' })
+    } finally {
+      clearSessionToken()
+    }
   },
 }
 
@@ -637,7 +684,7 @@ export const adminApi = {
     ;(async () => {
       try {
         const res = await fetch(`${BASE}/admin/auto/probe`, {
-          credentials: isDesktopShell() ? 'include' : 'same-origin',
+          credentials: CREDENTIALS,
           signal: controller.signal,
         })
         if (!res.ok) throw new ApiError(res.status, 'stream', `Benchmark stream failed (${res.status})`)
@@ -918,7 +965,7 @@ function streamSse(
     try {
       const res = await fetch(`${BASE}${path}`, {
         method: 'POST',
-        credentials: isDesktopShell() ? 'include' : 'same-origin',
+        credentials: CREDENTIALS,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
         signal: controller.signal,
@@ -1047,7 +1094,7 @@ export async function postToolResult(requestId: string, result: unknown): Promis
   try {
     const res = await fetch(`${BASE}/chat/tool-result`, {
       method: 'POST',
-      credentials: isDesktopShell() ? 'include' : 'same-origin',
+      credentials: CREDENTIALS,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ request_id: requestId, result }),
     })
@@ -1168,12 +1215,16 @@ function handleFrame(frame: string, onEvent: (u: StreamUpdate) => void): boolean
     if (payload.startsWith('{')) {
       try {
         const parsed = JSON.parse(payload)
+        const b64 = typeof parsed.b64 === 'string' ? parsed.b64 : ''
+        // A b64-less image event would render as a broken image; drop it.
+        if (!b64) return false
         const mime = typeof parsed.mime === 'string' ? parsed.mime : 'image/png'
-        src = `data:${mime};base64,${parsed.b64 ?? ''}`
+        src = `data:${mime};base64,${b64}`
       } catch {
         /* ignore */
       }
     }
+    if (!src) return false
     onEvent({ type: 'image', image: src })
     return false
   } else if (event === 'ask_user') {
@@ -1438,4 +1489,114 @@ export const creditAdminApi = {
   async ledger(userId: number): Promise<LedgerEntry[]> {
     return request(`/admin/users/${userId}/ledger`)
   },
+}
+
+// ---------------------------------------------------------------------------
+// Message feedback (like / dislike)
+// ---------------------------------------------------------------------------
+export interface FeedbackSummary {
+  likes: number
+  dislikes: number
+  recent: Array<{ rating: 'like' | 'dislike'; reason?: string; model?: string; created_at: number }>
+}
+
+export const feedbackApi = {
+  /** Rate an assistant message. Omit `rating`'s counterpart by re-rating. */
+  async rate(
+    conversationId: string,
+    messageId: string,
+    rating: 'like' | 'dislike',
+    reason?: string,
+    model?: string,
+  ): Promise<void> {
+    await request('/feedback', {
+      method: 'POST',
+      body: JSON.stringify({ conversation_id: conversationId, message_id: messageId, rating, reason, model }),
+    })
+  },
+  async clear(conversationId: string, messageId: string): Promise<void> {
+    await request('/feedback', {
+      method: 'DELETE',
+      body: JSON.stringify({ conversation_id: conversationId, message_id: messageId }),
+    })
+  },
+  /** Admin: aggregate like/dislike stats + the latest free-text reasons. */
+  async summary(): Promise<FeedbackSummary> {
+    return request('/admin/feedback/summary')
+  },
+}
+
+// ---------------------------------------------------------------------------
+// Support messages (user → admins)
+// ---------------------------------------------------------------------------
+export interface SupportMessage {
+  id: number
+  user_id?: number
+  subject: string
+  body: string
+  status: 'open' | 'resolved' | 'dismissed'
+  admin_note?: string
+  created_at: number
+  username?: string
+}
+
+export const supportApi = {
+  async submit(subject: string, body: string): Promise<{ id: number }> {
+    return request('/support', { method: 'POST', body: JSON.stringify({ subject, body }) })
+  },
+  async mine(): Promise<{ messages: SupportMessage[] }> {
+    return request('/support/mine')
+  },
+  /** Admin inbox. */
+  async list(status: 'open' | 'resolved' | 'dismissed' = 'open'): Promise<{ messages: SupportMessage[] }> {
+    return request(`/admin/support?status=${encodeURIComponent(status)}`)
+  },
+  async resolve(id: number, status: 'open' | 'resolved' | 'dismissed', adminNote?: string): Promise<void> {
+    await request(`/admin/support/${id}`, { method: 'POST', body: JSON.stringify({ status, admin_note: adminNote }) })
+  },
+}
+
+// ---------------------------------------------------------------------------
+// Audio transcription (speech-to-text of an attached/recorded audio clip)
+// ---------------------------------------------------------------------------
+
+/** Transcribe an audio Blob through the backend's transcribe tool pipeline. The
+ *  backend route accepts the audio as a base64 data URL attachment on a stateless
+ *  turn-scoped request, so no extra endpoint is needed and keys stay server-side. */
+export async function transcribeAudio(
+  blob: Blob,
+  name: string,
+  mime: string,
+  language?: string,
+): Promise<string> {
+  const dataUrl = await new Promise<string>((resolve, reject) => {
+    const fr = new FileReader()
+    fr.onload = () => resolve(String(fr.result))
+    fr.onerror = () => reject(new Error('could not read the recording'))
+    fr.readAsDataURL(blob)
+  })
+  const base64 = dataUrl.slice(dataUrl.indexOf(',') + 1)
+  const res = await fetch(`${BASE}/audio/transcriptions`, {
+    method: 'POST',
+    credentials: CREDENTIALS,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      audio: { data: base64, mime, name },
+      language,
+    }),
+  })
+  if (!res.ok) {
+    let message = `Transcription failed (${res.status})`
+    const text = await res.text().catch(() => '')
+    try {
+      const b = JSON.parse(text)
+      message = b?.error?.message ?? message
+    } catch {
+      // Non-JSON error body: surface the exact text.
+      if (text.trim()) message = text.trim()
+    }
+    throw new ApiError(res.status, 'transcribe', message)
+  }
+  const out = await res.json()
+  return String(out.text ?? '')
 }

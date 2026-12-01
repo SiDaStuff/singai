@@ -1,0 +1,23 @@
+# Sing AI — Cloudflare Pages response headers.
+#
+# The Pages host serves the SPA only; the API lives on alpha.singdevelopments.com
+# (nginx). The API origin is therefore NOT in connect-src here — the Vite build
+# bakes VITE_API_BASE_URL into the bundle at build time, and only that origin
+# (plus the pages origin itself) is needed.
+#
+# Long-lived immutable caching for hashed build assets; index.html must never be
+# cached so deploys appear immediately.
+
+/assets/*
+  Cache-Control: public, max-age=31536000, immutable
+
+/*
+  X-Content-Type-Options: nosniff
+  X-Frame-Options: DENY
+  Referrer-Policy: strict-origin-when-cross-origin
+  Permissions-Policy: camera=(self), microphone=(self), geolocation=(), interest-cohort=()
+  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://alpha.singdevelopments.com; connect-src 'self' https://alpha.singdevelopments.com; font-src 'self' data:; frame-src 'self' blob: data:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'
+  Strict-Transport-Security: max-age=31536000; includeSubDomains
+
+/index.html
+  Cache-Control: no-store, must-revalidate

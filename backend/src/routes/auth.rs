@@ -97,6 +97,33 @@ struct ResetReq {
 #[derive(Serialize)]
 struct AuthResponse {
     user: UserDto,
+    /// Raw session token, included ONLY for desktop/webview origins (Tauri) that
+    /// cannot receive the HttpOnly cookie across a cross-site fetch. The browser
+    /// web app never receives this (it stays HttpOnly-cookie-only), so the token
+    /// is not exposed to XSS in the web surface.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    token: Option<String>,
+}
+
+impl AuthResponse {
+    /// Attach the raw session token iff the request came from a trusted desktop
+    /// (Tauri) origin. `origin` is the request's `Origin` header (lowercased).
+    fn for_request(user: UserDto, token: Option<&str>, origin: Option<&str>) -> Self {
+        let desktop = origin.map(|o| o.to_ascii_lowercase()).is_some_and(|o| {
+            o == "http://tauri.localhost" // Windows
+                || o == "tauri://localhost" // macOS/Linux
+                || o == "https://tauri.localhost"
+                || o.ends_with(".tauri.localhost")
+        });
+        AuthResponse {
+            user,
+            token: if desktop {
+                token.map(str::to_string)
+            } else {
+                None
+            },
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -135,6 +162,7 @@ impl From<crate::auth::service::User> for UserDto {
 // ---------------------------------------------------------------------------
 async fn register(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(body): Json<RegisterReq>,
 ) -> Result<Response, crate::errors::ApiError> {
     let auth = AuthService::new(state.db.clone(), state.config.clone(), state.email.clone());
@@ -145,8 +173,11 @@ async fn register(
     // Auto-login: create a session and set the cookie.
     let (token, _) = auth.login(&body.email, &body.password).await?;
     let cookie = session_cookie(&token, is_secure(&state));
+    let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
 
-    let mut response = Json(AuthResponse { user: user.into() }).into_response();
+    let response =
+        Json(AuthResponse::for_request(user.into(), Some(&token), origin)).into_response();
+    let mut response = response;
     response
         .headers_mut()
         .insert(header::SET_COOKIE, cookie.parse().expect("valid cookie"));
@@ -155,14 +186,42 @@ async fn register(
 
 async fn login(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(body): Json<LoginReq>,
 ) -> Result<Response, crate::errors::ApiError> {
+    // Per-account throttle: refuse early if the account is locked out from recent
+    // failed attempts, and record failures so repeated guesses trip a lockout.
+    let key = body.email.trim().to_ascii_lowercase();
+    if let Err(retry_after) = state.login_throttle.check(&key) {
+        return Err(crate::errors::ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            format!("Too many failed sign-in attempts. Try again in about {retry_after} seconds."),
+        ));
+    }
+
     let auth = AuthService::new(state.db.clone(), state.config.clone(), state.email.clone());
-    let (token, user_id) = auth.login(&body.email, &body.password).await?;
+    let (token, user_id) = match auth.login(&body.email, &body.password).await {
+        Ok(v) => {
+            state.login_throttle.clear(&key);
+            v
+        }
+        Err(e) => {
+            // Only a bad-password / unknown-account failure is a "guess"; don't
+            // penalize a suspended account or a transient server error.
+            if e.status == StatusCode::UNAUTHORIZED {
+                state.login_throttle.record_failure(&key);
+            }
+            return Err(e);
+        }
+    };
     let user = auth.user_for_session_by_id(user_id).await?;
     let cookie = session_cookie(&token, is_secure(&state));
+    let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
 
-    let mut response = Json(AuthResponse { user: user.into() }).into_response();
+    let response =
+        Json(AuthResponse::for_request(user.into(), Some(&token), origin)).into_response();
+    let mut response = response;
     response
         .headers_mut()
         .insert(header::SET_COOKIE, cookie.parse().expect("valid cookie"));
@@ -229,7 +288,10 @@ async fn reset_password(
 }
 
 async fn me(AuthUser(user): AuthUser) -> Result<Json<AuthResponse>, crate::errors::ApiError> {
-    Ok(Json(AuthResponse { user: user.into() }))
+    Ok(Json(AuthResponse {
+        user: user.into(),
+        token: None,
+    }))
 }
 
 async fn update_username(
@@ -242,6 +304,7 @@ async fn update_username(
     let updated = auth.user_for_session_by_id(user.id).await?;
     Ok(Json(AuthResponse {
         user: updated.into(),
+        token: None,
     }))
 }
 
@@ -266,6 +329,7 @@ async fn update_profile(
     let updated = auth.user_for_session_by_id(user.id).await?;
     Ok(Json(AuthResponse {
         user: updated.into(),
+        token: None,
     }))
 }
 
@@ -281,6 +345,7 @@ async fn complete_onboarding(
     let updated = auth.user_for_session_by_id(user.id).await?;
     Ok(Json(AuthResponse {
         user: updated.into(),
+        token: None,
     }))
 }
 

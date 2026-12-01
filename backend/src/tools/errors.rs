@@ -50,6 +50,17 @@ impl std::fmt::Display for ToolError {
 
 impl std::error::Error for ToolError {}
 
+/// Truncate a string to at most `max_chars` characters, appending an ellipsis when
+/// cut. Operates on character boundaries (never bytes), so it can never panic on
+/// multi-byte UTF-8 — important for provider error/diagnostic bodies that routinely
+/// carry localized or non-ASCII text.
+pub fn truncate_chars(s: &str, max_chars: usize) -> String {
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => format!("{}…", &s[..idx]),
+        None => s.to_string(),
+    }
+}
+
 impl From<ToolError> for ApiError {
     fn from(e: ToolError) -> Self {
         if e.unavailable {

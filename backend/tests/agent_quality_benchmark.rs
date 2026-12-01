@@ -62,6 +62,7 @@ impl Server {
             tools: Arc::new(tools::definitions::build_registry()),
             uploads: Arc::new(tokio::sync::Semaphore::new(8)),
             local_tools: Arc::new(sing_ai_backend::chat::local_tool::LocalToolState::default()),
+            login_throttle: Arc::new(sing_ai_backend::auth::throttle::LoginThrottle::new()),
         };
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

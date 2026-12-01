@@ -56,6 +56,19 @@ yarn-error.log*
 pnpm-debug.log*
 
 # ------------------------------------------------------------------------------
+# TLS / PKI material — NEVER commit private keys, cert bundles, or key stores
+# ------------------------------------------------------------------------------
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+# Keep documented public certificates if a project ever needs to vendor one.
+!**/public-cert.pem
+# Registry / host credential files.
+**/.npmrc
+**/.netrc
+
+# ------------------------------------------------------------------------------
 # Android signing material — NEVER commit a keystore or its passwords
 # ------------------------------------------------------------------------------
 **/workspace-release.keystore

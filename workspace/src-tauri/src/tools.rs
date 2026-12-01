@@ -19,11 +19,51 @@ use crate::tree::is_ignorable_name;
 
 /// Text-file extensions the tools treat as readable source.
 const TEXT_EXTENSIONS: &[&str] = &[
-    "rs", "toml", "md", "txt", "json", "ts", "tsx", "js", "jsx", "mjs", "cjs",
-    "py", "go", "rb", "java", "kt", "c", "h", "cpp", "hpp", "cs", "css", "scss",
-    "html", "xml", "yaml", "yml", "sql", "sh", "ps1", "bat", "lock", "cfg",
-    "ini", "gradle", "kts", "swift", "php", "dart", "vue", "svelte", "astro",
-    "env.example", "gitignore", "editorconfig",
+    "rs",
+    "toml",
+    "md",
+    "txt",
+    "json",
+    "ts",
+    "tsx",
+    "js",
+    "jsx",
+    "mjs",
+    "cjs",
+    "py",
+    "go",
+    "rb",
+    "java",
+    "kt",
+    "c",
+    "h",
+    "cpp",
+    "hpp",
+    "cs",
+    "css",
+    "scss",
+    "html",
+    "xml",
+    "yaml",
+    "yml",
+    "sql",
+    "sh",
+    "ps1",
+    "bat",
+    "lock",
+    "cfg",
+    "ini",
+    "gradle",
+    "kts",
+    "swift",
+    "php",
+    "dart",
+    "vue",
+    "svelte",
+    "astro",
+    "env.example",
+    "gitignore",
+    "editorconfig",
 ];
 
 fn is_text_file(name: &str) -> bool {
@@ -193,7 +233,11 @@ pub fn list_project_files(dir: &str) -> Result<ListResult, String> {
         });
     }
     // Dirs first, then files, both alphabetical.
-    entries.sort_by(|a, b| (!a.is_dir).cmp(&(!b.is_dir)).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    entries.sort_by(|a, b| {
+        (!a.is_dir)
+            .cmp(&(!b.is_dir))
+            .then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
     Ok(ListResult {
         dir: dir.trim().to_string(),
         entries,
@@ -229,7 +273,9 @@ pub fn read_project_file(rel: &str) -> Result<ReadResult, String> {
     // Binary guard: a NUL byte in the first 4 KB means "not text".
     let probe = &bytes[..bytes.len().min(4096)];
     if probe.contains(&0u8) {
-        return Err(format!("\"{name}\" appears to be a binary file and is not displayed."));
+        return Err(format!(
+            "\"{name}\" appears to be a binary file and is not displayed."
+        ));
     }
     let content = String::from_utf8_lossy(&bytes);
     let total_lines = content.lines().count();
@@ -239,7 +285,11 @@ pub fn read_project_file(rel: &str) -> Result<ReadResult, String> {
         .map(|l| {
             // Bound each line so one minified file cannot dominate the context.
             let t = l.trim_end();
-            if t.len() > 500 { format!("{}…", &t[..500.min(t.len())]) } else { t.to_string() }
+            if t.len() > 500 {
+                format!("{}…", &t[..500.min(t.len())])
+            } else {
+                t.to_string()
+            }
         })
         .collect();
     Ok(ReadResult {
@@ -296,9 +346,19 @@ pub fn search_project_files(pattern: &str) -> Result<SearchResult, String> {
         skipped_files: 0,
     };
     let mut visited = 0usize;
-    search_dir(&root, &root, String::new(), &needle, &mut result, &mut visited, 1);
+    search_dir(
+        &root,
+        &root,
+        String::new(),
+        &needle,
+        &mut result,
+        &mut visited,
+        1,
+    );
     // Stable, useful order: file path then line.
-    result.matches.sort_by(|a, b| a.file.cmp(&b.file).then(a.line.cmp(&b.line)));
+    result
+        .matches
+        .sort_by(|a, b| a.file.cmp(&b.file).then(a.line.cmp(&b.line)));
     Ok(result)
 }
 
@@ -314,10 +374,7 @@ fn search_dir(
     visited: &mut usize,
     depth: usize,
 ) {
-    if depth > MAX_SEARCH_DEPTH
-        || result.truncated
-        || *visited >= MAX_SEARCH_FILES
-    {
+    if depth > MAX_SEARCH_DEPTH || result.truncated || *visited >= MAX_SEARCH_FILES {
         return;
     }
     let Ok(read) = std::fs::read_dir(abs) else {
@@ -329,13 +386,25 @@ fn search_dir(
         }
         let Ok(ft) = entry.file_type() else { continue };
         let name = entry.file_name().to_string_lossy().to_string();
-        let child_rel = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
+        let child_rel = if rel.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel}/{name}")
+        };
         if ft.is_dir() {
             // Same exclusions as the explorer (node_modules, .git, target...).
             if is_ignorable_name(&name) {
                 continue;
             }
-            search_dir(root, &entry.path(), child_rel, needle, result, visited, depth + 1);
+            search_dir(
+                root,
+                &entry.path(),
+                child_rel,
+                needle,
+                result,
+                visited,
+                depth + 1,
+            );
             continue;
         }
         if is_forbidden_file(&name) || !is_text_file(&name) {
@@ -347,8 +416,14 @@ fn search_dir(
             continue;
         }
         *visited += 1;
-        let Ok(bytes) = std::fs::read(entry.path()) else { continue };
-        if bytes.get(..bytes.len().min(4096)).unwrap_or(&[]).contains(&0u8) {
+        let Ok(bytes) = std::fs::read(entry.path()) else {
+            continue;
+        };
+        if bytes
+            .get(..bytes.len().min(4096))
+            .unwrap_or(&[])
+            .contains(&0u8)
+        {
             result.skipped_files += 1;
             continue;
         }
@@ -362,7 +437,11 @@ fn search_dir(
             if line.to_lowercase().contains(needle) {
                 let text = {
                     let t = line.trim();
-                    if t.len() > 240 { format!("{}…", &t[..240.min(t.len())]) } else { t.to_string() }
+                    if t.len() > 240 {
+                        format!("{}…", &t[..240.min(t.len())])
+                    } else {
+                        t.to_string()
+                    }
                 };
                 result.matches.push(SearchHit {
                     file: child_rel.clone(),
@@ -412,7 +491,11 @@ fn structure_dir(
             if is_ignorable_name(&name) {
                 continue;
             }
-            let child_rel = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
+            let child_rel = if rel.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel}/{name}")
+            };
             *counter += 1;
             dirs.push((name, child_rel, entry.path()));
         } else {
@@ -420,7 +503,11 @@ fn structure_dir(
                 continue;
             }
             *counter += 1;
-            let child_rel = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
+            let child_rel = if rel.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel}/{name}")
+            };
             files.push((name, child_rel));
         }
     }
@@ -429,10 +516,20 @@ fn structure_dir(
     let mut out = Vec::new();
     for (name, child_rel, path) in dirs {
         let children = structure_dir(root, &path, child_rel.clone(), depth + 1, counter);
-        out.push(StructureNode { name, rel: child_rel, is_dir: true, children: Some(children) });
+        out.push(StructureNode {
+            name,
+            rel: child_rel,
+            is_dir: true,
+            children: Some(children),
+        });
     }
     for (name, child_rel) in files {
-        out.push(StructureNode { name, rel: child_rel, is_dir: false, children: None });
+        out.push(StructureNode {
+            name,
+            rel: child_rel,
+            is_dir: false,
+            children: None,
+        });
     }
     out
 }
@@ -468,15 +565,27 @@ mod tests {
     fn test_project() -> std::path::PathBuf {
         // A small realistic project: Rust + src + docs + a secret.
         let dir = tmp("proj");
-        std::fs::write(dir.join("Cargo.toml"), "[package]\nname=\"demo\"\n\n[dependencies]\nserde = \"1\"\n").unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname=\"demo\"\n\n[dependencies]\nserde = \"1\"\n",
+        )
+        .unwrap();
         std::fs::create_dir_all(dir.join("src/auth")).unwrap();
-        std::fs::write(dir.join("src/main.rs"), "fn main() {\n    auth::login();\n}\n").unwrap();
+        std::fs::write(
+            dir.join("src/main.rs"),
+            "fn main() {\n    auth::login();\n}\n",
+        )
+        .unwrap();
         std::fs::write(
             dir.join("src/auth/mod.rs"),
             "// authentication module\npub fn login() {\n    let token = issue_token();\n}\n\npub fn issue_token() -> String {\n    String::from(\"tok\")\n}\n",
         )
         .unwrap();
-        std::fs::write(dir.join("README.md"), "# demo\n\nauthentication lives in src/auth\n").unwrap();
+        std::fs::write(
+            dir.join("README.md"),
+            "# demo\n\nauthentication lives in src/auth\n",
+        )
+        .unwrap();
         std::fs::write(dir.join(".env"), "API_KEY=super-secret\n").unwrap();
         std::fs::write(dir.join("logo.png"), [0u8, 1u8, 2u8, 3u8]).unwrap();
         dir
@@ -489,9 +598,14 @@ mod tests {
         scope::set_root(&dir).unwrap();
         let r = list_project_files("").unwrap();
         let names: Vec<&str> = r.entries.iter().map(|e| e.name.as_str()).collect();
-        assert!(names.contains(&"src") && names.contains(&"Cargo.toml") && names.contains(&"README.md"));
+        assert!(
+            names.contains(&"src") && names.contains(&"Cargo.toml") && names.contains(&"README.md")
+        );
         assert!(!names.contains(&".env"), ".env must never be listed");
-        assert!(!names.contains(&"logo.png"), "binary files are not listed as text candidates");
+        assert!(
+            !names.contains(&"logo.png"),
+            "binary files are not listed as text candidates"
+        );
         // Dirs first.
         assert!(r.entries.first().unwrap().is_dir);
         let _ = std::fs::remove_dir_all(&dir);
@@ -532,15 +646,24 @@ mod tests {
         let r = search_project_files("issue_token").unwrap();
         assert!(r.files_matched.iter().any(|f| f == "src/auth/mod.rs"));
         // The definition (line 3) and the call site (line 6) both match.
-        assert!(r.matches.iter().any(|m| m.file == "src/auth/mod.rs" && m.line == 3));
-        assert!(r.matches.iter().any(|m| m.file == "src/auth/mod.rs" && m.line == 6));
+        assert!(r
+            .matches
+            .iter()
+            .any(|m| m.file == "src/auth/mod.rs" && m.line == 3));
+        assert!(r
+            .matches
+            .iter()
+            .any(|m| m.file == "src/auth/mod.rs" && m.line == 6));
 
         let r2 = search_project_files("authentication").unwrap();
         // README + the auth module both mention it.
         assert!(r2.files_matched.len() >= 2);
         // Secrets never appear in results.
         assert!(!r2.matches.iter().any(|m| m.file.contains(".env")));
-        assert!(!r2.matches.iter().any(|m| m.text.to_lowercase().contains("api_key")));
+        assert!(!r2
+            .matches
+            .iter()
+            .any(|m| m.text.to_lowercase().contains("api_key")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -608,7 +731,10 @@ mod tests {
         let _scope_guard = SCOPE_LOCK.lock().unwrap();
         scope::set_root(&dir).unwrap();
         let err = read_project_file("does/not/exist.rs").unwrap_err();
-        assert!(err.contains("not a file") || err.contains("does not exist"), "{err}");
+        assert!(
+            err.contains("not a file") || err.contains("does not exist"),
+            "{err}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

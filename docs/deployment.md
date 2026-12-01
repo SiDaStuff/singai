@@ -13,7 +13,7 @@ database backups.
 Browser
   │ HTTPS
   ▼
-Cloudflare Pages ──(API https://api.singdevelopments.com)──▶ nginx (TLS term) ──▶ 127.0.0.1:8080 ──▶ sing-ai systemd service
+Cloudflare Pages ──(API https://alpha.singdevelopments.com)──▶ nginx (TLS term) ──▶ 127.0.0.1:8080 ──▶ sing-ai systemd service
                                                                                                             │
                                                                                                             ▼
                                                                                                     /var/lib/sing-ai/sing-ai.db
@@ -132,9 +132,9 @@ npm run build        # outputs dist/
 
 In the Cloudflare Pages dashboard:
 - Set the build command to `npm run build`, output directory to `dist`.
-- Add a **Proxy** (Pages proxy) or a Worker route so `api.singdevelopments.com`
+- Add a **Proxy** (Pages proxy) or a Worker route so `alpha.singdevelopments.com`
   is served by the backend (or point the frontend's API base at
-  `https://api.singdevelopments.com/api` via an environment variable).
+  `https://alpha.singdevelopments.com/api` via an environment variable).
 
 The frontend must reach the API over HTTPS. Update
 `SING_ALLOWED_ORIGINS` to the exact frontend origin.

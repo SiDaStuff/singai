@@ -75,7 +75,9 @@ pub fn set_root(path: &Path) -> Result<PathBuf, String> {
     if !canonical.is_dir() {
         return Err("the selected path is not a directory".into());
     }
-    let mut guard = ROOT.write().map_err(|_| "workspace state poisoned".to_string())?;
+    let mut guard = ROOT
+        .write()
+        .map_err(|_| "workspace state poisoned".to_string())?;
     *guard = Some(canonical.clone());
     Ok(canonical)
 }
@@ -166,25 +168,46 @@ pub fn resolve_writable_path(rel: &str) -> Result<PathBuf, String> {
 /// symlink checks. For a new file, canonicalize its nearest existing ancestor
 /// before appending the missing components. Refuse secret names and excluded directories.
 pub fn resolve_writable_in(root: &Path, rel: &str) -> Result<PathBuf, String> {
-    if rel.trim().is_empty() { return Err("missing file path".into()); }
+    if rel.trim().is_empty() {
+        return Err("missing file path".into());
+    }
     let input = Path::new(rel);
-    if input.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+    if input
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
         return Err("path traversal is not permitted".into());
     }
-    let candidate = if input.is_absolute() { input.to_path_buf() } else { root.join(input) };
+    let candidate = if input.is_absolute() {
+        input.to_path_buf()
+    } else {
+        root.join(input)
+    };
     let mut ancestor = candidate.clone();
     let mut missing = Vec::new();
     while !ancestor.exists() {
         // Dangling symlinks must not be treated as new regular files.
-        if std::fs::symlink_metadata(&ancestor).is_ok() { return Err("unresolved symlink".into()); }
+        if std::fs::symlink_metadata(&ancestor).is_ok() {
+            return Err("unresolved symlink".into());
+        }
         missing.push(ancestor.file_name().ok_or("invalid path")?.to_os_string());
-        if !ancestor.pop() { return Err("invalid file path".into()); }
+        if !ancestor.pop() {
+            return Err("invalid file path".into());
+        }
     }
     let mut resolved = ancestor.canonicalize().map_err(|e| e.to_string())?;
-    if !resolved.starts_with(root) { return Err("path is outside the workspace".into()); }
-    for component in missing.into_iter().rev() { resolved.push(component); }
-    let relative = resolved.strip_prefix(root).map_err(|_| "path outside workspace")?;
-    if relative.as_os_str().is_empty() { return Err("cannot edit the workspace root".into()); }
+    if !resolved.starts_with(root) {
+        return Err("path is outside the workspace".into());
+    }
+    for component in missing.into_iter().rev() {
+        resolved.push(component);
+    }
+    let relative = resolved
+        .strip_prefix(root)
+        .map_err(|_| "path outside workspace")?;
+    if relative.as_os_str().is_empty() {
+        return Err("cannot edit the workspace root".into());
+    }
     for component in relative.components() {
         let name = component.as_os_str().to_string_lossy();
         if is_forbidden_file(&name) || is_excluded_dir(&name) {

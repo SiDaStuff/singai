@@ -23,11 +23,24 @@ pub enum Environment {
 
 impl Environment {
     /// Parse an environment name string (`"development"` | `"production"`).
-    pub fn parse_env(s: &str) -> Self {
-        match s.to_ascii_lowercase().as_str() {
-            "production" | "prod" => Environment::Production,
-            _ => Environment::Development,
+    ///
+    /// Recognizes the explicit spellings `production`/`prod` and
+    /// `development`/`dev` (case-insensitive). Any other value is rejected by the
+    /// caller ([`Config::from_env`] panics on `None`) rather than silently
+    /// defaulting to development — a typo such as `SING_ENV=staging` must never
+    /// silently relax production security checks.
+    pub fn try_parse_env(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "production" | "prod" => Some(Environment::Production),
+            "development" | "dev" => Some(Environment::Development),
+            _ => None,
         }
+    }
+
+    /// Parse with a development default. Prefer [`Self::try_parse_env`] where the
+    /// value comes from an operator-supplied variable.
+    pub fn parse_env(s: &str) -> Self {
+        Self::try_parse_env(s).unwrap_or(Environment::Development)
     }
 
     pub fn as_str(&self) -> &'static str {
@@ -71,7 +84,7 @@ pub struct DatabaseConfig {
 }
 
 /// Email configuration.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct EmailConfig {
     /// Whether email delivery is enabled at all.
     pub enabled: bool,
@@ -80,6 +93,29 @@ pub struct EmailConfig {
     pub smtp_username: String,
     pub smtp_password: String,
     pub from_address: String,
+}
+
+impl std::fmt::Debug for EmailConfig {
+    /// Redacts the password so the config can be logged without leaking secrets.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EmailConfig")
+            .field("enabled", &self.enabled)
+            .field("smtp_host", &self.smtp_host)
+            .field("smtp_port", &self.smtp_port)
+            .field("smtp_username", &self.smtp_username)
+            .field("smtp_password", &redacted(&self.smtp_password))
+            .field("from_address", &self.from_address)
+            .finish()
+    }
+}
+
+/// A `"<redacted>"` marker for a non-empty secret, or `""` when unset.
+fn redacted(secret: &str) -> &'static str {
+    if secret.is_empty() {
+        "<unset>"
+    } else {
+        "<redacted>"
+    }
 }
 
 impl EmailConfig {
@@ -102,7 +138,7 @@ impl EmailConfig {
 /// only. It is never a shared credential for all users: the provider is only
 /// active for the one owner, and multi-user production integration stays
 /// disabled until an approved per-user authorization method exists.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct LogfareConfig {
     /// The owner's Bearer API key. `None` means the integration is off.
     pub api_key: Option<String>,
@@ -110,6 +146,19 @@ pub struct LogfareConfig {
     pub base_url: String,
     /// The model sent to the upstream API.
     pub default_model: String,
+}
+
+impl std::fmt::Debug for LogfareConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LogfareConfig")
+            .field(
+                "api_key",
+                &self.api_key.as_deref().map(redacted).unwrap_or("<unset>"),
+            )
+            .field("base_url", &self.base_url)
+            .field("default_model", &self.default_model)
+            .finish()
+    }
 }
 
 impl LogfareConfig {
@@ -132,7 +181,7 @@ impl LogfareConfig {
 /// FreeInference developer-only, API-key inference configuration — mirrors the
 /// Logfare setup. A single owner key activates the provider; it is never a shared
 /// credential and multi-user production use stays disabled.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct FreeInferenceConfig {
     /// The owner's Bearer API key. `None` means the integration is off.
     pub api_key: Option<String>,
@@ -159,8 +208,21 @@ impl FreeInferenceConfig {
     }
 }
 
+impl std::fmt::Debug for FreeInferenceConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FreeInferenceConfig")
+            .field(
+                "api_key",
+                &self.api_key.as_deref().map(redacted).unwrap_or("<unset>"),
+            )
+            .field("base_url", &self.base_url)
+            .field("default_model", &self.default_model)
+            .finish()
+    }
+}
+
 /// Tavily web-search configuration (used only by the `web_search` tool).
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct TavilyConfig {
     /// The Tavily API key. `None` = tool unavailable.
     pub api_key: Option<String>,
@@ -195,8 +257,27 @@ impl TavilyConfig {
     }
 }
 
+impl std::fmt::Debug for TavilyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TavilyConfig")
+            .field(
+                "api_key",
+                &self.api_key.as_deref().map(redacted).unwrap_or("<unset>"),
+            )
+            .field("base_url", &self.base_url)
+            .field("global_credit_limit", &self.global_credit_limit)
+            .field("per_user_credit_limit", &self.per_user_credit_limit)
+            .field("cache_ttl_seconds", &self.cache_ttl_seconds)
+            .field(
+                "allow_cache_when_exhausted",
+                &self.allow_cache_when_exhausted,
+            )
+            .finish()
+    }
+}
+
 /// The full application configuration.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Config {
     pub environment: Environment,
     pub bind_addr: std::net::SocketAddr,
@@ -228,6 +309,39 @@ pub struct Config {
     /// prompt to every enabled chat model, so a model is re-measured every
     /// `PROBES.len()` intervals without a burst of calls. Default 10 minutes.
     pub auto_probe_interval_secs: i64,
+}
+
+impl std::fmt::Debug for Config {
+    /// Redacts secret material (the credential master key) so this struct can be
+    /// logged safely; nested config structs redact their own secrets.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("environment", &self.environment)
+            .field("bind_addr", &self.bind_addr)
+            .field("database", &self.database)
+            .field("trial", &self.trial)
+            .field("session_ttl", &self.session_ttl)
+            .field("allowed_origins", &self.allowed_origins)
+            .field("app_base_url", &self.app_base_url)
+            .field("email", &self.email)
+            .field("logfare", &self.logfare)
+            .field("freeinference", &self.freeinference)
+            .field("tavily", &self.tavily)
+            .field(
+                "credential_master_key",
+                &if self.credential_master_key.is_some() {
+                    "<redacted>"
+                } else {
+                    "<unset>"
+                },
+            )
+            .field("max_body_bytes", &self.max_body_bytes)
+            .field("provider_timeout", &self.provider_timeout)
+            .field("upload", &self.upload)
+            .field("auto_probe_enabled", &self.auto_probe_enabled)
+            .field("auto_probe_interval_secs", &self.auto_probe_interval_secs)
+            .finish()
+    }
 }
 
 /// Bounded, in-memory-only upload limits. Nothing here is ever persisted.
@@ -296,11 +410,28 @@ impl Config {
     /// Panics with a helpful message for missing production-required settings so
     /// failures are loud rather than a silent misconfiguration.
     pub fn from_env() -> Self {
-        let environment = Environment::parse_env(
-            &env::var("SING_ENV")
-                .or_else(|_| env::var("ENVIRONMENT")) // common CI var
-                .unwrap_or_else(|_| "development".to_string()),
-        );
+        let raw_env = env::var("SING_ENV")
+            .or_else(|_| env::var("ENVIRONMENT")) // common CI var
+            // Debug builds default to development; release builds require an
+            // explicit value so a production deploy can never silently boot in the
+            // relaxed development mode by forgetting to set SING_ENV.
+            .unwrap_or_else(|_| {
+                if cfg!(debug_assertions) {
+                    "development".to_string()
+                } else {
+                    panic!(
+                        "SING_ENV must be explicitly set to 'production' (or 'development') in a \
+                         release build; it is unset. Refusing to guess."
+                    )
+                }
+            });
+        let environment = Environment::try_parse_env(&raw_env).unwrap_or_else(|| {
+            panic!(
+                "SING_ENV='{raw_env}' is not recognized. Use 'production' or 'development' \
+                 (unrecognized values are rejected so a typo cannot quietly disable production \
+                 security checks)."
+            )
+        });
 
         let bind_addr: std::net::SocketAddr = env::var("SING_BIND_ADDR")
             .unwrap_or_else(|_| "127.0.0.1:8080".to_string())
@@ -529,6 +660,32 @@ mod tests {
             err.contains("openssl rand -hex 32"),
             "should suggest generation"
         );
+    }
+
+    #[test]
+    fn environment_parsing_is_strict() {
+        // Explicit spellings parse both ways (case/whitespace tolerant).
+        assert_eq!(
+            Environment::try_parse_env("production"),
+            Some(Environment::Production)
+        );
+        assert_eq!(
+            Environment::try_parse_env("  PROD "),
+            Some(Environment::Production)
+        );
+        assert_eq!(
+            Environment::try_parse_env("development"),
+            Some(Environment::Development)
+        );
+        assert_eq!(
+            Environment::try_parse_env("dev"),
+            Some(Environment::Development)
+        );
+        // Unknown / typo'd values are rejected (fail closed), not silently treated
+        // as development.
+        assert_eq!(Environment::try_parse_env("staging"), None);
+        assert_eq!(Environment::try_parse_env("live"), None);
+        assert_eq!(Environment::try_parse_env(""), None);
     }
 
     #[test]

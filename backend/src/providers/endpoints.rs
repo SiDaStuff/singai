@@ -188,6 +188,8 @@ pub const OPERATIONS: &[&str] = &[
     "image_to_image",
     "image_variation",
     "vision",
+    // OpenAI-compatible `/v1/audio/transcriptions` (Whisper-style, multipart).
+    "audio_transcription",
 ];
 
 /// The built-in request path for an operation. Used when an endpoint does not
@@ -199,6 +201,7 @@ pub fn default_operation_path(op: &str) -> &'static str {
         "image_variation" => "/images/variations",
         // Vision is a chat-completions call with an image content part.
         "vision" | "chat" => "/chat/completions",
+        "audio_transcription" => "/audio/transcriptions",
         _ => "/chat/completions",
     }
 }

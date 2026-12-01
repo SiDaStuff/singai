@@ -1,0 +1,140 @@
+// Camera capture modal: requests camera permission, shows a live preview, and
+// captures a still to a Blob. Desktop + mobile web; in the Tauri WebView the
+// Android platform grants camera permission via the standard WebView prompt.
+import { useEffect, useRef, useState } from 'react'
+import { Camera, RefreshCw, X } from 'lucide-react'
+
+interface CameraCaptureModalProps {
+  open: boolean
+  onClose: () => void
+  /** Receives the captured still as a PNG Blob. */
+  onCapture: (blob: Blob) => void
+}
+
+export function CameraCaptureModal({ open, onClose, onCapture }: CameraCaptureModalProps) {
+  const videoRef = useRef<HTMLVideoElement>(null)
+  const canvasRef = useRef<HTMLCanvasElement>(null)
+  const streamRef = useRef<MediaStream | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [facing, setFacing] = useState<'user' | 'environment'>('environment')
+
+  const stopStream = () => {
+    streamRef.current?.getTracks().forEach((t) => t.stop())
+    streamRef.current = null
+  }
+
+  useEffect(() => {
+    if (!open) return
+    let cancelled = false
+    const start = async () => {
+      setError(null)
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: facing, width: { ideal: 1920 }, height: { ideal: 1080 } },
+          audio: false,
+        })
+        if (cancelled) {
+          stream.getTracks().forEach((t) => t.stop())
+          return
+        }
+        streamRef.current = stream
+        if (videoRef.current) {
+          videoRef.current.srcObject = stream
+          void videoRef.current.play().catch(() => undefined)
+        }
+      } catch (e) {
+        const name = (e as DOMException)?.name
+        if (name === 'NotAllowedError') setError('Camera permission was denied. Allow camera access and try again.')
+        else if (name === 'NotFoundError') setError('No camera was found on this device.')
+        else setError('Could not start the camera.')
+      }
+    }
+    void start()
+    return () => {
+      cancelled = true
+      stopStream()
+    }
+  }, [open, facing])
+
+  const capture = () => {
+    const video = videoRef.current
+    const canvas = canvasRef.current
+    if (!video || !canvas || video.videoWidth === 0) return
+    canvas.width = video.videoWidth
+    canvas.height = video.videoHeight
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return
+    ctx.drawImage(video, 0, 0)
+    canvas.toBlob(
+      (blob) => {
+        if (blob) onCapture(blob)
+        stopStream()
+        onClose()
+      },
+      'image/png',
+      0.92,
+    )
+  }
+
+  if (!open) return null
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" data-testid="camera-modal">
+      <div className="w-full max-w-lg rounded-2xl border border-surface-3 bg-surface-0 p-3 shadow-2xl">
+        <div className="mb-2 flex items-center justify-between px-1">
+          <span className="text-sm font-medium text-ink-800">Take a photo</span>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setFacing((f) => (f === 'user' ? 'environment' : 'user'))}
+              title="Switch camera"
+              className="rounded-lg p-1.5 text-ink-500 hover:bg-surface-2 hover:text-ink-800"
+              data-testid="camera-switch"
+            >
+              <RefreshCw size={15} />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                stopStream()
+                onClose()
+              }}
+              className="rounded-lg p-1.5 text-ink-500 hover:bg-surface-2 hover:text-ink-800"
+              aria-label="Close camera"
+            >
+              <X size={16} />
+            </button>
+          </div>
+        </div>
+        {error ? (
+          <div className="flex h-64 items-center justify-center rounded-xl bg-surface-1 px-4 text-center text-[12.5px] text-ink-500">
+            {error}
+          </div>
+        ) : (
+          <video
+            ref={videoRef}
+            playsInline
+            muted
+            className="h-64 w-full rounded-xl bg-black object-cover"
+            data-testid="camera-preview"
+          />
+        )}
+        <div className="mt-3 flex justify-center">
+          <button
+            type="button"
+            onClick={capture}
+            disabled={!!error}
+            className="inline-flex items-center gap-2 rounded-full bg-brand-600 px-5 py-2 text-sm font-medium text-white transition-colors hover:bg-brand-700 disabled:opacity-50"
+            data-testid="camera-capture"
+          >
+            <Camera size={16} />
+            Capture
+          </button>
+        </div>
+        <canvas ref={canvasRef} hidden />
+      </div>
+    </div>
+  )
+}
+
+/** A canvas snapshot helper shared with the mic recorder's waveform (unused
+ *  there today) — kept minimal; not exported. */

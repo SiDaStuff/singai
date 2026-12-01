@@ -1,4 +1,4 @@
-import { AlertTriangle, BrainCircuit, Check, Copy, FileText, Pencil, RefreshCw } from 'lucide-react'
+import { AlertTriangle, BrainCircuit, Check, Copy, FileText, Pencil, RefreshCw, ThumbsDown, ThumbsUp } from 'lucide-react'
 import { useState } from 'react'
 import { Markdown } from './Markdown'
 import { SingAIMark } from './SingAILogo'
@@ -13,6 +13,9 @@ import { useStoredImages } from '../lib/useStoredImages'
 /** Download a cross-origin remote image by fetching it to a blob + object URL
  *  (revoked after use). Local/data URLs use the plain `download` attribute. */
 function downloadRemote(url: string, filename: string): void {
+  // Only fetch/open http(s) or data URLs — never a model-supplied javascript:/
+  // vbscript: or other scheme (defense in depth; <img> normally blocks these).
+  if (!/^(https?:|data:|blob:)/i.test(url)) return
   void (async () => {
     try {
       const res = await fetch(url, { credentials: 'omit' })
@@ -120,11 +123,13 @@ interface MessageBubbleProps {
   onAskUserAnswer?: (pendingId: string, answer: string) => void
   /** Open the full-screen image viewer for the assistant's output image at index. */
   onOpenLightbox?: (index: number) => void
-  /** Perform a media action (edit this image, use as reference, delete version). */
-  onImageAction?: (index: number, action: 'edit' | 'reference' | 'delete') => void
+  /** Rate this assistant response (like/dislike → admin analytics). */
+  onFeedback?: (rating: 'like' | 'dislike') => void
+  /** The message's current rating, if the user gave one. */
+  feedback?: 'like' | 'dislike'
 }
 
-export function MessageBubble({ message, mediaAccountId, streaming, activityGroups, turnSegments, lastEventAt, onViewSubagent, onRegenerate, canRegenerate, onThinkMore, onEditMessage, onContinue, onAskUserAnswer, onOpenLightbox, onImageAction }: MessageBubbleProps) {
+export function MessageBubble({ message, mediaAccountId, streaming, activityGroups, turnSegments, lastEventAt, onViewSubagent, onRegenerate, canRegenerate, onThinkMore, onEditMessage, onContinue, onAskUserAnswer, onOpenLightbox, onFeedback, feedback }: MessageBubbleProps) {
   const [copied, setCopied] = useState(false)
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState('')
@@ -421,18 +426,6 @@ export function MessageBubble({ message, mediaAccountId, streaming, activityGrou
                     </figcaption>
                   )}
                   <div className="absolute bottom-2 right-2 flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100">
-                    {onImageAction && (
-                      <button
-                        onClick={(e) => {
-                          e.preventDefault()
-                          onImageAction(i, 'edit')
-                        }}
-                        className="rounded-md bg-black/60 px-2 py-1 text-[11px] font-medium text-white hover:bg-black/75"
-                        title="Edit this image"
-                      >
-                        Edit
-                      </button>
-                    )}
                     <a
                       href={src}
                       download={`sing-ai-image-${i + 1}.png`}
@@ -567,6 +560,32 @@ export function MessageBubble({ message, mediaAccountId, streaming, activityGrou
             >
               <BrainCircuit size={12} /> Think
             </button>
+          )}
+          {onFeedback && !streaming && !isEmpty && (
+            <>
+              <button
+                onClick={() => onFeedback('like')}
+                className={`inline-flex items-center rounded-md px-1.5 py-1 text-[11px] font-medium transition-colors hover:bg-surface-2 ${
+                  feedback === 'like' ? 'text-emerald-600' : 'text-ink-400 hover:text-ink-700'
+                }`}
+                title="Good response"
+                aria-pressed={feedback === 'like'}
+                data-testid="feedback-like"
+              >
+                <ThumbsUp size={12} />
+              </button>
+              <button
+                onClick={() => onFeedback('dislike')}
+                className={`inline-flex items-center rounded-md px-1.5 py-1 text-[11px] font-medium transition-colors hover:bg-surface-2 ${
+                  feedback === 'dislike' ? 'text-red-600' : 'text-ink-400 hover:text-ink-700'
+                }`}
+                title="Poor response"
+                aria-pressed={feedback === 'dislike'}
+                data-testid="feedback-dislike"
+              >
+                <ThumbsDown size={12} />
+              </button>
+            </>
           )}
         </div>
       </div>

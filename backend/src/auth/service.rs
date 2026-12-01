@@ -295,13 +295,16 @@ impl AuthService {
         let email = normalize_email(email)?;
         let user = self.user_by_email(&email).await?;
 
-        if user.status == "suspended" {
-            return Err(ApiError::forbidden("account is suspended"));
-        }
-
+        // Verify the password BEFORE revealing account state: checking suspension
+        // first would let an unauthenticated caller distinguish "suspended
+        // (exists)" from "unknown email" without knowing the password.
         let stored_hash = self.password_hash_for(user.id).await?;
         if !password::verify_password(password, &stored_hash) {
             return Err(ApiError::unauthorized("invalid email or password"));
+        }
+
+        if user.status == "suspended" {
+            return Err(ApiError::forbidden("account is suspended"));
         }
 
         // Rotate to a new user_limits row & update last-activity implicitly via session.
@@ -546,6 +549,15 @@ impl AuthService {
         let raw = tokens::generate_token();
         let hash = tokens::hash_token(&raw);
         let expires = now_unix() + 3600;
+
+        // Supersede any earlier unused reset tokens for this user so a previously
+        // emailed link cannot still reset the password, and the table cannot grow
+        // without bound across repeated requests.
+        sqlx::query("DELETE FROM password_resets WHERE user_id = ? AND used_at IS NULL")
+            .bind(user.id)
+            .execute(&self.db)
+            .await
+            .map_err(|_| ApiError::internal())?;
 
         sqlx::query("INSERT INTO password_resets (user_id, token_hash, expires_at, created_at) VALUES (?, ?, ?, ?)")
             .bind(user.id)

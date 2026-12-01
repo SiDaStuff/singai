@@ -15,6 +15,7 @@ const HomePage = lazy(() => import('./pages/HomePage').then((m) => ({ default: m
 const AdminPage = lazy(() => import('./pages/AdminPage').then((m) => ({ default: m.AdminPage })))
 const TermsPage = lazy(() => import('./pages/TermsPage').then((m) => ({ default: m.TermsPage })))
 const PrivacyPage = lazy(() => import('./pages/PrivacyPage').then((m) => ({ default: m.PrivacyPage })))
+const SupportPage = lazy(() => import('./pages/SupportPage').then((m) => ({ default: m.SupportPage })))
 const UsernamePromptModal = lazy(() => import('./components/UsernamePromptModal').then((m) => ({ default: m.UsernamePromptModal })))
 const OnboardingFlow = lazy(() => import('./components/OnboardingFlow').then((m) => ({ default: m.OnboardingFlow })))
 
@@ -44,6 +45,7 @@ function Screens() {
   // Public legal pages don't require auth.
   if (route === 'terms') return <TermsPage />
   if (route === 'privacy') return <PrivacyPage />
+  if (route === 'support') return <SupportPage />
   if (route === 'home') return <HomePage />
 
   // Unauthenticated visitors land on the public HomePage by default;

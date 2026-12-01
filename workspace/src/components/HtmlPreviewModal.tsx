@@ -92,10 +92,31 @@ export function HtmlPreviewModal({
       + '</pre>'
   }, [kind, content])
 
-  /** Open the document in a real top-level tab (full fidelity, real origin
-   *  semantics). Uses a blob URL so nothing is uploaded anywhere. */
+  /** Open the document in a real top-level tab (full fidelity). Uses a blob URL
+   *  so nothing is uploaded anywhere.
+   *
+   *  SECURITY: a blob: page opened from the app inherits the app's ORIGIN, so
+   *  agent HTML would otherwise run same-origin (reaching `window.opener`, the
+   *  auth cookie, IndexedDB). We open a static wrapper that renders the document
+   *  inside a sandboxed iframe (opaque origin, no `allow-same-origin`), so the
+   *  document can never reach the app origin even in the top-level tab. */
   const openInTab = () => {
-    const blob = new Blob([kind === 'html' ? content : srcDoc], { type: 'text/html' })
+    const doc = kind === 'html' ? content : srcDoc
+    const escaped = doc
+      .replace(/&/g, '&amp;')
+      .replace(/"/g, '&quot;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+    const wrapper =
+      '<!doctype html><meta charset="utf-8"><title>' +
+      escapeHtml(name) +
+      '</title><style>html,body{margin:0;height:100%;background:#fff}' +
+      'iframe{display:block;width:100%;height:100%;border:0}</style>' +
+      '<iframe sandbox="allow-scripts allow-forms allow-modals allow-popups allow-downloads" ' +
+      'referrerpolicy="no-referrer" srcdoc="' +
+      escaped +
+      '"></iframe>'
+    const blob = new Blob([wrapper], { type: 'text/html' })
     const url = URL.createObjectURL(blob)
     window.open(url, '_blank', 'noopener,noreferrer')
     setTimeout(() => URL.revokeObjectURL(url), 60_000)

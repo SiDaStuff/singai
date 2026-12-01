@@ -230,7 +230,10 @@ impl Default for AutoRouterConfig {
             soft_sort_penalty: 0,
             max_candidates: 0,
             require_configured_provider: true,
-            allow_text_fallback_for_images: true,
+            // NEVER silently send an image to a text-only model: if no vision
+            // model is available, Auto must fail with a clear capability error
+            // rather than degrading to a model that cannot see the image.
+            allow_text_fallback_for_images: false,
             prefer_recent_model: false,
             recent_model_bonus: 0,
             context_tiebreak: true,
@@ -1162,6 +1165,24 @@ mod tests {
         let ranked = rank(&models, &ctx);
         assert_eq!(ranked[0].model_identifier, "see-2");
         assert_eq!(ranked.len(), 1);
+    }
+
+    #[test]
+    fn image_turn_with_no_vision_model_returns_empty_not_text_fallback() {
+        // Only a text-only model is available, but the turn carries an image.
+        // Auto must NOT silently route it to the text model — it returns an empty
+        // ranking so the caller reports a clear capability error.
+        let models = vec![fast(1, 1)];
+        let ctx = AutoContext {
+            has_images: true,
+            effort: Some("medium".into()),
+            ..Default::default()
+        };
+        let ranked = rank(&models, &ctx);
+        assert!(
+            ranked.is_empty(),
+            "a vision turn must never select a text-only model"
+        );
     }
 
     #[test]

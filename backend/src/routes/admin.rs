@@ -916,9 +916,12 @@ async fn set_tool_enabled(
     Json(body): Json<EnabledReq>,
 ) -> Result<StatusCode, ApiError> {
     require_admin(&user)?;
-    let svc = AdminService::new(state.db);
+    let svc = AdminService::new(state.db.clone());
     svc.set_tool_enabled(user.id, &tool_id, body.enabled)
         .await?;
+    // Apply the kill-switch immediately: the registry caches global tool state
+    // once at startup, so without this the toggle only takes effect on restart.
+    state.tools.reload_tool_states(&state.db).await;
     Ok(StatusCode::OK)
 }
 

@@ -1162,16 +1162,22 @@ fn run_tool_loop(
         // ------------------------------------------------------------------
         // The tool loop
         // ------------------------------------------------------------------
-        // Effort-mode approach guidance: pushed ONCE as a System message so the model
-        // knows HOW to approach this turn (low = fast/minimal, medium = balanced,
-        // high = thorough/plan, ultra = multi-stage). Simple questions still get
-        // direct answers per the phrasing; this changes strategy, not forced tooling.
+        // Effort-mode approach guidance: MERGED into the leading system message (not
+        // a second System row) so the model knows HOW to approach this turn while
+        // every provider sees exactly one leading system message. Some providers
+        // (blablador/Jupyter) reject any message before the first system or more
+        // than one system row ("System message must be at the beginning").
         let mode_frame = effort_mode_instruction(reasoning_effort.as_deref());
         if !mode_frame.is_empty() {
-            // Insert at the FRONT (as leading system guidance) so the user's current
-            // message stays the LAST message — the mock provider's tool-decision and
-            // many downstream consumers rely on `messages.last()` being the user turn.
-            messages.insert(0, ChatMessage::new(ChatRole::System, mode_frame));
+            if let Some(first) = messages.first_mut() {
+                if first.role == ChatRole::System {
+                    first.content = format!("{}\n\n{}", mode_frame, first.content);
+                } else {
+                    messages.insert(0, ChatMessage::new(ChatRole::System, mode_frame));
+                }
+            } else {
+                messages.push(ChatMessage::new(ChatRole::System, mode_frame));
+            }
         }
         loop {
             // Cancellation propagates to every provider pass.
@@ -1364,7 +1370,7 @@ fn run_tool_loop(
                             saw_thinking = true;
                             pass_saw_thinking = true;
                         }
-                        yield Ok(Event::default().event("thinking").data(text));
+                        yield Ok(Event::default().event("thinking").data(sse_safe(&text)));
                     }
                     Ok(StreamEvent::Delta(text)) => {
                         if pass_first_delta.is_none() {
@@ -1393,7 +1399,7 @@ fn run_tool_loop(
                         // REPLACES the answer instead of appending to it.
                         pass_accumulated.push_str(&text);
                         pass_output_chars += text.chars().count() as u64;
-                        yield Ok(Event::default().event("delta").data(text));
+                        yield Ok(Event::default().event("delta").data(sse_safe(&text)));
                     }
                     Ok(StreamEvent::ToolCall(call)) => {
                         calls_this_pass.push(call);
@@ -1661,12 +1667,43 @@ fn run_tool_loop(
                 // MAX_COMPLETION_PROMPTS either way.
                 let just_primed = activated_capability_this_turn || declared_execution_this_turn;
                 let textual = pass_accumulated.trim();
+                // Judge completeness against the DELIVERED answer (`accumulated`),
+                // which is this pass's text when it wrote one, else the previous
+                // answer. Using only this pass's fragment wrongly nudged a turn
+                // whose full answer was already complete (e.g. a pass that wrote a
+                // short transitional line after the real answer, or a reasoning
+                // pass split from the answer). This is what produced spurious
+                // "Continuing the work" after a finished response.
+                let delivered = accumulated.trim();
+                let assess = if textual.is_empty() { delivered } else { textual };
+                // The best COMPLETE substantive answer seen anywhere this turn. If
+                // one exists, the turn has already answered the user and must not be
+                // nudged merely because a later pass emitted a short transitional
+                // line ("Would you like me to…", "Anything else?"). This is the
+                // spurious "Continuing the work" after a finished response.
+                let best_final = {
+                    let is_final = |s: &str| -> bool {
+                        s.chars().count() >= SUBSTANTIVE_ANSWER_MIN
+                            && s
+                                .chars()
+                                .rev()
+                                .find(|c| !c.is_whitespace())
+                                .map(|c| {
+                                    matches!(
+                                        c,
+                                        '.' | '!' | '?' | '\u{2026}' | ')' | ']' | '}' | '"' | '*' | '`' | ':' | ';'
+                                    )
+                                })
+                                .unwrap_or(false)
+                    };
+                    is_final(delivered) || is_final(textual)
+                };
                 // A complete answer may end on terminal punctuation OR on a
                 // closing delimiter (a parenthesis, bracket, quote, emphasis mark,
                 // or code fence). Treating ")" or "*" as unfinished nudged the model
                 // to restate an already-complete answer, which is what produced the
                 // duplicated responses the user reported.
-                let ended_complete = textual
+                let ended_complete = assess
                     .chars()
                     .rev()
                     .find(|c| !c.is_whitespace())
@@ -1678,10 +1715,27 @@ fn run_tool_loop(
                     })
                     .unwrap_or(false);
                 let short_or_unfinished =
-                    textual.chars().count() < SUBSTANTIVE_ANSWER_MIN || !ended_complete;
-                let normal_transitional = produced_work
+                    assess.chars().count() < SUBSTANTIVE_ANSWER_MIN || !ended_complete;
+                // Never nudge when a complete, substantive answer already exists.
+                let delivered_answer_is_final = best_final;
+                let normal_transitional = !delivered_answer_is_final
+                    && produced_work
                     && completion_prompts < MAX_COMPLETION_PROMPTS
                     && short_or_unfinished;
+                tracing::debug!(
+                    textual_chars = textual.chars().count(),
+                    delivered_chars = delivered.chars().count(),
+                    assess_is_delivered = textual.is_empty(),
+                    ended_complete,
+                    delivered_answer_is_final,
+                    produced_work,
+                    completion_prompts,
+                    pass_saw_thinking,
+                    normal_transitional,
+                    primed_transitional_hint = just_primed && !produced_work,
+                    textual_tail = %assess.chars().rev().take(12).collect::<String>().chars().rev().collect::<String>(),
+                    "completion decision"
+                );
                 let primed_transitional = just_primed
                     && completion_prompts < MAX_COMPLETION_PROMPTS
                     && !produced_work;
@@ -2165,7 +2219,7 @@ fn run_tool_loop(
                                 let url = img.get("url").and_then(serde_json::Value::as_str);
                                 let b64 = img.get("b64_json").and_then(serde_json::Value::as_str);
                                 if let Some(u) = url {
-                                    yield Ok(Event::default().event("image").data(u));
+                                    yield Ok(Event::default().event("image").data(sse_safe(u)));
                                 } else if let Some(b) = b64 {
                                     // Carry the MIME so the client builds a correct
                                     // data URL (the provider may return JPEG, not PNG).
@@ -2335,12 +2389,12 @@ fn run_tool_loop(
                     }
                     match ev {
                         Ok(StreamEvent::Thinking(t)) => {
-                            yield Ok(Event::default().event("thinking").data(t));
+                            yield Ok(Event::default().event("thinking").data(sse_safe(&t)));
                         }
                         Ok(StreamEvent::Delta(t)) => {
                             accumulated.push_str(&t);
                             concluding_out_chars += t.chars().count() as u64;
-                            yield Ok(Event::default().event("delta").data(t));
+                            yield Ok(Event::default().event("delta").data(sse_safe(&t)));
                         }
                         Ok(StreamEvent::Done { input_tokens: it, output_tokens: ot, reasoning_tokens: rt, cached_input_tokens: ct, finish_reason: fr }) => {
                             input_tokens = it.map(|v| v as i64);
@@ -2457,7 +2511,7 @@ fn run_tool_loop(
                             // candidate replacement, not an addition to the answer.
                             Ok(StreamEvent::Delta(text)) => stage_text.push_str(&text),
                             Ok(StreamEvent::Thinking(t)) => {
-                                yield Ok(Event::default().event("thinking").data(t));
+                                yield Ok(Event::default().event("thinking").data(sse_safe(&t)));
                             }
                             Ok(StreamEvent::ToolCall(call)) => stage_calls.push(call),
                             Ok(StreamEvent::Done { input_tokens: it, output_tokens: ot, reasoning_tokens: rt, cached_input_tokens: ct, finish_reason: fr }) => {
@@ -2655,7 +2709,7 @@ fn run_tool_loop(
                             // Buffered, not streamed — a replacement, not an append.
                             Ok(StreamEvent::Delta(text)) => stage_text.push_str(&text),
                             Ok(StreamEvent::Thinking(t)) => {
-                                yield Ok(Event::default().event("thinking").data(t));
+                                yield Ok(Event::default().event("thinking").data(sse_safe(&t)));
                             }
                             Ok(StreamEvent::Done { input_tokens: it, output_tokens: ot, reasoning_tokens: rt, cached_input_tokens: ct, finish_reason: fr }) => {
                                 input_tokens = it.map(|v| v as i64);
@@ -2870,8 +2924,21 @@ fn run_tool_loop(
     }
 }
 
-/// Parse a tool's raw arguments JSON; on malformed input return an empty object
-/// so the registry's own validation reports a precise error.
+/// Make a string safe to pass to `axum::response::sse::Event::data` as a single
+/// SSE field. Axum's `field()` asserts the value contains no `\r` or `\n` and
+/// panics otherwise — and `Event::data` only splits on `\n`, so a bare `\r`
+/// (carriage return) reaching `data()` would panic the whole process. Provider
+/// output is untrusted, so we normalize CRLF/CR to `\n` at the source (before it
+/// is also buffered into the answer), preserving line structure while removing
+/// every carriage return. Newlines are then split into separate `data:` lines by
+/// axum, which is correct SSE.
+fn sse_safe(text: &str) -> String {
+    if !text.contains('\r') {
+        return text.to_string();
+    }
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
 /// True when `text` reads as a FINISHED thought (ends on terminal punctuation or a
 /// closing delimiter). Used to tell a restatement (replace the previous pass) from
 /// a continuation (append to it) after a completion nudge.

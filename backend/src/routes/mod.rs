@@ -3,6 +3,7 @@
 pub mod admin;
 pub mod auth;
 pub mod chat;
+pub mod feedback;
 pub mod meta;
 pub mod tools;
 
@@ -15,6 +16,7 @@ pub fn api_router() -> Router<AppState> {
     Router::new()
         .merge(auth::router())
         .merge(chat::router())
+        .merge(feedback::router())
         .merge(admin::router())
         .merge(tools::router())
         .merge(meta::router())

@@ -20,8 +20,10 @@ WorkingDirectory=/opt/sing-ai
 # The binary reads config from these environment variables.
 Environment=SING_ENV=production
 Environment=SING_DATA_DIR=/var/lib/sing-ai
-# Credentialed CORS: the frontend origin (Cloudflare Pages).
-Environment=SING_ALLOWED_ORIGINS=https://singai.singdevelopments.com
+# Credentialed CORS: the web app origin (Cloudflare Pages) plus the packaged
+# desktop (Tauri) webview origins. Without the Tauri hosts the desktop shell's
+# cross-site fetches (login, chat) are blocked by CORS in production.
+Environment=SING_ALLOWED_ORIGINS=https://singai.singdevelopments.com,http://tauri.localhost,https://tauri.localhost,tauri://localhost
 # DO NOT rely on dotenv in production. Sensitive secrets (the credential
 # master key, SMTP password) MUST come from the EnvironmentFile below, which is
 # root-only and not part of the repository.

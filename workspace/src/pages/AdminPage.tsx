@@ -2,6 +2,8 @@ import { useEffect, useMemo, useState } from 'react'
 import { ArrowLeft, Search, Shield } from 'lucide-react'
 import {
   adminApi,
+  supportApi,
+  feedbackApi,
   formatDateTime,
   formatRelativeTime,
   type AdminEndpoint,
@@ -11,7 +13,9 @@ import {
   type AdminTool,
   type AdminUserRow,
   type AuditRow,
+  type FeedbackSummary,
   type LimitPatch,
+  type SupportMessage,
 } from '../lib/api'
 import { useAuth } from '../lib/auth'
 import { ThemeToggle } from '../components/AuthShell'
@@ -24,7 +28,7 @@ import { errorMessage, useMutation } from '../lib/mutation'
 import { useToast } from '../lib/toast'
 import { useConfirm } from '../lib/confirm'
 
-type Tab = 'overview' | 'users' | 'models' | 'endpoints' | 'usage' | 'tools' | 'auto' | 'audit'
+type Tab = 'overview' | 'users' | 'models' | 'endpoints' | 'usage' | 'tools' | 'auto' | 'audit' | 'support'
 
 export function AdminPage() {
   const { user } = useAuth()
@@ -69,6 +73,7 @@ export function AdminPage() {
               ['tools', 'Tools'],
               ['auto', 'Auto'],
               ['audit', 'Audit'],
+              ['support', 'Support'],
             ] as [Tab, string][]
           ).map(([key, label]) => (
             <button
@@ -92,6 +97,7 @@ export function AdminPage() {
         {tab === 'tools' && <ToolsTab />}
         {tab === 'auto' && <AutoTab />}
         {tab === 'audit' && <AuditTab />}
+        {tab === 'support' && <SupportInbox />}
       </main>
     </div>
   )
@@ -130,6 +136,7 @@ function OverviewTab() {
         <BarList title="Requests per model" data={stats.requests_per_model} />
         <BarList title="Requests per provider" data={stats.requests_per_provider} />
       </div>
+      <FeedbackSummaryCard />
       <div className="rounded-xl border border-surface-2 bg-surface-1 p-4">
         <div className="text-sm font-medium text-ink-900">Recent activity</div>
         <div className="mt-3 space-y-1.5">
@@ -1083,6 +1090,158 @@ function AuditTab() {
           )}
         </tbody>
       </table>
+    </div>
+  )
+}
+// ------------------------------------------------------------------ Support inbox
+// User support messages (POST /api/support from the public Support page).
+
+function SupportInbox() {
+  const toast = useToast()
+  const confirm = useConfirm()
+  const [status, setStatus] = useState<'open' | 'resolved' | 'dismissed'>('open')
+  const [rows, setRows] = useState<SupportMessage[]>([])
+  const [loading, setLoading] = useState(true)
+  const [err, setErr] = useState<string | null>(null)
+  const [notes, setNotes] = useState<Record<number, string>>({})
+
+  const refresh = () => {
+    setLoading(true)
+    supportApi
+      .list(status)
+      .then((r) => setRows(r.messages ?? []))
+      .catch((e) => setErr(errorMessage(e)))
+      .finally(() => setLoading(false))
+  }
+  useEffect(refresh, [status])
+
+  const resolve = async (id: number, next: 'resolved' | 'dismissed') => {
+    const note = notes[id]?.trim() || undefined
+    if (next === 'dismissed' && !note) {
+      const ok = await confirm('Dismiss without a note? The user will see the message as dismissed without an admin reply.')
+      if (!ok) return
+    }
+    try {
+      await supportApi.resolve(id, next, note)
+      toast.success(next === 'resolved' ? 'Marked resolved.' : 'Dismissed.')
+      refresh()
+    } catch (e) {
+      toast.error(errorMessage(e))
+    }
+  }
+
+  return (
+    <section className="flex flex-col gap-3" data-testid="support-inbox">
+      <div className="flex items-center justify-between">
+        <h2 className="text-sm font-semibold text-ink-700">Support inbox</h2>
+        <div className="flex gap-1">
+          {(['open', 'resolved', 'dismissed'] as const).map((s) => (
+            <button
+              key={s}
+              onClick={() => setStatus(s)}
+              className={`rounded-lg px-2.5 py-1 text-[12px] font-medium capitalize ${
+                status === s ? 'bg-surface-2 text-ink-900' : 'text-ink-500 hover:bg-surface-2/60'
+              }`}
+              data-testid={`support-tab-${s}`}
+            >
+              {s}
+            </button>
+          ))}
+        </div>
+      </div>
+      {loading ? (
+        <p className="text-sm text-ink-400">Loading…</p>
+      ) : err ? (
+        <p className="text-sm text-red-600">{err}</p>
+      ) : rows.length === 0 ? (
+        <p className="text-sm text-ink-400">No {status} messages.</p>
+      ) : (
+        <div className="flex flex-col gap-2">
+          {rows.map((m) => (
+            <div key={m.id} className="rounded-xl border border-surface-3 bg-surface-0 p-3.5" data-testid={`support-row-${m.id}`}>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <span className="text-[13px] font-medium text-ink-900">{m.subject}</span>
+                  <span className="ml-2 text-[11.5px] text-ink-400">
+                    from {m.username || `user #${m.user_id}`} · {new Date(m.created_at * 1000).toLocaleString()}
+                  </span>
+                </div>
+                <div className="flex gap-1.5">
+                  <button
+                    onClick={() => void resolve(m.id, 'resolved')}
+                    className="rounded-lg bg-emerald-600 px-2.5 py-1 text-[11.5px] font-medium text-white hover:bg-emerald-500"
+                    data-testid={`support-resolve-${m.id}`}
+                  >
+                    Resolve
+                  </button>
+                  <button
+                    onClick={() => void resolve(m.id, 'dismissed')}
+                    className="rounded-lg border border-surface-3 px-2.5 py-1 text-[11.5px] font-medium text-ink-500 hover:bg-surface-2"
+                    data-testid={`support-dismiss-${m.id}`}
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              </div>
+              <p className="mt-1.5 whitespace-pre-wrap text-[12.5px] leading-relaxed text-ink-600">{m.body}</p>
+              {m.admin_note && (
+                <p className="mt-1.5 rounded-lg bg-surface-2 px-2.5 py-1.5 text-[12px] text-ink-700">
+                  <span className="font-semibold">Note:</span> {m.admin_note}
+                </p>
+              )}
+              <input
+                value={notes[m.id] ?? ''}
+                onChange={(e) => setNotes((p) => ({ ...p, [m.id]: e.target.value }))}
+                placeholder="Reply note shown to the user (optional)"
+                className="mt-2 w-full rounded-lg border border-surface-3 bg-surface-1 px-2.5 py-1.5 text-[12.5px] text-ink-900 outline-none focus:border-brand-400"
+                data-testid={`support-note-${m.id}`}
+              />
+            </div>
+          ))}
+        </div>
+      )}
+    </section>
+  )
+}
+
+// ------------------------------------------------------------------ Feedback card
+// Like/dislike aggregate from message_feedback (users rate responses in chat).
+
+function FeedbackSummaryCard() {
+  const [summary, setSummary] = useState<FeedbackSummary | null>(null)
+  useEffect(() => {
+    feedbackApi
+      .summary()
+      .then(setSummary)
+      .catch(() => undefined)
+  }, [])
+  if (!summary) return null
+  const total = summary.likes + summary.dislikes
+  if (total === 0) return null
+  const pct = Math.round((summary.likes / total) * 100)
+  return (
+    <div className="rounded-xl border border-surface-2 bg-surface-1 p-4" data-testid="feedback-summary">
+      <div className="text-sm font-medium text-ink-900">Response feedback</div>
+      <div className="mt-2 flex items-center gap-3 text-sm">
+        <span className="text-emerald-600">👍 {summary.likes}</span>
+        <span className="text-red-600">👎 {summary.dislikes}</span>
+        <span className="text-ink-400">{pct}% positive</span>
+      </div>
+      {summary.recent.some((r) => r.reason) && (
+        <div className="mt-2 space-y-1">
+          {summary.recent
+            .filter((r) => r.reason)
+            .slice(0, 5)
+            .map((r, i) => (
+              <div key={i} className="text-[12px] text-ink-500">
+                <span className={r.rating === 'like' ? 'text-emerald-600' : 'text-red-600'}>
+                  {r.rating === 'like' ? '👍' : '👎'}
+                </span>{' '}
+                {r.reason}
+              </div>
+            ))}
+        </div>
+      )}
     </div>
   )
 }

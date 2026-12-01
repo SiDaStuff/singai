@@ -7,7 +7,7 @@ import {
   useState,
   type ReactNode,
 } from 'react'
-import { authApi, type User } from './api'
+import { authApi, ApiError, clearSessionToken, type User } from './api'
 
 type AuthState = {
   user: User | null
@@ -62,8 +62,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     try {
       const u = await authApi.me()
       commitUser(u)
-    } catch {
-      commitUser(null)
+    } catch (e) {
+      // Only clear an authenticated user on a definitive session-expiry (401).
+      // A transient network/5xx failure must NOT log the user out — that would
+      // drop a perfectly good session because the API blinked.
+      const unauthorized = e instanceof ApiError && e.status === 401
+      if (unauthorized || readCachedUser() === null) {
+        commitUser(null)
+      }
     } finally {
       setLoading(false)
     }
@@ -112,7 +118,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const logout = useCallback(async () => {
     try {
       await authApi.logout()
+    } catch {
+      // A cross-site logout may already be 401/no session; still clear locally.
     } finally {
+      clearSessionToken()
       commitUser(null)
     }
   }, [commitUser])

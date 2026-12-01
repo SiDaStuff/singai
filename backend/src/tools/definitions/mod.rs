@@ -27,6 +27,7 @@ pub mod image_common;
 pub mod image_edit;
 pub mod inspect_image;
 pub mod python_sandbox;
+pub mod transcribe_audio;
 pub mod weather;
 
 #[cfg(test)]
@@ -61,6 +62,7 @@ pub fn build_registry() -> ToolRegistry {
     image_edit::register(&mut reg);
     generate_image_variation::register(&mut reg);
     inspect_image::register(&mut reg);
+    transcribe_audio::register(&mut reg);
     python_sandbox::register(&mut reg);
 
     // ---- Tools gated on unavailable infrastructure (registered, disabled) ----

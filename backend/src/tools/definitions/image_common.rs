@@ -242,6 +242,13 @@ pub fn media_client() -> Result<reqwest::Client, ToolError> {
 /// JPEG payload as `image/png` makes browsers render a blank/broken image, so
 /// getting this right matters.
 pub fn extract_images(payload: &Value) -> Vec<Value> {
+    extract_images_with_base(payload, None)
+}
+
+/// Like [`extract_images`] but resolves a relative `url` against `base_url` so a
+/// provider that returns `/files/abc.png` yields an absolute URL the browser can
+/// actually fetch (a relative URL in `<img src>` would not load).
+pub fn extract_images_with_base(payload: &Value, base_url: Option<&str>) -> Vec<Value> {
     let declared = payload
         .get("output_format")
         .and_then(Value::as_str)
@@ -253,20 +260,51 @@ pub fn extract_images(payload: &Value) -> Vec<Value> {
         .unwrap_or_default()
         .into_iter()
         .flat_map(|img| {
-            img.get("url")
+            // Prefer inline `b64_json` when present: providers often return BOTH a
+            // `url` and `b64_json`, and the URL may require auth the browser (and
+            // sometimes even the endpoint key) cannot supply. Only fall back to a
+            // URL when no inline data was provided.
+            img.get("b64_json")
                 .and_then(Value::as_str)
-                .map(|u| json!({ "url": u }))
+                .map(|b64| {
+                    let mime = declared
+                        .as_deref()
+                        .map(mime_for_format)
+                        .unwrap_or_else(|| sniff_b64_mime(b64));
+                    json!({ "b64_json": b64, "mime": mime })
+                })
                 .or_else(|| {
-                    img.get("b64_json").and_then(Value::as_str).map(|b64| {
-                        let mime = declared
-                            .as_deref()
-                            .map(mime_for_format)
-                            .unwrap_or_else(|| sniff_b64_mime(b64));
-                        json!({ "b64_json": b64, "mime": mime })
-                    })
+                    img.get("url")
+                        .and_then(Value::as_str)
+                        .map(|u| json!({ "url": absolutize(u, base_url) }))
                 })
         })
         .collect()
+}
+
+/// Resolve a relative URL against the endpoint base (origin), leaving absolute
+/// URLs (http/https/data:) untouched.
+fn absolutize(url: &str, base_url: Option<&str>) -> String {
+    if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("data:") {
+        return url.to_string();
+    }
+    let Some(base) = base_url else {
+        return url.to_string();
+    };
+    // Strip the base's path down to its scheme + host so a leading-slash path
+    // resolves to the provider origin, not under `/v1`.
+    let origin = match base.split_once("://") {
+        Some((scheme, rest)) => {
+            let host = rest.split('/').next().unwrap_or(rest);
+            format!("{scheme}://{host}")
+        }
+        None => base.trim_end_matches('/').to_string(),
+    };
+    if let Some(stripped) = url.strip_prefix('/') {
+        format!("{origin}/{stripped}")
+    } else {
+        format!("{origin}/{url}")
+    }
 }
 
 /// Map a provider `output_format` value to a MIME type.
@@ -277,6 +315,176 @@ fn mime_for_format(format: &str) -> &'static str {
         "gif" => "image/gif",
         _ => "image/png",
     }
+}
+
+/// A parsed-and-vetted image URL: whether it may be fetched, and whether the
+/// provider's Bearer key may be attached.
+struct ImageUrlPolicy {
+    fetch: bool,
+    attach_key: bool,
+}
+
+/// Decide how to treat a provider-returned image URL.
+///
+/// Security:
+///   * Only `http`/`https` are fetchable (no `file:`/`gopher:`/etc.).
+///   * Loopback / link-local / private-range literal hosts are refused (SSRF
+///     guard against e.g. the cloud metadata endpoint `169.254.169.254`).
+///   * The endpoint's Bearer key is attached ONLY when the URL host matches the
+///     provider base host — otherwise a prompt-injected "image url" could exfiltrate
+///     the API key to an attacker-controlled server.
+fn classify_image_url(url: &str, base_url: &str) -> ImageUrlPolicy {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return ImageUrlPolicy {
+            fetch: false,
+            attach_key: false,
+        };
+    };
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return ImageUrlPolicy {
+            fetch: false,
+            attach_key: false,
+        };
+    }
+    let Some(host) = parsed.host_str() else {
+        return ImageUrlPolicy {
+            fetch: false,
+            attach_key: false,
+        };
+    };
+    // Refuse literal private/loopback/link-local hosts. Loopback is permitted only
+    // in test builds so the inline-download tests can drive a mock server on
+    // 127.0.0.1; in production it is refused (SSRF guard against the metadata
+    // endpoint and internal services).
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        let loopback = ip.is_loopback();
+        let private = match ip {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_private() || v4.is_link_local() || v4.is_unspecified()
+            }
+            std::net::IpAddr::V6(v6) => v6.is_unspecified(),
+        };
+        let refuse = private || (loopback && !cfg!(test));
+        if refuse {
+            return ImageUrlPolicy {
+                fetch: false,
+                attach_key: false,
+            };
+        }
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        return ImageUrlPolicy {
+            fetch: false,
+            attach_key: false,
+        };
+    }
+    // Only send the credential to the provider that issued it.
+    let base_host = url::Url::parse(base_url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()));
+    let attach_key = base_host.as_deref() == Some(&host.to_ascii_lowercase());
+    ImageUrlPolicy {
+        fetch: true,
+        attach_key,
+    }
+}
+
+/// Download every URL-based image in `images` and convert it to an inline
+/// `b64_json` + `mime` entry, so the client always receives SELF-CONTAINED
+/// images. This is required because providers commonly return image URLs that
+/// require the endpoint's `Bearer` key — the browser's `<img src>` cannot send
+/// that key, so a raw URL "generates but never loads". Images already carrying
+/// `b64_json` pass through unchanged; a failed download surfaces as a tool
+/// failure rather than silently rendering a broken image.
+pub async fn inline_image_urls(
+    client: &reqwest::Client,
+    images: Vec<Value>,
+    api_key: &str,
+    base_url: &str,
+) -> Result<Vec<Value>, ToolError> {
+    use base64::Engine as _;
+    let mut out = Vec::with_capacity(images.len());
+    for img in images {
+        if let Some(url) = img.get("url").and_then(Value::as_str) {
+            // A provider's image URL can be briefly unavailable right after the
+            // generation response (storage propagation), so retry a few times
+            // over ~6 s before giving up. Try the endpoint's Bearer key first
+            // (some providers gate the file), then unauthenticated (others host
+            // the file publicly and reject the key).
+            let policy = classify_image_url(url, base_url);
+            if !policy.fetch {
+                return Err(ToolError::failure(
+                    "the image provider returned an image link that cannot be fetched safely",
+                ));
+            }
+            const RETRIES: usize = 3;
+            let mut last_status: Option<reqwest::StatusCode> = None;
+            let mut resp: Option<reqwest::Response> = None;
+            for attempt in 0..RETRIES {
+                if attempt > 0 {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                }
+                let send_authed = |key: &str| client.get(url).bearer_auth(key).send();
+                let authed = if policy.attach_key {
+                    send_authed(api_key).await
+                } else {
+                    client.get(url).send().await
+                };
+                match authed {
+                    Ok(r) if r.status().is_success() => {
+                        resp = Some(r);
+                        break;
+                    }
+                    Ok(r) => {
+                        last_status = Some(r.status());
+                        // A 401/403 with the key suggests the file is public;
+                        // try without auth on the next attempt.
+                        let anon = client.get(url).send().await;
+                        if let Ok(r2) = anon {
+                            if r2.status().is_success() {
+                                resp = Some(r2);
+                                break;
+                            }
+                            last_status = Some(r2.status());
+                        }
+                    }
+                    Err(_) => continue,
+                }
+            }
+            let Some(resp) = resp else {
+                return Err(ToolError::failure(format!(
+                    "downloading the generated image failed (http {}) — the provider's image link is not retrievable",
+                    last_status.map(|s| s.as_u16().to_string()).unwrap_or_else(|| "error".into())
+                )));
+            };
+            let content_type = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .filter(|v| v.starts_with("image/"))
+                .map(|v| v.split(';').next().unwrap_or(v).trim().to_string())
+                .unwrap_or_else(|| "image/png".to_string());
+            // Bound the download so a hostile/huge response cannot exhaust memory.
+            const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+            if resp
+                .content_length()
+                .is_some_and(|n| n as usize > MAX_IMAGE_BYTES)
+            {
+                return Err(ToolError::failure("the generated image is too large"));
+            }
+            let bytes = resp.bytes().await.map_err(|_| {
+                ToolError::failure("could not read the generated image from the provider")
+            })?;
+            if bytes.len() > MAX_IMAGE_BYTES {
+                return Err(ToolError::failure("the generated image is too large"));
+            }
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            out.push(json!({ "b64_json": b64, "mime": content_type }));
+        } else {
+            out.push(img);
+        }
+    }
+    Ok(out)
 }
 
 /// Best-effort MIME sniff from the first bytes of a base64 image payload.
@@ -296,16 +504,123 @@ fn sniff_b64_mime(b64: &str) -> &'static str {
 
 /// Error message from a provider error payload if present.
 pub fn provider_error_message(payload: &Value, fallback: &str) -> String {
-    payload
-        .pointer("/error/message")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .unwrap_or_else(|| fallback.to_string())
+    // Pass through the provider's EXACT error text so debugging is possible.
+    // Providers vary: OpenAI-style `{error:{message}}`, Anthropic-style
+    // `{error:{type,message}}`, or a bare `{message}` / `{detail}` / string body.
+    let candidates = [
+        payload.pointer("/error/message").and_then(Value::as_str),
+        payload.get("message").and_then(Value::as_str),
+        payload.get("detail").and_then(Value::as_str),
+        payload.get("error").and_then(Value::as_str),
+    ];
+    for c in candidates.into_iter().flatten() {
+        if !c.trim().is_empty() {
+            return c.trim().to_string();
+        }
+    }
+    // No standard key: surface the raw JSON body (compact) so the exact provider
+    // response is never silently dropped.
+    match payload {
+        Value::Null => fallback.to_string(),
+        other => {
+            let s = other.to_string();
+            if s.is_empty() || s == "{}" {
+                fallback.to_string()
+            } else if s.len() > 2000 {
+                // Truncate on a char boundary: provider bodies routinely contain
+                // non-ASCII (localized error text, model names), and a raw byte
+                // slice panics the handler if byte 2000 lands mid-codepoint.
+                format!(
+                    "{}[{} bytes]",
+                    crate::tools::errors::truncate_chars(&s, 2000),
+                    s.len()
+                )
+            } else {
+                s
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A 1x1 PNG's base64 (well-known tiny image).
+    const TINY_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+    #[tokio::test]
+    async fn url_images_are_downloaded_and_inlined_as_base64() {
+        use axum::routing::get;
+        use axum::Router;
+        use base64::Engine as _;
+        let app = Router::new().route(
+            "/img/1.png",
+            get(|| async {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(TINY_PNG_B64)
+                    .unwrap();
+                ([(axum::http::header::CONTENT_TYPE, "image/png")], bytes)
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let client = media_client().unwrap();
+        let images = vec![json!({ "url": format!("http://{addr}/img/1.png") })];
+        // The mock host matches the "base" so the Bearer key is attached, as it
+        // would be for a real provider origin.
+        let out = inline_image_urls(&client, images, "sk-test", &format!("http://{addr}"))
+            .await
+            .unwrap();
+        assert_eq!(out[0]["mime"], "image/png");
+        let b64 = out[0]["b64_json"].as_str().unwrap();
+        assert_eq!(b64, TINY_PNG_B64);
+    }
+
+    #[tokio::test]
+    async fn b64_images_pass_through_and_a_failed_download_is_an_error() {
+        use axum::routing::get;
+        use axum::Router;
+        let app = Router::new().route(
+            "/missing.png",
+            get(|| async { axum::http::StatusCode::NOT_FOUND }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let client = media_client().unwrap();
+        let base = format!("http://{addr}");
+        // b64 entries pass through untouched.
+        let pass = vec![json!({ "b64_json": "AAA", "mime": "image/png" })];
+        let out = inline_image_urls(&client, pass, "sk", &base).await.unwrap();
+        assert_eq!(out[0]["b64_json"], "AAA");
+
+        // A failing URL download is an explicit tool failure (never a silent
+        // broken image).
+        let bad = vec![json!({ "url": format!("http://{addr}/missing.png") })];
+        assert!(inline_image_urls(&client, bad, "sk", &base).await.is_err());
+    }
+
+    #[test]
+    fn image_url_policy_blocks_ssrf_and_off_host_credentials() {
+        // A private/metadata host is never fetched.
+        let blocked =
+            classify_image_url("http://169.254.169.254/latest/meta", "https://api.p.x/v1");
+        assert!(!blocked.fetch);
+        // A non-http scheme is refused.
+        assert!(!classify_image_url("file:///etc/passwd", "https://api.p.x/v1").fetch);
+        // A different host is fetched but never sent the provider key.
+        let offhost = classify_image_url("https://attacker.example/x.png", "https://api.p.x/v1");
+        assert!(offhost.fetch);
+        assert!(!offhost.attach_key);
+        // The provider's own host gets the key.
+        let onhost = classify_image_url("https://api.p.x/files/1.png", "https://api.p.x/v1");
+        assert!(onhost.fetch);
+        assert!(onhost.attach_key);
+    }
 
     #[test]
     fn image_modalities_are_detected() {
@@ -334,6 +649,34 @@ mod tests {
         // URL images carry no mime (the client fetches them directly).
         let url = json!({ "data": [{ "url": "https://example.invalid/a.png" }] });
         assert!(extract_images(&url)[0].get("mime").is_none());
+    }
+
+    #[test]
+    fn b64_json_is_preferred_when_a_response_carries_both_url_and_b64() {
+        // Providers (e.g. blablador) return BOTH a url and b64_json; the url may
+        // require auth the client can't supply, so the inline b64 must win.
+        let both = json!({
+            "output_format": "png",
+            "data": [{ "url": "https://api.example.com/images/x.png", "b64_json": "iVBORw0KGgoAAAA" }]
+        });
+        let out = extract_images(&both);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["b64_json"], "iVBORw0KGgoAAAA");
+        assert!(out[0].get("url").is_none());
+    }
+
+    #[test]
+    fn relative_image_urls_are_absolutized_against_the_endpoint_origin() {
+        let rel = json!({ "data": [{ "url": "/files/abc.png" }] });
+        let out = extract_images_with_base(&rel, Some("https://api.example.com/v1"));
+        assert_eq!(out[0]["url"], "https://api.example.com/files/abc.png");
+
+        // Absolute/data URLs are left untouched.
+        let abs = json!({ "data": [{ "url": "https://cdn.example.com/x.png" }] });
+        assert_eq!(
+            extract_images_with_base(&abs, Some("https://api.example.com/v1"))[0]["url"],
+            "https://cdn.example.com/x.png"
+        );
     }
 
     #[tokio::test]

@@ -6,8 +6,8 @@ use serde::Serialize;
 use tauri::{Manager, State};
 
 use crate::agent_mode::AgentMode;
-use crate::scope;
 use crate::safety::{self, Decision};
+use crate::scope;
 use crate::tree::{self, TreeNode};
 use crate::WorkspaceState;
 
@@ -60,12 +60,10 @@ pub async fn open_folder(
         // `pick_folder` yields Option<Result<PathBuf, _>>: None = cancelled,
         // Some(Err) = the plugin could not resolve the selection.
         let (tx, rx) = std::sync::mpsc::channel::<Option<Result<std::path::PathBuf, String>>>();
-        app.dialog()
-            .file()
-            .pick_folder(move |folder| {
-                let path = folder.map(|f| f.into_path().map_err(|e| e.to_string()));
-                let _ = tx.send(path);
-            });
+        app.dialog().file().pick_folder(move |folder| {
+            let path = folder.map(|f| f.into_path().map_err(|e| e.to_string()));
+            let _ = tx.send(path);
+        });
 
         let picked = tauri::async_runtime::spawn_blocking(move || {
             rx.recv_timeout(std::time::Duration::from_secs(600))
@@ -116,13 +114,18 @@ fn persist_workspace(
     }
     if let Ok(dir) = app.path().app_config_dir() {
         let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::write(dir.join("last_workspace.txt"), canonical.to_string_lossy().as_bytes());
+        let _ = std::fs::write(
+            dir.join("last_workspace.txt"),
+            canonical.to_string_lossy().as_bytes(),
+        );
     }
 }
 
 /// Information about the current workspace (name + full path).
 #[tauri::command]
-pub async fn get_workspace(state: State<'_, WorkspaceState>) -> Result<Option<WorkspaceInfo>, String> {
+pub async fn get_workspace(
+    state: State<'_, WorkspaceState>,
+) -> Result<Option<WorkspaceInfo>, String> {
     // Prefer the persisted selection (restored on app start) over the in-memory
     // one; both are canonicalized when set.
     if let Some(p) = state.root.lock().map(|g| g.clone()).unwrap_or(None) {
@@ -207,7 +210,10 @@ pub struct ToolEnvelope {
 /// Run one project tool by name. The tool id is validated here — the frontend
 /// can only invoke the five read-only tools, nothing else.
 #[tauri::command]
-pub async fn run_project_tool(name: String, args: serde_json::Value) -> Result<ToolEnvelope, String> {
+pub async fn run_project_tool(
+    name: String,
+    args: serde_json::Value,
+) -> Result<ToolEnvelope, String> {
     // Heavy scans run on a blocking thread so the async runtime is never pinned.
     tauri::async_runtime::spawn_blocking(move || run_tool_sync(&name, &args))
         .await
@@ -241,16 +247,26 @@ fn run_tool_sync(name: &str, args: &serde_json::Value) -> ToolEnvelope {
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_else(|| "project".to_string());
-                Ok(serde_json::to_value(crate::discovery::project_info(&root, &name))
-                    .unwrap_or(serde_json::Value::Null))
+                Ok(
+                    serde_json::to_value(crate::discovery::project_info(&root, &name))
+                        .unwrap_or(serde_json::Value::Null),
+                )
             }
             Err(e) => Err(e),
         },
         _ => Err(format!("unknown tool \"{name}\"")),
     };
     match result {
-        Ok(value) => ToolEnvelope { ok: true, result: Some(value), error: None },
-        Err(e) => ToolEnvelope { ok: false, result: None, error: Some(e) },
+        Ok(value) => ToolEnvelope {
+            ok: true,
+            result: Some(value),
+            error: None,
+        },
+        Err(e) => ToolEnvelope {
+            ok: false,
+            result: None,
+            error: Some(e),
+        },
     }
 }
 
@@ -286,10 +302,17 @@ pub async fn write_file(
     let path = resolve_writable(&rel)?;
     if let Some(run) = review_run {
         let change = crate::edit_review::mutate(scope::root()?, path.clone(), run, |before| {
-            if create_only.unwrap_or(false) && before.is_some() { return Err(format!("\"{rel}\" already exists")); }
+            if create_only.unwrap_or(false) && before.is_some() {
+                return Err(format!("\"{rel}\" already exists"));
+            }
             Ok(Some(content.clone()))
         })?;
-        return Ok(WriteResult { ok: true, path: path.to_string_lossy().into(), bytes: content.len() as u64, change: Some(change) });
+        return Ok(WriteResult {
+            ok: true,
+            path: path.to_string_lossy().into(),
+            bytes: content.len() as u64,
+            change: Some(change),
+        });
     }
     if create_only.unwrap_or(false) && path.exists() {
         return Err(format!("\"{rel}\" already exists"));
@@ -303,7 +326,8 @@ pub async fn write_file(
     }
     // Ensure the parent directory exists (new subfolders from the agent are fine).
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("could not create parent folder: {e}"))?;
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("could not create parent folder: {e}"))?;
     }
     std::fs::write(&path, content.as_bytes()).map_err(|e| format!("could not write file: {e}"))?;
     Ok(WriteResult {
@@ -318,22 +342,41 @@ pub async fn write_file(
 /// exactly once in the current content; it is replaced with `replace` (empty
 /// string deletes the match). Atomic: read → verify → write.
 #[tauri::command]
-pub async fn edit_file(rel: String, search: String, replace: String, review_run: Option<String>) -> Result<WriteResult, String> {
-    if search.is_empty() { return Err("search must be non-empty".into()); }
+pub async fn edit_file(
+    rel: String,
+    search: String,
+    replace: String,
+    review_run: Option<String>,
+) -> Result<WriteResult, String> {
+    if search.is_empty() {
+        return Err("search must be non-empty".into());
+    }
     let path = resolve_writable(&rel)?;
     if let Some(run) = review_run {
         let change = crate::edit_review::mutate(scope::root()?, path.clone(), run, |before| {
             let current = before.ok_or("file does not exist")?;
-            if current.matches(&search).count() != 1 { return Err("search must occur exactly once; copy the exact text from read_project_file".into()); }
+            if current.matches(&search).count() != 1 {
+                return Err(
+                    "search must occur exactly once; copy the exact text from read_project_file"
+                        .into(),
+                );
+            }
             Ok(Some(current.replacen(&search, &replace, 1)))
         })?;
-        return Ok(WriteResult { ok: true, bytes: std::fs::metadata(&path).map_err(|e| e.to_string())?.len(), path: path.to_string_lossy().into(), change: Some(change) });
+        return Ok(WriteResult {
+            ok: true,
+            bytes: std::fs::metadata(&path).map_err(|e| e.to_string())?.len(),
+            path: path.to_string_lossy().into(),
+            change: Some(change),
+        });
     }
     let current = std::fs::read_to_string(&path)
         .map_err(|_| "could not read the file as UTF-8 text".to_string())?;
     let count = current.matches(&search).count();
     if count == 0 {
-        return Err("the search text does not appear in the file (copy it exactly from read_file)".into());
+        return Err(
+            "the search text does not appear in the file (copy it exactly from read_file)".into(),
+        );
     }
     if count > 1 {
         return Err(format!(
@@ -356,20 +399,33 @@ pub async fn delete_path(rel: String, review_run: Option<String>) -> Result<Writ
     let path = resolve_writable(&rel)?;
     if let Some(run) = review_run {
         let change = crate::edit_review::mutate(scope::root()?, path.clone(), run, |before| {
-            if before.is_none() { return Err("file does not exist".into()); }
+            if before.is_none() {
+                return Err("file does not exist".into());
+            }
             Ok(None)
         })?;
-        return Ok(WriteResult { ok: true, path: path.to_string_lossy().into(), bytes: 0, change: Some(change) });
+        return Ok(WriteResult {
+            ok: true,
+            path: path.to_string_lossy().into(),
+            bytes: 0,
+            change: Some(change),
+        });
     }
     if path == scope::root()? {
         return Err("cannot delete the workspace root".into());
     }
     if path.is_dir() {
-        std::fs::remove_dir(&path).map_err(|e| format!("could not delete folder (is it empty?): {e}"))?;
+        std::fs::remove_dir(&path)
+            .map_err(|e| format!("could not delete folder (is it empty?): {e}"))?;
     } else {
         std::fs::remove_file(&path).map_err(|e| format!("could not delete file: {e}"))?;
     }
-    Ok(WriteResult { ok: true, path: path.to_string_lossy().to_string(), bytes: 0, change: None })
+    Ok(WriteResult {
+        ok: true,
+        path: path.to_string_lossy().to_string(),
+        bytes: 0,
+        change: None,
+    })
 }
 
 /// Create a directory inside the workspace.
@@ -377,7 +433,12 @@ pub async fn delete_path(rel: String, review_run: Option<String>) -> Result<Writ
 pub async fn make_dir(rel: String) -> Result<WriteResult, String> {
     let path = resolve_writable(&rel)?;
     std::fs::create_dir_all(&path).map_err(|e| format!("could not create folder: {e}"))?;
-    Ok(WriteResult { ok: true, path: path.to_string_lossy().to_string(), bytes: 0, change: None })
+    Ok(WriteResult {
+        ok: true,
+        path: path.to_string_lossy().to_string(),
+        bytes: 0,
+        change: None,
+    })
 }
 
 /// Resolve a relative path and verify it is writable: inside the workspace,
@@ -400,11 +461,17 @@ fn resolve_writable(rel: &str) -> Result<std::path::PathBuf, String> {
 
 /// Review endpoints are called only by explicit user controls, never model tools.
 #[tauri::command]
-pub async fn list_edit_changes(scope_prefix: String) -> Result<Vec<crate::edit_review::Change>, String> {
+pub async fn list_edit_changes(
+    scope_prefix: String,
+) -> Result<Vec<crate::edit_review::Change>, String> {
     crate::edit_review::list(&scope::root()?, &scope_prefix)
 }
 #[tauri::command]
-pub async fn review_edits(run_id: String, ids: Option<Vec<String>>, action: String) -> Result<(), String> {
+pub async fn review_edits(
+    run_id: String,
+    ids: Option<Vec<String>>,
+    action: String,
+) -> Result<(), String> {
     crate::edit_review::review(&scope::root()?, &run_id, ids, &action)
 }
 
@@ -439,18 +506,18 @@ pub enum CommandGate {
 }
 
 /// Classify a command WITHOUT running it (the frontend shows the risk badge).
+///
+/// Never fabricates a "Ran" result: this only classifies. A command the gate
+/// would allow returns `NeedsApproval` with its risk so the UI invites the user
+/// to actually run it; only the real `run_command` returns a `CommandResult`.
 #[tauri::command]
 pub async fn check_command(mode: String, command: String) -> Result<CommandGate, String> {
     let m = AgentMode::parse(Some(&mode));
     Ok(match safety::gate(m, &command) {
-        Decision::Allow => CommandGate::Ran(CommandResult {
-            ok: true,
-            exit_code: None,
-            stdout: String::new(),
-            stderr: String::new(),
+        Decision::Allow => CommandGate::NeedsApproval {
             risk: "safe".into(),
-            required_approval: false,
-        }),
+            command,
+        },
         Decision::RequireApproval => CommandGate::NeedsApproval {
             risk: safety::classify(&command).risk_string(),
             command,
@@ -496,43 +563,117 @@ async fn run_in_root(
 ) -> Result<CommandGate, String> {
     let root = scope::root()?;
     let cmd = command.to_string();
+    // Run the shell with a hard wall-clock timeout and bounded output. A hung
+    // process (a dev server, a command awaiting stdin, a network-hanging install)
+    // must never pin a blocking thread forever or leak a child. The child is
+    // killed by the timeout thread below.
     let output = tauri::async_runtime::spawn_blocking(move || {
-        #[cfg(target_os = "windows")]
-        {
-            // PowerShell covers both classic and modern commands on Windows.
-            std::process::Command::new("powershell")
-                .args(["-NoProfile", "-NonInteractive", "-Command", &cmd])
-                .current_dir(&root)
-                .output()
+        let mut child = {
+            #[cfg(target_os = "windows")]
+            {
+                // PowerShell covers both classic and modern commands on Windows.
+                std::process::Command::new("powershell")
+                    .args(["-NoProfile", "-NonInteractive", "-Command", &cmd])
+                    .current_dir(&root)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                std::process::Command::new("bash")
+                    .args(["-lc", &cmd])
+                    .current_dir(&root)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+            }
         }
-        #[cfg(not(target_os = "windows"))]
-        {
-            std::process::Command::new("bash")
-                .args(["-lc", &cmd])
-                .current_dir(&root)
-                .output()
-        }
+        .map_err(|e| format!("could not spawn the shell: {e}"))?;
+
+        // A dedicated thread drains stdout+stderr into bounded buffers while the
+        // main thread waits with a timeout, so endless-output commands cannot OOM
+        // the process and a hung command is killed after SHELL_TIMEOUT.
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        const DATA_CAP: usize = 512 * 1024;
+        let out_handle = spawn_drain(stdout, DATA_CAP);
+        let err_handle = spawn_drain(stderr, DATA_CAP);
+
+        const SHELL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+        let deadline = std::time::Instant::now() + SHELL_TIMEOUT;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => {
+                    if std::time::Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait(); // reap
+                        return Err("command timed out and was terminated (180s limit)".into());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(e) => return Err(format!("could not wait for the shell process: {e}")),
+            }
+        };
+        let stdout = out_handle.join().unwrap_or_default();
+        let stderr = err_handle.join().unwrap_or_default();
+        Ok((status, stdout, stderr))
     })
     .await
     .map_err(|e| format!("command execution failed: {e}"))?
-    .map_err(|e| format!("could not spawn the shell: {e}"))?;
+    .map_err(|e| e)?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let (status, stdout_bytes, stderr_bytes) = output;
+    let stdout = String::from_utf8_lossy(&stdout_bytes).to_string();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).to_string();
     // Bound the returned output so a chatty build never floods the chat.
     const MAX_OUTPUT: usize = 64 * 1024;
     let stdout = truncate(&stdout, MAX_OUTPUT);
     let stderr = truncate(&stderr, MAX_OUTPUT);
-    let exit_code = output.status.code();
+    let exit_code = status.code();
 
     Ok(CommandGate::Ran(CommandResult {
-        ok: output.status.success(),
+        ok: status.success(),
         exit_code,
         stdout,
         stderr,
         risk,
         required_approval,
     }))
+}
+
+/// Spawn a thread that drains a child's pipe into a bounded `Vec<u8>`, discarding
+/// bytes past `cap`. Returns a join handle; the thread ends when the pipe closes.
+fn spawn_drain<R: std::io::Read + Send + 'static>(
+    mut pipe: Option<R>,
+    cap: usize,
+) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let Some(mut pipe) = pipe.take() else {
+            return Vec::new();
+        };
+        let mut buf = Vec::with_capacity(cap.min(8192));
+        let mut chunk = [0u8; 8192];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let room = cap.saturating_sub(buf.len());
+                    if room == 0 {
+                        break;
+                    }
+                    let take = n.min(room);
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        buf
+    })
 }
 
 fn truncate(s: &str, max: usize) -> String {

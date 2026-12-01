@@ -53,6 +53,7 @@ impl TestServer {
             tools: Arc::new(tools::definitions::build_registry()),
             uploads: Arc::new(tokio::sync::Semaphore::new(8)),
             local_tools: Arc::new(sing_ai_backend::chat::local_tool::LocalToolState::default()),
+            login_throttle: Arc::new(sing_ai_backend::auth::throttle::LoginThrottle::new()),
         };
 
         // Bind to an ephemeral port.
@@ -294,6 +295,55 @@ async fn invalid_login_is_401() {
     srv.register_and_login("authtest").await;
     let (status, _) = srv
         .json(reqwest::Method::POST, "/api/auth/login", None, Some(serde_json::json!({ "email": "userauthtest@test.dev", "password": "wrong-password" })))
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn repeated_failed_logins_lock_the_account_out() {
+    let srv = TestServer::new().await;
+    srv.register_and_login("lockout").await;
+    // MAX_FAILURES (5) wrong guesses: the first four are 401, the fifth trips the
+    // lockout.
+    for i in 0..5 {
+        let (status, _) = srv
+            .json(
+                reqwest::Method::POST,
+                "/api/auth/login",
+                None,
+                Some(serde_json::json!({ "email": "userlockout@test.dev", "password": "nope-nope-nope" })),
+            )
+            .await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "attempt {i} should be 401"
+        );
+    }
+    // Now even the CORRECT password is refused with 429 while locked out.
+    let (status, body) = srv
+        .json(
+            reqwest::Method::POST,
+            "/api/auth/login",
+            None,
+            Some(serde_json::json!({ "email": "userlockout@test.dev", "password": "correct-horse-battery9" })),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "locked-out account must be throttled even with the right password"
+    );
+    assert_eq!(body["error"]["code"], "rate_limited");
+
+    // A different account on the same server is unaffected.
+    let (status, _) = srv
+        .json(
+            reqwest::Method::POST,
+            "/api/auth/login",
+            None,
+            Some(serde_json::json!({ "email": "someelse@test.dev", "password": "whatever-wrong" })),
+        )
         .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
@@ -4539,4 +4589,260 @@ async fn benchmark_run_now_still_returns_summary_via_post() {
     assert!(summary["probes"].is_number());
     assert!(summary["passed"].is_number());
     assert!(summary["failures"].is_number());
+}
+
+// --------------------------------------------------------------------------
+// Feedback (like/dislike) — stored per user/conversation/message, admin summary.
+// --------------------------------------------------------------------------
+#[tokio::test]
+async fn feedback_rate_clear_and_admin_summary() {
+    let srv = TestServer::new().await;
+    let token = srv.register_and_login("fb").await;
+
+    // Rate a message.
+    let (status, _) = srv
+        .json(
+            reqwest::Method::POST,
+            "/api/feedback",
+            Some(&token),
+            Some(serde_json::json!({
+                "conversation_id": "conv-1", "message_id": "msg-1",
+                "rating": "like", "reason": "great answer", "model": "auto"
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "rating must succeed");
+
+    // Invalid rating is rejected.
+    let (status, _) = srv
+        .json(
+            reqwest::Method::POST,
+            "/api/feedback",
+            Some(&token),
+            Some(serde_json::json!({
+                "conversation_id": "conv-1", "message_id": "msg-1", "rating": "meh"
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Re-rating updates (not duplicates).
+    let (status, _) = srv
+        .json(
+            reqwest::Method::POST,
+            "/api/feedback",
+            Some(&token),
+            Some(serde_json::json!({
+                "conversation_id": "conv-1", "message_id": "msg-1", "rating": "dislike"
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM message_feedback")
+        .fetch_one(&srv.state.db)
+        .await
+        .unwrap();
+    assert_eq!(count, 1, "one row per (user, conversation, message)");
+
+    // Admin summary (requires admin).
+    let (status, _) = srv
+        .json(
+            reqwest::Method::GET,
+            "/api/admin/feedback/summary",
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "summary requires admin");
+    let (admin, _) = make_admin(&srv, "fbadmin").await;
+    let (status, body) = srv
+        .json(
+            reqwest::Method::GET,
+            "/api/admin/feedback/summary",
+            Some(&admin),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["dislikes"], 1);
+
+    // Clear the rating.
+    let (status, _) = srv
+        .json(
+            reqwest::Method::DELETE,
+            "/api/feedback",
+            Some(&token),
+            Some(serde_json::json!({ "conversation_id": "conv-1", "message_id": "msg-1" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM message_feedback")
+        .fetch_one(&srv.state.db)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+// --------------------------------------------------------------------------
+// Support messages — submit (rate-limited), user list, admin resolve.
+// --------------------------------------------------------------------------
+#[tokio::test]
+async fn support_submit_list_and_admin_resolve() {
+    let srv = TestServer::new().await;
+    let token = srv.register_and_login("sup").await;
+
+    let (status, body) = srv
+        .json(
+            reqwest::Method::POST,
+            "/api/support",
+            Some(&token),
+            Some(serde_json::json!({ "subject": "Images fail", "body": "404 every time." })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "submit must succeed");
+    let id = body["id"].as_i64().unwrap();
+
+    // Empty subject rejected.
+    let (status, _) = srv
+        .json(
+            reqwest::Method::POST,
+            "/api/support",
+            Some(&token),
+            Some(serde_json::json!({ "subject": "  ", "body": "x" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // The user sees their own message.
+    let (status, mine) = srv
+        .json(
+            reqwest::Method::GET,
+            "/api/support/mine",
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(mine["messages"].as_array().unwrap().len(), 1);
+
+    // Admin inbox lists it and resolves it.
+    let (admin, _) = make_admin(&srv, "supadmin").await;
+    let (status, list) = srv
+        .json(
+            reqwest::Method::GET,
+            "/api/admin/support?status=open",
+            Some(&admin),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list["messages"].as_array().unwrap().len(), 1);
+    let (status, _) = srv
+        .json(
+            reqwest::Method::POST,
+            &format!("/api/admin/support/{id}"),
+            Some(&admin),
+            Some(serde_json::json!({ "status": "resolved", "admin_note": "Fixed in the next build." })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, mine) = srv
+        .json(
+            reqwest::Method::GET,
+            "/api/support/mine",
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(mine["messages"][0]["status"], "resolved");
+    assert_eq!(
+        mine["messages"][0]["admin_note"],
+        "Fixed in the next build."
+    );
+
+    // Non-admin cannot list the inbox.
+    let (status, _) = srv
+        .json(
+            reqwest::Method::GET,
+            "/api/admin/support",
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+// --------------------------------------------------------------------------
+// Support spam protection: at most 5 open messages per user per hour.
+// --------------------------------------------------------------------------
+#[tokio::test]
+async fn support_submit_is_rate_limited() {
+    let srv = TestServer::new().await;
+    let token = srv.register_and_login("supspam").await;
+    for i in 0..5 {
+        let (status, _) = srv
+            .json(
+                reqwest::Method::POST,
+                "/api/support",
+                Some(&token),
+                Some(serde_json::json!({ "subject": format!("Issue {i}"), "body": "details" })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "message {i} should be accepted");
+    }
+    let (status, body) = srv
+        .json(
+            reqwest::Method::POST,
+            "/api/support",
+            Some(&token),
+            Some(serde_json::json!({ "subject": "One too many", "body": "should be limited" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(body["error"]["code"], "rate_limited");
+}
+
+/// Regression: a turn that already produced a COMPLETE, substantive answer must
+/// NOT emit "Continuing the work" / run another pass. The reported bug: after a
+/// finished response the UI kept showing "Continuing the work" and the model
+/// restated the answer. The completion gate must judge completeness against the
+/// delivered answer, not just this pass's fragment.
+#[tokio::test]
+async fn complete_answer_does_not_trigger_continuing_the_work() {
+    let srv = TestServer::new().await;
+    let token = srv.register_and_login("nofurther").await;
+
+    // `nudgetest` runs a real tool (arming the nudge) then writes a short intro,
+    // then a COMPLETE substantive answer. After that complete answer there must be
+    // no further "Continuing the work" activity.
+    let frames = infer_frames(
+        &srv,
+        &token,
+        serde_json::json!({
+            "conversation_id": "c-nofurther",
+            "model": "logfare/auto",
+            "content": "nudgetest give me the weather",
+            "thinking_level": "medium",
+            "context": []
+        }),
+    )
+    .await;
+
+    // Find the position where the complete final answer starts streaming.
+    let final_at = frames
+        .iter()
+        .position(|(e, d)| e == "delta" && d.contains("NUDGE FINAL ANSWER"))
+        .expect("the complete final answer must stream");
+
+    // No "Continuing the work" may appear AFTER the complete answer began.
+    let continues_after = frames
+        .iter()
+        .enumerate()
+        .filter(|(i, (e, d))| *i > final_at && e == "activity" && d.contains("Continuing the work"))
+        .count();
+    assert_eq!(
+        continues_after, 0,
+        "a complete answer must not be followed by 'Continuing the work' (it would restate the answer)"
+    );
 }

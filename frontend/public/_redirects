@@ -1,0 +1,10 @@
+# Sing AI — Cloudflare Pages redirects.
+#
+# The app routes with URL hashes (#/login, #/admin, ...), so the hash fragment is
+# never sent to the server. This catch-all keeps the SPA resilient anyway: any
+# non-asset path serves index.html, so a future switch to path-based routing (or
+# a mistyped deep link) still loads the app instead of a 404. Asset requests
+# (paths containing a dot, e.g. /assets/*.js) 404 normally so a broken chunk
+# link is visible rather than silently returning HTML.
+/index.html /index.html 200
+/* /index.html 200

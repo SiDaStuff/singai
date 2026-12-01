@@ -93,9 +93,34 @@ export function HtmlPreviewModal({
   }, [kind, content])
 
   /** Open the document in a real top-level tab (full fidelity, real origin
-   *  semantics). Uses a blob URL so nothing is uploaded anywhere. */
+   *  semantics). Uses a blob URL so nothing is uploaded anywhere.
+   *
+   *  SECURITY: `window.open` from the app page inherits the app's ORIGIN, so a
+   *  blob: page would otherwise run in the same origin as Sing AI — agent HTML
+   *  could reach `window.opener`, the auth cookie, and IndexedDB. We instead open
+   *  a hosted, server-ish data page that renders the document inside a sandboxed
+   *  iframe (opaque origin, no `allow-same-origin`), so the document can NEVER
+   *  reach the app origin even in the top-level tab. `noopener` also severs the
+   *  opener reference. */
   const openInTab = () => {
-    const blob = new Blob([kind === 'html' ? content : srcDoc], { type: 'text/html' })
+    const doc = kind === 'html' ? content : srcDoc
+    // Escape the document so it is inert as a `srcdoc` attribute value; the
+    // wrapper itself carries only static markup + this escaped string.
+    const escaped = doc
+      .replace(/&/g, '&amp;')
+      .replace(/"/g, '&quot;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+    const wrapper =
+      '<!doctype html><meta charset="utf-8"><title>' +
+      escapeHtml(name) +
+      '</title><style>html,body{margin:0;height:100%;background:#fff}' +
+      'iframe{display:block;width:100%;height:100%;border:0}</style>' +
+      '<iframe sandbox="allow-scripts allow-forms allow-modals allow-popups allow-downloads" ' +
+      'referrerpolicy="no-referrer" srcdoc="' +
+      escaped +
+      '"></iframe>'
+    const blob = new Blob([wrapper], { type: 'text/html' })
     const url = URL.createObjectURL(blob)
     window.open(url, '_blank', 'noopener,noreferrer')
     setTimeout(() => URL.revokeObjectURL(url), 60_000)

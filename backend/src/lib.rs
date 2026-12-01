@@ -23,6 +23,7 @@ pub mod usage;
 use std::sync::Arc;
 
 use axum::Router;
+use futures::FutureExt;
 use tower_http::cors::CorsLayer;
 use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer};
 use tower_http::trace::TraceLayer;
@@ -43,6 +44,8 @@ pub struct AppState {
     /// Pending local-data tool requests (personal memory / conversation search)
     /// awaiting a result from the browser (Part 1 local-tool bridge).
     pub local_tools: Arc<chat::local_tool::LocalToolState>,
+    /// Per-account login throttle (brute-force / credential-stuffing defence).
+    pub login_throttle: Arc<auth::throttle::LoginThrottle>,
 }
 
 /// Run the application (used by the server binary). Loads config, initializes
@@ -70,6 +73,7 @@ pub async fn run() -> anyhow::Result<()> {
         tools,
         uploads,
         local_tools: Arc::new(chat::local_tool::LocalToolState::default()),
+        login_throttle: Arc::new(auth::throttle::LoginThrottle::new()),
     };
 
     let cors = build_cors(&state);
@@ -87,6 +91,10 @@ pub async fn run() -> anyhow::Result<()> {
     let app = Router::new()
         .merge(routes::api_router())
         .layer(axum::extract::DefaultBodyLimit::max(body_limit_bytes))
+        // Defence in depth: catch a panic inside a handler and turn it into a 500
+        // instead of letting it unwind a tokio task. axum's `catch_panic` feature
+        // is not enabled, so this is a small hand-rolled equivalent.
+        .layer(axum::middleware::from_fn(catch_panic_middleware))
         .layer(PropagateRequestIdLayer::x_request_id())
         .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
         .layer(TraceLayer::new_for_http())
@@ -113,6 +121,34 @@ pub async fn run() -> anyhow::Result<()> {
         .with_graceful_shutdown(shutdown_signal())
         .await?;
     Ok(())
+}
+
+/// Middleware that turns a panic inside a downstream handler into a clean 500
+/// JSON response instead of letting it unwind and drop the connection (or, for a
+/// blocking panic, abort the process). The panic payload is logged but never sent
+/// to the client.
+async fn catch_panic_middleware(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    match std::panic::AssertUnwindSafe(next.run(req))
+        .catch_unwind()
+        .await
+    {
+        Ok(resp) => resp,
+        Err(panic) => {
+            let msg = if let Some(s) = panic.downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = panic.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "unknown panic".to_string()
+            };
+            tracing::error!(panic = %msg, "request handler panicked; returning 500");
+            errors::ApiError::internal().into_response()
+        }
+    }
 }
 
 fn init_tracing(config: &Config) {

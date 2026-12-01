@@ -12,7 +12,8 @@ use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
 use super::image_common::{
-    extract_images, media_client, provider_error_message, resolve_model_for,
+    extract_images_with_base, inline_image_urls, media_client, provider_error_message,
+    resolve_model_for,
 };
 use super::params;
 use crate::config::Config;
@@ -83,6 +84,10 @@ async fn run_generate(
         "model": model.model_id,
         "prompt": prompt,
         "n": count,
+        // Ask for inline base64: providers that honor this return self-contained
+        // image data, avoiding a second authenticated download of a (often
+        // short-lived) URL. Providers that ignore it still return `url`.
+        "response_format": "b64_json",
     });
     if let Some(s) = size {
         body["size"] = json!(s);
@@ -97,17 +102,35 @@ async fn run_generate(
         .map_err(|_| ToolError::unavailable("Image provider is unavailable."))?;
 
     let status = resp.status();
-    let payload: Value = resp.json().await.unwrap_or(Value::Null);
+    let raw = resp.text().await.unwrap_or_default();
+    let payload: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
     if !status.is_success() {
-        let msg = provider_error_message(&payload, "image provider error");
+        let msg = if payload.is_null() && !raw.trim().is_empty() {
+            raw.trim().to_string()
+        } else {
+            provider_error_message(&payload, "image provider error")
+        };
         return Err(ToolError::failure(format!(
             "Image generation failed (http {}): {msg}",
             status.as_u16()
         )));
     }
+    // Content-free diagnostics: what SHAPE did the provider return? (keys only)
+    tracing::debug!(
+        has_url = payload.pointer("/data/0/url").is_some(),
+        has_b64 = payload.pointer("/data/0/b64_json").is_some(),
+        output_format = payload
+            .get("output_format")
+            .and_then(|v| v.as_str())
+            .unwrap_or("-"),
+        "image provider response shape"
+    );
 
-    // Extract generated images (either b64 JSON or URL).
-    let images = extract_images(&payload);
+    // Extract generated images (either b64 JSON or URL), then INLINE any URL
+    // refs: the provider's image URLs need its Bearer key, which the browser
+    // cannot send, so the backend downloads the bytes and ships base64.
+    let images = extract_images_with_base(&payload, Some(&model.base_url));
+    let images = inline_image_urls(&client, images, &model.api_key, &model.base_url).await?;
 
     if images.is_empty() {
         return Err(ToolError::failure("Image provider returned no images."));
@@ -131,22 +154,39 @@ mod test_mocked_http {
 
     #[tokio::test]
     async fn generate_image_calls_logfare_images_endpoint_with_flux_model() {
-        // Mock Logfare `/images/generations`.
-        let app = Router::new().route(
-            "/images/generations",
-            post(|body: Json<Value>| async move {
-                assert_eq!(body.0["model"], "other-flow2");
-                assert_eq!(body.0["prompt"], "a red panda");
-                assert_eq!(body.0["n"], 1);
-                Json(json!({
-                    "data": [{ "url": "https://example.invalid/gen1.png" }]
-                }))
-            }),
-        );
+        use base64::Engine as _;
+        // A 1x1 PNG to serve as the provider image.
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let png_bytes = base64::engine::general_purpose::STANDARD
+            .decode(png_b64)
+            .unwrap();
+        // Bind first so the mock knows its own address (the returned URL points
+        // at this server, exercising the URL→inline download path end-to-end).
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let base = format!("http://{addr}");
+        let base_for_mock = base.clone();
+        let app = Router::new()
+            .route(
+                "/images/generations",
+                post(move |body: Json<Value>| {
+                    let url = format!("{base_for_mock}/gen1.png");
+                    async move {
+                        assert_eq!(body.0["model"], "other-flow2");
+                        assert_eq!(body.0["prompt"], "a red panda");
+                        assert_eq!(body.0["n"], 1);
+                        Json(json!({ "data": [{ "url": url }] }))
+                    }
+                }),
+            )
+            .route(
+                "/gen1.png",
+                axum::routing::get(move || {
+                    let bytes = png_bytes.clone();
+                    async move { ([(axum::http::header::CONTENT_TYPE, "image/png")], bytes) }
+                }),
+            );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         // DB with an enabled + granted image model.
         let db = crate::database::init("sqlite::memory:").await.unwrap();
@@ -184,7 +224,9 @@ mod test_mocked_http {
         .await
         .unwrap();
         assert_eq!(out["status"], "ok");
-        assert_eq!(out["images"][0]["url"], "https://example.invalid/gen1.png");
+        // The URL was downloaded server-side and inlined as base64 + mime.
+        assert_eq!(out["images"][0]["b64_json"], png_b64);
+        assert_eq!(out["images"][0]["mime"], "image/png");
     }
 
     #[tokio::test]

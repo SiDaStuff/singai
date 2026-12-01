@@ -336,6 +336,7 @@ export function Sidebar({
             <div className="flex gap-3">
               <a href="#/terms" className="hover:text-ink-300 hover:underline">Terms</a>
               <a href="#/privacy" className="hover:text-ink-300 hover:underline">Privacy</a>
+              <a href="#/support" className="hover:text-ink-300 hover:underline" data-testid="support-link">Support</a>
             </div>
           </div>
         </div>

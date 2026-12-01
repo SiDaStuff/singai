@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { lazy, Suspense } from 'react'
 import { Menu, AlertTriangle } from 'lucide-react'
-import { metaApi, inferChat, convApi, type LimitInfo, type ModelInfo, type ToolActivity, type AttachmentInput } from '../lib/api'
+import { metaApi, inferChat, convApi, transcribeAudio, feedbackApi, type LimitInfo, type ModelInfo, type ToolActivity, type AttachmentInput } from '../lib/api'
 import { Composer, type PendingAttachment } from '../components/Composer'
 import { MessageBubble } from '../components/MessageBubble'
 import { Sidebar } from '../components/Sidebar'
@@ -153,6 +153,11 @@ export function ChatPageLocal() {
     }
   })
   const [messages, setMessages] = useState<ViewMessage[]>([])
+  // Mirror of `messages` for synchronous reads inside async turn callbacks.
+  const messagesRef = useRef<ViewMessage[]>([])
+  useEffect(() => {
+    messagesRef.current = messages
+  }, [messages])
   const [models, setModels] = useState<ModelInfo[]>([])
   const [limits, setLimits] = useState<LimitInfo | null>(null)
   const [model, setModel] = useState('')
@@ -456,7 +461,24 @@ export function ChatPageLocal() {
       try {
         const rows = await msgStore.listMessages(accountId, activeId)
         if (cancelled) return
-        let view = rows.map((m) => ({ ...m }))
+        let view = rows.map((m) => {
+          // Restore the persisted turn trace (reasoning + activity rows) so a
+          // reload shows the full working narrative, not just the final answer.
+          const t = m.trace
+          if (!t) return { ...m }
+          return {
+            ...m,
+            thinking: t.thinking,
+            thinkingTitle: t.thinkingTitle,
+            toolActivity: (t.activities ?? []).map((a) => ({
+              id: a.id,
+              name: a.label,
+              status: (a.status === 'failed' ? 'error' : a.status === 'active' ? 'start' : 'success') as 'start' | 'success' | 'error',
+              result: typeof a.output === 'string' ? a.output : undefined,
+              display_result: a.detail,
+            })),
+          }
+        })
         // Hydrate generated/edited images back into the visible message on load:
         // the raw data URLs aren't persisted in the message row (only the media
         // ids are), so reload them from the attachments store so images survive a
@@ -1150,6 +1172,31 @@ export function ChatPageLocal() {
     let uiUpdates = 0
     let persistWrites = 0
     let persistMsTotal = 0
+
+    // Build the persisted turn trace (reasoning + activity rows) so a reload can
+    // show the full working narrative, not just the final answer. Bounded so a
+    // long turn never bloats the stored row.
+    const buildTrace = (): import('../lib/storage/interface').LocalMessage['trace'] => {
+      const liveMsg = messagesRef.current.find((m) => m.id === assistantId)
+      const thinking = (liveMsg?.thinking ?? '').slice(0, 20000)
+      const thinkingTitle = liveMsg?.thinkingTitle
+      const activities = activityTrace.current.items
+        .filter((a) => a.kind !== 'request')
+        .slice(0, 200)
+        .map((a) => ({
+          id: a.id,
+          kind: a.kind,
+          label: a.label,
+          detail: a.detail,
+          status: a.status,
+          // Bound tool output so a huge result never bloats the row.
+          output: typeof a.output === 'string' ? a.output.slice(0, 4000) : undefined,
+          startedAt: a.startedAt,
+          endedAt: a.endedAt,
+        }))
+      if (!thinking && !thinkingTitle && activities.length === 0) return undefined
+      return { thinking: thinking || undefined, thinkingTitle, activities }
+    }
 
     const persist = createCoalescedPersist(
       async (snapshot) => {
@@ -1897,6 +1944,9 @@ export function ChatPageLocal() {
                   truncated: interruptedReason != null,
                   incompleteReason: interruptedReason,
                 },
+                // Persist the full working narrative (reasoning + tool/subagent rows)
+                // so a reload shows how the answer was produced, not just the answer.
+                trace: buildTrace(),
               })
             } catch {
               /* best-effort: the streaming writes already persisted the content */
@@ -2034,6 +2084,7 @@ export function ChatPageLocal() {
                 content: assistantContent,
                 createdAt: Date.now(),
                 generation: { pending: false, truncated: false },
+                trace: buildTrace(),
               })
             } catch {
               /* best-effort */
@@ -2313,28 +2364,38 @@ export function ChatPageLocal() {
     if (imgs[index]) setLightbox({ images: imgs, index })
   }
 
-  const handleImageAction = (assistantId: string, index: number, action: 'edit' | 'reference' | 'delete') => {
-    const msg = messages.find((m) => m.id === assistantId)
-    const src = msg?.outputImages?.[index]
-    if (action === 'delete') {
-      const mediaId = msg?.outputMediaIds?.[index]
-      if (mediaId) void attStore.deleteAttachment(accountId, mediaId)
+  /** Like/dislike an assistant response: store locally (survives reload) and
+   *  mirror to the server for the admin analytics view. Re-clicking the same
+   *  rating clears it. */
+  const handleFeedback = useCallback(
+    (assistantId: string, rating: 'like' | 'dislike') => {
+      const convId = String(activeRef.current ?? activeId ?? '')
+      if (!convId) return
+      const current = messagesRef.current.find((m) => m.id === assistantId)?.feedback
+      const next = current === rating ? undefined : rating
       setMessages((prev) =>
-        prev.map((m) => {
-          if (m.id !== assistantId) return m
-          const outputImages = (m.outputImages ?? []).filter((_, i) => i !== index)
-          const outputMediaIds = (m.outputMediaIds ?? []).filter((_, i) => i !== index)
-          return { ...m, outputImages, outputMediaIds, imageLabels: outputImages.map((_, i) => buildLabels(outputImages.length)[i]) }
-        }),
+        prev.map((m) =>
+          m.id === assistantId ? { ...m, feedback: next } : m,
+        ),
       )
-      return
-    }
-    if (!src) return
-    const mime = src.startsWith('data:') ? src.split(';')[0].slice(5) : 'image/png'
-    pendingImageRef.current = { name: `reference-${index + 1}.png`, mime, dataUrl: src }
-    setError(null)
-    toast.success(action === 'edit' ? 'Image set as edit target — describe the change below.' : 'Image set as reference for the next message.')
-  }
+      void (async () => {
+        try {
+          const msg = await msgStore.getMessage(accountId, assistantId)
+          if (msg) {
+            await msgStore.putMessage(accountId, { ...msg, feedback: next })
+          }
+          if (next) {
+            await feedbackApi.rate(convId, assistantId, next, undefined, model || undefined)
+          } else {
+            await feedbackApi.clear(convId, assistantId)
+          }
+        } catch (e) {
+          toast.error(errorMessage(e))
+        }
+      })()
+    },
+    [accountId, activeId, model, toast],
+  )
 
   const showEmpty = activeId === null
 
@@ -2417,7 +2478,9 @@ export function ChatPageLocal() {
                     activityGroups={
                       activityOwnerRef.current !== null && String(m.id) === activityOwnerRef.current
                         ? activityGroups
-                        : undefined
+                        : m.role === 'assistant'
+                          ? restoredGroups(m)
+                          : undefined
                     }
                     turnSegments={
                       activityOwnerRef.current !== null && String(m.id) === activityOwnerRef.current
@@ -2440,7 +2503,8 @@ export function ChatPageLocal() {
                     onThinkMore={m.role === 'assistant' && !streaming ? () => thinkMore(m.id) : undefined}
                     onEditMessage={editMessage}
                     onOpenLightbox={(i) => openLightbox(m.id, i)}
-                    onImageAction={(i, a) => handleImageAction(m.id, i, a)}
+                    onFeedback={m.role === 'assistant' && !streaming ? (r) => handleFeedback(String(m.id), r) : undefined}
+                    feedback={m.feedback}
                     onViewSubagent={(callId) => {
                       const sub = m.subagents?.[callId]
                       if (sub) setViewingSubagent({ callId, role: sub.role, status: sub.status, message: sub.message, retryable: sub.retryable, output: sub.output })
@@ -2510,7 +2574,7 @@ export function ChatPageLocal() {
         )}
 
         {/* Reconnect notice: a compact, quiet inline line. */}
-        {reconnectContinue && (
+        {reconnectContinue && messages.some((m) => String(m.id) === reconnectContinue.assistantId) && (
           <div className="shrink-0 border-t border-brand-500/20 bg-brand-500/5" data-testid="reconnect-continue">
             <div className="mx-auto flex w-full max-w-3xl flex-wrap items-center gap-2 px-4 py-1.5 lg:px-6">
               <span className="min-w-0 flex-1 truncate text-[12px] text-brand-700 dark:text-brand-300">
@@ -2562,6 +2626,16 @@ export function ChatPageLocal() {
           onPickProjectFolder={isDesktop() ? () => void handlePickProjectFolder() : undefined}
           onClearProjectFolder={isDesktop() ? () => void handleClearProjectFolder() : undefined}
           showAgentMode={isDesktop()}
+          onTranscribe={
+            user
+              ? (audio, mime) =>
+                  transcribeAudio(
+                    audio,
+                    `recording-${Date.now()}.${mime.includes('ogg') ? 'ogg' : mime.includes('mp4') ? 'm4a' : 'webm'}`,
+                    mime,
+                  )
+              : undefined
+          }
         />
 
         {showSettings && (
@@ -2722,6 +2796,24 @@ async function currentWorkingId(accountId: string, convId: string): Promise<stri
 
 /** Build a version label for each output image. The last is the "current working"
  *  version; earlier ones are prior versions. */
+/** Build display groups from a persisted message's restored tool activity, so a
+ *  reloaded turn shows its tool/subagent narrative (not just the final answer). */
+function restoredGroups(m: ViewMessage): import('../lib/activity').ActivityGroup[] {
+  const items = (m.toolActivity ?? []).map((t) => ({
+    id: String(t.id),
+    kind: 'tool' as const,
+    label: t.name,
+    detail: t.display_result,
+    output: typeof t.result === 'string' ? t.result : undefined,
+    status: (t.status === 'error' ? 'failed' : t.status === 'start' ? 'active' : 'completed') as
+      | 'failed'
+      | 'active'
+      | 'completed',
+  }))
+  if (items.length === 0) return []
+  return groupTrace({ items, groups: [] })
+}
+
 function buildLabels(count: number): { text: string; kind: 'generated' | 'edited' | 'upload' }[] {
   const out: { text: string; kind: 'generated' | 'edited' | 'upload' }[] = []
   for (let i = 0; i < count; i++) {

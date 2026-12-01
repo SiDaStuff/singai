@@ -15,16 +15,6 @@ const SyntaxBlock = lazy(() =>
 // Cap on characters before a code block is collapsed by default.
 const AUTO_COLLAPSE_CHARS = 6000
 
-/** Escape text so it displays literally as source (never re-interpreted as HTML).
- *  Stops react-markdown / the DOM from entity-decoding `&`, `<`, `>` inside code. */
-function escapeCode(text: string): string {
-  return text
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-}
-
 function CodeBlock({
   className,
   children,
@@ -183,15 +173,10 @@ export function Markdown({ content }: { content: string }) {
       return <CodeBlock className={className}>{code}</CodeBlock>
     },
     code({ className, children }) {
-      // Inline code (no language class) is escaped to display literally — never
-      // active HTML. Block code is entirely owned by the `pre` override above, so
-      // this branch only ever sees inline spans; returning them escaped guarantees
-      // one box and no double render.
-      const inline = !className
-      if (inline) return <code className={className}>{escapeCode(String(children ?? ''))}</code>
-      // Defensive fallback: a block that reached `code` without a wrapping `pre`
-      // still renders escaped inline-style text (never a second box).
-      return <code className={className}>{escapeCode(String(children ?? ''))}</code>
+      // Inline/fallback code is rendered as a React text child, so React escapes
+      // it automatically. Do NOT pre-escape: double-escaping would show `<` as the
+      // literal text `&lt;`. Block code is owned entirely by the `pre` override.
+      return <code className={className}>{String(children ?? '')}</code>
     },
   }), [])
 

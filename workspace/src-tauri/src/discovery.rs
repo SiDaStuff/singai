@@ -124,9 +124,9 @@ fn scan_dir(root: &Path, abs: &Path, rel: String, depth: usize, out: &mut Scan) 
 
 fn has_file(scan: &Scan, name: &str) -> bool {
     // Manifest names are checked at any depth ≤ 3 by basename.
-    scan.file_names.iter().any(|f| {
-        f.rsplit('/').next() == Some(name)
-    })
+    scan.file_names
+        .iter()
+        .any(|f| f.rsplit('/').next() == Some(name))
 }
 
 fn has_any(scan: &Scan, names: &[&str]) -> bool {
@@ -169,7 +169,10 @@ fn detect(scan: &Scan) -> Vec<ProjectKind> {
         if has_file(scan, "vite.config.ts") || has_file(scan, "vite.config.js") {
             frameworks.push("vite".into());
         }
-        if has_file(scan, "next.config.js") || has_file(scan, "next.config.ts") || has_file(scan, "next.config.mjs") {
+        if has_file(scan, "next.config.js")
+            || has_file(scan, "next.config.ts")
+            || has_file(scan, "next.config.mjs")
+        {
             frameworks.push("next".into());
         }
         if has_file(scan, "svelte.config.js") {
@@ -183,8 +186,16 @@ fn detect(scan: &Scan) -> Vec<ProjectKind> {
     }
 
     // ---- Python ----
-    if has_any(scan, &["pyproject.toml", "requirements.txt", "setup.py", "Pipfile", "poetry.lock"])
-        || scan.file_names.iter().any(|f| f.ends_with(".py"))
+    if has_any(
+        scan,
+        &[
+            "pyproject.toml",
+            "requirements.txt",
+            "setup.py",
+            "Pipfile",
+            "poetry.lock",
+        ],
+    ) || scan.file_names.iter().any(|f| f.ends_with(".py"))
     {
         let package_manager = if has_file(scan, "poetry.lock") || has_file(scan, "pyproject.toml") {
             Some("poetry".to_string())
@@ -225,7 +236,11 @@ fn detect(scan: &Scan) -> Vec<ProjectKind> {
     }
 
     // ---- C# / .NET ----
-    if scan.file_names.iter().any(|f| f.ends_with(".csproj") || f.ends_with(".sln")) {
+    if scan
+        .file_names
+        .iter()
+        .any(|f| f.ends_with(".csproj") || f.ends_with(".sln"))
+    {
         kinds.push(ProjectKind {
             language: "csharp".into(),
             frameworks: Vec::new(),
@@ -285,9 +300,18 @@ fn entry_points(scan: &Scan, kinds: &[ProjectKind]) -> Vec<String> {
     let candidates: &[&str] = match primary {
         "rust" => &["src/main.rs", "src/lib.rs"],
         "javascript" => &[
-            "src/main.tsx", "src/main.ts", "src/main.jsx", "src/main.js",
-            "src/index.tsx", "src/index.ts", "src/index.jsx", "src/index.js",
-            "index.js", "index.ts", "app.js", "server.js",
+            "src/main.tsx",
+            "src/main.ts",
+            "src/main.jsx",
+            "src/main.js",
+            "src/index.tsx",
+            "src/index.ts",
+            "src/index.jsx",
+            "src/index.js",
+            "index.js",
+            "index.ts",
+            "app.js",
+            "server.js",
         ],
         "python" => &["main.py", "app.py", "manage.py", "src/main.py"],
         "go" => &["main.go", "cmd/main.go", "src/main.go"],
@@ -299,7 +323,9 @@ fn entry_points(scan: &Scan, kinds: &[ProjectKind]) -> Vec<String> {
     for c in candidates {
         if has_file(scan, c.rsplit('/').next().unwrap_or(c)) {
             // Confirm the full rel path exists among scanned names when possible.
-            if scan.file_names.iter().any(|f| f == *c) || has_file(scan, c.rsplit('/').next().unwrap()) {
+            if scan.file_names.iter().any(|f| f == *c)
+                || has_file(scan, c.rsplit('/').next().unwrap())
+            {
                 out.push((*c).to_string());
             }
             if out.len() >= 3 {
@@ -377,7 +403,10 @@ fn parse_dependencies(root: &Path, scan: &Scan, max: usize) -> Vec<Dependency> {
                     .trim()
                     .to_string();
                 if !name.is_empty() && out.len() < max {
-                    out.push(Dependency { name, section: "requirements".into() });
+                    out.push(Dependency {
+                        name,
+                        section: "requirements".into(),
+                    });
                 }
             }
         }
@@ -524,7 +553,11 @@ mod tests {
 
         // Go
         let dir = tmp("go");
-        std::fs::write(dir.join("go.mod"), "module x\n\nrequire (\n\tyaml.v3 v3.0.1\n)").unwrap();
+        std::fs::write(
+            dir.join("go.mod"),
+            "module x\n\nrequire (\n\tyaml.v3 v3.0.1\n)",
+        )
+        .unwrap();
         let info = project_info(&dir, "g");
         assert_eq!(info.kinds[0].language, "go");
         assert!(info.dependencies.iter().any(|d| d.name.contains("yaml")));

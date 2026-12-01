@@ -1,8 +1,9 @@
-import { ArrowUp, FileText, Image, Paperclip, Square, X } from 'lucide-react'
+import { ArrowUp, Camera, FileText, Image, Mic, Paperclip, Plus, Square, X } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import type { LimitInfo, ModelInfo } from '../lib/api'
 import { mimeForExtension } from '../lib/fileKinds'
 import { compressImage } from '../lib/imageCompression'
+import { CameraCaptureModal } from './CameraCaptureModal'
 import {
   MAX_FILES_PER_MESSAGE,
   MAX_FILE_BYTES,
@@ -38,6 +39,9 @@ interface ComposerProps {
    *  user can re-use with one click, so image edits keep context without a
    *  re-upload and without any server-side persistence. */
   reusableImage?: { src: string; name: string; mime?: string }
+  /** Transcribe a recorded audio Blob to text (mic button). When absent the mic
+   *  button records and attaches the audio as a file instead. */
+  onTranscribe?: (audio: Blob, mime: string) => Promise<string>
 }
 
 /** MIME types the backend accepts. Anything else is rejected before upload so the
@@ -109,6 +113,9 @@ const ACCEPTED_MIME: Record<string, true> = {
   'audio/mpeg': true,
   'audio/wav': true,
   'audio/ogg': true,
+  // MediaRecorder (mic) output on Chromium/Android and Safari.
+  'audio/webm': true,
+  'audio/mp4': true,
   'video/mp4': true,
   'video/webm': true,
 }
@@ -139,6 +146,7 @@ export function Composer({
   limits,
   disabled,
   reusableImage,
+  onTranscribe,
 }: ComposerProps) {
   const [text, setText] = useState('')
   // Default effort is LOW: fast, minimal tool use. The user can raise it per turn.
@@ -155,11 +163,122 @@ export function Composer({
   const [attachments, setAttachments] = useState<PendingAttachment[]>([])
   const [fileErr, setFileErr] = useState<string | null>(null)
   const fileRef = useRef<HTMLInputElement>(null)
+  const cameraRef = useRef<HTMLInputElement>(null)
+  const audioRef = useRef<HTMLInputElement>(null)
   const taRef = useRef<HTMLTextAreaElement>(null)
+  const [addMenuOpen, setAddMenuOpen] = useState(false)
+  const addMenuRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (!addMenuOpen) return
+    const close = (e: MouseEvent) => {
+      if (addMenuRef.current && !addMenuRef.current.contains(e.target as Node)) setAddMenuOpen(false)
+    }
+    window.addEventListener('mousedown', close)
+    return () => window.removeEventListener('mousedown', close)
+  }, [addMenuOpen])
+
+  // --- Camera capture (real getUserMedia preview, not a file picker) ---
+  const [cameraOpen, setCameraOpen] = useState(false)
+
+  // --- Microphone recording (MediaRecorder -> transcription / attachment) ---
+  const [recording, setRecording] = useState(false)
+  const [recordErr, setRecordErr] = useState<string | null>(null)
+  const [transcribing, setTranscribing] = useState(false)
+  const recorderRef = useRef<MediaRecorder | null>(null)
+  const chunksRef = useRef<Blob[]>([])
+  const streamRef = useRef<MediaStream | null>(null)
+  const elapsedRef = useRef(0)
+  const [recordSeconds, setRecordSeconds] = useState(0)
+  const tickRef = useRef<ReturnType<typeof setInterval> | null>(null)
+
+  const stopRecording = (send: boolean) => {
+    const rec = recorderRef.current
+    if (tickRef.current) {
+      clearInterval(tickRef.current)
+      tickRef.current = null
+    }
+    if (!rec) {
+      setRecording(false)
+      return
+    }
+    rec.onstop = () => {
+      const mime = rec.mimeType || 'audio/webm'
+      const blob = new Blob(chunksRef.current, { type: mime })
+      chunksRef.current = []
+      streamRef.current?.getTracks().forEach((t) => t.stop())
+      streamRef.current = null
+      recorderRef.current = null
+      setRecording(false)
+      setRecordSeconds(0)
+      if (!send || blob.size === 0) return
+      if (onTranscribe) {
+        setTranscribing(true)
+        onTranscribe(blob, mime)
+          .then((text) => {
+            if (text.trim()) {
+              setText((prev) => (prev.trim() ? `${prev.trim()} ${text.trim()}` : text.trim()))
+            }
+          })
+          .catch((e) => setRecordErr(String((e as Error).message ?? e)))
+          .finally(() => setTranscribing(false))
+      } else {
+        const ext = mime.includes('ogg') ? 'ogg' : mime.includes('mp4') ? 'm4a' : 'webm'
+        void addAudioAttachment(blob, `recording-${Date.now()}.${ext}`, mime)
+      }
+    }
+    rec.stop()
+  }
+
+  /** Attach a recorded audio Blob to the pending message. */
+  const addAudioAttachment = async (blob: Blob, name: string, mime: string) => {
+    const dataUrl = await new Promise<string>((resolve) => {
+      const fr = new FileReader()
+      fr.onload = () => resolve(String(fr.result))
+      fr.readAsDataURL(blob)
+    })
+    setAttachments((prev) => [
+      ...prev,
+      { name, mime, size: blob.size, dataUrl },
+    ])
+  }
+
+  const startRecording = async () => {
+    setRecordErr(null)
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+      streamRef.current = stream
+      const rec = new MediaRecorder(stream)
+      recorderRef.current = rec
+      chunksRef.current = []
+      rec.ondataavailable = (e) => {
+        if (e.data.size > 0) chunksRef.current.push(e.data)
+      }
+      rec.start()
+      elapsedRef.current = 0
+      setRecordSeconds(0)
+      setRecording(true)
+      tickRef.current = setInterval(() => {
+        elapsedRef.current += 1
+        setRecordSeconds(elapsedRef.current)
+        if (elapsedRef.current >= 300) stopRecording(true)
+      }, 1000)
+    } catch (e) {
+      const name = (e as DOMException)?.name
+      if (name === 'NotAllowedError') setRecordErr('Microphone permission was denied. Allow mic access and try again.')
+      else if (name === 'NotFoundError') setRecordErr('No microphone was found on this device.')
+      else setRecordErr('Could not start recording.')
+    }
+  }
 
   const available = !disabled && !streaming
   // Sending is blocked while another chat generates, but typing stays enabled.
   const canSend = available && !busyElsewhere
+
+  // Release the microphone if the composer unmounts mid-recording.
+  useEffect(() => () => {
+    if (tickRef.current) clearInterval(tickRef.current)
+    streamRef.current?.getTracks().forEach((t) => t.stop())
+  }, [])
 
   // A model is image-capable when its catalog input_modalities include image/video.
   const current = models.find((m) => m.full_id === model)
@@ -343,6 +462,19 @@ export function Composer({
               )}
             </div>
           )}
+          {recordErr && (
+            <div className="flex items-start justify-between gap-2 px-3 pt-2" data-testid="record-error">
+              <span className="text-[11px] text-red-600">{recordErr}</span>
+              <button
+                type="button"
+                onClick={() => setRecordErr(null)}
+                className="shrink-0 rounded p-0.5 text-ink-400 hover:text-ink-700"
+                aria-label="Dismiss error"
+              >
+                <X size={12} />
+              </button>
+            </div>
+          )}
           <textarea
             ref={taRef}
             rows={1}
@@ -373,22 +505,103 @@ export function Composer({
                   onThinkingLevel={setThinkingLevel}
                 />
               {!streaming && (
+                <div ref={addMenuRef} className="relative">
+                  <button
+                    onClick={() => setAddMenuOpen((o) => !o)}
+                    disabled={!available || atFileLimit}
+                    title={
+                      atFileLimit
+                        ? `Maximum ${MAX_FILES_PER_MESSAGE} files per message`
+                        : 'Add a file, take a photo, or record audio'
+                    }
+                    aria-haspopup="menu"
+                    aria-expanded={addMenuOpen}
+                    className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-ink-500 transition-colors hover:bg-surface-2 hover:text-ink-700 disabled:opacity-50"
+                    data-testid="add-button"
+                  >
+                    <Plus size={16} />
+                  </button>
+                  {addMenuOpen && (
+                    <div
+                      role="menu"
+                      className="absolute bottom-full left-0 z-30 mb-1.5 w-52 rounded-xl border border-surface-3 bg-surface-0 p-1 shadow-lg"
+                      data-testid="add-menu"
+                    >
+                      <button
+                        role="menuitem"
+                        type="button"
+                        onClick={() => {
+                          setAddMenuOpen(false)
+                          fileRef.current?.click()
+                        }}
+                        className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-[12.5px] text-ink-800 transition-colors hover:bg-surface-2"
+                        data-testid="add-file"
+                      >
+                        {acceptsMedia ? <Image size={15} className="text-brand-500" /> : <Paperclip size={15} className="text-brand-500" />}
+                        Attach a file
+                      </button>
+                      <button
+                        role="menuitem"
+                        type="button"
+                        onClick={() => {
+                          setAddMenuOpen(false)
+                          setCameraOpen(true)
+                        }}
+                        className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-[12.5px] text-ink-800 transition-colors hover:bg-surface-2"
+                        data-testid="add-camera"
+                      >
+                        <Camera size={15} className="text-brand-500" />
+                        Take a photo
+                      </button>
+                      <button
+                        role="menuitem"
+                        type="button"
+                        onClick={() => {
+                          setAddMenuOpen(false)
+                          audioRef.current?.click()
+                        }}
+                        className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-[12.5px] text-ink-800 transition-colors hover:bg-surface-2"
+                        data-testid="add-audio"
+                      >
+                        <Mic size={15} className="text-brand-500" />
+                        Upload audio
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+              {!streaming && (
                 <button
-                  onClick={() => fileRef.current?.click()}
-                  disabled={!available || atFileLimit}
+                  onClick={() => (recording ? stopRecording(true) : void startRecording())}
+                  disabled={!available}
                   title={
-                    atFileLimit
-                      ? `Maximum ${MAX_FILES_PER_MESSAGE} files per message`
-                      : acceptsMedia
-                        ? 'Attach images, documents or code files'
-                        : 'Attach documents or code files'
+                    recording
+                      ? 'Stop recording and transcribe'
+                      : recordErr ?? 'Record audio with your microphone'
                   }
-                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-[12px] text-ink-500 transition-colors hover:bg-surface-2 hover:text-ink-700 disabled:opacity-50"
-                  data-testid="attach-button"
+                  aria-pressed={recording}
+                  className={`inline-flex h-8 w-8 items-center justify-center rounded-lg transition-colors disabled:opacity-50 ${
+                    recording
+                      ? 'animate-pulse bg-red-500/15 text-red-600 hover:bg-red-500/25'
+                      : 'text-ink-500 hover:bg-surface-2 hover:text-ink-700'
+                  }`}
+                  data-testid="mic-button"
                 >
-                  {acceptsMedia ? <Image size={14} /> : <Paperclip size={14} />}
-                  <span className="hidden sm:inline">Attach</span>
+                  {recording ? <Square size={14} /> : <Mic size={16} />}
                 </button>
+              )}
+              {transcribing && (
+                <span className="shrink-0 text-[11px] text-ink-500" data-testid="mic-transcribing">
+                  Transcribing…
+                </span>
+              )}
+              {recording && (
+                <span
+                  className="shrink-0 text-[11px] tabular-nums text-red-600"
+                  data-testid="mic-recording-time"
+                >
+                  {Math.floor(recordSeconds / 60)}:{String(recordSeconds % 60).padStart(2, '0')}
+                </span>
               )}
               {limits && !limits.unlimited && (
                 <span className="hidden shrink-0 text-[12px] text-ink-400 sm:inline">
@@ -453,6 +666,38 @@ export function Composer({
             multiple
             hidden
             onChange={(e) => handleFile(e.target.files)}
+          />
+          <input
+            ref={cameraRef}
+            type="file"
+            accept="image/*"
+            capture="environment"
+            hidden
+            onChange={(e) => handleFile(e.target.files)}
+          />
+          <input
+            ref={audioRef}
+            type="file"
+            accept="audio/*"
+            hidden
+            onChange={(e) => handleFile(e.target.files)}
+          />
+
+          <CameraCaptureModal
+            open={cameraOpen}
+            onClose={() => setCameraOpen(false)}
+            onCapture={(blob: Blob) => {
+              const name = `photo-${Date.now()}.png`
+              const fr = new FileReader()
+              fr.onload = () => {
+                const dataUrl = String(fr.result)
+                setAttachments((prev) => [
+                  ...prev,
+                  { name, mime: blob.type || 'image/png', size: blob.size, dataUrl },
+                ])
+              }
+              fr.readAsDataURL(blob)
+            }}
           />
         </div>
         <p className="mt-2 text-center text-[11px] text-ink-400">

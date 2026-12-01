@@ -36,7 +36,10 @@ pub async fn reload_tool_states(
     loaded: &AtomicBool,
     cache: &Mutex<HashMap<String, bool>>,
 ) {
+    // Invalidate the cache fully (including stale keys from tools removed from
+    // the DB) instead of just overwriting matching entries.
     loaded.store(false, Ordering::SeqCst);
+    cache.lock().unwrap().clear();
     load_tool_states(db, loaded, cache).await;
 }
 

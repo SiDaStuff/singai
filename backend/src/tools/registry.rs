@@ -150,6 +150,14 @@ impl ToolRegistry {
         Ok(enabled.unwrap_or(false))
     }
 
+    /// Refresh the cached global enable-map from the DB. Must be called after an
+    /// admin toggles a tool so the kill-switch takes effect immediately instead of
+    /// only after a process restart (the cache loads once and otherwise never
+    /// refreshes).
+    pub async fn reload_tool_states(&self, db: &SqlitePool) {
+        super::support::reload_tool_states(db, &self.enabled_loaded, &self.enabled).await;
+    }
+
     /// Execute a validated tool with a timeout, honoring the per-turn budget.
     pub async fn execute(
         &self,

@@ -255,6 +255,10 @@ fn validate_attachments(attachments: &[AttachmentReq], max_per_file: u64) -> Res
         "audio/mpeg",
         "audio/wav",
         "audio/ogg",
+        // MediaRecorder's default container on Chromium/Android (mic recordings).
+        "audio/webm",
+        // Safari's MediaRecorder output.
+        "audio/mp4",
         "video/mp4",
         "video/webm",
     ];
@@ -313,6 +317,25 @@ fn decode_attachments(
     let mut total: u64 = 0;
     for a in attachments {
         let (_, b64) = a.data_url.split_once(";base64,").unwrap_or(("", ""));
+        // Pre-check the *encoded* length before decoding: base64 is ~4/3 the
+        // decoded size, so an oversized attachment is rejected without first
+        // allocating the full decoded buffer (bounds peak memory under abuse).
+        let max_b64 = max_per_file
+            .saturating_mul(4)
+            .saturating_div(3)
+            .saturating_add(8);
+        if b64.len() as u64 > max_b64 {
+            return Err(format!(
+                "attachment \"{}\" violates the per-file limit ({max_per_file} bytes)",
+                a.name
+            ));
+        }
+        // Running-total pre-check against the remaining budget.
+        if total.saturating_add(b64.len() as u64 / 4 * 3) > max_total {
+            return Err(format!(
+                "total attachment size exceeds the limit ({max_total} bytes)"
+            ));
+        }
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(b64)
             .map_err(|_| format!("attachment \"{}\" has corrupt payload", a.name))?;
@@ -606,10 +629,23 @@ async fn list_user_models(
     };
 
     if should_offer_auto && !out.iter().any(|m| m.full_id == "auto") {
-        if let Some(auto) = models::find_model(&state.db, "logfare", "auto")
+        // Auto routes across the granted+enabled chat models, so its usable
+        // context is the LARGEST window among them (the router prefers a
+        // within-budget model, and a larger turn routes to the biggest one). This
+        // gives the context indicator a real number instead of "n/a"; None only
+        // when no candidate advertises a window at all.
+        let auto_ctx = out.iter().filter_map(|m| m.context_window).max();
+        let auto_out = out.iter().filter_map(|m| m.max_output_tokens).max();
+        if let Some(mut auto) = models::find_model(&state.db, "logfare", "auto")
             .await?
             .filter(|m| m.enabled)
         {
+            if auto.context_window.is_none() {
+                auto.context_window = auto_ctx;
+            }
+            if auto.max_output_tokens.is_none() {
+                auto.max_output_tokens = auto_out;
+            }
             out.insert(0, auto.into());
         } else {
             out.insert(
@@ -620,8 +656,8 @@ async fn list_user_models(
                     full_id: "auto".to_string(),
                     supports_tools: true,
                     input_modalities: vec!["text", "image"],
-                    context_window: None,
-                    max_output_tokens: None,
+                    context_window: auto_ctx,
+                    max_output_tokens: auto_out,
                 },
             );
         }
@@ -795,7 +831,8 @@ pub async fn resolve_auto_candidates(
     }
 
     // An explicit fallback model may extend service when no routed candidate
-    // provider is usable. Only accepted in provider/identifier form.
+    // provider is usable. Only accepted in provider/identifier form, and never
+    // for a vision turn unless it actually accepts images.
     if !auto_cfg.fallback_model.is_empty() && primary_model.is_none() {
         if let Some((provider, ident)) = auto_cfg.fallback_model.split_once('/') {
             if let Some(provider_box) = providers.get(provider) {
@@ -803,10 +840,14 @@ pub async fn resolve_auto_candidates(
                     let m = granted
                         .iter()
                         .find(|m| m.provider == provider && m.model_identifier == ident);
-                    if let Some(m) = m {
-                        primary_model = Some(m.clone());
+                    let vision_ok =
+                        !has_images || m.map(|m| m.accepts_image_input()).unwrap_or(false);
+                    if vision_ok {
+                        if let Some(m) = m {
+                            primary_model = Some(m.clone());
+                        }
+                        chain.push((auto_cfg.fallback_model.clone(), provider_box.clone()));
                     }
-                    chain.push((auto_cfg.fallback_model.clone(), provider_box.clone()));
                 }
             }
         }
@@ -828,6 +869,17 @@ pub async fn resolve_auto_candidates(
             primary_display: display,
             candidates: chain,
         });
+    }
+
+    // A vision turn with no vision-capable candidate must FAIL clearly — never
+    // fall through to the text-only default model below (that silently sends an
+    // image to a model that cannot see it).
+    if has_images && primary_model.is_none() {
+        return Err(ApiError::bad_request(
+            "No image-capable model is available for this attachment. Pick a model that \
+             accepts images, or attach text/files instead. An administrator can grant a \
+             vision-capable model to this account.",
+        ));
     }
 
     // No usable Auto candidate → fall back to the canonical Auto model, which is

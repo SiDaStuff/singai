@@ -12,6 +12,9 @@ export interface LocalConversation {
   archived: boolean
   createdAt: number
   updatedAt: number
+  /** Desktop (Workspace) only: project folder bound to this conversation. */
+  projectPath?: string
+  projectName?: string
 }
 
 export type LocalMessageRole = 'user' | 'assistant' | 'system' | 'tool'
@@ -54,6 +57,31 @@ export interface LocalMessage {
     truncated?: boolean
     incompleteReason?: 'length' | 'incomplete' | 'thinking_only'
   }
+  /**
+   * Persisted turn trace (optional → backwards compatible): the reasoning text
+   * and the tool/subagent activity rows so a reload shows the full working
+   * narrative, not just the final answer. Bounded when written.
+   */
+  trace?: {
+    /** The full streamed reasoning for the turn (bounded). */
+    thinking?: string
+    /** The model-generated one-line "what I'm doing" title. */
+    thinkingTitle?: string
+    /** The ordered activity rows (tools, subagents, stages) for the turn. */
+    activities?: Array<{
+      id: string
+      kind: string
+      label: string
+      detail?: string
+      status: string
+      output?: unknown
+      startedAt?: number
+      endedAt?: number
+    }>
+  }
+  /** The user's rating of this assistant response (mirrored to the server for
+   *  admin analytics; kept locally so the thumbs state survives a reload). */
+  feedback?: 'like' | 'dislike'
 }
 
 /** Source of a media record: user upload or AI generation. */

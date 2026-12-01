@@ -58,15 +58,18 @@ impl SmtpEmailSender {
         );
 
         // Start from the untrusted/no-initial-TLS builder and let the port config
-        // decide TLS. Port 465 => implicit TLS; otherwise STARTTLS is attempted
-        // (opportunistic) for ports 25/587. This matches most SMTP providers.
+        // decide TLS. Port 465 => implicit TLS; otherwise STARTTLS is REQUIRED on
+        // ports 25/587. We deliberately use `Required` (not `Opportunistic`): the
+        // SMTP credentials and verification/reset emails must never be sent in
+        // plaintext, so a server that does not advertise STARTTLS (or a MITM that
+        // strips it) fails closed instead of silently downgrading.
         let tls = if config.email.smtp_port == 465 {
             lettre::transport::smtp::client::Tls::Wrapper(
                 lettre::transport::smtp::client::TlsParameters::new(config.email.smtp_host.clone())
                     .map_err(|e| anyhow::anyhow!("invalid TLS params: {e}"))?,
             )
         } else {
-            lettre::transport::smtp::client::Tls::Opportunistic(
+            lettre::transport::smtp::client::Tls::Required(
                 lettre::transport::smtp::client::TlsParameters::new(config.email.smtp_host.clone())
                     .map_err(|e| anyhow::anyhow!("invalid TLS params: {e}"))?,
             )

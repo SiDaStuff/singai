@@ -144,10 +144,7 @@ fn load_ignore(dir: &Path) -> Vec<IgnoreRule> {
         }
         // Strip an leading slash (root-anchored patterns behave the same for us
         // because rules are evaluated relative to their own directory).
-        let pattern = pattern
-            .strip_prefix('/')
-            .unwrap_or(&pattern)
-            .to_string();
+        let pattern = pattern.strip_prefix('/').unwrap_or(&pattern).to_string();
         let dir_only = pattern.ends_with('/');
         let pattern = pattern.trim_end_matches('/').to_string();
         if pattern.is_empty() {
