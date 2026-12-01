@@ -5,6 +5,7 @@ pub mod auth;
 pub mod chat;
 pub mod feedback;
 pub mod meta;
+pub mod releases;
 pub mod tools;
 
 use axum::Router;
@@ -20,4 +21,5 @@ pub fn api_router() -> Router<AppState> {
         .merge(admin::router())
         .merge(tools::router())
         .merge(meta::router())
+        .merge(releases::router())
 }

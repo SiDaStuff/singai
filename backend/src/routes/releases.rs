@@ -1,0 +1,165 @@
+//! App release / download metadata.
+//!
+//! The admin publishes the current installable version of the Workspace desktop
+//! app per platform, plus the direct download URL for each platform's installer.
+//! The website's download page and the desktop app's update check both read the
+//! PUBLIC `GET /api/releases` endpoint (no auth — it is safe, public metadata).
+//! Only admins can mutate it via `GET/PATCH /api/admin/releases`.
+
+use axum::extract::State;
+use axum::routing::get;
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+
+use crate::auth::service::User;
+use crate::errors::ApiError;
+use crate::middleware::AuthUser;
+use crate::AppState;
+
+/// The `app_config` row key that holds the serialized releases document.
+pub const RELEASES_CONFIG_KEY: &str = "workspace_releases";
+
+/// A single platform's downloadable build.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub struct PlatformRelease {
+    /// `windows`, `macos`, `linux`, `android`, ...
+    pub platform: String,
+    /// Human-facing version string, e.g. "0.2.0".
+    pub version: String,
+    /// Direct HTTPS download URL for this platform's installer.
+    pub url: String,
+    /// Short human label, e.g. "Windows 10/11 · x64".
+    #[serde(default)]
+    pub label: String,
+    /// Optional notes shown on the download page, e.g. "MSI installer".
+    #[serde(default)]
+    pub note: String,
+    /// True when this platform is published and the button should be active.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// The full releases document managed by admins.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub struct ReleasesConfig {
+    /// Highest/current version across platforms, e.g. "0.2.0".
+    #[serde(default)]
+    pub latest_version: String,
+    /// Optional release notes / changelog shown on the download page.
+    #[serde(default)]
+    pub notes: String,
+    /// Per-platform builds.
+    #[serde(default)]
+    pub platforms: Vec<PlatformRelease>,
+}
+
+impl ReleasesConfig {
+    /// Load from `app_config`, falling back to an empty-but-valid document.
+    pub async fn load(db: &sqlx::SqlitePool) -> Self {
+        match sqlx::query_scalar::<_, String>("SELECT value FROM app_config WHERE key = ?")
+            .bind(RELEASES_CONFIG_KEY)
+            .fetch_optional(db)
+            .await
+        {
+            Ok(Some(raw)) => serde_json::from_str(&raw).unwrap_or_default(),
+            _ => Self::default(),
+        }
+    }
+
+    /// Persist to `app_config`.
+    pub async fn save(&self, db: &sqlx::SqlitePool) -> Result<(), ApiError> {
+        let json = serde_json::to_string(self).map_err(|_| ApiError::internal())?;
+        sqlx::query(
+            "INSERT INTO app_config (key, value, updated_at) VALUES (?, ?, ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        )
+        .bind(RELEASES_CONFIG_KEY)
+        .bind(&json)
+        .bind(crate::auth::now_unix())
+        .execute(db)
+        .await
+        .map_err(|_| ApiError::internal())?;
+        Ok(())
+    }
+}
+
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/api/releases", get(public_releases))
+        .route("/api/admin/releases", get(admin_get).patch(admin_set))
+}
+
+/// Public metadata: the website's download page and the desktop update check.
+async fn public_releases(State(state): State<AppState>) -> Result<Json<ReleasesConfig>, ApiError> {
+    Ok(Json(ReleasesConfig::load(&state.db).await))
+}
+
+/// Admin: read the current releases document.
+async fn admin_get(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+) -> Result<Json<ReleasesConfig>, ApiError> {
+    require_admin(&user)?;
+    Ok(Json(ReleasesConfig::load(&state.db).await))
+}
+
+/// Admin: replace the releases document.
+async fn admin_set(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Json(body): Json<ReleasesConfig>,
+) -> Result<Json<ReleasesConfig>, ApiError> {
+    require_admin(&user)?;
+    let cleaned = sanitize(&body);
+    cleaned.save(&state.db).await?;
+    crate::admin::audit::log(
+        &state.db,
+        user.id,
+        "releases.updated",
+        None,
+        Some(&serde_json::json!({
+            "latest_version": cleaned.latest_version,
+            "platforms": cleaned.platforms.iter().map(|p| p.platform.clone()).collect::<Vec<_>>(),
+        })),
+    )
+    .await
+    .ok();
+    Ok(Json(cleaned))
+}
+
+/// Trim/normalize input so we never persist junk.
+fn sanitize(cfg: &ReleasesConfig) -> ReleasesConfig {
+    let mut platforms: Vec<PlatformRelease> = cfg
+        .platforms
+        .iter()
+        .filter(|p| !p.platform.trim().is_empty())
+        .map(|p| PlatformRelease {
+            platform: p.platform.trim().to_string(),
+            version: p.version.trim().to_string(),
+            url: p.url.trim().to_string(),
+            label: p.label.trim().to_string(),
+            note: p.note.trim().to_string(),
+            enabled: p.enabled,
+        })
+        .collect();
+    platforms.sort_by(|a, b| a.platform.cmp(&b.platform));
+    ReleasesConfig {
+        latest_version: cfg.latest_version.trim().to_string(),
+        notes: cfg.notes.trim().to_string(),
+        platforms,
+    }
+}
+
+fn require_admin(user: &User) -> Result<(), ApiError> {
+    if user.role == "admin" {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden("admin access required"))
+    }
+}

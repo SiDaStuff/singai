@@ -23,12 +23,13 @@ import { SingAIMark } from '../components/SingAILogo'
 import { EndpointsTab } from '../components/AdminEndpoints'
 import { UsageTab } from '../components/AdminUsage'
 import { AutoTab } from '../components/AdminAuto'
+import { DownloadsAdmin } from '../components/AdminDownloads'
 import { WebSearchSettings } from '../components/AdminWebSearch'
 import { errorMessage, useMutation } from '../lib/mutation'
 import { useToast } from '../lib/toast'
 import { useConfirm } from '../lib/confirm'
 
-type Tab = 'overview' | 'users' | 'models' | 'endpoints' | 'usage' | 'tools' | 'auto' | 'audit' | 'support'
+type Tab = 'overview' | 'users' | 'models' | 'endpoints' | 'usage' | 'tools' | 'auto' | 'audit' | 'support' | 'downloads'
 
 export function AdminPage() {
   const { user } = useAuth()
@@ -74,6 +75,7 @@ export function AdminPage() {
               ['auto', 'Auto'],
               ['audit', 'Audit'],
               ['support', 'Support'],
+              ['downloads', 'Downloads'],
             ] as [Tab, string][]
           ).map(([key, label]) => (
             <button
@@ -98,6 +100,7 @@ export function AdminPage() {
         {tab === 'auto' && <AutoTab />}
         {tab === 'audit' && <AuditTab />}
         {tab === 'support' && <SupportInbox />}
+        {tab === 'downloads' && <DownloadsAdmin />}
       </main>
     </div>
   )

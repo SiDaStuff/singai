@@ -15,6 +15,9 @@ export function HomePage() {
             <div className="text-xs text-ink-400">One assistant. Many capabilities.</div>
           </div>
           <div className="flex items-center gap-3">
+            <a href="#/download" className="text-sm font-medium text-ink-600 transition-colors hover:text-ink-900">
+              Download app
+            </a>
             <a href="#/login" className="text-sm font-medium text-ink-600 transition-colors hover:text-ink-900">
               Sign in
             </a>

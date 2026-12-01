@@ -12,6 +12,7 @@ const RegisterPage = lazy(() => import('./pages/RegisterPage').then((m) => ({ de
 const ChatPage = lazy(() => import('./pages/ChatPage').then((m) => ({ default: m.ChatPage })))
 const ChatPageLocal = lazy(() => import('./pages/ChatPageLocal').then((m) => ({ default: m.ChatPageLocal })))
 const HomePage = lazy(() => import('./pages/HomePage').then((m) => ({ default: m.HomePage })))
+const DownloadPage = lazy(() => import('./pages/DownloadPage').then((m) => ({ default: m.DownloadPage })))
 const AdminPage = lazy(() => import('./pages/AdminPage').then((m) => ({ default: m.AdminPage })))
 const TermsPage = lazy(() => import('./pages/TermsPage').then((m) => ({ default: m.TermsPage })))
 const PrivacyPage = lazy(() => import('./pages/PrivacyPage').then((m) => ({ default: m.PrivacyPage })))
@@ -46,6 +47,7 @@ function Screens() {
   if (route === 'terms') return <TermsPage />
   if (route === 'privacy') return <PrivacyPage />
   if (route === 'support') return <SupportPage />
+  if (route === 'download') return <DownloadPage />
   if (route === 'home') return <HomePage />
 
   // Unauthenticated visitors land on the public HomePage by default;

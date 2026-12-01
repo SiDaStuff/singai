@@ -154,6 +154,37 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
 }
 
 // ----------------------------------------------------------------------
+// Releases / app-download metadata
+// ----------------------------------------------------------------------
+export type WorkspacePlatform =
+  | 'windows'
+  | 'macos'
+  | 'linux'
+  | 'android'
+
+export interface PlatformRelease {
+  platform: string
+  version: string
+  url: string
+  label: string
+  note: string
+  enabled: boolean
+}
+
+export interface ReleasesConfig {
+  latest_version: string
+  notes: string
+  platforms: PlatformRelease[]
+}
+
+export const releasesApi = {
+  /** Public — the website download page and the desktop update check. */
+  async get(): Promise<ReleasesConfig> {
+    return request('/releases')
+  },
+}
+
+// ----------------------------------------------------------------------
 // Auth
 // ----------------------------------------------------------------------
 export const authApi = {
@@ -615,6 +646,13 @@ export const adminApi = {
   },
   async setSetting(key: string, value: string): Promise<void> {
     await request(`/admin/settings/${key}`, { method: 'PATCH', body: JSON.stringify({ value }) })
+  },
+  /** App release / download metadata (admin-only). */
+  async getReleases(): Promise<ReleasesConfig> {
+    return request('/admin/releases')
+  },
+  async setReleases(config: ReleasesConfig): Promise<ReleasesConfig> {
+    return request('/admin/releases', { method: 'PATCH', body: JSON.stringify(config) })
   },
   async getAutoConfig(): Promise<AutoRouterConfig> {
     return request('/admin/auto')

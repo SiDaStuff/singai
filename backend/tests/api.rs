@@ -4846,3 +4846,67 @@ async fn complete_answer_does_not_trigger_continuing_the_work() {
         "a complete answer must not be followed by 'Continuing the work' (it would restate the answer)"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Release / download metadata (public read, admin write)
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn releases_public_read_admin_write() {
+    let srv = TestServer::new().await;
+
+    // Public endpoint is readable without auth (empty-but-valid by default).
+    let (status, body) = srv.json(reqwest::Method::GET, "/api/releases", None, None).await;
+    assert_eq!(status, reqwest::StatusCode::OK);
+    assert_eq!(body["latest_version"], "");
+
+    // A non-admin cannot write the release metadata.
+    let user = srv.register_and_login("releasenotadmin").await;
+    let (status, _) = srv
+        .json(
+            reqwest::Method::PATCH,
+            "/api/admin/releases",
+            Some(&user),
+            Some(serde_json::json!({ "latest_version": "0.2.0", "platforms": [] })),
+        )
+        .await;
+    assert_eq!(status, reqwest::StatusCode::FORBIDDEN);
+
+    // An admin sets windows + macos builds.
+    let (admin, _uid) = make_admin(&srv, "releases").await;
+    let payload = serde_json::json!({
+        "latest_version": "0.2.0",
+        "notes": "Big fixes.",
+        "platforms": [
+            {
+                "platform": "windows",
+                "version": "0.2.0",
+                "url": "https://example.com/Workspace-0.2.0-windows-x64-setup.exe",
+                "label": "Windows 10/11",
+                "note": "NSIS installer",
+                "enabled": true
+            },
+            { "platform": "macos", "version": "0.2.0", "url": "", "label": "macOS", "note": "", "enabled": false }
+        ]
+    });
+    let (status, echoed) = srv
+        .json(
+            reqwest::Method::PATCH,
+            "/api/admin/releases",
+            Some(&admin),
+            Some(payload.clone()),
+        )
+        .await;
+    assert_eq!(status, reqwest::StatusCode::OK);
+    assert_eq!(echoed["latest_version"], "0.2.0");
+
+    // Public read reflects the admin's saved metadata.
+    let (status, body) = srv.json(reqwest::Method::GET, "/api/releases", None, None).await;
+    assert_eq!(status, reqwest::StatusCode::OK);
+    assert_eq!(body["latest_version"], "0.2.0");
+    assert_eq!(body["notes"], "Big fixes.");
+    let platforms = body["platforms"].as_array().unwrap();
+    assert_eq!(platforms.len(), 2);
+    let win = platforms.iter().find(|p| p["platform"] == "windows").unwrap();
+    assert_eq!(win["url"], "https://example.com/Workspace-0.2.0-windows-x64-setup.exe");
+    assert_eq!(win["enabled"], true);
+}

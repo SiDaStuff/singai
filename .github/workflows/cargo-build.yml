@@ -7,14 +7,24 @@ on:
     paths:
       - 'workspace/**'
       - '.github/workflows/cargo-build.yml'
+    tags:
+      - 'v*'
   pull_request:
     paths:
       - 'workspace/**'
       - '.github/workflows/cargo-build.yml'
   workflow_dispatch:
+    inputs:
+      # Optional: publish the built installers as a GitHub Release. When a
+      # `version` is given it is used as the release name/tag; otherwise (or for
+      # a tag-push) the version is read from `workspace/src-tauri/tauri.conf.json`.
+      version:
+        description: 'Release version tag (e.g. 0.2.0). Leave empty to publish with the app version.'
+        required: false
+        type: string
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: workspace-build-${{ github.ref }}
@@ -77,14 +87,55 @@ jobs:
       - name: Build production installers
         run: npm run tauri -- build --ci --bundles ${{ matrix.bundles }}
 
+      # A single deterministic version string used for the release tag and the
+      # installer file names. Manual dispatch version wins; otherwise read it from
+      # tauri.conf.json (matches the packaged app's version). Exposed as an
+      # output so later jobs and the release job can use it.
+      - name: Compute release version
+        id: version
+        shell: bash
+        run: |
+          if [ -n "${{ github.event.inputs.version }}" ]; then
+            VERSION="${{ github.event.inputs.version }}"
+          else
+            VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          fi
+          VERSION=${VERSION#v}
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Computed version: ${VERSION}"
+
+      - name: Collect versioned Linux installers
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          mkdir -p "${{ runner.temp }}/dist"
+          VER="${{ steps.version.outputs.version }}"
+          for f in workspace/src-tauri/target/release/bundle/deb/*.deb; do
+            [ -e "$f" ] || continue
+            cp "$f" "${{ runner.temp }}/dist/Workspace-${VER}-linux-x64-amd64.deb"
+          done
+          for f in workspace/src-tauri/target/release/bundle/appimage/*.AppImage; do
+            [ -e "$f" ] || continue
+            cp "$f" "${{ runner.temp }}/dist/Workspace-${VER}-linux-x64.AppImage"
+          done
+
+      - name: Collect versioned Windows installer
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          mkdir -p "${{ runner.temp }}/dist"
+          VER="${{ steps.version.outputs.version }}"
+          for f in workspace/src-tauri/target/release/bundle/nsis/*-setup.exe; do
+            [ -e "$f" ] || continue
+            cp "$f" "${{ runner.temp }}/dist/Workspace-${VER}-windows-x64-setup.exe"
+          done
+
       - name: Upload Linux installers
         if: runner.os == 'Linux'
         uses: actions/upload-artifact@v4
         with:
-          name: workspace-linux-x64-unsigned
-          path: |
-            workspace/src-tauri/target/release/bundle/deb/*.deb
-            workspace/src-tauri/target/release/bundle/appimage/*.AppImage
+          name: workspace-linux-installers
+          path: ${{ runner.temp }}/dist/*
           if-no-files-found: error
           compression-level: 0
 
@@ -92,8 +143,8 @@ jobs:
         if: runner.os == 'Windows'
         uses: actions/upload-artifact@v4
         with:
-          name: workspace-windows-x64-unsigned
-          path: workspace/src-tauri/target/release/bundle/nsis/*-setup.exe
+          name: workspace-windows-installers
+          path: ${{ runner.temp }}/dist/*
           if-no-files-found: error
           compression-level: 0
 
@@ -259,12 +310,117 @@ jobs:
           ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
         run: npm run tauri -- android build --ci --target aarch64 armv7 x86_64 --apk --aab --split-per-abi
 
+      - name: Compute release version
+        id: version
+        shell: bash
+        run: |
+          if [ -n "${{ github.event.inputs.version }}" ]; then
+            VERSION="${{ github.event.inputs.version }}"
+          else
+            VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          fi
+          VERSION=${VERSION#v}
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Computed version: ${VERSION}"
+
+      - name: Collect versioned Android packages
+        shell: bash
+        run: |
+          mkdir -p "${{ runner.temp }}/dist"
+          VER="${{ steps.version.outputs.version }}"
+          APKDIR=workspace/src-tauri/gen/android/app/build/outputs/apk
+          AABDIR=workspace/src-tauri/gen/android/app/build/outputs/bundle
+          found=0
+          # Split-per-ABI APKs land under <outputs>/apk/<flavor>/<build>/ directories.
+          while IFS= read -r f; do
+            [ -e "$f" ] || continue
+            name=$(basename "$f")
+            # Derive an ABI tag (`-arm64`, `-armv7`, `-x86_64`) from the file name
+            # (Tauri names them e.g. app-...-aarch64.apk).
+            abi=""
+            case "$name" in
+              *aarch64*) abi="-arm64" ;;
+              *armv7*)    abi="-armv7" ;;
+              *x86_64*)   abi="-x86_64" ;;
+            esac
+            cp "$f" "${{ runner.temp }}/dist/Workspace-${VER}-android${abi}.apk"
+            found=1
+          done < <(find "$APKDIR" -name '*.apk' 2>/dev/null)
+          while IFS= read -r f; do
+            [ -e "$f" ] || continue
+            cp "$f" "${{ runner.temp }}/dist/Workspace-${VER}-android.aab"
+            found=1
+          done < <(find "$AABDIR" -name '*.aab' 2>/dev/null)
+          if [ "$found" -eq 0 ]; then
+            echo "No Android APK/AAB outputs found" >&2
+            exit 1
+          fi
+
       - name: Upload Android release packages
         uses: actions/upload-artifact@v4
         with:
-          name: workspace-android-release-unsigned
-          path: |
-            workspace/src-tauri/gen/android/app/build/outputs/**/*.apk
-            workspace/src-tauri/gen/android/app/build/outputs/**/*.aab
+          name: workspace-android-installers
+          path: ${{ runner.temp }}/dist/*
           if-no-files-found: error
           compression-level: 0
+
+  # Publish a GitHub Release with the directly-named, versioned installers so
+  # each platform has a clean, copy-pasteable download URL like:
+  #   https://github.com/<owner>/<repo>/releases/download/v0.2.0/Workspace-0.2.0-windows-x64-setup.exe
+  # Runs only on a version tag push (v*) or a manual dispatch, never on plain
+  # commits or PRs (those still get the CI artifact upload via the jobs above).
+  release:
+    name: Publish Release
+    if: |
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
+    needs: [desktop, android]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compute release version
+        id: version
+        shell: bash
+        run: |
+          if [ -n "${{ github.event.inputs.version }}" ]; then
+            VERSION="${{ github.event.inputs.version }}"
+          else
+            VERSION=$(node -p "require('./workspace/src-tauri/tauri.conf.json').version")
+          fi
+          VERSION=${VERSION#v}
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Computed version: ${VERSION}"
+
+      - name: Download installers
+        uses: actions/download-artifact@v4
+        with:
+          path: release/
+          # Merge all platform artifacts into one folder so they land in a
+          # single release.
+          merge-multiple: true
+
+      - name: List collected installers
+        run: ls -laR release/
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.version.outputs.version }}
+          name: Workspace v${{ steps.version.outputs.version }}
+          body: |
+            Workspace desktop app — v${{ steps.version.outputs.version }} by Sing Developments.
+
+            ## Download
+            Pick the installer for your platform below. These files are also
+            linked from the app's download page.
+          draft: false
+          prerelease: false
+          files: |
+            release/*.exe
+            release/*.deb
+            release/*.AppImage
+            release/*.apk
+            release/*.aab
+          fail_on_unmatched_files: true

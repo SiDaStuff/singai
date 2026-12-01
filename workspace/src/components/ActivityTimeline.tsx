@@ -112,7 +112,12 @@ export function ActivityLine({ label, detail, output, changeId, status, startedA
   return <li className="py-0.5 text-[12px] leading-relaxed">
     <div className="flex items-start gap-2">
       <span className="mt-0.5 shrink-0 text-ink-400"><StatusMark status={status}/></span>
-      <button type="button" disabled={!inspectable && !onClick} aria-expanded={inspectable ? open : undefined} onClick={() => inspectable ? setOpen(!open) : onClick?.()} className={`min-w-0 flex-1 text-left disabled:cursor-default ${status === 'failed' ? 'text-red-600' : 'text-ink-600'}`}>
+      <button type="button" disabled={!inspectable && !onClick} aria-expanded={inspectable ? open : undefined} onClick={() => inspectable ? setOpen(!open) : onClick?.()} className={`min-w-0 flex-1 text-left disabled:cursor-default ${
+        status === 'failed' ? 'text-red-600 dark:text-red-400'
+        : status === 'cancelled' ? 'text-ink-400'
+        : status === 'completed' ? 'text-ink-500'
+        : 'text-ink-800'
+      }`}>
         <span className="[overflow-wrap:anywhere]">{inspectable ? (open ? '▾ ' : '▸ ') : ''}{label}</span>
         {detail && <span className="block truncate text-[11px] text-ink-500">{detail}</span>}
       </button>

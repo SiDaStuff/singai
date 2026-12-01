@@ -5,6 +5,7 @@ import { metaApi, inferChat, convApi, transcribeAudio, feedbackApi, type LimitIn
 import { Composer, type PendingAttachment } from '../components/Composer'
 import { MessageBubble } from '../components/MessageBubble'
 import { Sidebar } from '../components/Sidebar'
+import { UpdateBanner } from '../components/UpdateBanner'
 import { SettingsModal } from '../components/SettingsModal'
 import { MigrationModal } from '../components/MigrationModal'
 import { ImageLightbox } from '../components/ImageLightbox'
@@ -2413,22 +2414,24 @@ export function ChatPageLocal() {
   }, [accountId])
 
   return (
-    <div className="flex h-full overflow-hidden">
-      <Sidebar
-        open={sidebarOpen}
-        onClose={() => setSidebarOpen(false)}
-        conversations={conversations.map((c) => ({ id: c.id, title: c.title, pinned: c.pinned, archived: c.archived }))}
-        activeId={activeId}
-        onSelect={(id) => setActiveId(String(id))}
-        onNew={() => void newConversation()}
-        onDeleted={(id) => void handleDeleted(id)}
-        onRenamed={(id, title) => void handleRenamed(id, title)}
-        onPin={(id, pinned) => void handlePinned(id, pinned)}
-        onArchive={(id, archived) => void handleArchived(id, archived)}
-        onOpenSettings={() => setShowSettings(true)}
-        onOpenProject={isDesktop() ? () => setShowProject(true) : undefined}
-        loading={loadingConversations}
-      />
+    <div className="flex h-full flex-col overflow-hidden">
+      <UpdateBanner />
+      <div className="flex h-full min-h-0 overflow-hidden">
+        <Sidebar
+          open={sidebarOpen}
+          onClose={() => setSidebarOpen(false)}
+          conversations={conversations.map((c) => ({ id: c.id, title: c.title, pinned: c.pinned, archived: c.archived }))}
+          activeId={activeId}
+          onSelect={(id) => setActiveId(String(id))}
+          onNew={() => void newConversation()}
+          onDeleted={(id) => void handleDeleted(id)}
+          onRenamed={(id, title) => void handleRenamed(id, title)}
+          onPin={(id, pinned) => void handlePinned(id, pinned)}
+          onArchive={(id, archived) => void handleArchived(id, archived)}
+          onOpenSettings={() => setShowSettings(true)}
+          onOpenProject={isDesktop() ? () => setShowProject(true) : undefined}
+          loading={loadingConversations}
+        />
 
       <main className="flex h-full min-w-0 flex-1 flex-col bg-surface-0">
         <header className="flex items-center gap-2 border-b border-surface-2 px-3 py-2 lg:hidden">
@@ -2679,6 +2682,7 @@ export function ChatPageLocal() {
           )}
         </Suspense>
       </main>
+      </div>
     </div>
   )
 }
