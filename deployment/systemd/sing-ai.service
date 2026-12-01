@@ -23,7 +23,7 @@ Environment=SING_DATA_DIR=/var/lib/sing-ai
 # Credentialed CORS: the web app origin (Cloudflare Pages) plus the packaged
 # desktop (Tauri) webview origins. Without the Tauri hosts the desktop shell's
 # cross-site fetches (login, chat) are blocked by CORS in production.
-Environment=SING_ALLOWED_ORIGINS=https://singai.singdevelopments.com,http://tauri.localhost,https://tauri.localhost,tauri://localhost
+Environment=SING_ALLOWED_ORIGINS=https://singai.singdevelopments.com,http://tauri.localhost,https://tauri.localhost,tauri://localhost,https://ai.singdevelopments.com
 # DO NOT rely on dotenv in production. Sensitive secrets (the credential
 # master key, SMTP password) MUST come from the EnvironmentFile below, which is
 # root-only and not part of the repository.
@@ -39,7 +39,7 @@ PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
 ReadWritePaths=/var/lib/sing-ai
-KillSignal=SIGTERM
+KillSignal=TARGET TERM
 TimeoutStopSec=30
 
 [Install]
