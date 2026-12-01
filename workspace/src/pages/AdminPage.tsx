@@ -39,7 +39,7 @@ export function AdminPage() {
       <div className="flex h-full flex-col items-center justify-center bg-surface-0 p-6 text-center">
         <Shield size={32} className="mb-3 text-ink-400" />
         <p className="text-ink-500">Admin access required.</p>
-        <a href="#/" className="mt-3 text-sm text-brand-500 hover:underline">† Back to chat</a>
+        <a href="#/" className="mt-3 text-sm text-brand-600 hover:underline">† Back to chat</a>
       </div>
     )
   }
@@ -251,7 +251,7 @@ function UsersTab() {
                   </td>
                   <td className="px-3 py-2 text-xs text-ink-400">{formatRelativeTime(u.created_at)}</td>
                   <td className="px-3 py-2 text-right">
-                    <button onClick={() => setSelected(u)} className="rounded-lg px-2 py-1 text-brand-500 hover:bg-brand-500/10">
+                    <button onClick={() => setSelected(u)} className="rounded-lg px-2 py-1 text-brand-600 hover:bg-brand-500/10">
                       Manage
                     </button>
                   </td>
@@ -536,7 +536,7 @@ function LimitField({
         />
         <span className="text-xs font-normal text-ink-400">{unit}</span>
       </div>
-      <button onClick={onInc} disabled={busy} className="mt-1.5 text-xs text-brand-500 hover:underline disabled:opacity-50">
+      <button onClick={onInc} disabled={busy} className="mt-1.5 text-xs text-brand-600 hover:underline disabled:opacity-50">
         {v === 'grant' ? '+ Grant requests' : '+ Increase'}
       </button>
     </div>
@@ -652,7 +652,7 @@ function ModelsTab() {
                   </td>
                   <td className="px-3 py-2 text-right">
                     <div className="flex justify-end gap-1">
-                      <button onClick={() => setEditing(m)} className="rounded p-1 text-[12px] text-brand-500 hover:bg-brand-500/10">Edit</button>
+                      <button onClick={() => setEditing(m)} className="rounded p-1 text-[12px] text-brand-600 hover:bg-brand-500/10">Edit</button>
                       <button onClick={() => void runToggle(m)} disabled={toggling} className="rounded p-1 text-[12px] text-ink-500 hover:bg-surface-2">{m.enabled ? 'Disable' : 'Enable'}</button>
                       {!m.is_default && <button onClick={() => void runSetDefault(m.id)} className="rounded p-1 text-[12px] text-emerald-500 hover:bg-emerald-500/10">Default</button>}
                       <button

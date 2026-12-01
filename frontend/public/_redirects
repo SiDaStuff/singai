@@ -1,10 +1,15 @@
 # Sing AI — Cloudflare Pages redirects.
 #
 # The app routes with URL hashes (#/login, #/admin, ...), so the hash fragment is
-# never sent to the server. This catch-all keeps the SPA resilient anyway: any
-# non-asset path serves index.html, so a future switch to path-based routing (or
-# a mistyped deep link) still loads the app instead of a 404. Asset requests
-# (paths containing a dot, e.g. /assets/*.js) 404 normally so a broken chunk
-# link is visible rather than silently returning HTML.
+# never sent to the server. The server always receives "/" and Pages serves
+# index.html there — no path-based rewrite is needed for the SPA itself.
+#
+# IMPORTANT: we deliberately do NOT add a blanket `/* /index.html 200` catch-all.
+# A 200-rewrite catch-all overrides real static files too, which would turn
+# /robots.txt, /llms.txt, /sitemap.xml and /.well-known/ard.json into the SPA's
+# HTML and break the SEO / agent-discovery audits. Because routing is hash-based,
+# those meta files (and /assets/*) must be served as-is at their real paths.
+# Unknown non-asset paths (e.g. a mistyped deep link without a hash) 404, which
+# is the correct behaviour for a hash-routed SPA.
+
 /index.html /index.html 200
-/* /index.html 200

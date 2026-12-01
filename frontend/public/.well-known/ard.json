@@ -1,0 +1,25 @@
+{
+  "name": "Sing AI",
+  "description": "A private, multi-model chat app by Sing Developments. One assistant, many capabilities — questions, file analysis, code, image generation, and multi-step tasks.",
+  "homepage": "https://singai.singdevelopments.com",
+  "resources": [
+    {
+      "name": "LLM guidance",
+      "type": "text/plain",
+      "url": "https://singai.singdevelopments.com/llms.txt",
+      "description": "Guidance and links about Sing AI for large language models and AI agents."
+    },
+    {
+      "name": "Robots policy",
+      "type": "text/plain",
+      "url": "https://singai.singdevelopments.com/robots.txt",
+      "description": "Crawling policy for search engines and web crawlers."
+    },
+    {
+      "name": "Sitemap",
+      "type": "application/xml",
+      "url": "https://singai.singdevelopments.com/sitemap.xml",
+      "description": "Sitemap of the public Sing AI pages."
+    }
+  ]
+}

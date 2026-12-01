@@ -28,7 +28,7 @@ export function LegalShell({
             <div className="text-sm font-semibold text-ink-900">Sing AI</div>
             <div className="text-xs text-ink-400">One assistant. Many capabilities.</div>
           </div>
-          <a href="#/" className="text-sm text-brand-500 hover:underline">
+          <a href="#/" className="text-sm text-brand-600 hover:underline">
             Back to chat
           </a>
         </div>

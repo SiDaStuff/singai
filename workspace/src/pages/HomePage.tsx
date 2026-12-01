@@ -93,8 +93,8 @@ export function HomePage() {
         </section>
 
         <section className="mt-10 flex flex-wrap gap-4 text-sm">
-          <a href="#/terms" className="text-brand-500 hover:underline">Terms of Service</a>
-          <a href="#/privacy" className="text-brand-500 hover:underline">Privacy Policy</a>
+          <a href="#/terms" className="text-brand-600 hover:underline">Terms of Service</a>
+          <a href="#/privacy" className="text-brand-600 hover:underline">Privacy Policy</a>
         </section>
       </main>
       <footer className="border-t border-surface-2 px-6 py-4 text-center text-xs text-ink-400">

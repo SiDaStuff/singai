@@ -33,7 +33,7 @@
   --color-ink-900: #18181b;
   --color-ink-700: #3f3f46;
   --color-ink-500: #71717a;
-  --color-ink-400: #a1a1aa;
+  --color-ink-400: #6f6f78;
 }
 
 /* Dark-mode overrides of the same token names. */
@@ -45,7 +45,7 @@
   --color-ink-900: #f4f4f5;
   --color-ink-700: #d4d4d8;
   --color-ink-500: #a1a1aa;
-  --color-ink-400: #71717a;
+  --color-ink-400: #a6a6af;
 }
 
 html,

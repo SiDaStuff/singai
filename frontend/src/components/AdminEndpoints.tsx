@@ -118,7 +118,7 @@ export function EndpointsTab() {
                       ? <span className="text-emerald-600">stored</span>
                       : <span className="text-ink-400">none</span>}
                     {(r.extra_key_count ?? 0) > 0 && (
-                      <div className="text-[11px] text-brand-500">+{r.extra_key_count} rotation</div>
+                      <div className="text-[11px] text-brand-600">+{r.extra_key_count} rotation</div>
                     )}
                   </td>
                   <td className="px-3 py-2">
@@ -133,7 +133,7 @@ export function EndpointsTab() {
                   </td>
                   <td className="px-3 py-2 text-right">
                     <div className="flex justify-end gap-1">
-                      <button onClick={() => setEditing(r)} className="rounded p-1 text-[12px] text-brand-500 hover:bg-brand-500/10">Edit</button>
+                      <button onClick={() => setEditing(r)} className="rounded p-1 text-[12px] text-brand-600 hover:bg-brand-500/10">Edit</button>
                       <button
                         onClick={() => setKeyManager(r)}
                         className="rounded p-1 text-[12px] text-ink-500 hover:bg-surface-2"

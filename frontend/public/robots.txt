@@ -1,0 +1,8 @@
+# Sing AI — robots.txt
+# The app is a hash-routed SPA served at /; content lives behind JavaScript.
+# Allow all crawlers and point them at the sitemap.
+
+User-agent: *
+Allow: /
+
+Sitemap: https://singai.singdevelopments.com/sitemap.xml

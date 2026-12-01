@@ -89,11 +89,11 @@ export function OnboardingFlow() {
               <p className="font-medium text-ink-900">Before you start</p>
               <p>
                 Sing AI is a private assistant. To use it you need to accept our{' '}
-                <a href="#/terms" target="_blank" rel="noreferrer" className="text-brand-500 hover:underline">
+                <a href="#/terms" target="_blank" rel="noreferrer" className="text-brand-600 hover:underline">
                   Terms of Service
                 </a>{' '}
                 and{' '}
-                <a href="#/privacy" target="_blank" rel="noreferrer" className="text-brand-500 hover:underline">
+                <a href="#/privacy" target="_blank" rel="noreferrer" className="text-brand-600 hover:underline">
                   Privacy Policy
                 </a>
                 .

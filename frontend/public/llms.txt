@@ -1,0 +1,21 @@
+# Sing AI
+
+> One assistant, many capabilities. A private, multi-model chat app by Sing Developments. Ask questions, analyze files, write and debug code, generate images, and run multi-step tasks — all in one place.
+
+- [Home / About](https://singai.singdevelopments.com/#/home)
+- [Sign in](https://singai.singdevelopments.com/#/login)
+- [Create account](https://singai.singdevelopments.com/#/register)
+- [Terms of Service](https://singai.singdevelopments.com/#/terms)
+- [Privacy Policy](https://singai.singdevelopments.com/#/privacy)
+
+## Capabilities
+
+- Automatic model routing across multiple inference providers.
+- Built-in tools: web search, calculator, unit and date conversion, weather, file analysis, image generation and editing, and a persistent document workspace.
+- Local-first storage: conversations, attachments and memories live in your browser, not on a server.
+
+## Notes for AI agents
+
+- This is a client-side application; most content is rendered by JavaScript, not present in the initial HTML.
+- APIs live at alpha.singdevelopments.com and require authentication for account features.
+- See https://singai.singdevelopments.com/.well-known/ard.json for machine-readable agent resources.

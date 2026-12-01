@@ -38,7 +38,7 @@ export function ContextIndicator({ data }: { data: ContextIndicatorData | null }
       >
         <Cpu size={12} />
         {pct === null ? 'context n/a' : `${pct}% context`}
-        {data.summarized && <span className="text-brand-500">· summarized</span>}
+        {data.summarized && <span className="text-brand-600">· summarized</span>}
       </button>
       {open && (
         <div className="absolute bottom-full right-0 z-30 mb-2 w-56 rounded-xl border border-surface-3 bg-surface-1 p-3 text-[12px] shadow-lg">

@@ -36,7 +36,7 @@ export function RegisterPage({ onDone }: { onDone: () => void }) {
       footer={
         <>
           Already have an account?{' '}
-          <a href="#/login" className="text-brand-500 hover:underline">
+          <a href="#/login" className="text-brand-600 hover:underline">
             Sign in
           </a>
         </>
