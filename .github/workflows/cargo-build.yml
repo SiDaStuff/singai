@@ -2,17 +2,15 @@
 # The frontend build is run by Tauri's beforeBuildCommand and bundled into each app.
 name: Workspace App Builds
 
+# Removed the `paths:` filters so the workflow ALWAYS shows up in the Actions
+# tab and runs on every push/PR (previously it only triggered when a change
+# touched workspace/** or this file, which is why it looked like the workflow
+# "didn't exist"). A tag push (v*) is still a `push` event, so the `release` job
+# (which gates on the tag/manual dispatch) still publishes a GitHub Release;
+# ordinary pushes just build + upload CI artifacts and never create a release.
 on:
   push:
-    paths:
-      - 'workspace/**'
-      - '.github/workflows/cargo-build.yml'
-    tags:
-      - 'v*'
   pull_request:
-    paths:
-      - 'workspace/**'
-      - '.github/workflows/cargo-build.yml'
   workflow_dispatch:
     inputs:
       # Optional: publish the built installers as a GitHub Release. When a
