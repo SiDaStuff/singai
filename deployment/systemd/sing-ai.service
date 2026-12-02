@@ -29,7 +29,10 @@ Environment=SING_ALLOWED_ORIGINS=https://singai.singdevelopments.com,http://taur
 # root-only and not part of the repository.
 EnvironmentFile=/etc/sing-ai/env.cfg
 
-ExecStart=/opt/sing-ai/sing-ai-backend
+# NOTE: the path must match where deployment/scripts/deploy.sh installs the
+# binary (it copies the release build to /usr/local/bin/sing-ai-backend). If the
+# binary lived directly under /opt/sing-ai instead, update ExecStart accordingly.
+ExecStart=/usr/local/bin/sing-ai-backend
 Restart=on-failure
 RestartSec=3
 
@@ -39,7 +42,7 @@ PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
 ReadWritePaths=/var/lib/sing-ai
-KillSignal=TARGET TERM
+KillSignal=SIGTERM
 TimeoutStopSec=30
 
 [Install]
