@@ -79,11 +79,17 @@ export class ApiError extends Error {
 
 // Base for API requests.
 //   * Dev: leave `VITE_API_BASE_URL` unset → same-origin `/api` (Vite proxies to :8080).
-//   * Prod: set `VITE_API_BASE_URL` to the API origin (e.g. https://alpha.singdevelopments.com).
+//   * Prod: `VITE_API_BASE_URL` overrides; if it is unset in a production build
+//     we fall back to the real API origin so the deployed site never calls
+//     same-origin `/api` (which 404s on Cloudflare Pages — there is no backend
+//     there). This mirrors the desktop app's fallback.
 //
 // Vite only injects `VITE_`-prefixed variables, so this can never leak a
 // non-prefixed secret into the client bundle.
-const API_ORIGIN: string = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/+$/, '') ?? ''
+const API_ORIGIN: string = (
+  (import.meta.env.VITE_API_BASE_URL as string | undefined) ??
+  (import.meta.env.DEV ? '' : 'https://alpha.singdevelopments.com')
+).replace(/\/+$/, '')
 const BASE = `${API_ORIGIN}/api`
 
 // Desktop/webview shell session token. The backend returns an explicit `token`

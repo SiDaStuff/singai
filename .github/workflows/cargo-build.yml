@@ -149,25 +149,34 @@ jobs:
           "
           echo "Stamped version into tauri.conf.json and package.json"
 
-      - name: Build production installers
+      # Inject the configured API origin into the packaged app's CSP at build
+      # time. The frontend bundle reads VITE_API_BASE_URL (baked in by Vite), but
+      # the Tauri shell's CSP would otherwise block connections to any origin
+      # other than the hardcoded default. We write the override to a file (node
+      # only, no linker) so the build step itself needs no shell-specific syntax.
+      - name: Generate Tauri config override
         shell: bash
         run: |
-          # Inject the configured API origin into the packaged app's CSP at build
-          # time. The frontend bundle reads VITE_API_BASE_URL (baked in by Vite),
-          # but the Tauri shell's CSP would otherwise block connections to any
-          # origin other than the hardcoded default. This --config merge makes
-          # connect-src/img-src follow the same origin.
-          API_ORIGIN="${VITE_API_BASE_URL:-https://alpha.singdevelopments.com}"
-          echo "Packaging with API origin: ${API_ORIGIN}"
-          CONFIG=$(node -e "
-            const origin = process.env.VITE_API_BASE_URL || 'https://alpha.singdevelopments.com';
-            const csp = \"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \" +
-              \"img-src 'self' data: blob: \" + origin + \"; \" +
-              \"font-src 'self' data:; frame-src 'self' blob: data:; \" +
-              \"connect-src 'self' http://127.0.0.1:8080 http://localhost:8080 \" + origin + \" ws://127.0.0.1:1420\";
-            process.stdout.write(JSON.stringify({ app: { security: { csp } } }));
-          ")
-          npm run tauri -- build --ci --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} --config "$CONFIG"
+          cat > gen-csp.cjs <<'JSEOF'
+          const fs = require('fs')
+          const origin = process.env.VITE_API_BASE_URL || 'https://alpha.singdevelopments.com'
+          const csp =
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
+            "img-src 'self' data: blob: " + origin + "; " +
+            "font-src 'self' data:; frame-src 'self' blob: data:; " +
+            "connect-src 'self' http://127.0.0.1:8080 http://localhost:8080 " + origin + " ws://127.0.0.1:1420"
+          fs.writeFileSync('tauri.override.json', JSON.stringify({ app: { security: { csp } } }, null, 2))
+          console.log('CSP override for API origin:', origin)
+          JSEOF
+          node gen-csp.cjs
+
+      # NOTE: default shell (NOT bash) on purpose. Under Git Bash on Windows,
+      # Git's /usr/bin/link.exe shadows the MSVC linker, causing
+      # "/usr/bin/link: missing operand after '\377\376'" when linking the Tauri
+      # crate. Running under the runner's default shell (PowerShell on Windows)
+      # lets ilammy/msvc-dev-cmd's real link.exe win.
+      - name: Build production installers
+        run: npm run tauri -- build --ci --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} --config tauri.override.json
 
       - name: Collect versioned Linux installers
         if: runner.os == 'Linux'
@@ -433,17 +442,19 @@ jobs:
           ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
         shell: bash
         run: |
-          API_ORIGIN="${VITE_API_BASE_URL:-https://alpha.singdevelopments.com}"
-          echo "Packaging Android with API origin: ${API_ORIGIN}"
-          CONFIG=$(node -e "
-            const origin = process.env.VITE_API_BASE_URL || 'https://alpha.singdevelopments.com';
-            const csp = \"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \" +
-              \"img-src 'self' data: blob: \" + origin + \"; \" +
-              \"font-src 'self' data:; frame-src 'self' blob: data:; \" +
-              \"connect-src 'self' http://127.0.0.1:8080 http://localhost:8080 \" + origin + \" ws://127.0.0.1:1420\";
-            process.stdout.write(JSON.stringify({ app: { security: { csp } } }));
-          ")
-          npm run tauri -- android build --ci --target aarch64 armv7 x86_64 i686 --apk --aab --split-per-abi --config "$CONFIG"
+          cat > gen-csp.cjs <<'JSEOF'
+          const fs = require('fs')
+          const origin = process.env.VITE_API_BASE_URL || 'https://alpha.singdevelopments.com'
+          const csp =
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
+            "img-src 'self' data: blob: " + origin + "; " +
+            "font-src 'self' data:; frame-src 'self' blob: data:; " +
+            "connect-src 'self' http://127.0.0.1:8080 http://localhost:8080 " + origin + " ws://127.0.0.1:1420"
+          fs.writeFileSync('tauri.override.json', JSON.stringify({ app: { security: { csp } } }, null, 2))
+          console.log('CSP override for API origin:', origin)
+          JSEOF
+          node gen-csp.cjs
+          npm run tauri -- android build --ci --target aarch64 armv7 x86_64 i686 --apk --aab --split-per-abi --config tauri.override.json
 
       - name: Collect versioned Android packages
         shell: bash
