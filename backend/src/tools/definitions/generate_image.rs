@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
 use super::image_common::{
-    extract_images_with_base, inline_image_urls, media_client, provider_error_message,
+    extract_images_with_base, image_provider_http_error, inline_image_urls, media_client,
     resolve_model_for,
 };
 use super::params;
@@ -102,18 +102,23 @@ async fn run_generate(
         .map_err(|_| ToolError::unavailable("Image provider is unavailable."))?;
 
     let status = resp.status();
-    let raw = resp.text().await.unwrap_or_default();
+    let raw = resp
+        .text()
+        .await
+        .map_err(|_| ToolError::failure("could not read the image provider response"))?;
     let payload: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
     if !status.is_success() {
-        let msg = if payload.is_null() && !raw.trim().is_empty() {
-            raw.trim().to_string()
-        } else {
-            provider_error_message(&payload, "image provider error")
-        };
-        return Err(ToolError::failure(format!(
-            "Image generation failed (http {}): {msg}",
-            status.as_u16()
-        )));
+        return Err(image_provider_http_error(
+            "Image generation",
+            status,
+            &payload,
+            &raw,
+        ));
+    }
+    if payload.is_null() {
+        return Err(ToolError::failure(
+            "Image provider returned an invalid JSON response.",
+        ));
     }
     // Content-free diagnostics: what SHAPE did the provider return? (keys only)
     tracing::debug!(
@@ -153,7 +158,7 @@ mod test_mocked_http {
     use axum::{Json, Router};
 
     #[tokio::test]
-    async fn generate_image_calls_logfare_images_endpoint_with_flux_model() {
+    async fn generate_image_calls_openai_images_endpoint_with_flux_model() {
         use base64::Engine as _;
         // A 1x1 PNG to serve as the provider image.
         let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
@@ -164,17 +169,20 @@ mod test_mocked_http {
         // at this server, exercising the URL→inline download path end-to-end).
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let base = format!("http://{addr}");
-        let base_for_mock = base.clone();
+        let origin = format!("http://{addr}");
+        let base = format!("{origin}/v1");
+        let base_for_mock = origin.clone();
         let app = Router::new()
             .route(
-                "/images/generations",
+                "/v1/images/generations",
                 post(move |body: Json<Value>| {
                     let url = format!("{base_for_mock}/gen1.png");
                     async move {
                         assert_eq!(body.0["model"], "other-flow2");
                         assert_eq!(body.0["prompt"], "a red panda");
                         assert_eq!(body.0["n"], 1);
+                        assert_eq!(body.0["size"], "512x512");
+                        assert_eq!(body.0["response_format"], "b64_json");
                         Json(json!({ "data": [{ "url": url }] }))
                     }
                 }),
@@ -219,7 +227,7 @@ mod test_mocked_http {
             &db,
             &config,
             uid,
-            json!({"prompt": "a red panda", "count": 1}),
+            json!({"prompt": "a red panda", "count": 1, "size": "512x512"}),
         )
         .await
         .unwrap();

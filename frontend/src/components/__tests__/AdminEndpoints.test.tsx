@@ -37,6 +37,8 @@ describe('endpoint protocol selection', () => {
 
     fireEvent.change(screen.getByPlaceholderText('my-endpoint'), { target: { value: 'responses-test' } })
     fireEvent.change(screen.getByPlaceholderText('https://api.example.com/v1'), { target: { value: 'https://api.example.test/v1' } })
+    expect(screen.getByText(/POST https:\/\/api\.example\.test\/v1\/images\/generations/)).toBeInTheDocument()
+    expect(screen.getByText(/POST https:\/\/api\.example\.test\/v1\/images\/edits/)).toBeInTheDocument()
     fireEvent.change(screen.getByLabelText('Chat API protocol'), { target: { value: 'responses' } })
     expect(screen.getByText(/event stream at \/responses/i)).toBeInTheDocument()
 

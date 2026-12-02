@@ -5,7 +5,9 @@
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
-use super::image_common::{inline_image_urls, media_client, resolve_model_for};
+use super::image_common::{
+    image_provider_http_error, inline_image_urls, media_client, resolve_model_for,
+};
 use super::params;
 use crate::config::Config;
 use crate::tools::errors::ToolError;
@@ -101,16 +103,23 @@ async fn run_edit(
         .map_err(|_| ToolError::unavailable("Image provider is unavailable."))?;
 
     let status = resp.status();
-    let payload: Value = resp.json().await.unwrap_or(Value::Null);
+    let raw = resp
+        .text()
+        .await
+        .map_err(|_| ToolError::failure("could not read the image provider response"))?;
+    let payload: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
     if !status.is_success() {
-        let msg = payload
-            .pointer("/error/message")
-            .and_then(|v| v.as_str())
-            .unwrap_or("image provider error");
-        return Err(ToolError::failure(format!(
-            "Image edit failed (http {}): {msg}",
-            status.as_u16()
-        )));
+        return Err(image_provider_http_error(
+            "Image edit",
+            status,
+            &payload,
+            &raw,
+        ));
+    }
+    if payload.is_null() {
+        return Err(ToolError::failure(
+            "Image provider returned an invalid JSON response.",
+        ));
     }
 
     let images = super::image_common::extract_images_with_base(&payload, Some(&model.base_url));
@@ -156,12 +165,16 @@ mod test_mocked_http {
         let base = format!("http://{addr}");
         let app = Router::new()
             .route(
-                "/images/edits",
+                "/v1/images/edits",
                 post(|body: Body| async move {
-                    // Consume to prove the request arrived (we can't easily parse
-                    // multipart here, so just confirm we got a body).
                     let bytes = body.collect().await.unwrap().to_bytes();
                     assert!(!bytes.is_empty());
+                    let body = String::from_utf8_lossy(&bytes);
+                    assert!(body.contains("name=\"model\""));
+                    assert!(body.contains("other-flow2"));
+                    assert!(body.contains("name=\"prompt\""));
+                    assert!(body.contains("make it sepia"));
+                    assert!(body.contains("name=\"image\""));
                     axum::Json(json!({
                         "data": [{ "url": format!("{base}/edited1.png") }]
                     }))
@@ -203,7 +216,7 @@ mod test_mocked_http {
 
         crate::tools::definitions::image_common::seed_test_endpoint(
             &db,
-            &format!("http://{addr}"),
+            &format!("http://{addr}/v1"),
             "sk-test",
         )
         .await;

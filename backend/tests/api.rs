@@ -4855,7 +4855,9 @@ async fn releases_public_read_admin_write() {
     let srv = TestServer::new().await;
 
     // Public endpoint is readable without auth (empty-but-valid by default).
-    let (status, body) = srv.json(reqwest::Method::GET, "/api/releases", None, None).await;
+    let (status, body) = srv
+        .json(reqwest::Method::GET, "/api/releases", None, None)
+        .await;
     assert_eq!(status, reqwest::StatusCode::OK);
     assert_eq!(body["latest_version"], "");
 
@@ -4900,13 +4902,21 @@ async fn releases_public_read_admin_write() {
     assert_eq!(echoed["latest_version"], "0.2.0");
 
     // Public read reflects the admin's saved metadata.
-    let (status, body) = srv.json(reqwest::Method::GET, "/api/releases", None, None).await;
+    let (status, body) = srv
+        .json(reqwest::Method::GET, "/api/releases", None, None)
+        .await;
     assert_eq!(status, reqwest::StatusCode::OK);
     assert_eq!(body["latest_version"], "0.2.0");
     assert_eq!(body["notes"], "Big fixes.");
     let platforms = body["platforms"].as_array().unwrap();
     assert_eq!(platforms.len(), 2);
-    let win = platforms.iter().find(|p| p["platform"] == "windows").unwrap();
-    assert_eq!(win["url"], "https://example.com/Workspace-0.2.0-windows-x64-setup.exe");
+    let win = platforms
+        .iter()
+        .find(|p| p["platform"] == "windows")
+        .unwrap();
+    assert_eq!(
+        win["url"],
+        "https://example.com/Workspace-0.2.0-windows-x64-setup.exe"
+    );
     assert_eq!(win["enabled"], true);
 }

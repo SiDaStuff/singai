@@ -542,6 +542,36 @@ pub fn provider_error_message(payload: &Value, fallback: &str) -> String {
     }
 }
 
+/// Convert an unsuccessful image API response into a user/actionable tool error.
+/// A 404 almost always means the endpoint base URL or operation path is wrong,
+/// so mark it non-retryable to prevent the model from repeating the same call.
+pub fn image_provider_http_error(
+    operation: &str,
+    status: reqwest::StatusCode,
+    payload: &Value,
+    raw: &str,
+) -> ToolError {
+    let detail = if payload.is_null() && !raw.trim().is_empty() {
+        crate::tools::errors::truncate_chars(raw.trim(), 2000)
+    } else {
+        provider_error_message(payload, "image provider error")
+    };
+    let route_hint = if status == reqwest::StatusCode::NOT_FOUND {
+        " Check the endpoint Base URL and operation path; OpenAI-compatible APIs commonly use a Base URL ending in /v1 and /images/generations or /images/edits."
+    } else {
+        ""
+    };
+    let message = format!(
+        "{operation} failed (http {}): {detail}.{route_hint}",
+        status.as_u16()
+    );
+    if status == reqwest::StatusCode::NOT_FOUND {
+        ToolError::unavailable(message)
+    } else {
+        ToolError::failure(message)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -663,6 +693,43 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0]["b64_json"], "iVBORw0KGgoAAAA");
         assert!(out[0].get("url").is_none());
+    }
+
+    #[test]
+    fn image_provider_404_is_actionable_and_non_retryable() {
+        let error = image_provider_http_error(
+            "Image generation",
+            reqwest::StatusCode::NOT_FOUND,
+            &Value::Null,
+            "Not Found",
+        );
+        assert_eq!(error.code, "unavailable");
+        assert!(error.message.contains("Not Found"));
+        assert!(error.message.contains("Base URL"));
+        assert!(error.message.contains("/v1"));
+    }
+
+    #[tokio::test]
+    async fn alias_image_is_seeded_for_generation_and_editing() {
+        let db = crate::database::init("sqlite::memory:").await.unwrap();
+        crate::database::run_migrations(&db).await.unwrap();
+        let operations: String = sqlx::query_scalar(
+            "SELECT endpoint_operations FROM models
+             WHERE provider = 'logfare' AND model_identifier = 'alias-image'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert!(row_supports_operation(
+            &operations,
+            "image_generation",
+            "text_to_image"
+        ));
+        assert!(row_supports_operation(
+            &operations,
+            "image_generation",
+            "image_to_image"
+        ));
     }
 
     #[test]

@@ -434,7 +434,10 @@ fn pending_task_prompt(plan: &serde_json::Value, scope: &[String]) -> Option<Str
          perform it, then complete_task with concrete evidence. If work was already \
          performed, record its real status instead of doing it twice. Do not finish \
          with a progress announcement or claim completion while these tasks remain. \
-         If you cannot proceed, record the concrete blocker or use ask_user.",
+        Do not repeat a tool call whose result marks it NON-RETRYABLE. If that failure \
+        blocks a task, record the concrete blocker and mark that task blocked; continue \
+        only independent ready tasks, then report any remaining blocker. Use ask_user \
+        only when a decision from the user is required.",
         serde_json::Value::Array(remaining)
     ))
 }
@@ -1738,7 +1741,10 @@ fn run_tool_loop(
                 );
                 let primed_transitional = just_primed
                     && completion_prompts < MAX_COMPLETION_PROMPTS
-                    && !produced_work;
+                    && !produced_work
+                    // A substantive final response after a failed tool is a
+                    // report of the blocker, not an unused-capability promise.
+                    && !(failed_work && delivered_answer_is_final);
                 // A thinking-only pass (model reasoned about what to do, e.g.
                 // "First step is activating artifacts... Time to get to work!",
                 // then ended with zero text and zero tool calls) is a known
@@ -3546,6 +3552,8 @@ mod tests {
         ] });
         let prompt = super::pending_task_prompt(&plan, &[]).unwrap();
         assert!(prompt.contains("Next") && prompt.contains("Working"));
+        assert!(prompt.contains("NON-RETRYABLE"));
+        assert!(prompt.contains("mark that task blocked"));
         assert!(
             !prompt.contains("Finished")
                 && !prompt.contains("Blocked")

@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
 use super::image_common::{
-    extract_images_with_base, inline_image_urls, media_client, provider_error_message,
+    extract_images_with_base, image_provider_http_error, inline_image_urls, media_client,
     resolve_model_for,
 };
 use super::params;
@@ -95,13 +95,23 @@ async fn run_variation(
         .map_err(|_| ToolError::unavailable("Image provider is unavailable."))?;
 
     let status = resp.status();
-    let payload: Value = resp.json().await.unwrap_or(Value::Null);
+    let raw = resp
+        .text()
+        .await
+        .map_err(|_| ToolError::failure("could not read the image provider response"))?;
+    let payload: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
     if !status.is_success() {
-        return Err(ToolError::failure(format!(
-            "Image variation failed (http {}): {}",
-            status.as_u16(),
-            provider_error_message(&payload, "image provider error")
-        )));
+        return Err(image_provider_http_error(
+            "Image variation",
+            status,
+            &payload,
+            &raw,
+        ));
+    }
+    if payload.is_null() {
+        return Err(ToolError::failure(
+            "Image provider returned an invalid JSON response.",
+        ));
     }
 
     let images = extract_images_with_base(&payload, Some(&model.base_url));
