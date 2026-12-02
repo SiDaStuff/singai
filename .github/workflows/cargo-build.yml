@@ -170,12 +170,36 @@ jobs:
           JSEOF
           node gen-csp.cjs
 
-      # NOTE: default shell (NOT bash) on purpose. Under Git Bash on Windows,
-      # Git's /usr/bin/link.exe shadows the MSVC linker, causing
-      # "/usr/bin/link: missing operand after '\377\376'" when linking the Tauri
-      # crate. Running under the runner's default shell (PowerShell on Windows)
-      # lets ilammy/msvc-dev-cmd's real link.exe win.
-      - name: Build production installers
+      # Windows: Git for Windows ships its own `link.exe` (a POSIX hardlink tool)
+      # at C:\Program Files\Git\usr\bin, which is on the runner PATH and shadows
+      # the MSVC linker — causing "/usr/bin/link: missing operand after
+      # '\377\376'". This affects BOTH host build-script linking and target
+      # linking. We fix it INSIDE the build step (pwsh) so the PATH change is
+      # scoped to this process tree and does not break later `shell: bash` steps:
+      #   1. Strip Git's bin dirs from PATH for this process.
+      #   2. Point Cargo at the real MSVC linker by absolute path for the target.
+      - name: Build production installers (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:PATH = ($env:PATH -split ';' | Where-Object { $_ -and $_ -notmatch '\\Git\\(usr|mingw64)\\bin' }) -join ';'
+          $arch = '${{ matrix.target == 'aarch64-pc-windows-msvc' && 'arm64' || matrix.target == 'i686-pc-windows-msvc' && 'x86' || 'x64' }}'
+          $vctools = $env:VCToolsInstallDir
+          if (-not $vctools) {
+            # Fall back to vswhere if the action did not export VCToolsInstallDir.
+            $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+            $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+            $vctools = Get-ChildItem "$vsPath\VC\Tools\MSVC" -Directory | Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty FullName
+          }
+          $linker = Join-Path $vctools "bin\Hostx64\$arch\link.exe"
+          if (-not (Test-Path $linker)) { throw "MSVC linker not found at $linker (VCToolsInstallDir=$vctools)" }
+          $triple = '${{ matrix.target }}'.ToUpper().Replace('-', '_')
+          Set-Item -Path "Env:CARGO_TARGET_${triple}_LINKER" -Value $linker
+          Write-Host "Using MSVC linker: $linker"
+          npm run tauri -- build --ci --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} --config tauri.override.json
+
+      - name: Build production installers (Linux)
+        if: runner.os == 'Linux'
         run: npm run tauri -- build --ci --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} --config tauri.override.json
 
       - name: Collect versioned Linux installers
