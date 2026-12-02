@@ -15,7 +15,11 @@ After=network.target
 Type=simple
 User=sing-ai
 Group=sing-ai
-WorkingDirectory=/opt/sing-ai
+# The backend resolves its SQL migrations via the RELATIVE path
+# `../database/migrations` (backend/src/database/mod.rs MIGRATIONS_DIR), which
+# only resolves correctly when the process CWD is the `backend/` directory.
+# That is why this is /opt/sing-ai/backend, NOT /opt/sing-ai.
+WorkingDirectory=/opt/sing-ai/backend
 
 # The binary reads config from these environment variables.
 Environment=SING_ENV=production
