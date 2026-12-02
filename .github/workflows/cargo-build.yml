@@ -181,16 +181,25 @@ jobs:
             aarch64-unknown-linux-gnu) ARCH="arm64" ;;
             *) echo "Unknown target ${{ matrix.target }}" >&2; exit 1 ;;
           esac
-          # CWD is `workspace/` (defaults.run.working-directory), so bundle paths
-          # are relative to it.
-          for f in src-tauri/target/release/bundle/deb/*.deb; do
+          # With `--target <triple>`, Cargo writes bundles under
+          # target/<triple>/release/bundle (NOT target/release/bundle).
+          BUNDLE="src-tauri/target/${{ matrix.target }}/release/bundle"
+          found=0
+          for f in "$BUNDLE"/deb/*.deb; do
             [ -e "$f" ] || continue
             cp "$f" "${{ runner.temp }}/dist/Workspace-${VER}-linux-${ARCH}-amd64.deb"
+            found=1
           done
-          for f in src-tauri/target/release/bundle/appimage/*.AppImage; do
+          for f in "$BUNDLE"/appimage/*.AppImage; do
             [ -e "$f" ] || continue
             cp "$f" "${{ runner.temp }}/dist/Workspace-${VER}-linux-${ARCH}.AppImage"
+            found=1
           done
+          if [ "$found" -eq 0 ]; then
+            echo "No Linux installers found under $BUNDLE — listing target tree:" >&2
+            find src-tauri/target -maxdepth 4 -type d -name bundle 2>/dev/null >&2 || true
+            exit 1
+          fi
 
       - name: Collect versioned Windows installer
         if: runner.os == 'Windows'
@@ -205,10 +214,19 @@ jobs:
             i686-pc-windows-msvc)    ARCH="x86" ;;
             *) echo "Unknown target ${{ matrix.target }}" >&2; exit 1 ;;
           esac
-          for f in src-tauri/target/release/bundle/nsis/*-setup.exe; do
+          # With `--target <triple>`, bundles live under target/<triple>/release.
+          BUNDLE="src-tauri/target/${{ matrix.target }}/release/bundle"
+          found=0
+          for f in "$BUNDLE"/nsis/*-setup.exe; do
             [ -e "$f" ] || continue
             cp "$f" "${{ runner.temp }}/dist/Workspace-${VER}-windows-${ARCH}-setup.exe"
+            found=1
           done
+          if [ "$found" -eq 0 ]; then
+            echo "No Windows installer found under $BUNDLE — listing target tree:" >&2
+            find src-tauri/target -maxdepth 4 -type d -name bundle 2>/dev/null >&2 || true
+            exit 1
+          fi
 
       - name: Upload Linux installers
         if: runner.os == 'Linux'
