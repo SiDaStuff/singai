@@ -332,24 +332,33 @@ jobs:
           APKDIR=src-tauri/gen/android/app/build/outputs/apk
           AABDIR=src-tauri/gen/android/app/build/outputs/bundle
           found=0
-          # Split-per-ABI APKs land under <outputs>/apk/<flavor>/<build>/ directories.
+          # Tauri names these outputs with `arm64`, `arm`, and `x86_64` (not
+          # `aarch64` and `armv7`). Give each ABI a distinct artifact name;
+          # copying split-per-ABI packages to one path silently overwrites them.
+          android_abi_suffix() {
+            case "$1" in
+              *aarch64*|*arm64*) echo "-arm64" ;;
+              *armv7*|*-arm-*) echo "-armv7" ;;
+              *x86_64*) echo "-x86_64" ;;
+              *) return 1 ;;
+            esac
+          }
           while IFS= read -r f; do
             [ -e "$f" ] || continue
-            name=$(basename "$f")
-            # Derive an ABI tag (`-arm64`, `-armv7`, `-x86_64`) from the file name
-            # (Tauri names them e.g. app-...-aarch64.apk).
-            abi=""
-            case "$name" in
-              *aarch64*) abi="-arm64" ;;
-              *armv7*)    abi="-armv7" ;;
-              *x86_64*)   abi="-x86_64" ;;
-            esac
+            if ! abi=$(android_abi_suffix "$f"); then
+              echo "Could not determine Android APK ABI from ${f}" >&2
+              exit 1
+            fi
             cp "$f" "${{ runner.temp }}/dist/Workspace-${VER}-android${abi}.apk"
             found=1
           done < <(find "$APKDIR" -name '*.apk' 2>/dev/null)
           while IFS= read -r f; do
             [ -e "$f" ] || continue
-            cp "$f" "${{ runner.temp }}/dist/Workspace-${VER}-android.aab"
+            if ! abi=$(android_abi_suffix "$f"); then
+              echo "Could not determine Android AAB ABI from ${f}" >&2
+              exit 1
+            fi
+            cp "$f" "${{ runner.temp }}/dist/Workspace-${VER}-android${abi}.aab"
             found=1
           done < <(find "$AABDIR" -name '*.aab' 2>/dev/null)
           if [ "$found" -eq 0 ]; then
