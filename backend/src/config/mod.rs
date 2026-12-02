@@ -450,7 +450,10 @@ impl Config {
 
         let allowed_origins: Vec<String> = env::var("SING_ALLOWED_ORIGINS")
             .unwrap_or_else(|_| {
-                "http://localhost:5173,http://127.0.0.1:5173,http://localhost:1420,http://127.0.0.1:1420,http://tauri.localhost,tauri://localhost"
+                // Includes BOTH http:// and https:// tauri.localhost: Tauri v2 on
+                // Windows serves the webview from https://tauri.localhost, while
+                // other platforms use http://tauri.localhost / tauri://localhost.
+                "http://localhost:5173,http://127.0.0.1:5173,http://localhost:1420,http://127.0.0.1:1420,http://tauri.localhost,https://tauri.localhost,tauri://localhost"
                     .to_string()
             })
             .split(',')
