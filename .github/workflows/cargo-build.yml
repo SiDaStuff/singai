@@ -31,11 +31,19 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
-  # The packaged app bakes in the Sing AI API origin at build time. Prefer a
-  # project SECRET (so the URL is not visible in the repo), then a repository
-  # VARIABLE, then the production default. `secrets` is allowed here in a
-  # workflow-level `env:` (just not in a step-level `if:`).
-  VITE_API_BASE_URL: ${{ secrets.SING_AI_API_BASE_URL || vars.SING_AI_API_BASE_URL || 'https://api.singdevelopments.com' }}
+  # The packaged app bakes the Sing AI API origin into its frontend bundle at
+  # build time (Vite reads VITE_API_BASE_URL). Precedence: project SECRET →
+  # repository VARIABLE → production default. Set SING_AI_API_BASE_URL in
+  # Settings → Secrets and variables → Actions (Secrets or Variables) on THIS
+  # repo so it reaches every build step.
+  VITE_API_BASE_URL: ${{ secrets.SING_AI_API_BASE_URL || vars.SING_AI_API_BASE_URL || 'https://alpha.singdevelopments.com' }}
+
+  # Version to stamp into the packaged app + installer filenames + release tag.
+  # Precedence (resolved in each job):
+  #   1. workflow_dispatch input `version` (manual run)
+  #   2. repository VARIABLE SING_WORKSPACE_VERSION (Settings → Variables)
+  #   3. the `version` already in workspace/src-tauri/tauri.conf.json
+  SING_WORKSPACE_VERSION: ${{ vars.SING_WORKSPACE_VERSION }}
 
 jobs:
   desktop:
@@ -44,11 +52,31 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: Linux x64
+          # --- Linux x86_64 GNU (native x86 runner) ---
+          - platform: linux-x64
             runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
             bundles: deb,appimage
-          - platform: Windows x64
+          # --- Linux ARM64 GNU (native ARM runner; requires a public repo or an
+          #     Arm64 larger runner — GitHub's ubuntu-24.04-arm is available for
+          #     public repos). Cross-compiling webkit2gtk Tauri apps for ARM on an
+          #     x86 runner is not feasible, so this uses a native ARM runner. ---
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            bundles: deb,appimage
+          # --- Windows (all three MSVC arches, native windows runner) ---
+          - platform: windows-x64
             runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            bundles: nsis
+          - platform: windows-arm64
+            runner: windows-latest
+            target: aarch64-pc-windows-msvc
+            bundles: nsis
+          - platform: windows-x86
+            runner: windows-latest
+            target: i686-pc-windows-msvc
             bundles: nsis
     runs-on: ${{ matrix.runner }}
     defaults:
@@ -56,6 +84,15 @@ jobs:
         working-directory: workspace
     steps:
       - uses: actions/checkout@v4
+
+      # Windows: set up the MSVC developer environment matching the target
+      # architecture. x64 is the default on the runner, but ARM64 and x86 need
+      # the corresponding MSVC toolset + libs loaded into the environment.
+      - name: Set up MSVC dev environment
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.target == 'aarch64-pc-windows-msvc' && 'arm64' || matrix.target == 'i686-pc-windows-msvc' && 'x86' || 'x64' }}
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -66,6 +103,8 @@ jobs:
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -82,25 +121,53 @@ jobs:
       - name: Install locked frontend dependencies
         run: npm ci
 
-      - name: Build production installers
-        run: npm run tauri -- build --ci --bundles ${{ matrix.bundles }}
-
-      # A single deterministic version string used for the release tag and the
-      # installer file names. Manual dispatch version wins; otherwise read it from
-      # tauri.conf.json (matches the packaged app's version). Exposed as an
-      # output so later jobs and the release job can use it.
-      - name: Compute release version
+      # Resolve the release version ONCE and stamp it into the app config so the
+      # packaged app reports the right version (not just the installer filename).
+      # Precedence: manual dispatch input → repo variable → tauri.conf.json.
+      - name: Resolve and stamp version
         id: version
         shell: bash
         run: |
           if [ -n "${{ github.event.inputs.version }}" ]; then
             VERSION="${{ github.event.inputs.version }}"
+          elif [ -n "${{ env.SING_WORKSPACE_VERSION }}" ]; then
+            VERSION="${{ env.SING_WORKSPACE_VERSION }}"
           else
             VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
           fi
           VERSION=${VERSION#v}
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "Computed version: ${VERSION}"
+          echo "Resolved version: ${VERSION}"
+          node -e "
+            const fs=require('fs');
+            const c=JSON.parse(fs.readFileSync('src-tauri/tauri.conf.json','utf8'));
+            c.version='${VERSION}';
+            fs.writeFileSync('src-tauri/tauri.conf.json', JSON.stringify(c,null,2)+'\n');
+            const p=JSON.parse(fs.readFileSync('package.json','utf8'));
+            p.version='${VERSION}';
+            fs.writeFileSync('package.json', JSON.stringify(p,null,2)+'\n');
+          "
+          echo "Stamped version into tauri.conf.json and package.json"
+
+      - name: Build production installers
+        shell: bash
+        run: |
+          # Inject the configured API origin into the packaged app's CSP at build
+          # time. The frontend bundle reads VITE_API_BASE_URL (baked in by Vite),
+          # but the Tauri shell's CSP would otherwise block connections to any
+          # origin other than the hardcoded default. This --config merge makes
+          # connect-src/img-src follow the same origin.
+          API_ORIGIN="${VITE_API_BASE_URL:-https://alpha.singdevelopments.com}"
+          echo "Packaging with API origin: ${API_ORIGIN}"
+          CONFIG=$(node -e "
+            const origin = process.env.VITE_API_BASE_URL || 'https://alpha.singdevelopments.com';
+            const csp = \"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \" +
+              \"img-src 'self' data: blob: \" + origin + \"; \" +
+              \"font-src 'self' data:; frame-src 'self' blob: data:; \" +
+              \"connect-src 'self' http://127.0.0.1:8080 http://localhost:8080 \" + origin + \" ws://127.0.0.1:1420\";
+            process.stdout.write(JSON.stringify({ app: { security: { csp } } }));
+          ")
+          npm run tauri -- build --ci --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} --config "$CONFIG"
 
       - name: Collect versioned Linux installers
         if: runner.os == 'Linux'
@@ -108,15 +175,21 @@ jobs:
         run: |
           mkdir -p "${{ runner.temp }}/dist"
           VER="${{ steps.version.outputs.version }}"
+          # Map the matrix target to a clean architecture suffix.
+          case "${{ matrix.target }}" in
+            x86_64-unknown-linux-gnu) ARCH="x64" ;;
+            aarch64-unknown-linux-gnu) ARCH="arm64" ;;
+            *) echo "Unknown target ${{ matrix.target }}" >&2; exit 1 ;;
+          esac
           # CWD is `workspace/` (defaults.run.working-directory), so bundle paths
           # are relative to it.
           for f in src-tauri/target/release/bundle/deb/*.deb; do
             [ -e "$f" ] || continue
-            cp "$f" "${{ runner.temp }}/dist/Workspace-${VER}-linux-x64-amd64.deb"
+            cp "$f" "${{ runner.temp }}/dist/Workspace-${VER}-linux-${ARCH}-amd64.deb"
           done
           for f in src-tauri/target/release/bundle/appimage/*.AppImage; do
             [ -e "$f" ] || continue
-            cp "$f" "${{ runner.temp }}/dist/Workspace-${VER}-linux-x64.AppImage"
+            cp "$f" "${{ runner.temp }}/dist/Workspace-${VER}-linux-${ARCH}.AppImage"
           done
 
       - name: Collect versioned Windows installer
@@ -125,17 +198,23 @@ jobs:
         run: |
           mkdir -p "${{ runner.temp }}/dist"
           VER="${{ steps.version.outputs.version }}"
-          # CWD is `workspace/` (defaults.run.working-directory).
+          # Map the matrix target to a clean architecture suffix.
+          case "${{ matrix.target }}" in
+            x86_64-pc-windows-msvc) ARCH="x64" ;;
+            aarch64-pc-windows-msvc) ARCH="arm64" ;;
+            i686-pc-windows-msvc)    ARCH="x86" ;;
+            *) echo "Unknown target ${{ matrix.target }}" >&2; exit 1 ;;
+          esac
           for f in src-tauri/target/release/bundle/nsis/*-setup.exe; do
             [ -e "$f" ] || continue
-            cp "$f" "${{ runner.temp }}/dist/Workspace-${VER}-windows-x64-setup.exe"
+            cp "$f" "${{ runner.temp }}/dist/Workspace-${VER}-windows-${ARCH}-setup.exe"
           done
 
       - name: Upload Linux installers
         if: runner.os == 'Linux'
         uses: actions/upload-artifact@v4
         with:
-          name: workspace-linux-installers
+          name: workspace-${{ matrix.platform }}-installers
           path: ${{ runner.temp }}/dist/*
           if-no-files-found: error
           compression-level: 0
@@ -144,7 +223,7 @@ jobs:
         if: runner.os == 'Windows'
         uses: actions/upload-artifact@v4
         with:
-          name: workspace-windows-installers
+          name: workspace-${{ matrix.platform }}-installers
           path: ${{ runner.temp }}/dist/*
           if-no-files-found: error
           compression-level: 0
@@ -203,7 +282,7 @@ jobs:
       - name: Set up Android Rust targets
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android,i686-linux-android
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -214,6 +293,31 @@ jobs:
 
       - name: Install locked frontend dependencies
         run: npm ci
+
+      - name: Resolve and stamp version
+        id: version
+        shell: bash
+        run: |
+          if [ -n "${{ github.event.inputs.version }}" ]; then
+            VERSION="${{ github.event.inputs.version }}"
+          elif [ -n "${{ env.SING_WORKSPACE_VERSION }}" ]; then
+            VERSION="${{ env.SING_WORKSPACE_VERSION }}"
+          else
+            VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          fi
+          VERSION=${VERSION#v}
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Resolved version: ${VERSION}"
+          node -e "
+            const fs=require('fs');
+            const c=JSON.parse(fs.readFileSync('src-tauri/tauri.conf.json','utf8'));
+            c.version='${VERSION}';
+            fs.writeFileSync('src-tauri/tauri.conf.json', JSON.stringify(c,null,2)+'\n');
+            const p=JSON.parse(fs.readFileSync('package.json','utf8'));
+            p.version='${VERSION}';
+            fs.writeFileSync('package.json', JSON.stringify(p,null,2)+'\n');
+          "
+          echo "Stamped version into tauri.conf.json and package.json"
 
       - name: Initialize Tauri Android project
         env:
@@ -309,20 +413,19 @@ jobs:
           NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
           ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
-        run: npm run tauri -- android build --ci --target aarch64 armv7 x86_64 --apk --aab --split-per-abi
-
-      - name: Compute release version
-        id: version
         shell: bash
         run: |
-          if [ -n "${{ github.event.inputs.version }}" ]; then
-            VERSION="${{ github.event.inputs.version }}"
-          else
-            VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
-          fi
-          VERSION=${VERSION#v}
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "Computed version: ${VERSION}"
+          API_ORIGIN="${VITE_API_BASE_URL:-https://alpha.singdevelopments.com}"
+          echo "Packaging Android with API origin: ${API_ORIGIN}"
+          CONFIG=$(node -e "
+            const origin = process.env.VITE_API_BASE_URL || 'https://alpha.singdevelopments.com';
+            const csp = \"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \" +
+              \"img-src 'self' data: blob: \" + origin + \"; \" +
+              \"font-src 'self' data:; frame-src 'self' blob: data:; \" +
+              \"connect-src 'self' http://127.0.0.1:8080 http://localhost:8080 \" + origin + \" ws://127.0.0.1:1420\";
+            process.stdout.write(JSON.stringify({ app: { security: { csp } } }));
+          ")
+          npm run tauri -- android build --ci --target aarch64 armv7 x86_64 i686 --apk --aab --split-per-abi --config "$CONFIG"
 
       - name: Collect versioned Android packages
         shell: bash
@@ -340,6 +443,7 @@ jobs:
               *aarch64*|*arm64*) echo "-arm64" ;;
               *armv7*|*-arm-*) echo "-armv7" ;;
               *x86_64*) echo "-x86_64" ;;
+              *i686*|*x86*) echo "-x86" ;;
               *) return 1 ;;
             esac
           }
@@ -389,19 +493,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Compute release version
+      - name: Resolve release version
         id: version
         shell: bash
         run: |
           if [ -n "${{ github.event.inputs.version }}" ]; then
             VERSION="${{ github.event.inputs.version }}"
+          elif [ -n "${{ env.SING_WORKSPACE_VERSION }}" ]; then
+            VERSION="${{ env.SING_WORKSPACE_VERSION }}"
           else
             VERSION=$(node -p "require('./workspace/src-tauri/tauri.conf.json').version")
           fi
           VERSION=${VERSION#v}
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "tag=v${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "Computed version: ${VERSION}"
+          echo "Resolved version: ${VERSION}"
 
       - name: Download installers
         uses: actions/download-artifact@v4
