@@ -160,7 +160,7 @@ Production targets **Linux ARM64** (Oracle Cloud Ampere A1). See:
 - `deployment/nginx/sing-ai-nginx.conf` — reverse proxy, TLS termination, SSE streaming support
 - `deployment/scripts/` — backup / restore / deploy helpers
 
-The backend binds to `127.0.0.1:8080` in production; nginx proxies `api.singdevelopments.com` to it. Runs as the `sing-ai` unprivileged user, data under `/var/lib/sing-ai/`.
+The backend binds to `127.0.0.1:8080` in production; nginx proxies `alpha.singdevelopments.com` to it. Runs as the `sing-ai` unprivileged user, data under `/var/lib/sing-ai/`.
 
 ### Backups
 
