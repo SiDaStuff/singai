@@ -15,6 +15,8 @@ import {
 /** A pending local attachment. Media is kept as a Blob so it can be uploaded; the
  *  backend independently validates MIME and size before storage. */
 export interface PendingAttachment {
+  /** Stable id (assigned at attach time) so the model can reference this file. */
+  id?: string
   name: string
   mime: string
   size: number

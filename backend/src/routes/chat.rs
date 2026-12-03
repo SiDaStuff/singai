@@ -193,6 +193,11 @@ struct StreamChatReq {
 
 #[derive(Deserialize)]
 struct AttachmentReq {
+    /// Stable client-assigned id for this file, so the model can reference it in
+    /// view_attachment / edit tools. Optional (older clients omit it); a stable
+    /// id is generated server-side when absent.
+    #[serde(default)]
+    id: Option<String>,
     name: String,
     mime: String,
     size: u64,
@@ -361,7 +366,13 @@ fn decode_attachments(
                 a.name
             ));
         }
+        let id = a
+            .id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("att-{}", out.len() + 1));
         out.push(crate::chat::stream::GenerateAttachment {
+            id,
             name: a.name.clone(),
             mime: a.mime.clone(),
             bytes,

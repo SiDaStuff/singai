@@ -25,7 +25,14 @@ pub fn register(reg: &mut ToolRegistry) {
     reg.register(ToolExecution {
         id: "image_edit",
         display_name: "Edit image",
-        description: "Edit the attached image according to a text instruction, in memory.",
+        description:
+            "Edit the image attached to THIS turn according to a text instruction, in memory. \
+             Use this — NOT generate_image — whenever the user is refining or changing an image \
+             that already exists in the conversation (\"give him a red collar\", \"make the sky \
+             blue\", \"remove the hat\"). When an image is attached to the turn, that image is the \
+             edit target: pass the change as `prompt` and the tool edits that exact image, \
+             preserving everything you don't mention. Only call generate_image when there is NO \
+             image to edit (a brand-new picture from scratch).",
         params: p,
         timeout: std::time::Duration::from_secs(180),
         run: |ctx: &ToolContext, args: Value| {
@@ -226,6 +233,7 @@ mod test_mocked_http {
 
         // A 1x1 PNG-ish image attachment in memory.
         let img = crate::chat::stream::GenerateAttachment {
+            id: "test-1".into(),
             name: "photo.png".into(),
             mime: "image/png".into(),
             bytes: vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a],

@@ -34,7 +34,14 @@ export interface MediaRecord {
  * are images present.) Loose but only used to bias selection toward the latest
  * image; it never fabricates an edit.
  */
-const EDIT_HINTS = /\b(edit|redesign|recolor|recolour|darken|lighten|change|modify|adjust|make|tweak|update|fix|swap|remove|add|crop|change the|turn it into|same but|version|shirt|logo|icon|background)\b/i
+const EDIT_HINTS =
+  /\b(edit|redesign|recolor|recolour|recolou?r|re-?colou?r|darken|lighten|brighten|change|modify|adjust|make|tweak|update|fix|swap|replace|remove|delete|erase|add|put|give|dress|wear|wearing|crop|resize|rotate|flip|blur|sharpen|zoom|same|version|variant|another|different|instead|more|less|bigger|smaller|turn it into|turn (him|her|them|it) into|change the|same but|shirt|shoes|hat|cap|collar|leash|bandana|logo|icon|background|sky|color|colou?r|hair|fur|eyes?|pose|expression|style|scene|setting)\b/i
+
+/** Words that point AT the existing image (a conversational edit references it),
+ *  so a short follow-up like "give him a red collar" forwards the working image
+ *  while an unrelated "What is 2+2?" does not. */
+const IMAGE_REFS =
+  /\b(it|its|it's|this|that|these|those|him|her|them|he|she|they|the (dog|cat|animal|person|man|woman|boy|girl|character|image|picture|photo|pic|render|portrait|shot|scene|one)|same|both)\b/i
 
 /** Resolve the media to forward for the current turn.
  *
@@ -61,14 +68,23 @@ export async function selectMediaForTurn(
     if (chosen.length > 0) return { media: chosen }
   }
 
-  // 2. Only forward context for image-touching requests.
-  if (!EDIT_HINTS.test(userText)) return { media: [] }
-
-  // 3. Are all recent images one version chain (versions of each other) or
-  //    several independent images? A continuous edit chain → use the latest.
+  // 2. Decide whether this looks like an image-touching (edit) request.
+  //    Signals (any one is enough):
+  //    (a) an explicit edit hint word ("make it blue", "give him a collar"), OR
+  //    (b) the message REFERENCES the image — a pronoun/determiner pointing at it
+  //        ("him", "her", "it", "them", "this", "that", "the dog", "the picture",
+  //        "same"), which is how a conversational edit is phrased. A plain
+  //        unrelated question ("What is 2+2?") references nothing and forwards
+  //        nothing.
+  const hasEditHint = EDIT_HINTS.test(userText)
+  const referencesImage = IMAGE_REFS.test(userText)
   const roots = new Set<string>()
   for (const a of images) roots.add(rootId(a, images))
-  if (roots.size === 1) {
+  const singleChain = roots.size === 1
+  if (!hasEditHint && !(referencesImage && singleChain)) return { media: [] }
+
+  // 3. A continuous edit chain → use the latest working image.
+  if (singleChain) {
     return { media: [images[0]] } // newest of the single chain = current working image
   }
 

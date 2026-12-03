@@ -917,6 +917,8 @@ export function streamChat(
 }
 
 export interface AttachmentInput {
+  /** Stable id so the model can reference this file in view_attachment / edit tools. */
+  id?: string
   name: string
   mime: string
   size: number

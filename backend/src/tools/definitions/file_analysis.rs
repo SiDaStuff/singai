@@ -177,6 +177,7 @@ mod tests {
         use crate::chat::stream::GenerateAttachment;
         let csv = "name,amount\nSing AI,42\nCloudflare,7\n";
         let attachments = vec![GenerateAttachment {
+            id: "test-1".into(),
             name: "budget.csv".into(),
             mime: "text/csv".into(),
             bytes: csv.as_bytes().to_vec(),

@@ -199,6 +199,7 @@ mod test_mocked_http {
         let config = std::sync::Arc::new(cfg);
 
         let img = crate::chat::stream::GenerateAttachment {
+            id: "test-1".into(),
             name: "base.png".into(),
             mime: "image/png".into(),
             bytes: vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a],

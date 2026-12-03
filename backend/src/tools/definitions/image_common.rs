@@ -86,20 +86,21 @@ pub async fn resolve_model_for(
     // themselves (`openai/gpt-oss-120b` on a Groq endpoint), so the whole
     // string is matched against the catalog before any slash-splitting is
     // considered.
+    // The admin override is an EXPLICIT administrator choice of which model serves
+    // this operation, so it applies APP-WIDE — every account gets image gen via the
+    // admin's chosen model, WITHOUT requiring a per-user grant. (Previously this
+    // required `is_default OR granted`, so an account with no grant got "no model
+    // available" even though the admin had configured the image model.)
     let override_row: Option<(String, String, String, String)> = match configured.as_deref() {
         Some(cfg) => sqlx::query_as(
             "SELECT m.model_identifier, m.provider, m.display_name, COALESCE(m.endpoint_operations,'')
              FROM models m
              WHERE m.enabled = 1
-               AND (m.is_default = 1
-                    OR EXISTS (SELECT 1 FROM user_model_access u
-                               WHERE u.user_id = ? AND u.model_id = m.id))
                AND (m.provider || '/' || m.model_identifier = ?
                     OR m.model_identifier = ?
                     OR m.display_name = ?)
              LIMIT 1",
         )
-        .bind(user_id)
         .bind(cfg)
         .bind(cfg)
         .bind(cfg)

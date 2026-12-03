@@ -461,6 +461,7 @@ async fn transcribe(
         ));
     }
     let attachment = crate::chat::stream::GenerateAttachment {
+        id: "audio-transcription".to_string(),
         name: body.audio.name.unwrap_or_else(|| "recording".to_string()),
         mime: base,
         bytes: bytes.to_vec(),

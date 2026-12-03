@@ -356,6 +356,7 @@ mod test_mocked_http {
         cfg.credential_master_key = Some([7u8; 32]);
         let config = std::sync::Arc::new(cfg);
         let audio = crate::chat::stream::GenerateAttachment {
+            id: "test-1".into(),
             name: "a.webm".into(),
             mime: "audio/webm".into(),
             bytes: vec![1, 2, 3, 4],

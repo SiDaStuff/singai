@@ -137,6 +137,19 @@ describe('media context registry', () => {
     expect(media.length).toBe(0)
   })
 
+  it('a conversational edit that references the image forwards it', async () => {
+    const aid = 'acct-1'
+    const cid = await seedConv(aid)
+    const orig = await saveMediaContext(aid, cid, undefined, {
+      blob: pngBlob(1), name: 'dog.png', mime: 'image/png', source: 'generated',
+    })
+    void orig
+    // The reported bug: "give him a red collar" lost the image reference and
+    // regenerated. It references "him" and is a single-chain edit → must forward.
+    const { media } = await selectMediaForTurn(aid, cid, 'can you give him a red collar', [])
+    expect(media.length).toBe(1)
+  })
+
   it('ambiguity: several unrelated images and an edit-style request asks which one', async () => {
     const aid = 'acct-1'
     const cid = await seedConv(aid)

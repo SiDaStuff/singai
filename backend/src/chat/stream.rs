@@ -532,6 +532,10 @@ pub struct GenerateRequest {
 /// logs, caches or backups.
 #[derive(Debug, Clone)]
 pub struct GenerateAttachment {
+    /// Stable, unique id for this attachment within the turn (client-assigned or
+    /// derived). Lets the model reference a specific file in `view_attachment` and
+    /// in edit tools, instead of losing it between turns.
+    pub id: String,
     pub name: String,
     pub mime: String,
     /// Decoded bytes, already validated (MIME allowlist + size cap) upstream.
@@ -945,6 +949,21 @@ fn run_tool_loop(
                         last_user.content.push_str("\n\n");
                     }
                     last_user.content.push_str(&text_note);
+                }
+                // Tell the model an image is attached THIS turn and that it can be
+                // edited in place — otherwise a model that "sees" the image still
+                // says it has "no file reference" and regenerates from scratch.
+                if !images.is_empty() {
+                    if !last_user.content.is_empty() {
+                        last_user.content.push_str("\n\n");
+                    }
+                    last_user.content.push_str(
+                        "[An image is attached to this message. If the user is asking to \
+                         change, refine, or edit it (e.g. \"give him a red collar\"), call the \
+                         image_edit tool with the change as `prompt` — it edits THIS attached \
+                         image. Do not call generate_image to make a brand-new picture unless \
+                         the user wants something unrelated to the attached image.]",
+                    );
                 }
                 last_user.images = images;
             }
