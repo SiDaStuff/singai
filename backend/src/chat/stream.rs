@@ -169,6 +169,14 @@ const BASE_SYSTEM_PROMPT: &str = concat!(
     "the work. Before your final answer, reconcile every task's actual status; ",
     "finish remaining work or record a concrete blocker / ask_user question. ",
     "Skip planning for a single simple step.\n",
+    "- Use subagents (delegate_to_agent) WELL for heavy or parallel work: split a ",
+    "large coding task into small, self-contained subtasks and delegate each to the ",
+    "coder role in the same turn; do independent subtasks concurrently and fold the ",
+    "results back. Delegate research/synthesis to researcher, numeric analysis to ",
+    "analyst, and critical checking of finished work to reviewer. Do NOT delegate ",
+    "trivial steps you can do inline, and never fabricate a subagent's output — only ",
+    "return what it actually produced. If a subagent fails, retry once smaller or ",
+    "take the work over inline.\n",
     "- These tools are available to you by default — you do NOT need permission or a ",
     "special prompt to use them. Reach for them proactively when they fit the request.\n",
     "- CALL TOOLS CORRECTLY: pass every REQUIRED argument exactly as its schema names ",
@@ -178,6 +186,15 @@ const BASE_SYSTEM_PROMPT: &str = concat!(
     "from list_project_files, get_project_structure, or the user's message. After a ",
     "tool call fails validation, re-read the schema and retry ONCE with corrected ",
     "arguments; do not repeat the same failing call.\n",
+    "- create_task_plan needs ALL THREE of: \"title\" (short plan title), ",
+    "\"objective\" (what solving this achieves) and \"tasks\" (a JSON array of ",
+    "task objects, each with \"title\"). Include \"rationale\" only if useful. ",
+    "Never call it with just the tasks array.\n",
+    "- Before calling run_command for a shell command, call review_command_safety ",
+    "to get a verdict. If it returns allow → run the command. If ask → show the ",
+    "user the command and only run it after they approve. If block → do not run ",
+    "it and tell the user why. In Plan mode never run commands; in Ask mode always ",
+    "ask. Use review_command_safety once per distinct command, not in a loop.\n",
     "- When offered, personal_memory, conversation_search and historical_message_retrieval ",
     "are available directly: no capability activation is needed. Use personal_memory ",
     "save/edit when the user asks you to remember a durable fact or preference; search/get ",
@@ -357,6 +374,9 @@ const DESKTOP_AGENT_TOOL_AWAIT_SECS: u64 = 240;
 fn local_tool_await_secs(tool_name: &str) -> u64 {
     if crate::tools::definitions::agent_tools::DESKTOP_AGENT_TOOLS.contains(&tool_name) {
         DESKTOP_AGENT_TOOL_AWAIT_SECS
+    } else if tool_name == "run_python_browser" {
+        // First call loads Pyodide in the browser (~10MB); give it room.
+        90
     } else {
         LOCAL_TOOL_AWAIT_SECS
     }
@@ -405,6 +425,9 @@ const LOCAL_DATA_TOOLS: &[&str] = &[
     "read_project_file",
     "search_project_files",
     "get_project_structure",
+    // In-browser Python via Pyodide: executed client-side (WebAssembly). First
+    // call loads Pyodide, so give it a longer await budget.
+    "run_python_browser",
     "get_project_info",
     // Desktop (Workspace/Tauri) agent write/exec tools: file create/edit/delete
     // and shell commands, gated client-side by the agent permission mode
@@ -1787,6 +1810,15 @@ fn run_tool_loop(
                     && completion_prompts < MAX_COMPLETION_PROMPTS
                     && !textual.is_empty()
                     && !delivered_answer_is_final
+                    // Only treat it as an announce-without-action when the text is
+                    // genuinely an UNFINISHED ANNOUNCEMENT — it does NOT end on
+                    // terminal punctuation and the marker appears in the opening
+                    // intent. A short COMPLETE answer ends on ".?!" and must never
+                    // be nudged, even if it incidentally contains "i'll"/"i
+                    // should". Without this, a casual reply ("w" → "You typed just
+                    // 'w'...") was nudged as if it promised work, looping on
+                    // "Continuing the work".
+                    && !ended_complete
                     && is_announcement(textual);
                 // A thinking-only pass (model reasoned about what to do, e.g.
                 // "First step is activating artifacts... Time to get to work!",
@@ -3025,8 +3057,10 @@ fn is_announcement(text: &str) -> bool {
     if t.is_empty() {
         return false;
     }
-    // Scan the whole (lowercased) message: an announcement can open or close the
-    // prose ("You're right — let me check…", "I'll look at the files now.").
+    // A marker only counts when it opens a sentence (start, or after terminal
+    // punctuation / newline / em-dash / colon). Scanning anywhere made innocent
+    // mid-sentence phrasing ("i should note that", "now i think") false-positive
+    // into "Continuing the work".
     const MARKERS: &[&str] = &[
         "let me ",
         "let's ",
@@ -3036,6 +3070,7 @@ fn is_announcement(text: &str) -> bool {
         "i am going to ",
         "i need to ",
         "i should ",
+        "i can ",
         "next, i",
         "now i",
         "first, i",
@@ -3058,11 +3093,24 @@ fn is_announcement(text: &str) -> bool {
         "i'll run",
         "i'll list",
         "i'll open",
-        "taking a look",
-        "checking the",
-        "looking at the",
     ];
-    MARKERS.iter().any(|m| t.contains(m))
+    // Check the marker appears right after a sentence boundary. Iterate over CHAR
+    // boundaries (byte slicing would panic inside a multi-byte char like '—').
+    // Ignore intervening whitespace: "— let me" and "—\nlet me" both count.
+    let chars: Vec<(usize, char)> = t.char_indices().collect();
+    for (i, (start, _c)) in chars.iter().enumerate() {
+        // Find the last non-whitespace char before this position.
+        let before_ok = chars[..i]
+            .iter()
+            .rev()
+            .find(|(_, c)| !c.is_whitespace())
+            .map(|(_, p)| matches!(p, '.' | '!' | '?' | '\n' | ':' | '—' | '–'))
+            .unwrap_or(true); // start of string
+        if before_ok && MARKERS.iter().any(|m| t[*start..].starts_with(m)) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Build a user-facing explanation for an insufficient-credit stop.
@@ -3174,8 +3222,13 @@ fn validate_local_tool_args(
         })
         .map_err(|error| {
             if error.code == "validation_error" {
+                // Tell the model the ACTUAL declared argument names (and which are
+                // required) so it can correct the call itself. Without this it just
+                // repeats the same malformed call — the reported "missing required
+                // argument 'title'" x3 loop.
+                let decl = declared_args_hint(tools, name);
                 crate::tools::errors::ToolError::validation(format!(
-                    "{}; call {name} with a JSON object using its declared argument names. \
+                    "{}; call {name} with a JSON object using its declared argument names{decl}. \
                  Correct the arguments before retrying; never guess missing values.",
                     error.message
                 ))
@@ -3183,6 +3236,37 @@ fn validate_local_tool_args(
                 error
             }
         })
+}
+
+/// A short " — expected: title (string, required), objective (string, required),
+/// tasks (object, required), rationale (string, optional)" hint derived from the
+/// tool's declared schema, so a model that dropped a required argument can see
+/// exactly what `{name}` wants.
+fn declared_args_hint(tools: &crate::tools::ToolRegistry, name: &str) -> String {
+    use crate::tools::schemas::ParamType;
+    let Some(tool) = tools.get(name) else {
+        return String::new();
+    };
+    if tool.params.is_empty() {
+        return String::new();
+    }
+    let rendered: Vec<String> = tool
+        .params
+        .iter()
+        .map(|p| {
+            let ty = match p.ty {
+                ParamType::String => "string",
+                ParamType::Number => "number",
+                ParamType::Integer => "integer",
+                ParamType::Boolean => "boolean",
+                ParamType::Strings => "string[]",
+                ParamType::Json => "object",
+            };
+            let req = if p.required { "required" } else { "optional" };
+            format!("{} ({}, {})", p.name, ty, req)
+        })
+        .collect();
+    format!(" — expected arguments: {}", rendered.join(", "))
 }
 
 fn parse_args(raw: &str) -> serde_json::Value {
@@ -3617,6 +3701,16 @@ mod tests {
         assert!(!is_announcement(
             "The folder contains three source files and a README."
         ));
+        // Mid-sentence mentions are NOT announcements — this is what caused the
+        // spurious "Continuing the work" loop on short casual replies. (A marker
+        // must open a sentence; "would you like me to" mid-sentence is not one.)
+        assert!(!is_announcement(
+            "You typed just 'w'. What would you like me to help with?"
+        ));
+        assert!(!is_announcement("Sure, now I can help you with that."));
+        assert!(!is_announcement(
+            "The folder contains a README that I'll describe below in detail."
+        ));
         assert!(!is_announcement(""));
     }
 
@@ -3648,6 +3742,23 @@ mod tests {
         )
         .unwrap();
         assert!(task.get("expected_version").is_none());
+    }
+
+    #[test]
+    fn validation_error_names_the_declared_arguments() {
+        let registry = crate::tools::definitions::build_registry();
+        let hint = super::declared_args_hint(&registry, "create_task_plan");
+        assert!(hint.contains("title (string, required)"), "hint: {hint}");
+        assert!(
+            hint.contains("objective (string, required)"),
+            "hint: {hint}"
+        );
+        assert!(
+            hint.contains("rationale (string, optional)"),
+            "hint: {hint}"
+        );
+        // Unknown tool → empty (no hint), not a crash.
+        assert_eq!(super::declared_args_hint(&registry, "nope"), "");
     }
 
     #[test]

@@ -103,6 +103,14 @@ function gateToResult(gate: CommandGate): Record<string, unknown> {
   if (gate.kind === 'refused') {
     return { ok: false, error: gate.reason }
   }
+  if (gate.kind === 'background') {
+    return {
+      ok: true,
+      background: true,
+      pid: gate.pid,
+      note: 'Command started detached in the background (PID ' + gate.pid + '). Continue other work; verify the effect (e.g. a port responding) rather than expecting a stdout return.',
+    }
+  }
   if (gate.kind === 'needsApproval') {
     return { ok: false, needs_approval: true, risk: gate.risk, command: gate.command, error: 'the command requires user approval and was not run' }
   }
@@ -167,8 +175,12 @@ async function runAgentTool(
         const shell = String(args['shell'] ?? 'auto')
         if (!command) return { ok: false, error: 'missing "command"' }
         void shell // Rust picks PowerShell (Windows) / bash (elsewhere)
+        // Optional per-command timeout the model may set (seconds) so a long
+        // build isn't killed early but a hung command can't run forever.
+        const timeoutSecs = typeof args['timeout_secs'] === 'number' ? args['timeout_secs'] as number : undefined
+        const background = args['background'] === true
         const mode = getAgentMode() as AgentMode
-        let gate = await workspaceApi.runCommand(mode, command, false)
+        let gate = await workspaceApi.runCommand(mode, command, false, timeoutSecs, background)
         if (gate.kind === 'needsApproval') {
           const approved = await requestApproval(
             'command',
@@ -176,7 +188,7 @@ async function runAgentTool(
             `risk: ${gate.risk}`,
           )
           if (!approved) return { ok: false, error: 'the user declined this command', risk: gate.risk }
-          gate = await workspaceApi.runCommand(mode, command, true)
+          gate = await workspaceApi.runCommand(mode, command, true, timeoutSecs, background)
         }
         return gateToResult(gate)
       }

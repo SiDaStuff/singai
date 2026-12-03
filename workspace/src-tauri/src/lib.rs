@@ -18,6 +18,7 @@ mod agent_mode;
 mod commands;
 mod discovery;
 mod edit_review;
+mod mcp;
 mod safety;
 mod scope;
 mod tools;
@@ -32,6 +33,13 @@ pub struct WorkspaceState {
     pub root: Mutex<Option<PathBuf>>,
 }
 
+/// Managed state for the Model Context Protocol client (server sessions + the
+/// user's configured server list). Guarded by a Mutex so commands can share it.
+pub struct McpState {
+    pub manager: Mutex<mcp::McpManager>,
+    pub config: Mutex<Vec<mcp::McpConfig>>,
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -40,6 +48,10 @@ pub fn run() {
             root: Mutex::new(None),
         })
         .manage(commands::AgentModeState::default())
+        .manage(McpState {
+            manager: Mutex::new(mcp::McpManager::new()),
+            config: Mutex::new(Vec::new()),
+        })
         .setup(|app| {
             // Restore the last opened workspace folder if it still exists on disk.
             if let Ok(dir) = app.path().app_config_dir() {
@@ -59,6 +71,13 @@ pub fn run() {
                     }
                 }
             }
+            // Load the persisted MCP server config (if any) into managed state.
+            if let Ok(dir) = app.path().app_config_dir() {
+                let configs = mcp::load_config(Some(&dir));
+                if let Ok(mut guard) = app.state::<McpState>().config.lock() {
+                    *guard = configs;
+                }
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -76,6 +95,9 @@ pub fn run() {
             commands::check_command,
             commands::list_edit_changes,
             commands::review_edits,
+            commands::set_mcp_config,
+            commands::list_mcp_tools,
+            commands::call_mcp_tool,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Workspace");

@@ -27,6 +27,7 @@ import sys
 # via getUserMedia, which triggers the OS prompt once declared here).
 PERMISSIONS = [
     "android.permission.RECORD_AUDIO",
+    "android.permission.MODIFY_AUDIO_SETTINGS",
     "android.permission.CAMERA",
 ]
 # CAMERA implies the app "uses" camera features; declaring this lets the store

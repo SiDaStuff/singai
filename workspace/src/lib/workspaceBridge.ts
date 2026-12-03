@@ -38,6 +38,7 @@ export interface CommandResult {
 /** Discriminated union returned by the Rust command gate. */
 export type CommandGate =
   | { kind: 'ran'; ok: boolean; exit_code: number | null; stdout: string; stderr: string; risk: string; required_approval: boolean }
+  | { kind: 'background'; pid: number; started: string }
   | { kind: 'needsApproval'; risk: string; command: string }
   | { kind: 'refused'; reason: string }
 
@@ -104,16 +105,57 @@ export const workspaceApi = {
     const { invoke } = await import('@tauri-apps/api/core')
     return invoke('review_edits', { runId, action, ids })
   },
-  /** Run a shell command (PowerShell on Windows, bash elsewhere). */
-  async runCommand(mode: AgentMode, command: string, approved = false): Promise<CommandGate> {
+  /** Run a shell command (PowerShell on Windows, bash elsewhere). `background`
+ *  detaches it (dev server / watcher) and returns a `Background` gate. */
+  async runCommand(
+    mode: AgentMode,
+    command: string,
+    approved = false,
+    timeoutSecs?: number,
+    background = false,
+  ): Promise<CommandGate> {
     const { invoke } = await import('@tauri-apps/api/core')
-    return invoke<CommandGate>('run_command', { mode, command, approved })
+    return invoke<CommandGate>('run_command', {
+      mode,
+      command,
+      approved,
+      timeoutSecs,
+      background,
+    })
   },
   /** Classify a command without running it. */
   async checkCommand(mode: AgentMode, command: string): Promise<CommandGate> {
     const { invoke } = await import('@tauri-apps/api/core')
     return invoke<CommandGate>('check_command', { mode, command })
   },
+  // ---------- Model Context Protocol (MCP) ----------
+  /** Save the MCP server config and (re)connect; returns discovered tools. */
+  async setMcpConfig(configs: McpConfigItem[]): Promise<McpToolInfo[]> {
+    const { invoke } = await import('@tauri-apps/api/core')
+    return invoke('set_mcp_config', { configs })
+  },
+  /** List tools discovered across connected MCP servers. */
+  async listMcpTools(): Promise<McpToolInfo[]> {
+    const { invoke } = await import('@tauri-apps/api/core')
+    return invoke('list_mcp_tools')
+  },
+  /** Call a tool on a connected MCP server (`serverTool` is `server::tool`). */
+  async callMcpTool(serverTool: string, args: Record<string, unknown>): Promise<unknown> {
+    const { invoke } = await import('@tauri-apps/api/core')
+    return invoke('call_mcp_tool', { serverTool, args })
+  },
+}
+
+export interface McpConfigItem {
+  name: string
+  /** args vector, e.g. ["npx","-y","@modelcontextprotocol/server-everything"] */
+  command: string[]
+}
+export interface McpToolInfo {
+  server: string
+  name: string
+  description?: string
+  input_schema?: unknown
 }
 
 /** True when running on Android (Tauri mobile). The project-folder / agent

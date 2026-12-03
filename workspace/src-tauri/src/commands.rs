@@ -499,10 +499,68 @@ pub struct CommandResult {
 pub enum CommandGate {
     /// The command already ran (Auto/YOLO + Safe, or after prior approval).
     Ran(CommandResult),
+    /// The command was started DETACHED in the background (dev server / watcher);
+    /// the agent should keep working and check `background_result` later. The
+    /// process is NOT subject to the foreground timeout.
+    Background { pid: u32, started: String },
     /// Ask the user; if they approve, call `run_command(approved: true)`.
     NeedsApproval { risk: String, command: String },
     /// Refused outright.
     Refused { reason: String },
+}
+
+/// Spawn a command detached in the background (headless, no console window) and
+/// return immediately. The child outlives this call and is NOT killed by the
+/// foreground timeout — a long dev server can keep running while the agent
+/// continues. Implemented via CREATE_NO_WINDOW (Windows) / setsid (Unix).
+async fn command_gate_spawn_background(
+    command: &str,
+    _risk: String,
+    _required_approval: bool,
+    _timeout_secs: u64,
+) -> Result<CommandGate, String> {
+    let root = scope::root()?;
+    let cmd = command.to_string();
+    // Spawn with detached semantics: no console window, no interaction, and
+    // (on Windows) DETACHED_PROCESS + CREATE_NO_WINDOW. Output is discarded (a
+    // detached process's piped streams would block the caller); the agent
+    // verifies effect (e.g. a port responding) instead.
+    let _ = &cmd; // borrowed by the platform blocks below
+
+    #[cfg(target_os = "windows")]
+    let spawned = {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &cmd])
+            .creation_flags(0x00000008 | 0x08000000) // DETACHED_PROCESS | CREATE_NO_WINDOW
+            .current_dir(&root)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+    };
+    #[cfg(unix)]
+    let spawned = {
+        std::process::Command::new("bash")
+            .args(["-lc", &cmd])
+            .current_dir(&root)
+            .process_group(0) // detach into its own process group
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+    };
+
+    let mut child = spawned.map_err(|e| format!("could not spawn background shell: {e}"))?;
+    let pid = child.id();
+    // Reap the child in the background so it doesn't become a zombie.
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = child.wait();
+    });
+    Ok(CommandGate::Background {
+        pid,
+        started: command.to_string(),
+    })
 }
 
 /// Classify a command WITHOUT running it (the frontend shows the risk badge).
@@ -535,16 +593,37 @@ pub async fn run_command(
     mode: String,
     command: String,
     approved: Option<bool>,
+    timeout_secs: Option<u64>,
+    background: Option<bool>,
 ) -> Result<CommandGate, String> {
     let m = AgentMode::parse(Some(&mode));
     let risk = safety::classify(&command);
+    // The model may set a per-command timeout (seconds) so a long build isn't
+    // killed too early but a hung command can't run forever. Bounded to a sane
+    // range; default 180s.
+    let timeout_secs = timeout_secs.unwrap_or(180).clamp(1, 3600);
+
+    // Foreground (default) vs detached background runner.
+    macro_rules! execute {
+        ($approved_now:expr) => {
+            if background.unwrap_or(false) {
+                command_gate_spawn_background(&command, risk.risk_string(), $approved_now, timeout_secs).await
+            } else {
+                run_in_root(&command, risk.risk_string(), $approved_now, timeout_secs).await
+            }
+        };
+    }
 
     match safety::gate(m, &command) {
-        Decision::Allow => run_in_root(&command, risk.risk_string(), false).await,
+        Decision::Allow => execute!(false),
         Decision::RequireApproval => {
-            if approved.unwrap_or(false) && risk == crate::agent_mode::Risk::Elevated {
-                // Explicit human approval unlocks exactly Elevated risk.
-                run_in_root(&command, risk.risk_string(), true).await
+            // Explicit human approval unlocks any non-refused command. A Safe
+            // command that merely wasn't on the auto allowlist (so it asked)
+            // must run after the user approves — the OLD condition only ran
+            // Elevated commands, silently dropping approved safe ones and
+            // showing "the command requires user approval and was not run".
+            if approved.unwrap_or(false) {
+                execute!(true)
             } else {
                 Ok(CommandGate::NeedsApproval {
                     risk: risk.risk_string(),
@@ -560,6 +639,7 @@ async fn run_in_root(
     command: &str,
     risk: String,
     required_approval: bool,
+    timeout_secs: u64,
 ) -> Result<CommandGate, String> {
     let root = scope::root()?;
     let cmd = command.to_string();
@@ -571,9 +651,14 @@ async fn run_in_root(
         let mut child = {
             #[cfg(target_os = "windows")]
             {
+                use std::os::windows::process::CommandExt;
                 // PowerShell covers both classic and modern commands on Windows.
+                // CREATE_NO_WINDOW (0x08000000) stops the child from popping a
+                // console window over the user's work — output is piped anyway,
+                // so there is nothing to show in a window.
                 std::process::Command::new("powershell")
                     .args(["-NoProfile", "-NonInteractive", "-Command", &cmd])
+                    .creation_flags(0x08000000) // CREATE_NO_WINDOW
                     .current_dir(&root)
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::piped())
@@ -602,8 +687,8 @@ async fn run_in_root(
         let out_handle = spawn_drain(stdout, DATA_CAP);
         let err_handle = spawn_drain(stderr, DATA_CAP);
 
-        const SHELL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
-        let deadline = std::time::Instant::now() + SHELL_TIMEOUT;
+        let timeout = std::time::Duration::from_secs(timeout_secs);
+        let deadline = std::time::Instant::now() + timeout;
         let status = loop {
             match child.try_wait() {
                 Ok(Some(st)) => break st,
@@ -611,7 +696,10 @@ async fn run_in_root(
                     if std::time::Instant::now() >= deadline {
                         let _ = child.kill();
                         let _ = child.wait(); // reap
-                        return Err("command timed out and was terminated (180s limit)".into());
+                        return Err(format!(
+                            "command timed out and was terminated ({}s limit)",
+                            timeout_secs
+                        ));
                     }
                     std::thread::sleep(std::time::Duration::from_millis(50));
                 }
@@ -695,4 +783,60 @@ impl crate::agent_mode::Risk {
             crate::agent_mode::Risk::Dangerous => "dangerous".into(),
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Model Context Protocol (MCP) commands.
+// ---------------------------------------------------------------------------
+
+/// Save the user's MCP server config (name + command) and (re)connect.
+#[tauri::command]
+pub async fn set_mcp_config(
+    app: tauri::AppHandle,
+    configs: Vec<crate::mcp::McpConfig>,
+) -> Result<Vec<crate::mcp::McpToolInfo>, String> {
+    let st = app.state::<crate::McpState>();
+    {
+        let mut cfg = st.config.lock().unwrap();
+        *cfg = configs.clone();
+    }
+    // Persist to the app config dir.
+    if let Ok(dir) = app.path().app_config_dir() {
+        crate::mcp::save_config(Some(&dir), &configs);
+    }
+    // Rebuild sessions (drop old, reconnect to the new list).
+    let mut mgr = st.manager.lock().unwrap();
+    let log = |_msg: &str| {};
+    let (_, _errs) = {
+        // Simplest correct refresh: reset and connect to the new config.
+        // McpManager sessions are not clonable, so we start fresh.
+        *mgr = crate::mcp::McpManager::new();
+        mgr.refresh(&configs, &log)
+    };
+    let tools = mgr.list_tools();
+    Ok(tools)
+}
+
+/// List tools discovered across all connected MCP servers (server::tool names).
+#[tauri::command]
+pub async fn list_mcp_tools(app: tauri::AppHandle) -> Result<Vec<crate::mcp::McpToolInfo>, String> {
+    let st = app.state::<crate::McpState>();
+    let tools = st.manager.lock().unwrap().list_tools();
+    Ok(tools)
+}
+
+/// Call a tool on a connected MCP server. `server_tool` is `server::tool`.
+#[tauri::command]
+pub async fn call_mcp_tool(
+    app: tauri::AppHandle,
+    server_tool: String,
+    args: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let st = app.state::<crate::McpState>();
+    let (server, tool) = server_tool
+        .split_once("::")
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .ok_or_else(|| "tool name must be 'server::tool'".to_string())?;
+    let mut mgr = st.manager.lock().unwrap();
+    crate::mcp::call(&mut mgr, &server, &tool, args)
 }

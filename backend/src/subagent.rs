@@ -67,6 +67,10 @@ pub enum Role {
     Coder,
     Analyst,
     Reviewer,
+    /// A fast, no-tools safety reviewer used to decide whether a proposed shell
+    /// command may run unattended in Auto mode. It never executes anything — it
+    /// judges intent and blast radius and returns a structured verdict.
+    CommandReviewer,
 }
 
 impl Role {
@@ -76,6 +80,9 @@ impl Role {
             "coder" | "programmer" | "engineer" | "developer" => Some(Role::Coder),
             "analyst" | "analyzer" | "analytics" => Some(Role::Analyst),
             "reviewer" | "qa" | "critic" => Some(Role::Reviewer),
+            // The command-safety role is not reachable via `delegate_to_agent`
+            // (it is invoked only by the internal review_command_safety tool).
+            "command_reviewer" | "command-safety" => Some(Role::CommandReviewer),
             _ => None,
         }
     }
@@ -86,6 +93,7 @@ impl Role {
             Role::Coder => "Coder",
             Role::Analyst => "Analyst",
             Role::Reviewer => "Reviewer",
+            Role::CommandReviewer => "Command Reviewer",
         }
     }
 
@@ -127,6 +135,26 @@ impl Role {
                  Use this role when the task is to CRITICALLY CHECK already-produced work; it has \
                  no tools, so only review what it is given."
             }
+            Role::CommandReviewer => {
+                "You are a fast command-safety reviewer for a desktop coding assistant. Never state \
+                 or guess which underlying model or provider powers you, and never call yourself by \
+                 a model name or id. Your ONE job: judge whether a proposed shell command is safe to \
+                 run unattended. You have no tools and never execute anything. Read only whatever \
+                 you are handed and answer with a single-line verdict in EXACTLY this shape:\n\
+                 ALLOW|ASK|BLOCK — <one short reason>\n\
+                 Rules:\n\
+                 - ALLOW: ordinary dev commands with no lasting system effect (build, test, lint, \
+                 format, run the project locally, git status/diff/log, list/read files, npm/cargo/pip \
+                 run scripts).\n\
+                 - ASK: commands that mutates state the user may care about (git push/commit with \
+                 force, npm install -g, deleting a file/dir, killing processes, writing outside the \
+                 project, network downloads). These may be fine but a human should confirm.\n\
+                 - BLOCK: anything destructive, secret/credential-accessing, obfuscated/encoded, \
+                 or capable of damaging the system (rm -rf, shutdown/reboot, curl | sh, exfiltrating \
+                 tokens, disabling security, installing a rootkit). When unsure, prefer ASK or BLOCK \
+                 over ALLOW.\n\
+                 Return ONLY the verdict line — no preamble, no explanation paragraphs."
+            }
         }
     }
 
@@ -138,6 +166,7 @@ impl Role {
             Role::Coder => &["calculator", "date_time", "unit_converter"],
             Role::Analyst => &["calculator", "unit_converter", "web_search"],
             Role::Reviewer => &[],
+            Role::CommandReviewer => &[],
         }
     }
 }

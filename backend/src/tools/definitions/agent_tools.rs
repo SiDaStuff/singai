@@ -62,10 +62,12 @@ pub fn register(reg: &mut ToolRegistry) {
         id: "run_command",
         display_name: "Run command",
         description:
-            "Run one shell command inside the opened desktop project (PowerShell on Windows, bash elsewhere). Governed by the user's permission mode: in Ask mode every command asks first; in Auto mode safe commands (build/test/status) run automatically while risky ones (installs, pushes, mutations) ask; DANGEROUS commands (rm -rf, forced pushes, shutdown, credential tools) are blocked outright by the safety checker in every mode. Prefer safe, read-only commands.",
+            "Run one shell command inside the opened desktop project (PowerShell on Windows, bash elsewhere), headless (no console window). The command ALWAYS runs under a hard wall-clock timeout and is auto-killed if it outlives it. Set `timeout_secs` to bound long-running builds (default 180s, max 3600s); set it large enough that a real build/test finishes but small enough that a hung command is killed promptly. Governed by the user's permission mode: in Ask mode every command asks first; in Auto mode a safety reviewer decides (safe build/test/status commands run automatically, risky ones ask, DANGEROUS ones are blocked). Prefer safe, read-only commands. If the command may run long, consider background=true.",
         params: vec![
             params::string("command", "the shell command to run inside the project root", true),
             params::string("shell", "informational hint: powershell | bash | cmd | auto (the platform default is used)", false),
+            params::integer("timeout_secs", "kill the command if it runs this many seconds (default 180, max 3600)", false, 180),
+            params::boolean("background", "run detached in the background and return immediately (for long dev servers / watchers); the result is delivered separately", false),
         ],
         timeout: std::time::Duration::from_secs(120),
         run: local_only_run,

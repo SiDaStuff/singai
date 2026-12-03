@@ -20,6 +20,35 @@ import {
 
 const MAX_RESULTS = 25
 const MAX_PREVIEW_CHARS = 200
+
+// Lazy Pyodide loader for the `run_python_browser` tool. Pyodide runs Python in
+// the browser via WebAssembly; it loads once from its CDN (no bundling, no
+// server, no network access for the executed code) and is reused across calls.
+// The global API is untyped, so we keep the minimal surface we use.
+let _pyodidePromise: Promise<PyodideLike> | null = null
+interface PyodideLike {
+  runPythonAsync(code: string, opts?: Record<string, unknown>): Promise<unknown>
+  toPy(value: unknown): unknown
+  globals: {
+    dict(): Record<string, unknown>
+    get(name: string): PyGlobalsValue
+  }
+}
+interface PyGlobalsValue {
+  callmethod(name: string, ...args: unknown[]): { toString(): string }
+}
+async function getPyodide(): Promise<PyodideLike> {
+  if (!_pyodidePromise) {
+    _pyodidePromise = (async () => {
+      // Loaded at runtime from jsdelivr; an exact pinned version for safety.
+      const src = 'https://cdn.jsdelivr.net/pyodide/v0.26.4/full/pyodide.js'
+      await import(/* @vite-ignore */ src)
+      const mod = window as unknown as { loadPyodide(opts?: Record<string, unknown>): Promise<PyodideLike> }
+      return mod.loadPyodide()
+    })()
+  }
+  return _pyodidePromise
+}
 /** Max characters of document content returned by a single `read_document` call.
  *  Documents can be up to 512 KB; returning that in one tool message overflows the
  *  model's context window, so reads are paged via `offset`/`next_offset`. */
@@ -782,6 +811,33 @@ export async function executeLocalTool(
         await docs.putDocument(doc)
         const artifactEdited = checkArtifact(doc.kind, doc.content)
         return { ok: true, name: doc.name, new_size: doc.content.length, artifact_check: artifactEdited.warning }
+      }
+      case 'run_python_browser': {
+        const code = String(args['code'] ?? '')
+        if (!code.trim()) return { error: 'code is required' }
+        if (code.length > 20_000) return { error: 'code is too large' }
+        try {
+          const py = await getPyodide()
+          const full = `
+import io, sys, contextlib, traceback
+_so = io.StringIO(); _se = io.StringIO()
+try:
+    src = _SRC
+    code = compile(src, "<user>", "exec")
+    with contextlib.redirect_stdout(_so), contextlib.redirect_stderr(_se):
+        exec(code, {"__name__": "__main__"})
+except BaseException:
+    _se.write(traceback.format_exc())
+`
+          await py.runPythonAsync(full, { globals: py.toPy({ _SRC: code }) })
+          const so = py.globals.get('_so')
+          const se = py.globals.get('_se')
+          const stdout = so ? String(so.callmethod('getvalue')) : ''
+          const stderr = se ? String(se.callmethod('getvalue')) : ''
+          return { ok: true, stdout, stderr }
+        } catch (e) {
+          return { ok: false, error: e instanceof Error ? e.message : String(e) }
+        }
       }
       default:
         return { error: `unknown local tool: ${req.tool_id}` }
