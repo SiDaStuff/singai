@@ -170,6 +170,21 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   return JSON.parse(text) as T
 }
 
+/** Build request headers for the raw `fetch()` calls that bypass `request()`.
+ *  The packaged app authenticates cross-site via a Bearer token (the HttpOnly
+ *  cookie is not sent), so every direct fetch MUST include this or the backend
+ *  replies "authentication required". */
+function jsonAuthHeaders(): Record<string, string> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+  if (sessionToken) headers.Authorization = `Bearer ${sessionToken}`
+  return headers
+}
+
+/** Bearer-only headers (no Content-Type) for GET-style raw fetches. */
+function authHeaders(): Record<string, string> {
+  return sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}
+}
+
 // ----------------------------------------------------------------------
 // Releases / app-download metadata
 // ----------------------------------------------------------------------
@@ -179,6 +194,12 @@ export type WorkspacePlatform =
   | 'linux'
   | 'android'
 
+export interface ArchRelease {
+  arch: string
+  url: string
+  note: string
+}
+
 export interface PlatformRelease {
   platform: string
   version: string
@@ -186,6 +207,8 @@ export interface PlatformRelease {
   label: string
   note: string
   enabled: boolean
+  /** Per-architecture links (x64 / arm64 / x86 / …). Empty → use `url`. */
+  architectures: ArchRelease[]
 }
 
 export interface ReleasesConfig {
@@ -723,6 +746,7 @@ export const adminApi = {
       try {
         const res = await fetch(`${BASE}/admin/auto/probe`, {
           credentials: CREDENTIALS,
+          headers: authHeaders(),
           signal: controller.signal,
         })
         if (!res.ok) throw new ApiError(res.status, 'stream', `Benchmark stream failed (${res.status})`)
@@ -1139,7 +1163,7 @@ export async function postToolResult(requestId: string, result: unknown): Promis
     const res = await fetch(`${BASE}/chat/tool-result`, {
       method: 'POST',
       credentials: CREDENTIALS,
-      headers: { 'Content-Type': 'application/json' },
+      headers: jsonAuthHeaders(),
       body: JSON.stringify({ request_id: requestId, result }),
     })
     return res.ok || res.status === 204
@@ -1623,7 +1647,7 @@ export async function transcribeAudio(
   const res = await fetch(`${BASE}/audio/transcriptions`, {
     method: 'POST',
     credentials: CREDENTIALS,
-    headers: { 'Content-Type': 'application/json' },
+    headers: jsonAuthHeaders(),
     body: JSON.stringify({
       audio: { data: base64, mime, name },
       language,

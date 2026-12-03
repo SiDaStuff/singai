@@ -19,6 +19,19 @@ use crate::AppState;
 /// The `app_config` row key that holds the serialized releases document.
 pub const RELEASES_CONFIG_KEY: &str = "workspace_releases";
 
+/// One architecture variant of a platform build (e.g. x64 / arm64 / x86).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub struct ArchRelease {
+    /// Architecture tag, e.g. "x64", "arm64", "x86", "armv7".
+    pub arch: String,
+    /// Direct HTTPS download URL for this architecture's installer.
+    pub url: String,
+    /// Optional per-arch note, e.g. "MSI installer · 64-bit".
+    #[serde(default)]
+    pub note: String,
+}
+
 /// A single platform's downloadable build.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -27,9 +40,11 @@ pub struct PlatformRelease {
     pub platform: String,
     /// Human-facing version string, e.g. "0.2.0".
     pub version: String,
-    /// Direct HTTPS download URL for this platform's installer.
+    /// Direct HTTPS download URL for this platform's installer. Legacy single
+    /// link; still honored when `architectures` is empty. May be blank.
+    #[serde(default)]
     pub url: String,
-    /// Short human label, e.g. "Windows 10/11 · x64".
+    /// Short human label, e.g. "Windows 10/11".
     #[serde(default)]
     pub label: String,
     /// Optional notes shown on the download page, e.g. "MSI installer".
@@ -38,6 +53,10 @@ pub struct PlatformRelease {
     /// True when this platform is published and the button should be active.
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Per-architecture links (x64 / arm64 / x86 / …). May be empty — then the
+    /// single `url` above is used. Each entry may be blank and is then skipped.
+    #[serde(default)]
+    pub architectures: Vec<ArchRelease>,
 }
 
 fn default_true() -> bool {
@@ -146,6 +165,17 @@ fn sanitize(cfg: &ReleasesConfig) -> ReleasesConfig {
             label: p.label.trim().to_string(),
             note: p.note.trim().to_string(),
             enabled: p.enabled,
+            // Drop blank-arch or blank-url rows; trim the rest.
+            architectures: p
+                .architectures
+                .iter()
+                .filter(|a| !a.arch.trim().is_empty())
+                .map(|a| ArchRelease {
+                    arch: a.arch.trim().to_string(),
+                    url: a.url.trim().to_string(),
+                    note: a.note.trim().to_string(),
+                })
+                .collect(),
         })
         .collect();
     platforms.sort_by(|a, b| a.platform.cmp(&b.platform));

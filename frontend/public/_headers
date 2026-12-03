@@ -17,8 +17,13 @@
   Referrer-Policy: strict-origin-when-cross-origin
   Cross-Origin-Opener-Policy: same-origin
   Cross-Origin-Resource-Policy: same-origin
-  Permissions-Policy: camera=(self), microphone=(self), geolocation=(), interest-cohort=()
-  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://alpha.singdevelopments.com; connect-src 'self' https://alpha.singdevelopments.com; font-src 'self' data:; frame-src 'self' blob: data:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'
+  # `interest-cohort` was removed from Chrome (FLoC is dead) — including it just
+  # logs an "Unrecognized feature" warning. Keep the features we actually use.
+  Permissions-Policy: camera=(self), microphone=(self), geolocation=()
+  # script-src allows Cloudflare's auto-injected Web Analytics beacon
+  # (static.cloudflareinsights.com). If you disable Cloudflare Web Analytics in
+  # the dashboard, you can drop that origin again.
+  Content-Security-Policy: default-src 'self'; script-src 'self' https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://alpha.singdevelopments.com; connect-src 'self' https://alpha.singdevelopments.com; font-src 'self' data:; frame-src 'self' blob: data:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'
   Strict-Transport-Security: max-age=31536000; includeSubDomains
 
 /index.html

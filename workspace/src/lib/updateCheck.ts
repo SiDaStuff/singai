@@ -92,9 +92,25 @@ export function isNewer(newer: string, current: string): boolean {
   return false
 }
 
+/** The running CPU architecture as a short tag (x64 / arm64 / x86 / …). */
+function currentArch(): string {
+  const ua = typeof navigator !== 'undefined' ? (navigator.userAgent || '').toLowerCase() : ''
+  const p = typeof navigator !== 'undefined' ? (navigator.platform || '').toLowerCase() : ''
+  if (ua.includes('arm64') || ua.includes('aarch64') || p.includes('arm64') || p.includes('aarch64')) return 'arm64'
+  if (ua.includes('armv7') || ua.includes('arm')) return 'armv7'
+  if (ua.includes('win64') || ua.includes('x86_64') || ua.includes('x64') || p.includes('x64') || p.includes('win64')) return 'x64'
+  if (ua.includes('i686') || ua.includes('i386') || ua.includes('x86') || p.includes('i686')) return 'x86'
+  return 'x64'
+}
+
 function pickPlatform(cfg: ReleasesConfig, platform: string): { url: string } {
   const row = cfg.platforms.find((p) => p.enabled && p.platform === platform)
-  return { url: row?.url ?? '' }
+  if (!row) return { url: '' }
+  // Prefer the per-architecture link matching the running arch; fall back to the
+  // default platform URL when no arch-specific link is configured.
+  const arch = currentArch()
+  const archRow = (row.architectures ?? []).find((a) => a.url && a.arch.toLowerCase() === arch)
+  return { url: archRow?.url || row.url || '' }
 }
 
 /** Sniff the current platform from the running shell. In the Tauri webview

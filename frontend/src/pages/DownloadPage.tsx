@@ -47,7 +47,11 @@ export function DownloadPage() {
     return () => { live = false }
   }, [])
 
-  const published = cfg?.platforms?.filter((p) => p.enabled)
+  // A platform is "published" when enabled AND it has at least one usable link
+  // (a per-arch URL or the default URL). Blank platforms are hidden.
+  const published = cfg?.platforms?.filter(
+    (p) => p.enabled && (p.url || (p.architectures ?? []).some((a) => a.url)),
+  )
   const hasBuilds = !!published?.length
   const latest = cfg?.latest_version || ''
 
@@ -104,33 +108,61 @@ export function DownloadPage() {
       <main className="mx-auto max-w-4xl px-6 pb-10">
         {hasBuilds ? (
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            {published!.map((p) => (
-              <a
-                key={p.platform}
-                href={p.url}
-                target="_blank"
-                rel="noreferrer"
-                className="group flex items-center gap-4 rounded-xl border border-surface-2 bg-surface-1 p-5 transition-all hover:border-brand-500/40 hover:bg-surface-2/80 hover:shadow-sm"
-              >
-                <span className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-surface-0 ring-1 ring-surface-3">
-                  <PlatformIcon platform={p.platform} />
-                </span>
-                <span className="min-w-0 flex-1">
-                  <span className="flex items-center gap-2 font-medium text-ink-900">
-                    {p.label || ICON_LABEL[p.platform] || p.platform}
-                    {p.version && (
-                      <span className="rounded-full bg-surface-3 px-2 py-0.5 text-[11px] font-medium text-ink-600">
-                        v{p.version}
+            {published!.map((p) => {
+              const archs = (p.architectures ?? []).filter((a) => a.url)
+              return (
+                <div
+                  key={p.platform}
+                  className="flex flex-col gap-3 rounded-xl border border-surface-2 bg-surface-1 p-5 transition-all hover:border-brand-500/40 hover:bg-surface-2/80 hover:shadow-sm"
+                >
+                  <div className="flex items-center gap-4">
+                    <span className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-surface-0 ring-1 ring-surface-3">
+                      <PlatformIcon platform={p.platform} />
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="flex items-center gap-2 font-medium text-ink-900">
+                        {p.label || ICON_LABEL[p.platform] || p.platform}
+                        {p.version && (
+                          <span className="rounded-full bg-surface-3 px-2 py-0.5 text-[11px] font-medium text-ink-600">
+                            v{p.version}
+                          </span>
+                        )}
                       </span>
+                      {p.note && <span className="mt-0.5 block text-[12.5px] text-ink-500">{p.note}</span>}
+                    </span>
+                  </div>
+
+                  {/* Per-architecture download buttons (or the single default link). */}
+                  <div className="flex flex-wrap gap-2">
+                    {archs.length > 0 ? (
+                      archs.map((a) => (
+                        <a
+                          key={a.arch}
+                          href={a.url}
+                          target="_blank"
+                          rel="noreferrer"
+                          title={a.note || `Download for ${a.arch}`}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-brand-600 px-3 py-1.5 text-[12.5px] font-medium text-white shadow-sm transition-colors hover:bg-brand-500"
+                        >
+                          <Download size={13} />
+                          {a.arch}
+                        </a>
+                      ))
+                    ) : (
+                      <a
+                        href={p.url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-brand-600 px-3 py-1.5 text-[12.5px] font-medium text-white shadow-sm transition-colors hover:bg-brand-500"
+                      >
+                        <Download size={13} />
+                        Download
+                      </a>
                     )}
-                  </span>
-                  {p.note && <span className="mt-0.5 block text-[12.5px] text-ink-500">{p.note}</span>}
-                </span>
-                <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-brand-600 text-white shadow-sm transition-colors group-hover:bg-brand-500">
-                  <Download size={16} />
-                </span>
-              </a>
-            ))}
+                  </div>
+                </div>
+              )
+            })}
             <a
               href="#/support"
               className="group flex items-center justify-center gap-3 rounded-xl border border-dashed border-surface-3 p-5 text-sm text-ink-600 transition-colors hover:border-brand-500/40 hover:text-brand-600"

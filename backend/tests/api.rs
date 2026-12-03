@@ -4885,7 +4885,12 @@ async fn releases_public_read_admin_write() {
                 "url": "https://example.com/Workspace-0.2.0-windows-x64-setup.exe",
                 "label": "Windows 10/11",
                 "note": "NSIS installer",
-                "enabled": true
+                "enabled": true,
+                "architectures": [
+                    { "arch": "x64", "url": "https://example.com/Workspace-0.2.0-windows-x64-setup.exe", "note": "" },
+                    { "arch": "arm64", "url": "https://example.com/Workspace-0.2.0-windows-arm64-setup.exe", "note": "ARM" },
+                    { "arch": "", "url": "https://example.com/dropped.exe", "note": "blank arch is dropped" }
+                ]
             },
             { "platform": "macos", "version": "0.2.0", "url": "", "label": "macOS", "note": "", "enabled": false }
         ]
@@ -4919,4 +4924,10 @@ async fn releases_public_read_admin_write() {
         "https://example.com/Workspace-0.2.0-windows-x64-setup.exe"
     );
     assert_eq!(win["enabled"], true);
+    // Per-architecture links round-trip; the blank-arch row is dropped by sanitize.
+    let archs = win["architectures"].as_array().unwrap();
+    assert_eq!(archs.len(), 2, "blank-arch row should be dropped");
+    assert!(archs.iter().any(|a| a["arch"] == "x64"));
+    assert!(archs.iter().any(|a| a["arch"] == "arm64"
+        && a["url"] == "https://example.com/Workspace-0.2.0-windows-arm64-setup.exe"));
 }
