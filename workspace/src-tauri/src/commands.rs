@@ -541,6 +541,7 @@ async fn command_gate_spawn_background(
     };
     #[cfg(unix)]
     let spawned = {
+        use std::os::unix::process::CommandExt;
         std::process::Command::new("bash")
             .args(["-lc", &cmd])
             .current_dir(&root)
