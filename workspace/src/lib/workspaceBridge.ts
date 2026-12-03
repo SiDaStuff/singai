@@ -116,7 +116,19 @@ export const workspaceApi = {
   },
 }
 
-/** True when running inside the Tauri desktop shell (vs the web app). */
+/** True when running on Android (Tauri mobile). The project-folder / agent
+ *  file-editing features are desktop-only and must be hidden here. */
+export function isAndroid(): boolean {
+  if (typeof navigator === 'undefined') return false
+  const ua = (navigator.userAgent || '').toLowerCase()
+  const p = (navigator.platform || '').toLowerCase()
+  return ua.includes('android') || p.includes('android')
+}
+
+/** True when running inside the Tauri DESKTOP shell (vs the web app or Android).
+ *  Android is a Tauri shell too, but it does NOT have the native project-folder
+ *  / filesystem features, so it is excluded here. */
 export function isDesktop(): boolean {
-  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
+  if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return false
+  return !isAndroid()
 }

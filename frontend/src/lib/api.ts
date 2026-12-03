@@ -127,6 +127,22 @@ function jsonAuthHeaders(): Record<string, string> {
   return headers
 }
 
+/** The client's operating system ("windows" | "macos" | "linux"), sent with each
+ *  chat request so the model knows the real environment (never assumes Linux). */
+export function clientPlatform(): string {
+  try {
+    const p = typeof navigator !== 'undefined' ? (navigator.platform || '').toLowerCase() : ''
+    const ua = typeof navigator !== 'undefined' ? (navigator.userAgent || '').toLowerCase() : ''
+    if (p.includes('win') || ua.includes('windows')) return 'windows'
+    if (p.includes('mac') || ua.includes('mac os')) return 'macos'
+    if (p.includes('linux') || ua.includes('linux')) return 'linux'
+    if (p.includes('android') || ua.includes('android')) return 'android'
+  } catch {
+    /* fall through */
+  }
+  return 'windows'
+}
+
 // The production web app is served from a different origin than the API
 // (e.g. singai.singdevelopments.com → alpha.singdevelopments.com). They are
 // same-SITE (shared registrable domain), so `credentials: 'include'` lets the
@@ -893,6 +909,7 @@ export function streamChat(
       auto_variant: opts?.auto_variant,
       think_more: opts?.think_more ?? false,
       attachments: opts?.attachments?.length ? opts.attachments : undefined,
+      platform: clientPlatform(),
     },
     onEvent,
     onError,
@@ -935,6 +952,7 @@ export function inferChat(
       auto_variant: opts?.auto_variant,
       context,
       attachments: opts?.attachments?.length ? opts.attachments : undefined,
+      platform: clientPlatform(),
     },
     onEvent,
     onError,

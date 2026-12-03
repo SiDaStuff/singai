@@ -385,6 +385,12 @@ jobs:
       - name: Apply Workspace launcher icons
         run: python3 scripts/sync-android-icons.py
 
+      # `tauri android init` generates a manifest WITHOUT the microphone/camera
+      # permissions the app needs for voice input and camera capture. Inject them
+      # so getUserMedia can trigger the OS runtime prompt.
+      - name: Inject Android runtime permissions
+        run: python3 scripts/sync-android-permissions.py
+
       # Align the compile/target SDK with a platform the runner image already
       # ships. The generated template bakes in the CLI release's newest
       # compileSdk, which may not be present in the preinstalled SDK, so we pin

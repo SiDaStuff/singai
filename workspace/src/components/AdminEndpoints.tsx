@@ -469,6 +469,11 @@ function EndpointEditor({ endpoint, onDone }: { endpoint: AdminEndpoint | 'new';
         <label className="block text-sm sm:col-span-2">
           <span className="mb-1 block font-medium text-ink-700">Base URL</span>
           <input value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} placeholder="https://api.example.com/v1" className={`${inputCls} font-mono`} />
+          <span className="mt-1 block text-[11px] text-ink-500">
+            For OpenAI-compatible image APIs, include <code>/v1</code> here. The default routes are
+            {' '}<code>POST {baseUrl.replace(/\/+$/, '')}/images/generations</code> and
+            {' '}<code>POST {baseUrl.replace(/\/+$/, '')}/images/edits</code>; custom operation paths can override them.
+          </span>
         </label>
         <label className="block text-sm sm:col-span-2">
           <span className="mb-1 block font-medium text-ink-700">Chat API protocol</span>

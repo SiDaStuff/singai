@@ -185,6 +185,10 @@ struct StreamChatReq {
     /// The backend validates MIME + size independently of the client.
     #[serde(default)]
     attachments: Vec<AttachmentReq>,
+    /// The client's operating system ("windows" | "macos" | "linux" | …). Lets
+    /// the model know the real environment so it never assumes the wrong shell.
+    #[serde(default)]
+    platform: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1042,6 +1046,7 @@ async fn stream_chat(
         attachments,
         upload_permit,
         failover_provider,
+        platform: body.platform.clone(),
     };
 
     let generator = Generator::new(
@@ -1112,6 +1117,9 @@ struct InferChatReq {
     context: Vec<ContextMsg>,
     #[serde(default)]
     attachments: Vec<AttachmentReq>,
+    /// The client's operating system, so the model knows the real environment.
+    #[serde(default)]
+    platform: Option<String>,
 }
 
 /// Local-first chat endpoint. The client owns the conversation (IndexedDB) and
@@ -1245,6 +1253,7 @@ async fn infer_chat(
         attachments,
         upload_permit,
         failover_provider,
+        platform: body.platform.clone(),
     };
     let generator = Generator::new(
         state.db.clone(),

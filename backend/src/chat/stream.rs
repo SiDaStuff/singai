@@ -276,8 +276,30 @@ pub fn effort_mode_instruction(level: Option<&str>) -> &'static str {
 ///
 /// The name is the ONLY personal detail ever injected, and only when the account
 /// opted in during onboarding.
-pub fn build_system_prompt(personality: &str, personalization_name: Option<&str>) -> String {
+pub fn build_system_prompt(
+    personality: &str,
+    personalization_name: Option<&str>,
+    platform: Option<&str>,
+) -> String {
     let mut prompt = String::from(BASE_SYSTEM_PROMPT);
+    // Tell the model the user's real operating system so it never guesses (and
+    // never assumes Linux when the user is on Windows). This drives the shell
+    // syntax it suggests for run_command (PowerShell/cmd vs bash).
+    if let Some(os) = platform.map(str::trim).filter(|p| !p.is_empty()) {
+        let (shell_hint, path_hint) = match os.to_ascii_lowercase().as_str() {
+            "windows" => (
+                "PowerShell or cmd.exe (NOT bash/sh)",
+                "Windows paths like C:\\Users\\name\\project",
+            ),
+            "macos" => ("bash/zsh", "POSIX paths like /Users/name/project"),
+            "linux" => ("bash/sh", "POSIX paths like /home/name/project"),
+            _ => ("the platform's native shell", "the platform's native paths"),
+        };
+        prompt.push_str(&format!(
+            "\n\nEnvironment:\n- The user is running on {os}. Use {shell_hint} for shell \
+             commands and {path_hint}. Never assume a different operating system."
+        ));
+    }
     prompt.push_str("\n\n");
     prompt.push_str(personality_instruction(personality));
     if let Some(name) = personalization_name
@@ -295,7 +317,11 @@ pub fn build_system_prompt(personality: &str, personalization_name: Option<&str>
 /// Load the account's personality + personalization preference and build the
 /// system prompt. A missing row falls back to the balanced personality with no
 /// personalization, so a turn never fails because of a profile lookup.
-async fn build_system_prompt_for_user(db: &SqlitePool, user_id: i64) -> String {
+async fn build_system_prompt_for_user(
+    db: &SqlitePool,
+    user_id: i64,
+    platform: Option<&str>,
+) -> String {
     let row: Option<(String, i64, Option<String>)> =
         sqlx::query_as("SELECT personality, personalization_enabled, name FROM users WHERE id = ?")
             .bind(user_id)
@@ -311,8 +337,9 @@ async fn build_system_prompt_for_user(db: &SqlitePool, user_id: i64) -> String {
             } else {
                 None
             },
+            platform,
         ),
-        None => build_system_prompt("balanced", None),
+        None => build_system_prompt("balanced", None, platform),
     }
 }
 
@@ -471,6 +498,9 @@ pub struct GenerateRequest {
     /// `Some`, it replaces the single-provider lookup so a single bad candidate
     /// never breaks the turn. `None` for manual model selection.
     pub failover_provider: Option<crate::providers::ProviderBox>,
+    /// The client's operating system (e.g. "windows", "macos", "linux"), used to
+    /// tell the model the real environment so it never assumes the wrong shell.
+    pub platform: Option<String>,
 }
 
 /// A validated upload, held in memory only for the duration of one request turn.
@@ -595,7 +625,8 @@ impl Generator {
             .await?;
 
         // 5. Drive the tool loop, emitting SSE for every pass.
-        let system_prompt = build_system_prompt_for_user(&self.db, user_id).await;
+        let system_prompt =
+            build_system_prompt_for_user(&self.db, user_id, req.platform.as_deref()).await;
         let sse = run_tool_loop(
             self.db.clone(),
             self.config.clone(),
@@ -722,7 +753,7 @@ impl Generator {
             false, // never persist conversation content
             req.requested_model.clone(),
             req.auto_routed,
-            build_system_prompt_for_user(&self.db, user_id).await,
+            build_system_prompt_for_user(&self.db, user_id, req.platform.as_deref()).await,
         );
 
         Ok(sse)
@@ -1745,6 +1776,18 @@ fn run_tool_loop(
                     // A substantive final response after a failed tool is a
                     // report of the blocker, not an unused-capability promise.
                     && !(failed_work && delivered_answer_is_final);
+                // ROOT-CAUSE GUARD: a no-tool pass that merely ANNOUNCES the next
+                // action ("let me check what's in this folder", "I'll look at the
+                // files") is not a final answer — the model promised a step and
+                // must actually call the tool. This fires even on the FIRST pass
+                // (no prior tool work), which previously slipped through because
+                // every other nudge required `produced_work` or a primed
+                // capability. Bounded by MAX_COMPLETION_PROMPTS so it can't loop.
+                let announced_without_action = !produced_work
+                    && completion_prompts < MAX_COMPLETION_PROMPTS
+                    && !textual.is_empty()
+                    && !delivered_answer_is_final
+                    && is_announcement(textual);
                 // A thinking-only pass (model reasoned about what to do, e.g.
                 // "First step is activating artifacts... Time to get to work!",
                 // then ended with zero text and zero tool calls) is a known
@@ -1767,14 +1810,24 @@ fn run_tool_loop(
                 } else {
                     None
                 };
-                if normal_transitional || primed_transitional || thinking_only_stall
-                    || (task_prompt.is_some() && completion_prompts < MAX_COMPLETION_PROMPTS) {
+                if normal_transitional
+                    || primed_transitional
+                    || thinking_only_stall
+                    || announced_without_action
+                    || (task_prompt.is_some() && completion_prompts < MAX_COMPLETION_PROMPTS)
+                {
                     completion_prompts += 1;
                     if thinking_only_stall {
                         thinking_only_retries += 1;
                     }
                     let msg = if let Some(ref prompt) = task_prompt {
                         prompt.as_str()
+                    } else if announced_without_action {
+                        "You said you would take a step (for example, check or look at \
+                         something) but did not call any tool. Do that step NOW by calling \
+                         the appropriate tool (e.g. list_project_files, get_project_structure, \
+                         read_file, run_command) and then continue the task. Do not end the \
+                         turn with only an announcement."
                     } else if thinking_only_stall {
                         "You finished reasoning without calling a tool or writing a response. \
                          Do not repeat your reasoning — immediately call the required tool \
@@ -2961,6 +3014,57 @@ fn ends_sentence(text: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Detect prose that ANNOUNCES an action the model intends to take next ("let me
+/// check what's in this folder", "I'll look at the files", "let me see…") rather
+/// than answering. Such a pass has no tool call, yet it must NOT end the turn —
+/// the model promised a step and has to actually do it. This is the root-cause
+/// guard for "says 'let me check' then stops": the first-pass announcement was
+/// previously accepted as a final answer because no tool had run yet.
+fn is_announcement(text: &str) -> bool {
+    let t = text.trim().to_ascii_lowercase();
+    if t.is_empty() {
+        return false;
+    }
+    // Scan the whole (lowercased) message: an announcement can open or close the
+    // prose ("You're right — let me check…", "I'll look at the files now.").
+    const MARKERS: &[&str] = &[
+        "let me ",
+        "let's ",
+        "i'll ",
+        "i will ",
+        "i'm going to ",
+        "i am going to ",
+        "i need to ",
+        "i should ",
+        "next, i",
+        "now i",
+        "first, i",
+        "first i",
+        "let me take a look",
+        "let me check",
+        "let me look",
+        "let me see",
+        "let me inspect",
+        "let me read",
+        "let me examine",
+        "let me find",
+        "i'll check",
+        "i'll look",
+        "i'll take a look",
+        "i'll inspect",
+        "i'll read",
+        "i'll examine",
+        "i'll find",
+        "i'll run",
+        "i'll list",
+        "i'll open",
+        "taking a look",
+        "checking the",
+        "looking at the",
+    ];
+    MARKERS.iter().any(|m| t.contains(m))
+}
+
 /// Build a user-facing explanation for an insufficient-credit stop.
 ///
 /// The account can still show a positive balance while a turn is refused: earlier
@@ -3492,9 +3596,29 @@ impl Drop for ReservationGuard {
 #[cfg(test)]
 mod tests {
     use super::{
-        effort_mode_instruction, format_reset_date, sanitize_provider_error, tool_call_key,
-        ultra_replacement_is_plausible,
+        effort_mode_instruction, format_reset_date, is_announcement, sanitize_provider_error,
+        tool_call_key, ultra_replacement_is_plausible,
     };
+
+    #[test]
+    fn announcement_without_action_is_detected() {
+        // The reported bug: "let me check what's actually in this folder" then stop.
+        assert!(is_announcement(
+            "You're right — let me check what's actually in this folder."
+        ));
+        assert!(is_announcement("Let me take a look at the files."));
+        assert!(is_announcement("I'll inspect the project structure now."));
+        assert!(is_announcement("Let me see what's in there."));
+        assert!(is_announcement("Now I need to read the config."));
+        // A real answer is NOT an announcement.
+        assert!(!is_announcement(
+            "There is a single file: Workspace-0.1.0-setup.exe."
+        ));
+        assert!(!is_announcement(
+            "The folder contains three source files and a README."
+        ));
+        assert!(!is_announcement(""));
+    }
 
     #[test]
     fn local_tool_arguments_are_validated_before_the_client_bridge() {
@@ -3535,7 +3659,7 @@ mod tests {
         ] {
             assert!(crate::capabilities::CORE_TOOLS.contains(&id));
         }
-        let prompt = super::build_system_prompt("balanced", None);
+        let prompt = super::build_system_prompt("balanced", None, None);
         assert!(prompt.contains("no capability activation is needed"));
         assert!(prompt.contains("unless the tool result confirms"));
         assert!(!prompt.contains("are in the gated 'personal' group"));

@@ -4077,10 +4077,24 @@ async fn admin_can_delete_a_user_who_granted_access_to_others() {
             .fetch_one(&srv.state.db)
             .await
             .unwrap();
-    let model_id: i64 = sqlx::query_scalar("SELECT id FROM models LIMIT 1")
-        .fetch_one(&srv.state.db)
-        .await
-        .unwrap();
+    // Registration already grants the default model to `other`, so pick a model
+    // the user does NOT already have — otherwise the INSERT OR IGNORE is a no-op
+    // and the grant count is ambiguous (this made the assertion order-dependent).
+    let model_id: i64 = sqlx::query_scalar(
+        "SELECT id FROM models
+         WHERE id NOT IN (SELECT model_id FROM user_model_access WHERE user_id = ?)
+         ORDER BY id LIMIT 1",
+    )
+    .bind(other_id)
+    .fetch_one(&srv.state.db)
+    .await
+    .unwrap();
+    let grants_before: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM user_model_access WHERE user_id = ?")
+            .bind(other_id)
+            .fetch_one(&srv.state.db)
+            .await
+            .unwrap();
     sqlx::query(
         "INSERT OR IGNORE INTO user_model_access (user_id, model_id, granted_by, created_at)
          VALUES (?, ?, ?, 0)",
@@ -4119,7 +4133,7 @@ async fn admin_can_delete_a_user_who_granted_access_to_others() {
             .fetch_one(&srv.state.db)
             .await
             .unwrap();
-    assert_eq!(grants, 1);
+    assert_eq!(grants, grants_before + 1, "the manual grant must survive");
     let dangling: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM user_model_access WHERE granted_by = ?")
             .bind(granter_id)
