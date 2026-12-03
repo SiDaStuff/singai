@@ -1001,10 +1001,16 @@ function streamSse(
 
   ;(async () => {
     try {
+      // Attach the desktop session token as a Bearer header. The packaged app's
+      // requests are cross-site, so the HttpOnly session cookie is NOT sent;
+      // auth rides on this header. Without it the stream is unauthenticated and
+      // the backend rejects it with "authentication required".
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+      if (sessionToken) headers.Authorization = `Bearer ${sessionToken}`
       const res = await fetch(`${BASE}${path}`, {
         method: 'POST',
         credentials: CREDENTIALS,
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify(body),
         signal: controller.signal,
       })

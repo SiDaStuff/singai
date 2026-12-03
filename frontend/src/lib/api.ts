@@ -986,10 +986,16 @@ function streamSse(
 
   ;(async () => {
     try {
+      // Attach the session token as a Bearer header when present (desktop/Tauri
+      // flows carry auth this way; the browser web app also works via the
+      // HttpOnly cookie through `credentials: include`). Without it, a
+      // cross-site stream request is unauthenticated.
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+      if (sessionToken) headers.Authorization = `Bearer ${sessionToken}`
       const res = await fetch(`${BASE}${path}`, {
         method: 'POST',
         credentials: CREDENTIALS,
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify(body),
         signal: controller.signal,
       })
