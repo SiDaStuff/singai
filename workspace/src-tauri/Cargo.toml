@@ -1,6 +1,6 @@
 [package]
 name = "workspace"
-version = "0.1.0"
+version = "0.1.2"
 description = "Workspace — a desktop coding environment by Sing Developments"
 authors = ["Sing Developments"]
 edition = "2021"

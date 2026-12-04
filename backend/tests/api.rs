@@ -1733,14 +1733,14 @@ async fn plain_greeting_does_not_activate_capabilities() {
 /// local-data bridge, and reach `done`. Proves activation happens before use and
 /// the activated tool is available on later passes.
 #[tokio::test]
-async fn activates_group_then_runs_tool_to_done() {
+async fn tool_runs_directly_without_activation() {
     let srv = TestServer::new().await;
     let token = srv.register_and_login("lazymem").await;
-    // Lazy activation end-to-end with a GATED tool: "delegatetest" asks for
-    // delegate_to_agent (the `subagents` group). The turn must emit exactly ONE
-    // activate_capabilities event, then run the real tool, then reach done.
-    // (personal_memory moved into CORE_TOOLS, so the bridge round-trip is
-    // covered by memory_runs_without_activation instead.)
+    // Tool access is direct: a "delegatetest" turn runs delegate_to_agent (the
+    // subagents tool) with NO activate_capabilities step — every permitted tool
+    // is offered up front — then reaches done.
+    // (personal_memory is likewise always available; covered by
+    // memory_runs_without_activation.)
     // delegate_to_agent is disabled by policy in migration 0026 — enable it
     // explicitly so the mechanism (not the policy) is what's under test.
     sqlx::query("UPDATE tools SET enabled = 1 WHERE tool_id = 'delegate_to_agent'")
@@ -1824,8 +1824,11 @@ async fn activates_group_then_runs_tool_to_done() {
         }
     }
 
-    assert_eq!(activations, 1, "exactly one activation, then the tool ran");
-    assert!(tool_ran, "the activated tool must actually run");
+    assert_eq!(
+        activations, 0,
+        "no activation step — tools are available directly"
+    );
+    assert!(tool_ran, "the tool must actually run");
     assert!(saw_done, "turn must reach done");
 }
 

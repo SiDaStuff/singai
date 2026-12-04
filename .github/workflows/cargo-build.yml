@@ -391,6 +391,13 @@ jobs:
       - name: Inject Android runtime permissions
         run: python3 scripts/sync-android-permissions.py
 
+      # `env(safe-area-inset-*)` returns 0 in the Android System WebView, and
+      # Android 15+ forces edge-to-edge (content under the status bar). Patch the
+      # generated app theme so the OS reserves the status-bar area and uses dark,
+      # readable status-bar icons on the light app theme.
+      - name: Fix Android status bar theme
+        run: python3 scripts/sync-android-theme.py
+
       # Align the compile/target SDK with a platform the runner image already
       # ships. The generated template bakes in the CLI release's newest
       # compileSdk, which may not be present in the preinstalled SDK, so we pin
@@ -423,6 +430,15 @@ jobs:
               ;;
           esac
           echo "Pinning compileSdk to android-${LEVEL} in every generated Gradle module"
+          # targetSdk is deliberately clamped to 35 (never 36+): Android 16 /
+          # API 36 forces edge-to-edge and IGNORES the
+          # `android:windowOptOutEdgeToEdgeEnforcement` theme flag, which would
+          # put the webview content back under the status bar. At targetSdk 35
+          # the flag is honored, so the light theme's status bar stays readable
+          # and content is inset below it. compileSdk still follows the newest
+          # installed platform so the toolchain can compile.
+          TARGET_SDK=$(( LEVEL < 35 ? LEVEL : 35 ))
+          echo "Pinning targetSdk to ${TARGET_SDK}"
           mapfile -t MODULE_KTS < <(find src-tauri/gen/android -type f -name 'build.gradle.kts' 2>/dev/null)
           if [ "${#MODULE_KTS[@]}" -eq 0 ]; then
             echo "No Gradle build files found under src-tauri/gen/android" >&2
@@ -430,7 +446,7 @@ jobs:
           fi
           for KTS in "${MODULE_KTS[@]}"; do
             sed -i "s/^[[:space:]]*compileSdk[[:space:]]*=[[:space:]]*[0-9][0-9]*/    compileSdk = ${LEVEL}/" "$KTS"
-            sed -i "s/^[[:space:]]*targetSdk[[:space:]]*=[[:space:]]*[0-9][0-9]*/    targetSdk = ${LEVEL}/" "$KTS"
+            sed -i "s/^[[:space:]]*targetSdk[[:space:]]*=[[:space:]]*[0-9][0-9]*/    targetSdk = ${TARGET_SDK}/" "$KTS"
             echo "--- ${KTS} ---"
             grep -nE 'compileSdk|targetSdk' "$KTS" || true
           done

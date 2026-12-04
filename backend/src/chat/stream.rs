@@ -151,10 +151,8 @@ const BASE_SYSTEM_PROMPT: &str = concat!(
     "is chosen automatically.\n",
     "\n",
     "Tools & capabilities:\n",
-    "- A small set of tools is always available. Additional capabilities are grouped ",
-    "and gated: if the request needs a gated capability, call activate_capabilities ",
-    "with the matching group name first, then USE the tool it unlocks in the same turn. ",
-    "Do not merely activate a group and stop — actually run the tool.\n",
+    "- ALL of your tools are available to you directly — call any tool whenever it ",
+    "fits the request. There is no separate step to unlock or enable a tool.\n",
     "- Prefer tools over guessing whenever a tool can produce a verifiable answer ",
     "(calculation, current date/time, unit conversion, weather, web search, file ",
     "analysis, image work).\n",
@@ -621,8 +619,14 @@ impl Generator {
         // duration of this turn, then dropped with the `GenerateRequest`.
 
         // 2. Authorize model + resolve provider.
-        let (model, provider) =
-            authorize_and_resolve_provider(&self.db, &self.providers, user_id, &req.model).await?;
+        let (model, provider) = authorize_and_resolve_provider(
+            &self.db,
+            &self.providers,
+            user_id,
+            &req.model,
+            req.auto_routed,
+        )
+        .await?;
         // Auto mode supplies a failover provider that transparently retries across
         // ranked candidate models. It replaces the single resolved provider so a
         // single failing candidate never breaks the stream.
@@ -736,8 +740,14 @@ impl Generator {
         }
 
         // Authorize model + resolve provider (server-authoritative).
-        let (model, provider) =
-            authorize_and_resolve_provider(&self.db, &self.providers, user_id, &req.model).await?;
+        let (model, provider) = authorize_and_resolve_provider(
+            &self.db,
+            &self.providers,
+            user_id,
+            &req.model,
+            req.auto_routed,
+        )
+        .await?;
         // Auto mode supplies a failover provider that transparently retries across
         // ranked candidate models. It replaces the single resolved provider so a
         // single failing candidate never breaks the stream.
@@ -1219,14 +1229,12 @@ fn run_tool_loop(
         let permitted_map: std::collections::HashMap<&str, &serde_json::Value> =
             permitted.iter().map(|(id, s)| (id.as_str(), s)).collect();
 
-        // Lazy capability activation: on the first pass the model sees only the
-        // small default core + the activate_capabilities tool. Requesting a group
-        // activates its (still permitted) schemas for the rest of the turn.
-        let mut active_tools: Vec<&str> = crate::capabilities::CORE_TOOLS
-            .iter()
-            .copied()
-            .filter(|id| permitted_map.contains_key(id))
-            .collect();
+        // EVERY permitted (DB-gated) tool is available to the model directly — no
+        // "activate a capability group to unlock" step. The model always sees its
+        // full toolset up front. (`permitted_map` is still the authoritative
+        // enablement/permission gate; the user's own tool permissions still
+        // apply.)
+        let mut active_tools: Vec<&str> = permitted.iter().map(|(id, _)| id.as_str()).collect();
         if has_desktop_project {
             for id in crate::tools::definitions::project_tools::DESKTOP_PROJECT_TOOLS
                 .iter()
@@ -1261,7 +1269,8 @@ fn run_tool_loop(
                     });
                 }
             }
-            specs.push(crate::capabilities::activate_tool_spec());
+            // No `activate_capabilities` tool: every permitted tool is offered
+            // directly, so there is nothing to "unlock".
             specs
         };
 
@@ -1953,8 +1962,8 @@ fn run_tool_loop(
                          answer. Do not end the turn with only an announcement."
                     } else if thinking_only_stall {
                         "You finished reasoning without calling a tool or writing a response. \
-                         Do not repeat your reasoning — immediately call the required tool \
-                         (such as activate_capabilities) or write the complete final answer for the user."
+                         Do not repeat your reasoning — immediately call the required tool or \
+                         write the complete final answer for the user."
                     } else if declared_execution_this_turn {
                         "You DECLARED a task execution but have not actually run it. \
                          Now call the task-execution tools (update_task / complete_task) \

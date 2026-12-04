@@ -123,7 +123,8 @@ pub async fn resolve_model_for(
              WHERE m.enabled = 1
                AND (m.is_default = 1
                     OR EXISTS (SELECT 1 FROM user_model_access u
-                               WHERE u.user_id = ? AND u.model_id = m.id))
+                               WHERE u.user_id = ? AND u.model_id = m.id)
+                    OR EXISTS (SELECT 1 FROM auto_models am WHERE am.model_id = m.id))
              ORDER BY
                CASE WHEN m.endpoint_operations != '' THEN 0 ELSE 1 END,
                m.sort_order

@@ -71,11 +71,14 @@ pub async fn resolve_transcription_model(
 
     let row: Option<(String, String)> = match configured.as_deref() {
         Some(cfg) => sqlx::query_as(
+            // Available to the account if it is the default, explicitly granted,
+            // OR on the Auto-approved list (auto list = app-wide for every user).
             "SELECT m.model_identifier, m.provider FROM models m
              WHERE m.enabled = 1
                AND (m.is_default = 1
                     OR EXISTS (SELECT 1 FROM user_model_access u
-                               WHERE u.user_id = ? AND u.model_id = m.id))
+                               WHERE u.user_id = ? AND u.model_id = m.id)
+                    OR EXISTS (SELECT 1 FROM auto_models am WHERE am.model_id = m.id))
                AND (m.provider || '/' || m.model_identifier = ?
                     OR m.model_identifier = ? OR m.display_name = ?)
              LIMIT 1",
@@ -98,7 +101,8 @@ pub async fn resolve_transcription_model(
                  WHERE m.enabled = 1
                    AND (m.is_default = 1
                         OR EXISTS (SELECT 1 FROM user_model_access u
-                                   WHERE u.user_id = ? AND u.model_id = m.id))
+                                   WHERE u.user_id = ? AND u.model_id = m.id)
+                        OR EXISTS (SELECT 1 FROM auto_models am WHERE am.model_id = m.id))
                  ORDER BY m.sort_order LIMIT 50",
             )
             .bind(user_id)

@@ -202,19 +202,18 @@ pub async fn user_has_model(
 /// Includes every granted model PLUS the administrator's default model(s), which
 /// are always available to all accounts (see [`user_has_model`]).
 pub async fn models_for_user(db: &SqlitePool, user_id: i64) -> Result<Vec<Model>, ApiError> {
-    // A user has access to: the default model, any explicitly-granted model, AND
-    // every model the administrator put on the Auto-approved list (of any type —
-    // chat, image, vision). The Auto list is treated as app-wide, so Auto and the
-    // approved models work for every account out of the box; per-user grants are
-    // an ADDITIVE layer, never a gate on the approved set.
+    // Models the account may PICK DIRECTLY: the default model plus any model an
+    // admin explicitly granted. The Auto-approved list is intentionally NOT here:
+    // those models are reachable only via the Auto router (which the server
+    // resolves without a per-user grant), so they never appear as directly
+    // pickable options that would then fail on send.
     let rows = sqlx::query_as::<_, ModelRow>(&format!(
         "SELECT m.{MODEL_COLS}
              FROM models m
              WHERE m.enabled = 1
                AND (m.is_default = 1
                     OR EXISTS (SELECT 1 FROM user_model_access uma
-                               WHERE uma.user_id = ? AND uma.model_id = m.id)
-                    OR EXISTS (SELECT 1 FROM auto_models am WHERE am.model_id = m.id))
+                               WHERE uma.user_id = ? AND uma.model_id = m.id))
              ORDER BY m.sort_order, m.provider, m.model_identifier"
     ))
     .bind(user_id)
@@ -302,6 +301,11 @@ pub async fn authorize_and_resolve_provider(
     registry: &ProviderRegistry,
     user_id: i64,
     model: &str,
+    // When true, the turn was routed by Auto: the server already picked the best
+    // available model, so the per-user grant check is skipped (Auto works for
+    // every account with no manual grants). Storage/usage is still attributed to
+    // the account.
+    auto_routed: bool,
 ) -> Result<(Model, ProviderBox), ApiError> {
     let (provider, identifier) = model
         .split_once('/')
@@ -312,11 +316,11 @@ pub async fn authorize_and_resolve_provider(
         .filter(|m| m.enabled)
         .ok_or_else(|| ApiError::bad_request("unknown or disabled model"))?;
 
-    // Auto is always available: it is a server-side router over the models the
-    // account can actually use, so it needs no explicit grant. Every other model
-    // still requires one.
+    // Auto routing needs no per-user grant: the server chose this model for the
+    // account. Only a DIRECTLY-PICKED model (manual selection) requires an
+    // explicit grant. `logfare/auto` itself is always allowed too.
     let is_auto = provider == "logfare" && identifier == "auto";
-    if !is_auto && !user_has_model(db, user_id, m.id).await? {
+    if !is_auto && !auto_routed && !user_has_model(db, user_id, m.id).await? {
         return Err(ApiError::forbidden("you do not have access to that model"));
     }
 
