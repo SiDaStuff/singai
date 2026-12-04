@@ -251,7 +251,7 @@ function ProviderKeyManager({ endpoint, onClose }: { endpoint: AdminEndpoint; on
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4" onClick={onClose}>
+    <div className="safe-overlay fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4" onClick={onClose}>
       <div
         className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-2xl border border-surface-3 bg-surface-1 p-5 shadow-xl"
         onClick={(e) => e.stopPropagation()}

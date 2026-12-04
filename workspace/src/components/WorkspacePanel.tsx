@@ -35,6 +35,8 @@ interface WorkspacePanelProps {
   /** The live task plan for this conversation, if one exists. */
   plan?: TaskPlanRecord
   onCancelPlan?: (planId: string) => void
+  /** Delete the whole task list. */
+  onClearPlan?: (planId: string) => void
   /** The artifacts (files) the agent produced in this conversation. */
   artifacts: LocalDocument[]
   /** Open an artifact in the (sandboxed) preview popup. */
@@ -68,6 +70,7 @@ function FileIcon({ kind }: { kind: string }) {
 export function WorkspacePanel({
   plan,
   onCancelPlan,
+  onClearPlan,
   artifacts,
   onPreview,
   onEdit,
@@ -165,6 +168,7 @@ export function WorkspacePanel({
                 <TaskPanel
                   plan={plan}
                   onCancelPlan={onCancelPlan}
+                  onClearPlan={onClearPlan}
                   defaultExpanded
                   embedded
                 />

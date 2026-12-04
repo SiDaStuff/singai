@@ -328,6 +328,15 @@ export async function cancelPlan(accountId: string, planId: string): Promise<Eng
   return { ok: true, plan }
 }
 
+/** Delete a plan entirely (all tasks + the plan record). Unlike `cancelPlan`,
+ *  which keeps a cancelled record, this removes the list completely. */
+export async function clearPlan(accountId: string, planId: string): Promise<EngineResult> {
+  const plan = await tp.getTaskPlan(accountId, planId)
+  if (!plan) return { ok: false, error: 'plan not found' }
+  await tp.deleteTaskPlan(accountId, planId)
+  return { ok: true }
+}
+
 /** Recompute a plan's overall status from its tasks (for progress UI). */
 export function planStatusFromTasks(plan: TaskPlanRecord): TaskPlanStatus {
   if (plan.tasks.length === 0) return plan.status

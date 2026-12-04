@@ -167,6 +167,20 @@ pub fn register(reg: &mut ToolRegistry) {
     });
 
     reg.register(ToolExecution {
+        id: "clear_task_plan",
+        display_name: "Clear task plan",
+        description:
+            "DELETE the whole task list (all tasks and the plan) — unlike cancel_task_plan, which keeps the record. Use this when the user asks to remove/clear/delete the task list entirely, or to start fresh. This is irreversible; do not use it to merely stop remaining work (use cancel_task_plan for that).",
+        params: vec![params::string(
+            "plan_id",
+            "the plan id to delete; omit to clear the conversation's current plan",
+            false,
+        )],
+        timeout: std::time::Duration::from_secs(30),
+        run: local_only_run,
+    });
+
+    reg.register(ToolExecution {
         id: "begin_task_execution",
         display_name: "Begin task execution",
         description:

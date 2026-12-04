@@ -44,6 +44,9 @@ pub struct McpState {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        // Open external links (http/https/mailto) in the OS browser / default app
+        // instead of navigating the webview or doing nothing.
+        .plugin(tauri_plugin_opener::init())
         .manage(WorkspaceState {
             root: Mutex::new(None),
         })

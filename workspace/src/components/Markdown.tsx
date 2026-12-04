@@ -1,10 +1,15 @@
-import { lazy, useMemo, useState, Suspense } from 'react'
+import { lazy, memo, useMemo, useState, Suspense } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
 import rehypeKatex from 'rehype-katex'
 import 'katex/dist/katex.min.css'
 import { Check, Copy, Download, ChevronDown, ChevronUp } from 'lucide-react'
+
+// Module-level plugin arrays: a NEW array each render would make react-markdown
+// re-run the whole pipeline. Stable identities let it skip unchanged processing.
+const REMARK_PLUGINS = [remarkGfm, remarkMath]
+const REHYPE_PLUGINS = [rehypeKatex]
 
 // The syntax-highlighter dependency is large; load it only when a code block is
 // on screen so the initial chat bundle stays small.
@@ -145,7 +150,7 @@ function looksLikeUnfencedHtmlDocument(md: string): { language: string; content:
   return { language: 'html', content: trimmed }
 }
 
-export function Markdown({ content }: { content: string }) {
+function MarkdownInner({ content }: { content: string }) {
   // 1. An unclosed fence (streaming): render everything before the last opener as
   //    Markdown, and the still-open tail as plain code so it never mangles.
   // 2. An unfenced HTML document: present it as an escaped code block.
@@ -160,6 +165,22 @@ export function Markdown({ content }: { content: string }) {
   // the "HTML appears in two boxes" duplication. So `pre` renders the single
   // CodeBlock and `code` never produces a second block container.
   const components = useMemo<import('react-markdown').Components>(() => ({
+    // Links open in a new tab (web) / the system browser (desktop & Android
+    // intercept _blank externally). Without this a link navigated the whole app
+    // away or was blocked in the webview.
+    a({ href, children, ...props }) {
+      return (
+        <a
+          {...props}
+          href={href}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="text-brand-600 underline underline-offset-2 hover:text-brand-500"
+        >
+          {children}
+        </a>
+      )
+    },
     pre({ children }) {
       // `children` is react-markdown's <code> element; pull its className
       // (language-*) and raw text so CodeBlock (which owns the box) can show one
@@ -185,8 +206,8 @@ export function Markdown({ content }: { content: string }) {
       return (
         <>
           <ReactMarkdown
-            remarkPlugins={[remarkGfm, remarkMath]}
-            rehypePlugins={[rehypeKatex]}
+            remarkPlugins={REMARK_PLUGINS}
+            rehypePlugins={REHYPE_PLUGINS}
             components={components}
           >
             {normalizeMath(openFence.before || ' ')}
@@ -206,8 +227,8 @@ export function Markdown({ content }: { content: string }) {
     }
     return (
       <ReactMarkdown
-        remarkPlugins={[remarkGfm, remarkMath]}
-        rehypePlugins={[rehypeKatex]}
+        remarkPlugins={REMARK_PLUGINS}
+        rehypePlugins={REHYPE_PLUGINS}
         components={components}
       >
         {normalizeMath(content)}
@@ -217,6 +238,10 @@ export function Markdown({ content }: { content: string }) {
 
   return body
 }
+
+/** Memoized so a parent re-render with the SAME content does not re-run the
+ *  markdown/katex pipeline (the dominant cost for long answers). */
+export const Markdown = memo(MarkdownInner)
 
 /**
  * Normalize LaTeX math delimiters into the forms rehype-katex reliably renders.

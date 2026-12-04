@@ -32,6 +32,7 @@ interface PyodideLike {
   globals: {
     dict(): Record<string, unknown>
     get(name: string): PyGlobalsValue
+    set(name: string, value: unknown): void
   }
 }
 interface PyGlobalsValue {
@@ -314,6 +315,20 @@ export async function executeLocalTool(
         if (!res.ok || !res.plan) return { error: res.error ?? 'could not cancel plan' }
         notify(true)
         return { ok: true, plan: summarizePlan(res.plan) }
+      }
+      case 'clear_task_plan': {
+        // Delete the whole task list. Resolve the plan id (explicit, or the
+        // conversation's current plan when omitted).
+        let planId = String(args['plan_id'] ?? '')
+        if (!planId && conversationId) {
+          const latest = await engine.getPlan(accountId, conversationId)
+          planId = latest.plan?.id ?? ''
+        }
+        if (!planId) return { error: 'no task plan to clear' }
+        const res = await engine.clearPlan(accountId, planId)
+        if (!res.ok) return { error: res.error ?? 'could not clear task plan' }
+        notify(true)
+        return { ok: true, cleared: planId }
       }
       case 'begin_task_execution': {
         // Register a turn-scoped EXECUTION CONTRACT. This does NOT run any task —
@@ -818,22 +833,26 @@ export async function executeLocalTool(
         if (code.length > 20_000) return { error: 'code is too large' }
         try {
           const py = await getPyodide()
-          const full = `
-import io, sys, contextlib, traceback
-_so = io.StringIO(); _se = io.StringIO()
+          // Run against py.globals itself and read _so/_se back from the SAME
+          // globals — the previous version created the buffers in a separate dict
+          // passed to runPythonAsync but read them from py.globals, so stdout and
+          // stderr always came back empty (the tool "did nothing").
+          const driver = `
+import io as _io, contextlib as _cl, traceback as _tb
+_SO = _io.StringIO(); _SE = _io.StringIO()
 try:
-    src = _SRC
-    code = compile(src, "<user>", "exec")
-    with contextlib.redirect_stdout(_so), contextlib.redirect_stderr(_se):
-        exec(code, {"__name__": "__main__"})
+    _code = compile(_SRC, "<user>", "exec")
+    with _cl.redirect_stdout(_SO), _cl.redirect_stderr(_SE):
+        exec(_code, {"__name__": "__main__"})
 except BaseException:
-    _se.write(traceback.format_exc())
+    _SE.write(_tb.format_exc())
 `
-          await py.runPythonAsync(full, { globals: py.toPy({ _SRC: code }) })
-          const so = py.globals.get('_so')
-          const se = py.globals.get('_se')
-          const stdout = so ? String(so.callmethod('getvalue')) : ''
-          const stderr = se ? String(se.callmethod('getvalue')) : ''
+          py.globals.set('_SRC', code)
+          await py.runPythonAsync(driver)
+          const stdoutGlobal = py.globals.get('_SO')
+          const stderrGlobal = py.globals.get('_SE')
+          const stdout = stdoutGlobal ? String(stdoutGlobal.callmethod('getvalue')) : ''
+          const stderr = stderrGlobal ? String(stderrGlobal.callmethod('getvalue')) : ''
           return { ok: true, stdout, stderr }
         } catch (e) {
           return { ok: false, error: e instanceof Error ? e.message : String(e) }

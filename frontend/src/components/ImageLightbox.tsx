@@ -48,7 +48,7 @@ export function ImageLightbox({ images, initialIndex, onClose }: ImageLightboxPr
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex flex-col bg-black/90" role="dialog" aria-modal="true" aria-label="Image viewer">
+    <div className="safe-overlay fixed inset-0 z-50 flex flex-col bg-black/90" role="dialog" aria-modal="true" aria-label="Image viewer">
       {/* Toolbar */}
       <div className="flex items-center justify-between px-4 py-2 text-white/90">
         <span className="text-sm">

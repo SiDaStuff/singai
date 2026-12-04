@@ -185,6 +185,19 @@ pub async fn transcribe_audio_bytes(
     prompt: Option<String>,
     language: Option<String>,
 ) -> Result<String, ToolError> {
+    // Reject near-empty / very-short recordings BEFORE calling the provider: a
+    // <0.3s (a few KB at typical opus/webm bitrates) or near-silent clip makes
+    // Whisper-style models hallucinate a single common word ("you", "thank you",
+    // "bye"). Surfacing a clear "too short" message is far better than silently
+    // inserting a fabricated word. ~6 KB is roughly 0.3–0.5s of audio.
+    const MIN_AUDIO_BYTES: usize = 6_000;
+    if audio.bytes.len() < MIN_AUDIO_BYTES {
+        return Err(ToolError::failure(
+            "The recording was too short to transcribe. Hold the mic button and speak for \
+             at least a second, then stop.",
+        ));
+    }
+
     let model = resolve_transcription_model(db, config, user_id).await?;
     let client = media_client()?;
 
@@ -359,7 +372,9 @@ mod test_mocked_http {
             id: "test-1".into(),
             name: "a.webm".into(),
             mime: "audio/webm".into(),
-            bytes: vec![1, 2, 3, 4],
+            // Above the min-length guard (a sub-second clip is rejected before
+            // reaching the provider), so this exercises the provider path.
+            bytes: vec![1u8; 8000],
         };
         let err = transcribe_audio_bytes(&db, &config, uid, &audio, None, None)
             .await

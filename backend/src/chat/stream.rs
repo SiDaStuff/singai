@@ -419,6 +419,7 @@ const LOCAL_DATA_TOOLS: &[&str] = &[
     "complete_task",
     "revise_task_plan",
     "cancel_task_plan",
+    "clear_task_plan",
     // Execution contract (execution reliability): registers the turn-scoped scope
     // of work the user asked to perform; executed client-side too.
     "begin_task_execution",
@@ -1881,9 +1882,13 @@ fn run_tool_loop(
                 let primed_transitional = just_primed
                     && completion_prompts < MAX_COMPLETION_PROMPTS
                     && !produced_work
-                    // A substantive final response after a failed tool is a
-                    // report of the blocker, not an unused-capability promise.
-                    && !(failed_work && delivered_answer_is_final);
+                    // A COMPLETE, substantive answer ends the turn — even if a
+                    // capability was activated but not used. Nudging "use the
+                    // unlocked tool" after the model already answered in full is
+                    // the spurious "Continuing the work" loop. (Also covers the
+                    // failed-tool case: a substantive report after a failed tool is
+                    // a real answer, not an unused-capability promise.)
+                    && !delivered_answer_is_final;
                 // ROOT-CAUSE GUARD: a no-tool pass that merely ANNOUNCES the next
                 // action ("let me check what's in this folder", "I'll look at the
                 // files") is not a final answer — the model promised a step and
@@ -2342,7 +2347,9 @@ fn run_tool_loop(
                         }
                         if call.name == "create_task_plan" {
                             created_plan_needs_followup = true;
-                        } else if call.name == "cancel_task_plan" {
+                        } else if call.name == "cancel_task_plan"
+                            || call.name == "clear_task_plan"
+                        {
                             created_plan_needs_followup = false;
                         }
                     }
@@ -2484,9 +2491,15 @@ fn run_tool_loop(
                 images: Vec::new(),
             });
             for o in &outcomes {
+                // Strip embedded base64 image payloads from the tool result before
+                // feeding it back to the model. The model only needs the reference
+                // (id/url), not megabytes of base64 — and that b64 would otherwise
+                // be counted as prompt characters on every subsequent pass, making
+                // image generation wildly expensive in credits.
+                let content = strip_inline_base64(&o.result_text);
                 messages.push(ChatMessage {
                     role: ChatRole::Tool,
-                    content: o.result_text.clone(),
+                    content,
                     tool_calls: None,
                     tool_call_id: Some(o.call_id.clone()),
                     name: Some(o.tool_id.clone()),
@@ -3136,6 +3149,48 @@ fn is_model_warming_up(text: &str) -> bool {
         || t.contains("seconds")
         || t.contains("try again");
     has_start && has_wait
+}
+
+/// Replace long inline `data:<mime>;base64,<...>` payloads (and long `"b64_json"`
+/// strings) in a tool result with a short placeholder before the result is fed
+/// back to the model. The model needs the id/url reference, not the raw bytes;
+/// keeping the bytes would inflate every later pass's prompt estimate (and thus
+/// credits) by megabytes per generated image. Any run of base64-looking text over
+/// ~512 chars inside a data URL is collapsed.
+fn strip_inline_base64(s: &str) -> String {
+    // Fast path: no data URL and no obvious base64 field → return as-is.
+    if !s.contains("data:") && !s.contains("b64_json") && !s.contains("base64") {
+        return s.to_string();
+    }
+    // Collapse data URLs: `data:<mime>;base64,<payload>` → `data:<mime>;base64,…`.
+    let mut out = String::with_capacity(s.len().min(4096));
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        // Find the next `;base64,` marker.
+        if s[i..].starts_with(";base64,") {
+            let base = i + ";base64,".len();
+            // Skip the following run of base64 characters.
+            let mut j = base;
+            let b = s.as_bytes();
+            while j < b.len()
+                && (b[j].is_ascii_alphanumeric() || b[j] == b'+' || b[j] == b'/' || b[j] == b'=')
+            {
+                j += 1;
+            }
+            if j - base > 64 {
+                out.push_str(";base64,[omitted]");
+                i = j;
+                continue;
+            }
+        }
+        // Default: copy one char (handle UTF-8 boundaries safely).
+        let ch_len = s[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        out.push_str(&s[i..i + ch_len]);
+        i += ch_len;
+    }
+    // Also cap a bare `"b64_json":"<huge>"` if it slipped through without data:.
+    out
 }
 
 fn sse_safe(text: &str) -> String {

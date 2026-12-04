@@ -2073,6 +2073,22 @@ export function ChatPageLocal() {
     }
   }
 
+  // Delete the task list entirely (unlike cancel, which keeps the record).
+  const handleClearPlan = async (planId: string) => {
+    const plan = await taskPlanStore.getTaskPlan(accountId, planId)
+    if (!plan) return
+    const ok = await confirm(
+      `Delete the task list "${plan.title}"? This removes the whole list and its tasks.`,
+      { danger: true },
+    )
+    if (!ok) return
+    // Stop any active generation so late tool results can't recreate it.
+    if (streaming) stop()
+    await taskPlanStore.deleteTaskPlan(accountId, planId)
+    setTaskPlan(undefined)
+    toast.success('Task list cleared.')
+  }
+
   const regenerate = (assistantMessageId?: number | string) => {
     if (streaming || activeId === null) return
     const targetIndex = assistantMessageId == null
@@ -2399,6 +2415,7 @@ export function ChatPageLocal() {
         <WorkspacePanel
           plan={taskPlan}
           onCancelPlan={(id) => void handleCancelPlan(id)}
+          onClearPlan={(id) => void handleClearPlan(id)}
           artifacts={documents}
           onPreview={(d) => setPreviewingDoc(d)}
           onEdit={(d) => setEditingDoc({ name: d.name, content: d.content })}
@@ -2481,6 +2498,11 @@ export function ChatPageLocal() {
                     audio,
                     `recording-${Date.now()}.${mime.includes('ogg') ? 'ogg' : mime.includes('mp4') ? 'm4a' : 'webm'}`,
                     mime,
+                    // Guide the model with the user's language (better accuracy,
+                    // avoids mis-detecting a short clip as another language).
+                    user.preferred_language && user.preferred_language !== 'en'
+                      ? user.preferred_language.split('-')[0]
+                      : undefined,
                   )
               : undefined
           }
@@ -2636,7 +2658,19 @@ async function currentWorkingId(accountId: string, convId: string): Promise<stri
 
 /** Build display groups from a persisted message's restored tool activity, so a
  *  reloaded turn shows its tool/subagent narrative (not just the final answer). */
+// Memoize restoredGroups by message identity so a streaming re-render returns the
+// SAME array for unchanged messages (a fresh array each call defeated the
+// MessageBubble memo comparator and re-rendered every bubble per tick).
+const _restoredGroupsCache = new WeakMap<object, import('../lib/activity').ActivityGroup[]>()
 function restoredGroups(m: ViewMessage): import('../lib/activity').ActivityGroup[] {
+  const cached = _restoredGroupsCache.get(m)
+  if (cached) return cached
+  const result = _restoredGroupsCompute(m)
+  _restoredGroupsCache.set(m, result)
+  return result
+}
+
+function _restoredGroupsCompute(m: ViewMessage): import('../lib/activity').ActivityGroup[] {
   const items = (m.toolActivity ?? []).map((t) => ({
     id: String(t.id),
     kind: 'tool' as const,

@@ -628,19 +628,13 @@ async fn list_user_models(
         .map(Into::into)
         .collect();
 
-    // Check if the admin has configured an approved Auto model list.
-    // If so, only offer Auto when the user has access to at least one model
-    // from that list. If no list is configured (empty), Auto is always available
-    // and will route through any granted+enabled model.
-    let approved = models::auto_model_ids(&state.db).await?;
-    let should_offer_auto = if approved.is_empty() {
-        // No restriction: Auto can use any granted model.
-        true
-    } else {
-        // Restriction active: only offer Auto if the user has access to at least
-        // one approved model.
-        approved.iter().any(|id| granted_ids.contains(id))
-    };
+    // Auto is ALWAYS offered to every account. The catalog / admin-approved Auto
+    // list is the authority, not the per-user grant table, so a brand-new or
+    // grant-less account can still use Auto. (Previously Auto was hidden unless
+    // the user held a grant to an approved model — a new account saw
+    // "unrecognized model auto".)
+    let _ = &granted_ids; // retained for context; Auto no longer gates on grants
+    let should_offer_auto = true;
 
     if should_offer_auto && !out.iter().any(|m| m.full_id == "auto") {
         // Auto routes across the granted+enabled chat models, so its usable
@@ -770,28 +764,36 @@ pub async fn resolve_auto_candidates(
     use crate::providers::traits::ProviderStatus;
 
     // Only chat-capable models may serve a chat turn. Image-generation/edit/
-    // variation models are granted to users (for the image tools) but cannot
-    // answer a chat request, so including them would route a text turn to a
-    // model that can only return an image — a hard failure.
-    let granted: Vec<models::Model> = models::models_for_user(&state.db, user_id)
-        .await?
-        .into_iter()
-        .filter(|m| m.supports_operation("chat"))
-        .collect();
-    // Restrict Auto to the administrator-approved set when one is configured. An
-    // empty set means "no restriction" (every granted model is eligible). The
-    // ids come back in the administrator's priority order. The list is
-    // intersected with the chat-capable grants above, so an image model added to
-    // the approved list is still never routed a chat turn.
+    // variation models cannot answer a chat request, so they are never routed a
+    // text turn.
+    //
+    // IMPORTANT: Auto is available to EVERY account regardless of per-user model
+    // grants. The catalog / administrator-approved Auto list is the authority —
+    // not the grant table — so a brand-new or stripped account can always use
+    // Auto. (Previously an account with no grants got "unrecognized model auto"
+    // because the candidates were intersected with its empty grant set.)
     let approved = models::auto_model_ids(&state.db).await?;
     let candidates: Vec<models::Model> = if approved.is_empty() {
-        granted.clone()
+        // No approved list configured: Auto may route across every enabled
+        // chat-capable model in the catalog.
+        models::enabled_models(&state.db)
+            .await?
+            .into_iter()
+            .filter(|m| m.supports_operation("chat"))
+            .collect()
     } else {
+        // Approved list configured: use those models (enabled + chat-capable),
+        // resolved from the catalog WITHOUT a per-user-grant intersection.
+        let enabled = models::enabled_models(&state.db).await?;
         approved
             .iter()
-            .filter_map(|id| granted.iter().find(|m| m.id == *id).cloned())
+            .filter_map(|id| enabled.iter().find(|m| m.id == *id).cloned())
+            .filter(|m| m.supports_operation("chat"))
             .collect()
     };
+    // The full enabled catalog, used to resolve the admin-configured fallback
+    // model (which may not be in the approved Auto list).
+    let catalog = models::enabled_models(&state.db).await?;
     let ctx = crate::auto_router::AutoContext {
         has_images,
         effort: effort.map(str::to_string),
@@ -851,7 +853,7 @@ pub async fn resolve_auto_candidates(
         if let Some((provider, ident)) = auto_cfg.fallback_model.split_once('/') {
             if let Some(provider_box) = providers.get(provider) {
                 if avail(provider) {
-                    let m = granted
+                    let m = catalog
                         .iter()
                         .find(|m| m.provider == provider && m.model_identifier == ident);
                     let vision_ok =

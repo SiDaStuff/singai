@@ -77,8 +77,13 @@ body,
   padding-left: var(--safe-left);
   padding-right: var(--safe-right);
   box-sizing: border-box;
-  /* Ensure the padded area is the scroll/overflow boundary, not the raw viewport. */
-  overflow: hidden;
+  /* Pages taller than the viewport (Home, Terms, Privacy, long settings) must be
+     able to scroll. The chat screen manages its own inner scroll and is exactly
+     100% tall, so it never overflows #root. Previously `overflow: hidden` here
+     clipped every tall page so they could not scroll at all. */
+  overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
 }
 
 body {
@@ -88,6 +93,18 @@ body {
   font-family: var(--font-sans);
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
+}
+
+/* Full-screen overlays are `position: fixed`, so they are positioned against the
+   raw viewport and do NOT inherit #root's safe-area padding. Apply these classes
+   to a fixed inset-0 overlay so its top bar clears the Android status bar
+   (clock/battery) and its bottom clears the gesture bar. */
+.safe-overlay {
+  padding-top: var(--safe-top);
+  padding-bottom: var(--safe-bottom);
+  padding-left: var(--safe-left);
+  padding-right: var(--safe-right);
+  box-sizing: border-box;
 }
 
 /* Thin, unobtrusive scrollbars. */

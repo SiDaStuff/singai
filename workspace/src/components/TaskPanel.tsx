@@ -33,6 +33,7 @@ import {
   User,
   UserCheck,
   XCircle,
+  Trash2,
 } from 'lucide-react'
 import type { TaskRecord, TaskPlanRecord } from '../lib/storage/taskPlans'
 import { planStatusFromTasks } from '../lib/taskEngine'
@@ -139,11 +140,14 @@ const TaskRow = memo(function TaskRow({
 export function TaskPanel({
   plan,
   onCancelPlan,
+  onClearPlan,
   defaultExpanded = false,
   embedded = false,
 }: {
   plan?: TaskPlanRecord
   onCancelPlan?: (planId: string) => void
+  /** Delete the whole task plan (clears the list entirely). */
+  onClearPlan?: (planId: string) => void
   /** Start expanded (true) or collapsed to a compact bar (false). */
   defaultExpanded?: boolean
   /** Render without its own outer card border/bg (when inside a parent shell). */
@@ -250,17 +254,29 @@ export function TaskPanel({
             })}
           </ul>
 
-          {/* Cancel action (only for a live / failed plan) */}
-          {onCancelPlan && status !== 'completed' && status !== 'cancelled' && (
-            <button
-              type="button"
-              onClick={() => onCancelPlan(plan.id)}
-              className="mt-2 inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-red-600 transition-colors hover:bg-red-500/10 dark:text-red-400"
-              title="Stop remaining work and cancel this plan (completed tasks are kept)"
-            >
-              <XCircle size={12} /> Cancel plan
-            </button>
-          )}
+          {/* Cancel + Clear actions */}
+          <div className="mt-2 flex flex-wrap items-center gap-2">
+            {onCancelPlan && status !== 'completed' && status !== 'cancelled' && (
+              <button
+                type="button"
+                onClick={() => onCancelPlan(plan.id)}
+                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-red-600 transition-colors hover:bg-red-500/10 dark:text-red-400"
+                title="Stop remaining work and cancel this plan (completed tasks are kept)"
+              >
+                <XCircle size={12} /> Cancel plan
+              </button>
+            )}
+            {onClearPlan && (
+              <button
+                type="button"
+                onClick={() => onClearPlan(plan.id)}
+                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-ink-500 transition-colors hover:bg-surface-2 hover:text-red-600"
+                title="Delete this task list entirely"
+              >
+                <Trash2 size={12} /> Clear list
+              </button>
+            )}
+          </div>
         </div>
       )}
     </div>

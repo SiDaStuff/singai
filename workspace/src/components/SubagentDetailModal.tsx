@@ -13,7 +13,7 @@ export interface SubagentDetail {
 
 export function SubagentDetailModal({ sub, onClose }: { sub: SubagentDetail; onClose: () => void }) {
   return (
-    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true" aria-label={`${sub.role} subagent`} onClick={onClose}>
+    <div className="safe-overlay fixed inset-0 z-[60] flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true" aria-label={`${sub.role} subagent`} onClick={onClose}>
       <div className="w-full max-w-lg rounded-2xl border border-surface-3 bg-surface-1 p-4 shadow-xl" onClick={(e) => e.stopPropagation()}>
         <div className="flex items-center gap-2 border-b border-surface-2 pb-2">
           <span className="flex-1 truncate text-sm font-semibold text-ink-900">{sub.role}</span>

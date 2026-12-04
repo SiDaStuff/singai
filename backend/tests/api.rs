@@ -5008,3 +5008,47 @@ async fn desktop_login_issues_token_and_me_omits_it() {
     assert_eq!(me["user"]["email"], email);
     assert!(me["token"].is_null(), "/auth/me must not reissue a token");
 }
+
+// ---------------------------------------------------------------------------
+// Auto is available to a brand-new account with no extra grants: the model list
+// always offers Auto, and an Auto chat turn does not fail with a model error.
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn new_account_can_use_auto_without_grants() {
+    let srv = TestServer::new().await;
+    let token = srv.register_and_login("auto-new").await;
+
+    // /api/models offers the Auto entry for a fresh account.
+    let (status, models) = srv
+        .json(reqwest::Method::GET, "/api/models", Some(&token), None)
+        .await;
+    assert_eq!(status, reqwest::StatusCode::OK);
+    let arr = models.as_array().expect("models array");
+    assert!(
+        arr.iter()
+            .any(|m| m["full_id"] == "auto" || m["name"] == "auto"),
+        "a brand-new account must be offered Auto; got: {models}"
+    );
+
+    // A chat turn routed through Auto must NOT fail with an unknown-model error.
+    let (status, body) = srv
+        .json(
+            reqwest::Method::POST,
+            "/api/chat/infer",
+            Some(&token),
+            Some(serde_json::json!({
+                "conversation_id": "c-auto",
+                "model": "auto",
+                "content": "hello",
+                "thinking_level": "low",
+                "context": []
+            })),
+        )
+        .await;
+    // The Mock provider serves the turn; a model-access failure would be a 4xx/5xx
+    // with an "unknown model"/"access" error, which must not happen.
+    assert!(
+        status.is_success() || status == reqwest::StatusCode::OK,
+        "auto turn should start successfully, got {status}: {body}"
+    );
+}

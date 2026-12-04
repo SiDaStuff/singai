@@ -124,7 +124,7 @@ export function HtmlPreviewModal({
 
   return (
     <div
-      className="fixed inset-0 z-[60] flex flex-col bg-black/60 p-0 sm:p-3"
+      className="safe-overlay fixed inset-0 z-[60] flex flex-col bg-black/60 p-0 sm:p-3"
       role="dialog"
       aria-modal="true"
       aria-label={`Preview ${name}`}

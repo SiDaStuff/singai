@@ -66,7 +66,7 @@ export function MigrationModal({ accountId, onDone, onClose }: MigrationModalPro
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4" role="dialog" aria-modal="true" aria-label="Migrate conversations">
+    <div className="safe-overlay fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4" role="dialog" aria-modal="true" aria-label="Migrate conversations">
       <div className="w-full max-w-md rounded-2xl border border-surface-3 bg-surface-1 p-5 shadow-xl">
         <div className="mb-3 flex items-center gap-2">
           <SingAIMark size={22} variant="idle" />

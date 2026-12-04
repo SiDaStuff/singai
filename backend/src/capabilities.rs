@@ -37,6 +37,7 @@ pub const GROUP_TOOLS: &[(&str, &[&str])] = &[
             "complete_task",
             "revise_task_plan",
             "cancel_task_plan",
+            "clear_task_plan",
             "begin_task_execution",
         ],
     ),
@@ -50,6 +51,11 @@ pub const GROUP_TOOLS: &[(&str, &[&str])] = &[
             "inspect_image",
             "file_analysis",
             "python_sandbox",
+            // In-browser Python (Pyodide/WASM). Local tool: runs client-side in
+            // the web/desktop app via the local tool bridge. Exposed here so the
+            // model can actually see and call it (it was registered but not in
+            // any group, so it never appeared).
+            "run_python_browser",
         ],
     ),
     (
@@ -218,6 +224,7 @@ pub const CORE_TOOLS: &[&str] = &[
     "complete_task",
     "revise_task_plan",
     "cancel_task_plan",
+    "clear_task_plan",
     "begin_task_execution",
 ];
 

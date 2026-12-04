@@ -54,6 +54,23 @@ body,
   height: 100%;
 }
 
+/* Safe-area insets for edge-to-edge mobile browsers/webviews. Zero on desktop. */
+:root {
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+}
+/* Full-screen fixed overlays are viewport-relative; this keeps their top bar
+   below the status bar and bottom above the gesture bar. */
+.safe-overlay {
+  padding-top: var(--safe-top);
+  padding-bottom: var(--safe-bottom);
+  padding-left: var(--safe-left);
+  padding-right: var(--safe-right);
+  box-sizing: border-box;
+}
+
 body {
   margin: 0;
   background-color: var(--color-surface-0);

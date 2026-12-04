@@ -202,13 +202,19 @@ pub async fn user_has_model(
 /// Includes every granted model PLUS the administrator's default model(s), which
 /// are always available to all accounts (see [`user_has_model`]).
 pub async fn models_for_user(db: &SqlitePool, user_id: i64) -> Result<Vec<Model>, ApiError> {
+    // A user has access to: the default model, any explicitly-granted model, AND
+    // every model the administrator put on the Auto-approved list (of any type —
+    // chat, image, vision). The Auto list is treated as app-wide, so Auto and the
+    // approved models work for every account out of the box; per-user grants are
+    // an ADDITIVE layer, never a gate on the approved set.
     let rows = sqlx::query_as::<_, ModelRow>(&format!(
         "SELECT m.{MODEL_COLS}
              FROM models m
              WHERE m.enabled = 1
                AND (m.is_default = 1
                     OR EXISTS (SELECT 1 FROM user_model_access uma
-                               WHERE uma.user_id = ? AND uma.model_id = m.id))
+                               WHERE uma.user_id = ? AND uma.model_id = m.id)
+                    OR EXISTS (SELECT 1 FROM auto_models am WHERE am.model_id = m.id))
              ORDER BY m.sort_order, m.provider, m.model_identifier"
     ))
     .bind(user_id)

@@ -275,41 +275,26 @@ impl AuthService {
         Ok(override_val.unwrap_or_else(|| self.config.trial.default_model.clone()))
     }
 
-    /// Grant the default trial model to a new account, if it exists.
+    /// Grant new-account access to ALL enabled models — of every type (chat,
+    /// image generation/edit/variation, vision, …) — so Auto works out of the box
+    /// and "the account has no access to the auto models" can never happen. The
+    /// admin-approved Auto list and the model catalog are the authority; every
+    /// user gets every enabled model automatically. (Admins can still revoke a
+    /// specific grant per user afterwards if desired.)
     async fn grant_default_model_access(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         user_id: i64,
-        model_id_str: &str,
+        _model_id_str: &str,
     ) -> Result<(), ApiError> {
-        // model_id_str is like "logfare/auto"; look up provider + identifier.
-        if let Some((provider, identifier)) = model_id_str.split_once('/') {
-            // Only chat models are granted at signup. Image generation/editing
-            // models are tools and require an explicit admin grant.
-            let model_row = sqlx::query_as::<_, (i64,)>(
-                "SELECT id FROM models
-                 WHERE provider = ? AND model_identifier = ? AND enabled = 1
-                   AND (COALESCE(endpoint_operations, '') LIKE '%\"chat\"%'
-                        OR (COALESCE(endpoint_operations, '') = ''
-                            AND endpoint_operation = 'chat'))",
-            )
-            .bind(provider)
-            .bind(identifier)
-            .fetch_optional(&mut **tx)
-            .await
-            .map_err(|_| ApiError::internal())?;
-
-            if let Some((model_id,)) = model_row {
-                sqlx::query(
-                    "INSERT OR IGNORE INTO user_model_access (user_id, model_id) VALUES (?, ?)",
-                )
-                .bind(user_id)
-                .bind(model_id)
-                .execute(&mut **tx)
-                .await
-                .map_err(|_| ApiError::internal())?;
-            }
-        }
+        sqlx::query(
+            "INSERT OR IGNORE INTO user_model_access (user_id, model_id)
+             SELECT ?, m.id FROM models m WHERE m.enabled = 1",
+        )
+        .bind(user_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(|_| ApiError::internal())?;
         Ok(())
     }
 

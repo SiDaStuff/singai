@@ -78,7 +78,7 @@ export function CameraCaptureModal({ open, onClose, onCapture }: CameraCaptureMo
 
   if (!open) return null
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" data-testid="camera-modal">
+    <div className="safe-overlay fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" data-testid="camera-modal">
       <div className="w-full max-w-lg rounded-2xl border border-surface-3 bg-surface-0 p-3 shadow-2xl">
         <div className="mb-2 flex items-center justify-between px-1">
           <span className="text-sm font-medium text-ink-800">Take a photo</span>

@@ -129,7 +129,7 @@ interface MessageBubbleProps {
   feedback?: 'like' | 'dislike'
 }
 
-export function MessageBubble({ message, mediaAccountId, streaming, activityGroups, turnSegments, lastEventAt, onViewSubagent, onRegenerate, canRegenerate, onThinkMore, onEditMessage, onContinue, onAskUserAnswer, onOpenLightbox, onFeedback, feedback }: MessageBubbleProps) {
+function MessageBubbleInner({ message, mediaAccountId, streaming, activityGroups, turnSegments, lastEventAt, onViewSubagent, onRegenerate, canRegenerate, onThinkMore, onEditMessage, onContinue, onAskUserAnswer, onOpenLightbox, onFeedback, feedback }: MessageBubbleProps) {
   const [copied, setCopied] = useState(false)
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState('')
@@ -592,3 +592,9 @@ export function MessageBubble({ message, mediaAccountId, streaming, activityGrou
     </div>
   )
 }
+
+/** NOT memoized: the expensive markdown/katex parse is already skipped by the
+ *  memoized <Markdown> child for unchanged content, and memoizing this component
+ *  on data-only props would serve stale callback closures (breaking message
+ *  editing/regeneration). */
+export const MessageBubble = MessageBubbleInner
