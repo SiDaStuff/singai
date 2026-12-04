@@ -297,8 +297,21 @@ pub fn build_system_prompt(
     personality: &str,
     personalization_name: Option<&str>,
     platform: Option<&str>,
+    language: Option<&str>,
 ) -> String {
     let mut prompt = String::from(BASE_SYSTEM_PROMPT);
+    // The user's preferred language: answer in it, never switch to another.
+    if let Some(lang) = language
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && *l != "en")
+    {
+        prompt.push_str(&format!(
+            "\n\nLanguage:\n- The user's preferred language is `{lang}`. Always write your \
+             responses in that language, regardless of the language of the question, the code, \
+             or any tool output. Never switch to a different language and never claim the user \
+             speaks another language. Keep code, identifiers, and file paths as-is."
+        ));
+    }
     // Tell the model the user's real operating system so it never guesses (and
     // never assumes Linux when the user is on Windows). This drives the shell
     // syntax it suggests for run_command (PowerShell/cmd vs bash).
@@ -339,15 +352,17 @@ async fn build_system_prompt_for_user(
     user_id: i64,
     platform: Option<&str>,
 ) -> String {
-    let row: Option<(String, i64, Option<String>)> =
-        sqlx::query_as("SELECT personality, personalization_enabled, name FROM users WHERE id = ?")
-            .bind(user_id)
-            .fetch_optional(db)
-            .await
-            .ok()
-            .flatten();
+    let row: Option<(String, i64, Option<String>, String)> = sqlx::query_as(
+        "SELECT personality, personalization_enabled, name, COALESCE(preferred_language,'en') \
+         FROM users WHERE id = ?",
+    )
+    .bind(user_id)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten();
     match row {
-        Some((personality, personalization, name)) => build_system_prompt(
+        Some((personality, personalization, name, language)) => build_system_prompt(
             &personality,
             if personalization != 0 {
                 name.as_deref()
@@ -355,8 +370,9 @@ async fn build_system_prompt_for_user(
                 None
             },
             platform,
+            Some(&language),
         ),
-        None => build_system_prompt("balanced", None, platform),
+        None => build_system_prompt("balanced", None, platform, None),
     }
 }
 
@@ -909,14 +925,30 @@ fn run_tool_loop(
             let mut text_note = String::new();
             let mut images: Vec<String> = Vec::new();
             let mut folded_chars = 0usize;
+            // A manifest of every attached file with its stable id, so the model
+            // KNOWS what is in context and can reference a specific file by id in
+            // view_attachment / edit tools.
+            let mut manifest = String::new();
+            for a in turn_attachments.iter() {
+                manifest.push_str(&format!(
+                    "\n- id `{}` — `{}` ({})",
+                    a.id, a.name, a.mime
+                ));
+            }
+            text_note.push_str(&format!(
+                "[Files attached to this message (in context now, each with a stable id):{manifest}\n\
+                 You can pull any file's full content on demand with the view_attachment tool by its id, \
+                 and reference a file by id in the image/edit tools. Images are already visible to you; \
+                 use view_attachment to re-read a text file you need to act on.]"
+            ));
             for a in turn_attachments.iter() {
                 if let Some(text) = attachment_text(a) {
                     if folded_chars >= MAX_FOLDED_CHARS_TOTAL {
-                        // Budget exhausted: name the remaining files so the model
-                        // knows they exist and can read them with file_analysis.
+                        // Budget exhausted: the manifest already names it; tell the
+                        // model to pull it on demand.
                         text_note.push_str(&format!(
-                            "\n[Attachment `{}` ({}) is attached but was not inlined — read it with the file_analysis tool.]",
-                            a.name, a.mime
+                            "\n[`{}` (id `{}`) is attached but was not inlined — read it with view_attachment.]",
+                            a.name, a.id
                         ));
                         continue;
                     }
@@ -925,15 +957,12 @@ fn run_tool_loop(
                     let mut body: String = text.chars().take(budget).collect();
                     let truncated = text.chars().count() > budget;
                     if truncated {
-                        body.push_str("\n…[truncated — read the rest with the file_analysis tool]");
+                        body.push_str("\n…[truncated — read the rest with view_attachment by id]");
                     }
                     folded_chars += body.chars().count();
-                    if !text_note.is_empty() {
-                        text_note.push('\n');
-                    }
                     text_note.push_str(&format!(
-                        "[Attachment `{}` ({}) content:]\n{}",
-                        a.name, a.mime, body
+                        "\n[`{}` (id `{}`) content:]\n{}",
+                        a.name, a.id, body
                     ));
                 } else if model_supports_images && a.mime.starts_with("image/") && a.mime != "image/svg+xml" {
                     images.push(attachment_data_url(a));
@@ -1713,6 +1742,43 @@ fn run_tool_loop(
                 supersede_text = None;
             }
 
+            // A provider "warming up" placeholder ("⌛ The model is starting up -
+            // this takes about 120 seconds. Please wait...") returned AS the answer
+            // is NOT a real completion. Treat it as a retryable error: discard it
+            // and retry the model (bounded), so the user never sees the placeholder
+            // as a final answer. Only when the WHOLE pass text is the placeholder
+            // (no tool calls) — a real answer that happens to mention it is kept.
+            if calls_this_pass.is_empty()
+                && is_model_warming_up(&pass_accumulated)
+            {
+                if silent_retries < MAX_SILENT_RETRIES {
+                    silent_retries += 1;
+                    accumulated.clear();
+                    pass_accumulated.clear();
+                    supersede_text = None;
+                    tracing::warn!(
+                        retry = silent_retries,
+                        "provider returned a 'model is starting up' placeholder; retrying"
+                    );
+                    yield Ok(Event::default().event("activity").data("Model is warming up — retrying"));
+                    // Back off briefly, then retry the SAME pass (re-enter the loop).
+                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    continue;
+                }
+                // Retries exhausted: surface a clear error instead of the placeholder.
+                accumulated.clear();
+                pass_accumulated.clear();
+                let _ = usage::settle_generation(&db, user_id, &request_id, Outcome::Failed).await;
+                yield Ok(Event::default().event("error").data(
+                    serde_json::json!({
+                        "status": "provider_error",
+                        "message": "The model is still starting up and did not respond in time. Please try again in a moment.",
+                    })
+                    .to_string(),
+                ));
+                return;
+            }
+
             // Content-free: how long the provider pass took (identifies provider
             // latency vs. tool/bridge latency in slow turns).
             tracing::debug!(
@@ -1874,11 +1940,12 @@ fn run_tool_loop(
                     let msg = if let Some(ref prompt) = task_prompt {
                         prompt.as_str()
                     } else if announced_without_action {
-                        "You said you would take a step (for example, check or look at \
-                         something) but did not call any tool. Do that step NOW by calling \
-                         the appropriate tool (e.g. list_project_files, get_project_structure, \
-                         read_file, run_command) and then continue the task. Do not end the \
-                         turn with only an announcement."
+                        "The task you have been working on may still be incomplete. You said you \
+                         would take a step (for example, check or look at something) but did not \
+                         call any tool. Do that step NOW by calling the appropriate tool (e.g. \
+                         list_project_files, get_project_structure, read_file, run_command) and \
+                         then continue the task. If it is done, produce the user's COMPLETE final \
+                         answer. Do not end the turn with only an announcement."
                     } else if thinking_only_stall {
                         "You finished reasoning without calling a tool or writing a response. \
                          Do not repeat your reasoning — immediately call the required tool \
@@ -3042,6 +3109,35 @@ fn run_tool_loop(
 /// is also buffered into the answer), preserving line structure while removing
 /// every carriage return. Newlines are then split into separate `data:` lines by
 /// axum, which is correct SSE.
+/// Detect a provider "warming up" placeholder returned AS the answer text (e.g.
+/// "⌛ The model is starting up - this takes about 120 seconds. Please wait...").
+/// Some providers return this as a normal completion instead of blocking; it is
+/// NOT a real answer and must be treated as a retryable error, not shown to the
+/// user. Matches only when the WHOLE response is such a placeholder (short and
+/// containing a warming-up phrase) so a real answer that mentions "starting up"
+/// is never misclassified.
+fn is_model_warming_up(text: &str) -> bool {
+    let t = text.trim().to_ascii_lowercase();
+    if t.is_empty() || t.chars().count() > 300 {
+        return false;
+    }
+    // A warming-up placeholder is a SHORT standalone status line: it names the
+    // model starting/warming up AND asks the user to wait (or gives a duration).
+    // Requiring BOTH markers avoids flagging a real answer that merely mentions
+    // "the model is starting up during boot, step by step" (no wait/duration).
+    let has_start = t.contains("starting up")
+        || t.contains("warming up")
+        || t.contains("is starting")
+        || t.contains("model is loading");
+    let has_wait = t.contains("please wait")
+        || t.contains("wait...")
+        || t.contains("wait…")
+        || t.contains("takes about")
+        || t.contains("seconds")
+        || t.contains("try again");
+    has_start && has_wait
+}
+
 fn sse_safe(text: &str) -> String {
     if !text.contains('\r') {
         return text.to_string();
@@ -3699,9 +3795,29 @@ impl Drop for ReservationGuard {
 #[cfg(test)]
 mod tests {
     use super::{
-        effort_mode_instruction, format_reset_date, is_announcement, sanitize_provider_error,
-        tool_call_key, ultra_replacement_is_plausible,
+        effort_mode_instruction, format_reset_date, is_announcement, is_model_warming_up,
+        sanitize_provider_error, tool_call_key, ultra_replacement_is_plausible,
     };
+
+    #[test]
+    fn warming_up_placeholder_is_detected() {
+        // The exact reported text.
+        assert!(is_model_warming_up(
+            "⌛ The model is starting up - this takes about 120 seconds. Please wait..."
+        ));
+        assert!(is_model_warming_up(
+            "The model is starting up - this takes about 120 seconds. Please wait."
+        ));
+        assert!(is_model_warming_up("Model is warming up, please wait."));
+        // A real answer that merely mentions starting up is NOT the placeholder.
+        assert!(!is_model_warming_up(
+            "I'll explain how the model is starting up during boot, step by step."
+        ));
+        assert!(!is_model_warming_up(
+            "Here is the answer to your question about dogs."
+        ));
+        assert!(!is_model_warming_up(""));
+    }
 
     #[test]
     fn announcement_without_action_is_detected() {
@@ -3789,7 +3905,7 @@ mod tests {
         ] {
             assert!(crate::capabilities::CORE_TOOLS.contains(&id));
         }
-        let prompt = super::build_system_prompt("balanced", None, None);
+        let prompt = super::build_system_prompt("balanced", None, None, None);
         assert!(prompt.contains("no capability activation is needed"));
         assert!(prompt.contains("unless the tool result confirms"));
         assert!(!prompt.contains("are in the gated 'personal' group"));

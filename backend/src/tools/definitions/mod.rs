@@ -19,6 +19,7 @@ pub mod project_tools;
 pub mod run_python_browser;
 pub mod task_management;
 pub mod unit_converter;
+pub mod view_attachment;
 pub mod web_search;
 
 // Stubs / integrations that require external infra or a configured media model.
@@ -60,6 +61,7 @@ pub fn build_registry() -> ToolRegistry {
     delegate_to_agent::register(&mut reg);
     command_review::register(&mut reg);
     run_python_browser::register(&mut reg);
+    view_attachment::register(&mut reg);
     file_analysis::register(&mut reg);
     ask_user::register(&mut reg);
     generate_image::register(&mut reg);

@@ -52,19 +52,33 @@ html,
 body,
 #root {
   height: 100%;
+  /* dvh tracks the dynamic viewport so the layout never exceeds the visible
+     area under the Android status bar / nav bar. */
+  height: 100dvh;
 }
 
 /* Keep the app clear of the Android status bar and gesture/nav bar. Tauri's
    Android webview is edge-to-edge, so without these insets the top of the UI
    slides under the clock/battery. `viewport-fit=cover` (index.html) is required
    for env(safe-area-inset-*) to report real values; on the web/desktop these
-   env() values are 0, so this is a no-op there. */
+   env() values are 0, so this is a no-op there.
+
+   The insets are applied via a CSS variable so inner fixed/absolute bars can
+   also offset themselves (e.g. a header that must sit below the clock). */
+:root {
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+}
 #root {
-  padding-top: env(safe-area-inset-top);
-  padding-bottom: env(safe-area-inset-bottom);
-  padding-left: env(safe-area-inset-left);
-  padding-right: env(safe-area-inset-right);
+  padding-top: var(--safe-top);
+  padding-bottom: var(--safe-bottom);
+  padding-left: var(--safe-left);
+  padding-right: var(--safe-right);
   box-sizing: border-box;
+  /* Ensure the padded area is the scroll/overflow boundary, not the raw viewport. */
+  overflow: hidden;
 }
 
 body {

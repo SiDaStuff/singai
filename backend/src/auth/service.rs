@@ -35,6 +35,9 @@ pub struct User {
     pub onboarding_completed_at: Option<i64>,
     pub personality: String,
     pub personalization_enabled: bool,
+    /// The account's preferred language (short tag, e.g. "en", "es", "ja").
+    /// Injected into the system prompt so the model always answers in it.
+    pub preferred_language: String,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -44,7 +47,7 @@ pub struct User {
 /// ambiguous.
 const USER_COLS: &str = "u.id, u.email, u.username, COALESCE(u.name, u.username), u.role, \
 u.status, u.email_verified_at, u.onboarding_completed_at, u.personality, \
-u.personalization_enabled, u.created_at, u.updated_at";
+u.personalization_enabled, u.preferred_language, u.created_at, u.updated_at";
 
 /// Row shape for [`USER_COLS`].
 type UserRow = (
@@ -58,6 +61,7 @@ type UserRow = (
     Option<i64>,
     String,
     i64,
+    String,
     i64,
     i64,
 );
@@ -74,8 +78,9 @@ fn user_from_row(r: UserRow) -> User {
         onboarding_completed_at: r.7,
         personality: r.8,
         personalization_enabled: r.9 != 0,
-        created_at: r.10,
-        updated_at: r.11,
+        preferred_language: r.10,
+        created_at: r.11,
+        updated_at: r.12,
     }
 }
 
@@ -112,6 +117,25 @@ pub fn validate_personality(personality: &str) -> Result<String, ApiError> {
         ));
     }
     Ok(p)
+}
+
+/// Validate + normalize a preferred-language tag. Accepts a short BCP-47-ish tag
+/// (letters, digits, `-`), e.g. "en", "es", "fr", "zh-Hans", "pt-BR". Rejects
+/// anything else so a prompt-injection attempt can't ride in via this field.
+pub fn validate_language(language: &str) -> Result<String, ApiError> {
+    let l = language.trim();
+    if l.is_empty() || l.len() > 20 {
+        return Err(ApiError::unprocessable("invalid language tag"));
+    }
+    if !l
+        .chars()
+        .all(|c| c.is_ascii_alphabetic() || c == '-' || c.is_ascii_digit())
+    {
+        return Err(ApiError::unprocessable(
+            "language must be a short tag like 'en', 'es', 'zh-Hans'",
+        ));
+    }
+    Ok(l.to_string())
 }
 
 pub struct AuthService {
@@ -233,6 +257,7 @@ impl AuthService {
             onboarding_completed_at: None,
             personality: "balanced".into(),
             personalization_enabled: true,
+            preferred_language: "en".into(),
             created_at: now,
             updated_at: now,
         };
@@ -376,26 +401,34 @@ impl AuthService {
         Ok(())
     }
 
-    /// Update the agent personality and personalization preference.
+    /// Update the agent personality, personalization preference, and preferred
+    /// language.
     pub async fn update_preferences(
         &self,
         user_id: i64,
         personality: Option<&str>,
         personalization_enabled: Option<bool>,
+        preferred_language: Option<&str>,
     ) -> Result<(), ApiError> {
         let personality = match personality {
             Some(p) => Some(validate_personality(p)?),
+            None => None,
+        };
+        let preferred_language = match preferred_language {
+            Some(l) => Some(validate_language(l)?),
             None => None,
         };
         sqlx::query(
             "UPDATE users
              SET personality = COALESCE(?, personality),
                  personalization_enabled = COALESCE(?, personalization_enabled),
+                 preferred_language = COALESCE(?, preferred_language),
                  updated_at = ?
              WHERE id = ?",
         )
         .bind(personality)
         .bind(personalization_enabled.map(|v| v as i64))
+        .bind(preferred_language)
         .bind(now_unix())
         .bind(user_id)
         .execute(&self.db)

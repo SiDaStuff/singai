@@ -3297,8 +3297,15 @@ async fn text_attachment_content_is_folded_into_model_context() {
     }
     // The mock echoes the latest user message, which now includes the folded CSV
     // content — proving the file reached the model's context (auto analysis).
+    // Strip SSE framing + newlines first: the stream may split "Sing AI,42" across
+    // two `data:` chunks, so a raw substring check would miss it.
+    let joined: String = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .collect::<Vec<_>>()
+        .join("");
     assert!(
-        text.contains("Sing AI,42"),
+        joined.contains("Sing AI,42"),
         "the attachment content should be folded into the model message so it can answer; got: {text}"
     );
 }
@@ -4944,4 +4951,60 @@ async fn releases_public_read_admin_write() {
     assert!(archs.iter().any(|a| a["arch"] == "x64"));
     assert!(archs.iter().any(|a| a["arch"] == "arm64"
         && a["url"] == "https://example.com/Workspace-0.2.0-windows-arm64-setup.exe"));
+}
+
+// ---------------------------------------------------------------------------
+// Desktop token contract: login from a Tauri origin issues a Bearer token, but
+// /auth/me returns `token: null`. The client must NOT wipe the stored token when
+// /auth/me omits it — otherwise the desktop session "expires" after a few seconds
+// (the reported short-lived-token bug).
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn desktop_login_issues_token_and_me_omits_it() {
+    let srv = TestServer::new().await;
+    // Register a user (returns a token too, but we test the login path).
+    let email = "deskto@test.dev";
+    let _ = srv
+        .json(
+            reqwest::Method::POST,
+            "/api/auth/register",
+            None,
+            Some(serde_json::json!({
+                "username": "deskto",
+                "email": email,
+                "password": "correct-horse-battery"
+            })),
+        )
+        .await;
+
+    // Login with a Tauri (desktop) Origin → must include a token in the body.
+    let resp = srv
+        .client
+        .post(format!("{}/api/auth/login", srv.base))
+        .header("Origin", "https://tauri.localhost")
+        .json(&serde_json::json!({ "email": email, "password": "correct-horse-battery" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    let token = body["token"]
+        .as_str()
+        .expect("desktop login must return a token");
+    assert!(!token.is_empty());
+
+    // /auth/me with that Bearer token returns the user but NO token (so the
+    // client keeps the stored one rather than clearing it).
+    let resp = srv
+        .client
+        .get(format!("{}/api/auth/me", srv.base))
+        .header("Origin", "https://tauri.localhost")
+        .header("Authorization", format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let me: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(me["user"]["email"], email);
+    assert!(me["token"].is_null(), "/auth/me must not reissue a token");
 }

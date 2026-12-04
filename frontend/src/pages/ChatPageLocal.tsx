@@ -1125,6 +1125,14 @@ export function ChatPageLocal() {
       }
     }
 
+    // Assign a stable id to every attachment forwarded this turn (uploaded,
+    // sticky/generated, or referenced) so the model can name a specific file in
+    // view_attachment and in the image/edit tools instead of losing it.
+    forwardedAttachments = forwardedAttachments.map((a, i) => ({
+      ...a,
+      id: a.id && a.id.trim() ? a.id : `att-${i + 1}`,
+    }))
+
     const cancelFn = inferChat(
       convId,
       model,

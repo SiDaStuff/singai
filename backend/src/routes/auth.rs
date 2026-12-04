@@ -75,6 +75,9 @@ struct ProfileReq {
     personality: Option<String>,
     #[serde(default)]
     personalization_enabled: Option<bool>,
+    /// Preferred language (short tag, e.g. "en", "es", "ja").
+    #[serde(default)]
+    preferred_language: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -139,6 +142,8 @@ struct UserDto {
     onboarding_completed: bool,
     personality: String,
     personalization_enabled: bool,
+    /// The account's preferred language (short tag, e.g. "en", "es", "ja").
+    preferred_language: String,
 }
 
 impl From<crate::auth::service::User> for UserDto {
@@ -153,6 +158,7 @@ impl From<crate::auth::service::User> for UserDto {
             onboarding_completed: u.onboarding_completed_at.is_some(),
             personality: u.personality,
             personalization_enabled: u.personalization_enabled,
+            preferred_language: u.preferred_language,
         }
     }
 }
@@ -318,11 +324,15 @@ async fn update_profile(
     if let Some(name) = body.name.as_deref() {
         auth.update_name(user.id, name).await?;
     }
-    if body.personality.is_some() || body.personalization_enabled.is_some() {
+    if body.personality.is_some()
+        || body.personalization_enabled.is_some()
+        || body.preferred_language.is_some()
+    {
         auth.update_preferences(
             user.id,
             body.personality.as_deref(),
             body.personalization_enabled,
+            body.preferred_language.as_deref(),
         )
         .await?;
     }

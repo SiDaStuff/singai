@@ -19,6 +19,8 @@ export interface User {
   onboarding_completed: boolean
   personality: string
   personalization_enabled: boolean
+  /** The account's preferred language (short tag, e.g. "en", "es", "ja"). */
+  preferred_language: string
 }
 
 /** A fetch/stream abort raised deliberately after a terminal `done`/`error`
@@ -153,6 +155,14 @@ export function clearSessionToken(): void {
   if (typeof localStorage !== 'undefined') localStorage.removeItem('singai:desktop:token')
 }
 
+/** Called when a request gets a definitive 401 (session expired/invalid). The
+ *  AuthProvider registers a handler that logs the user out cleanly, so the UI
+ *  returns to the login screen instead of erroring on every action. */
+let unauthorizedHandler: (() => void) | null = null
+export function setUnauthorizedHandler(fn: (() => void) | null): void {
+  unauthorizedHandler = fn
+}
+
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const headers = new Headers(options.headers)
   if (options.body && !headers.has('Content-Type')) {
@@ -174,8 +184,22 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
     } catch {
       /* non-JSON error body */
     }
-    // A definitive 401 revokes a stale desktop token.
-    if (res.status === 401 && sessionToken) clearSessionToken()
+    // A definitive 401 revokes a stale desktop token AND logs the user out
+    // cleanly, so the app returns to the login screen instead of showing an auth
+    // error on every subsequent action (the "logged in but everything 401s" bug).
+    if (res.status === 401) {
+      if (sessionToken) clearSessionToken()
+      // Don't fire logout for the auth endpoints themselves: login/register
+      // legitimately 401 on bad credentials, and /auth/me 401 is the normal
+      // anonymous-startup case that AuthProvider.refresh() already handles.
+      if (
+        !path.startsWith('/auth/login') &&
+        !path.startsWith('/auth/register') &&
+        !path.startsWith('/auth/me')
+      ) {
+        unauthorizedHandler?.()
+      }
+    }
     throw new ApiError(res.status, code, message)
   }
   if (res.status === 204) return undefined as T
@@ -246,7 +270,11 @@ export const releasesApi = {
 export const authApi = {
   async me(): Promise<User> {
     const r = await request<{ user: User; token?: string | null }>('/auth/me')
-    adoptSessionToken(r.token)
+    // The backend returns `token: null` for /auth/me (it only issues a token at
+    // login/register). Adopt it ONLY when present — otherwise we would WIPE the
+    // stored desktop Bearer token on every startup/refresh, so the session
+    // "expires" after a few seconds and every request then 401s.
+    if (r.token) adoptSessionToken(r.token)
     return r.user
   },
   async register(username: string, email: string, password: string): Promise<User> {
@@ -272,11 +300,12 @@ export const authApi = {
     })
     return r.user
   },
-  /** Update the display name, agent personality, and/or personalization. */
+  /** Update the display name, agent personality, personalization, and/or language. */
   async updateProfile(patch: {
     name?: string
     personality?: string
     personalization_enabled?: boolean
+    preferred_language?: string
   }): Promise<User> {
     const r = await request<{ user: User }>('/auth/profile', {
       method: 'PATCH',
@@ -940,6 +969,8 @@ export function streamChat(
 }
 
 export interface AttachmentInput {
+  /** Stable id so the model can reference this file in view_attachment / edit tools. */
+  id?: string
   name: string
   mime: string
   size: number

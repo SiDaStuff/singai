@@ -7,7 +7,7 @@ import {
   useState,
   type ReactNode,
 } from 'react'
-import { authApi, ApiError, clearSessionToken, type User } from './api'
+import { authApi, ApiError, clearSessionToken, setUnauthorizedHandler, type User } from './api'
 
 type AuthState = {
   user: User | null
@@ -19,6 +19,7 @@ type AuthState = {
     name?: string
     personality?: string
     personalization_enabled?: boolean
+    preferred_language?: string
   }) => Promise<User>
   completeOnboarding: (personality: string, personalizationEnabled: boolean) => Promise<User>
   logout: () => Promise<void>
@@ -79,6 +80,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     void refresh()
   }, [refresh])
 
+  // When any request gets a definitive 401 mid-session (expired/invalid token),
+  // log out cleanly so the UI returns to the login screen instead of showing an
+  // auth error on every action. (The api layer already cleared the token.)
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      clearSessionToken()
+      commitUser(null)
+    })
+    return () => setUnauthorizedHandler(null)
+  }, [commitUser])
+
   const login = useCallback(async (email: string, password: string) => {
     const u = await authApi.login(email, password)
     commitUser(u)
@@ -98,7 +110,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [commitUser])
 
   const updateProfile = useCallback(
-    async (patch: { name?: string; personality?: string; personalization_enabled?: boolean }) => {
+    async (patch: {
+      name?: string
+      personality?: string
+      personalization_enabled?: boolean
+      preferred_language?: string
+    }) => {
       const u = await authApi.updateProfile(patch)
       commitUser(u)
       return u

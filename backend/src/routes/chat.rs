@@ -366,11 +366,10 @@ fn decode_attachments(
                 a.name
             ));
         }
-        let id = a
-            .id
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| format!("att-{}", out.len() + 1));
+        let id =
+            a.id.clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("att-{}", out.len() + 1));
         out.push(crate::chat::stream::GenerateAttachment {
             id,
             name: a.name.clone(),

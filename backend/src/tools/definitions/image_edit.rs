@@ -21,6 +21,11 @@ pub fn register(reg: &mut ToolRegistry) {
             true,
         ),
         params::string("size", "optional size hint, e.g. '1024x1024'", false),
+        params::string(
+            "attachment_id",
+            "which attached image to edit (the id shown in the message's file list); omit to edit the most recent image",
+            false,
+        ),
     ];
     reg.register(ToolExecution {
         id: "image_edit",
@@ -65,10 +70,16 @@ async fn run_edit(
         .as_str()
         .and_then(|s| (!s.is_empty()).then(|| s.to_string()));
 
-    // The image to edit is this turn's attachment (in-memory).
+    // The image to edit is this turn's attachment (in-memory). If the model named
+    // a specific attachment_id, target that exact image; otherwise the first image.
+    let wanted_id = args
+        .get("attachment_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let image = attachments
         .iter()
-        .find(|a| a.mime.starts_with("image/"))
+        .find(|a| a.mime.starts_with("image/") && wanted_id.map(|id| a.id == id).unwrap_or(true))
         .ok_or_else(|| {
             ToolError::unavailable("No image is attached to edit. Attach an image and try again.")
         })?;

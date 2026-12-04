@@ -6,6 +6,7 @@ import { Composer, type PendingAttachment } from '../components/Composer'
 import { MessageBubble } from '../components/MessageBubble'
 import { Sidebar } from '../components/Sidebar'
 import { UpdateBanner } from '../components/UpdateBanner'
+import { registerBackHandler } from '../lib/androidBack'
 import { SettingsModal } from '../components/SettingsModal'
 import { MigrationModal } from '../components/MigrationModal'
 import { ImageLightbox } from '../components/ImageLightbox'
@@ -247,6 +248,22 @@ export function ChatPageLocal() {
   /** Skeleton-loading flags for initial sidebar hydration and chat switches. */
   const [loadingConversations, setLoadingConversations] = useState(true)
   const [loadingMessages, setLoadingMessages] = useState(false)
+
+  // Android hardware Back closes the topmost overlay instead of leaving the app.
+  // Registered highest-priority overlay first so Back unwinds them in order.
+  useEffect(() => {
+    const closers: Array<[boolean, () => void]> = [
+      [!!viewingSubagent, () => setViewingSubagent(null)],
+      [!!previewingDoc, () => setPreviewingDoc(null)],
+      [!!lightbox, () => setLightbox(null)],
+      [!!editingDoc, () => setEditingDoc(null)],
+      [showProject, () => setShowProject(false)],
+      [showSettings, () => setShowSettings(false)],
+    ]
+    const open = closers.find(([isOpen]) => isOpen)
+    if (!open) return
+    return registerBackHandler(open[1])
+  }, [viewingSubagent, previewingDoc, lightbox, editingDoc, showProject, showSettings])
 
   const refreshDocs = useCallback(async (convId: string | null) => {
     if (!convId) {
@@ -1277,6 +1294,13 @@ export function ChatPageLocal() {
         }
       }
     }
+
+    // Assign a stable id to every attachment forwarded this turn so the model can
+    // name a specific file in view_attachment and in the image/edit tools.
+    forwardedAttachments = forwardedAttachments.map((a, i) => ({
+      ...a,
+      id: a.id && a.id.trim() ? a.id : `att-${i + 1}`,
+    }))
 
     const cancelFn = inferChat(
       convId,

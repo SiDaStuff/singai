@@ -8,6 +8,36 @@ import { LocalStoragePane } from './LocalStoragePane'
 import { UsageSection } from './UsageSection'
 import { PERSONALITY_OPTIONS } from '../lib/personalities'
 
+/** Common languages for the "assistant always replies in this language" setting.
+ *  The value is a short BCP-47-ish tag the backend stores + injects into the
+ *  prompt. */
+const LANGUAGE_OPTIONS: { value: string; label: string }[] = [
+  { value: 'en', label: 'English' },
+  { value: 'es', label: 'Español (Spanish)' },
+  { value: 'fr', label: 'Français (French)' },
+  { value: 'de', label: 'Deutsch (German)' },
+  { value: 'pt', label: 'Português (Portuguese)' },
+  { value: 'it', label: 'Italiano (Italian)' },
+  { value: 'nl', label: 'Nederlands (Dutch)' },
+  { value: 'ru', label: 'Русский (Russian)' },
+  { value: 'pl', label: 'Polski (Polish)' },
+  { value: 'tr', label: 'Türkçe (Turkish)' },
+  { value: 'ar', label: 'العربية (Arabic)' },
+  { value: 'hi', label: 'हिन्दी (Hindi)' },
+  { value: 'bn', label: 'বাংলা (Bengali)' },
+  { value: 'ur', label: 'اردو (Urdu)' },
+  { value: 'zh-Hans', label: '中文（简体）(Chinese Simplified)' },
+  { value: 'zh-Hant', label: '中文（繁體）(Chinese Traditional)' },
+  { value: 'ja', label: '日本語 (Japanese)' },
+  { value: 'ko', label: '한국어 (Korean)' },
+  { value: 'vi', label: 'Tiếng Việt (Vietnamese)' },
+  { value: 'th', label: 'ไทย (Thai)' },
+  { value: 'id', label: 'Bahasa Indonesia' },
+  { value: 'he', label: 'עברית (Hebrew)' },
+  { value: 'fa', label: 'فارسی (Persian)' },
+  { value: 'sw', label: 'Kiswahili (Swahili)' },
+]
+
 // Chat appearance toggles offered in Settings (key of ChatUiPreferences).
 const CHAT_UI_OPTIONS: { key: keyof ChatUiPreferences; label: string; hint: string }[] = [
   { key: 'showTimestamps', label: 'Message timestamps', hint: 'Show when each message was sent.' },
@@ -101,7 +131,11 @@ export function SettingsModal({
     }
   }
 
-  async function savePreference(patch: { personality?: string; personalization_enabled?: boolean }) {
+  async function savePreference(patch: {
+    personality?: string
+    personalization_enabled?: boolean
+    preferred_language?: string
+  }) {
     setPrefsBusy(true)
     setPrefsError(null)
     try {
@@ -230,6 +264,27 @@ export function SettingsModal({
                 </label>
               ))}
             </div>
+          </div>
+
+          <div>
+            <div className="text-xs font-medium uppercase tracking-wide text-ink-400">
+              Language
+            </div>
+            <div className="mt-1 text-[11px] text-ink-400">
+              The assistant always replies in this language and never switches.
+            </div>
+            <select
+              value={user?.preferred_language ?? 'en'}
+              disabled={prefsBusy}
+              onChange={(e) => void savePreference({ preferred_language: e.target.value })}
+              className="mt-2 w-full rounded-lg border border-surface-3 bg-surface-0 px-3 py-1.5 text-sm text-ink-900 outline-none focus:border-brand-500"
+            >
+              {LANGUAGE_OPTIONS.map((l) => (
+                <option key={l.value} value={l.value}>
+                  {l.label}
+                </option>
+              ))}
+            </select>
           </div>
 
           <div className="flex items-start justify-between gap-3">
