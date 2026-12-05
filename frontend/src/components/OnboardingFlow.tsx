@@ -89,11 +89,14 @@ export function OnboardingFlow() {
               <p className="font-medium text-ink-900">Before you start</p>
               <p>
                 Sing AI is a private assistant. To use it you need to accept our{' '}
-                <a href="#/terms" target="_blank" rel="noreferrer" className="text-brand-600 hover:underline">
+                {/* In-app hash routes — must NOT carry target="_blank" (the Tauri
+                    shell resolves it against the webview origin and opens a broken
+                    tauri.localhost page in the system browser). */}
+                <a href="#/terms" className="text-brand-600 hover:underline">
                   Terms of Service
                 </a>{' '}
                 and{' '}
-                <a href="#/privacy" target="_blank" rel="noreferrer" className="text-brand-600 hover:underline">
+                <a href="#/privacy" className="text-brand-600 hover:underline">
                   Privacy Policy
                 </a>
                 .

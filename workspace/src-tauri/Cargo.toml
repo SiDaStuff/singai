@@ -20,6 +20,11 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
+# Content://-aware file writes for the Android save dialog; the clipboard plugin
+# powers the native image Copy (desktop — mobile clipboards cannot hold images).
+tauri-plugin-fs = "2"
+tauri-plugin-clipboard-manager = "2"
+base64 = "0.22"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

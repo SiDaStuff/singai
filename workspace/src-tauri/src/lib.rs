@@ -47,6 +47,10 @@ pub fn run() {
         // Open external links (http/https/mailto) in the OS browser / default app
         // instead of navigating the webview or doing nothing.
         .plugin(tauri_plugin_opener::init())
+        // Real OS file writes for the native save dialog (content:// on Android)
+        // and a real OS clipboard so image Copy works in the webview shell.
+        .plugin(tauri_plugin_fs::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
         .manage(WorkspaceState {
             root: Mutex::new(None),
         })
@@ -101,6 +105,8 @@ pub fn run() {
             commands::set_mcp_config,
             commands::list_mcp_tools,
             commands::call_mcp_tool,
+            commands::save_data_file,
+            commands::copy_image_to_clipboard,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Workspace");

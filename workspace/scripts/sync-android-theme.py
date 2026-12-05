@@ -21,6 +21,12 @@ icons:
   * android:statusBarColor=#FFFFFF                  -> status bar matches the app.
   * android:windowLightNavigationBar=true + navigationBarColor=#FFFFFF.
 
+ALSO patches the generated `MainActivity.kt`: the Tauri template calls
+`enableEdgeToEdge()` in `onCreate`, which RE-APPLIES edge-to-edge at runtime and
+STOMPS the theme attributes above (transparent bars, light icons following the
+SYSTEM dark mode — not the app's). Removing that call lets the theme govern the
+bars again. Without this, the theme patch alone silently does nothing.
+
 Idempotent and safe to run after every `android init` (like sync-android-*.py).
 
 Usage: python3 sync-android-theme.py [--gen-dir src-tauri/gen/android]
@@ -186,11 +192,44 @@ def main() -> int:
             file=sys.stderr,
         )
         return 1
+
+    # The generated MainActivity template calls `enableEdgeToEdge()` in
+    # onCreate, which re-applies edge-to-edge AT RUNTIME and overrides every
+    # theme attribute patched above (transparent bars; icon brightness follows
+    # the SYSTEM dark mode instead of the app). Remove the call + its import so
+    # the theme is the single source of truth.
+    main_activity = os.path.join(gen, "app/src/main/MainActivity.kt")
+    if os.path.isfile(main_activity):
+        if patch_main_activity(main_activity):
+            patched = True
+    else:
+        print(
+            f"note: MainActivity.kt not found at {main_activity} (skipping edge-to-edge removal)",
+            file=sys.stderr,
+        )
+
     print(
         "Android status bar theme patched." if patched
         else "Android status bar theme already up to date."
     )
     return 0
+
+
+def patch_main_activity(path: str) -> bool:
+    """Strip the runtime `enableEdgeToEdge()` call (and its import) from the
+    generated MainActivity.kt. Returns True when the file was modified."""
+    with open(path, "r", encoding="utf-8") as f:
+        text = f.read()
+    new_text = text.replace(
+        "import androidx.activity.enableEdgeToEdge\n", ""
+    ).replace("    enableEdgeToEdge()\n", "")
+    if new_text == text:
+        print(f"  {os.path.basename(path)}: enableEdgeToEdge already absent")
+        return False
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(new_text)
+    print(f"  {os.path.basename(path)}: removed runtime enableEdgeToEdge()")
+    return True
 
 
 if __name__ == "__main__":

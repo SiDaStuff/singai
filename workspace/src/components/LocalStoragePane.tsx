@@ -13,6 +13,7 @@ import type { LocalBackupManifest } from '../lib/storage/interface'
 import { useToast } from '../lib/toast'
 import { useConfirm } from '../lib/confirm'
 import { errorMessage } from '../lib/mutation'
+import { saveTextFile } from '../lib/nativeSave'
 
 /** Wipe the conversation-scoped stores not covered by `clearConversations`
  *  (documents, summaries, task plans, pending ask-user questions). */
@@ -55,16 +56,13 @@ export function LocalStoragePane({
     setBusy(true)
     try {
       const manifest = await exportLocalData(accountId)
-      const blob = new Blob([JSON.stringify(manifest, null, 2)], { type: 'application/json' })
-      const url = URL.createObjectURL(blob)
-      const a = document.createElement('a')
-      a.href = url
-      a.download = `sing-ai-export-${Date.now()}-${String(accountId).slice(0, 4)}.json`
-      document.body.appendChild(a)
-      a.click()
-      a.remove()
-      setTimeout(() => URL.revokeObjectURL(url), 1000)
-      toast.success('Local data exported')
+      const result = await saveTextFile(
+        JSON.stringify(manifest, null, 2),
+        `sing-ai-export-${Date.now()}-${String(accountId).slice(0, 4)}.json`,
+        'application/json',
+      )
+      if (result === 'failed') throw new Error('the export file could not be written')
+      if (result === 'saved') toast.success('Local data exported')
     } catch (e) {
       toast.error(errorMessage(e))
     } finally {

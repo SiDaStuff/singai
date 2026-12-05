@@ -42,6 +42,7 @@ import { newId, type LocalConversation, type LocalMessage, type LocalMessageAtta
 import { saveMediaContext, selectMediaForTurn, storedToAttachment } from '../lib/mediaContext'
 import { buildStickyAttachments } from '../lib/attachmentContext'
 import { messageViewCache } from '../lib/chatViewCache'
+import { saveTextFile } from '../lib/nativeSave'
 import { enableLocalToolBridge, disableLocalToolBridge, type ExecutionContract } from '../lib/localTools'
 // Desktop agent tools (Codex-style file editing + command execution).
 import { beginAgentRun, enableAgentToolBridge, disableAgentToolBridge, setApprovalResolver, setAgentSettleListener, setAgentResultListener } from '../lib/agentTools'
@@ -2747,20 +2748,12 @@ function toolErrorDetail(toolName: string, result: string): string {
 }
 
 /** Download a persisted document as a real file with its agent-chosen filename.
- *  The browser saves the raw content as-is (no server generation). MIME type is
- *  guessed from a comprehensive extension map (`fileKinds`), defaulting to
- *  text/plain for unknown text-ish kinds. */
+ *  Content is saved raw (no server generation); the MIME type is guessed from
+ *  the extension map (`fileKinds`). In the Tauri shell this routes through the
+ *  native OS save dialog (webview downloads are silent/unreliable there). */
 function downloadDocument(doc: LocalDocument): void {
   const type = mimeForExtension(doc.name, doc.kind)
-  const blob = new Blob([doc.content], { type })
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = doc.name
-  document.body.appendChild(a)
-  a.click()
-  a.remove()
-  setTimeout(() => URL.revokeObjectURL(url), 1000)
+  void saveTextFile(doc.content, doc.name, type)
 }
 
 /** Heuristic for an answer that was CUT OFF mid-stream: it ends mid-word (a trailing

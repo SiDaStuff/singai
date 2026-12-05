@@ -195,7 +195,11 @@ export function Sidebar({
                     <div className="truncate">{c.title}</div>
                   )}
                 </div>
-                <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
+                {/* Per-conversation actions are ALWAYS visible: hover-only reveal
+                    (opacity-0 group-hover:opacity-100) made them undiscoverable on
+                    touch devices (Android has no hover). Icon-only + a slightly
+                    muted tone keeps the row readable without hiding the controls. */}
+                <div className="flex shrink-0 items-center gap-0.5">
                   {onPin && (
                     <button
                       onClick={(e) => {

@@ -5,6 +5,7 @@ import remarkMath from 'remark-math'
 import rehypeKatex from 'rehype-katex'
 import 'katex/dist/katex.min.css'
 import { Check, Copy, Download, ChevronDown, ChevronUp } from 'lucide-react'
+import { saveTextFile } from '../lib/nativeSave'
 
 // Module-level plugin arrays: a NEW array each render would make react-markdown
 // re-run the whole pipeline. Stable identities let it skip unchanged processing.
@@ -45,15 +46,7 @@ function CodeBlock({
     })
   }
   const download = () => {
-    const blob = new Blob([code], { type: 'text/plain' })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = lang ? `snippet.${lang}` : 'snippet.txt'
-    document.body.appendChild(a)
-    a.click()
-    a.remove()
-    setTimeout(() => URL.revokeObjectURL(url), 1000)
+    void saveTextFile(code, lang ? `snippet.${lang}` : 'snippet.txt', 'text/plain')
   }
 
   return (

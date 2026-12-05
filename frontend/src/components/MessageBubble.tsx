@@ -9,32 +9,7 @@ import { formatRelativeTime } from '../lib/api'
 import { useChatUi } from '../lib/chatUi'
 import { formatBytes } from '../lib/attachmentLimits'
 import { useStoredImages } from '../lib/useStoredImages'
-
-/** Download a cross-origin remote image by fetching it to a blob + object URL
- *  (revoked after use). Local/data URLs use the plain `download` attribute. */
-function downloadRemote(url: string, filename: string): void {
-  // Only fetch/open http(s) or data URLs — never a model-supplied javascript:/
-  // vbscript: or other scheme (defense in depth; <img> normally blocks these).
-  if (!/^(https?:|data:|blob:)/i.test(url)) return
-  void (async () => {
-    try {
-      const res = await fetch(url, { credentials: 'omit' })
-      if (!res.ok) return
-      const blob = await res.blob()
-      const objectUrl = URL.createObjectURL(blob)
-      const a = document.createElement('a')
-      a.href = objectUrl
-      a.download = filename
-      document.body.appendChild(a)
-      a.click()
-      a.remove()
-      URL.revokeObjectURL(objectUrl)
-    } catch {
-      // Cross-origin fetch blocked (CORS) — open in a new tab instead.
-      window.open(url, '_blank', 'noopener')
-    }
-  })()
-}
+import { saveImageSource } from '../lib/nativeSave'
 
 export function AssistantAvatar({ variant = 'idle' }: { variant?: 'idle' | 'generating' }) {
   // The four-color brand mark IS the assistant avatar — rendered directly with a
@@ -315,7 +290,7 @@ function MessageBubbleInner({ message, mediaAccountId, streaming, activityGroups
             {canRegenerate && onRegenerate && (
               <button
                 onClick={onRegenerate}
-                className="inline-flex items-center gap-1 rounded p-1 text-[12px] text-ink-400 opacity-0 transition-opacity hover:bg-surface-2 hover:text-ink-500 group-hover:opacity-100"
+                className="inline-flex items-center gap-1 rounded p-1 text-[12px] text-ink-400 hover:bg-surface-2 hover:text-ink-500"
                 title="Regenerate response"
               >
                 <RefreshCw size={13} /> Try again
@@ -425,21 +400,18 @@ function MessageBubbleInner({ message, mediaAccountId, streaming, activityGroups
                       {label.text}
                     </figcaption>
                   )}
-                  <div className="absolute bottom-2 right-2 flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100">
-                    <a
-                      href={src}
-                      download={`sing-ai-image-${i + 1}.png`}
-                      onClick={(e) => {
-                        if (!src.startsWith('data:')) {
-                          e.preventDefault()
-                          void downloadRemote(src, `sing-ai-image-${i + 1}.png`)
-                        }
-                      }}
+                  {/* Always-visible Download control: a hover reveal never fires on
+                      touch screens (Android). Positioned over the image so it does
+                      not add layout height. */}
+                  <div className="absolute bottom-2 right-2 flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => void saveImageSource(src, `sing-ai-image-${i + 1}.png`)}
                       className="rounded-md bg-black/60 px-2 py-1 text-[11px] font-medium text-white hover:bg-black/75"
                       title="Download"
                     >
                       Download
-                    </a>
+                    </button>
                   </div>
                 </figure>
               )

@@ -841,3 +841,121 @@ pub async fn call_mcp_tool(
     let mut mgr = st.manager.lock().unwrap();
     crate::mcp::call(&mut mgr, &server, &tool, args)
 }
+
+// ---------------------------------------------------------------------------
+// Native save / clipboard bridge.
+//
+// The webview's own download and image-copy paths are unreliable in a Tauri
+// shell: `a[download]` clicks hit wry's silent download handler (WebView2
+// downloads with no UI, so buttons appear dead), `window.open` fallbacks are
+// denied outright, and Android's WebView cannot write images to the async
+// clipboard. These two commands give the frontend a real OS save dialog and a
+// real OS clipboard write. They receive data, not paths — no filesystem scope
+// is involved; the user picks the destination in the dialog.
+
+/// Base64-decode helper. `base64` is already in the dependency tree.
+fn decode_base64(data: &str) -> Result<Vec<u8>, String> {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD
+        .decode(data.trim())
+        .map_err(|e| format!("invalid base64 payload: {e}"))
+}
+
+/// Show the OS save dialog for `file_name` and write the decoded payload to the
+/// chosen location. Returns `Ok(true)` when saved, `Ok(false)` when the user
+/// cancelled the dialog.
+///
+/// The dialog result is kept as a `tauri_plugin_fs::FilePath` (NOT converted to
+/// a path): on Android `ACTION_CREATE_DOCUMENT` yields a `content://` URI which
+/// has no filesystem path, so the write goes through the fs plugin — its Android
+/// side resolves content URIs, its desktop side is a plain file write.
+#[tauri::command]
+pub async fn save_data_file(
+    app: tauri::AppHandle,
+    file_name: String,
+    data_base64: String,
+) -> Result<bool, String> {
+    use tauri_plugin_fs::FilePath;
+
+    let bytes = decode_base64(&data_base64)?;
+
+    // Dialog + IO must not run on the main thread (dialogs deadlock there on
+    // desktop); keep the wait bounded and cancellable.
+    let handle = app.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || -> Result<bool, String> {
+        use tauri_plugin_dialog::DialogExt;
+        use tauri_plugin_fs::FsExt;
+        use std::io::Write;
+
+        let (tx, rx) = std::sync::mpsc::channel::<Option<FilePath>>();
+        let file_name_for_cb = file_name.clone();
+        handle
+            .dialog()
+            .file()
+            .add_filter("All files", &["*"])
+            .set_file_name(file_name_for_cb)
+            .save_file(move |file_path| {
+                let _ = tx.send(file_path);
+            });
+
+        let picked = rx
+            .recv_timeout(std::time::Duration::from_secs(600))
+            .map_err(|_| "save dialog closed".to_string())?;
+        let Some(path) = picked else {
+            return Ok(false); // user cancelled
+        };
+
+        let mut opts = tauri_plugin_fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        let mut file = handle
+            .fs()
+            .open(path, opts)
+            .map_err(|e| format!("cannot open the chosen file: {e}"))?;
+        file.write_all(&bytes)
+            .map_err(|e| format!("cannot write the file: {e}"))?;
+        file.flush()
+            .map_err(|e| format!("cannot finish writing the file: {e}"))?;
+        Ok(true)
+    })
+    .await
+    .map_err(|e| format!("save task failed: {e}"))?;
+    result
+}
+
+/// Copy a raw RGBA image to the OS clipboard (desktop). Android/iOS clipboards
+/// cannot hold images, so mobile returns the explicit "not supported" error the
+/// frontend maps to an explanatory toast.
+#[tauri::command]
+pub async fn copy_image_to_clipboard(
+    app: tauri::AppHandle,
+    rgba: String,
+    width: u32,
+    height: u32,
+) -> Result<(), String> {
+    // Canvas-produced RGBA for an N×N image must be exactly N*N*4 bytes.
+    let bytes = decode_base64(&rgba)?;
+    let expected = (width as usize) * (height as usize) * 4;
+    if bytes.len() != expected {
+        return Err(format!(
+            "image payload is {} bytes but {}x{} RGBA is {} bytes",
+            bytes.len(),
+            width,
+            height,
+            expected
+        ));
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (&app, &bytes);
+        Err("the system clipboard cannot hold images on this device".to_string())
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        use tauri_plugin_clipboard_manager::ClipboardExt;
+        let image = tauri::image::Image::new_owned(bytes, width, height);
+        app.clipboard()
+            .write_image(&image)
+            .map_err(|e| format!("cannot write to the clipboard: {e}"))
+    }
+}
