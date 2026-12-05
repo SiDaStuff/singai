@@ -54,7 +54,7 @@ export async function runningVersion(): Promise<string> {
     if (cached) return cached
   }
   // Mirrored from package.json / tauri.conf.json. Keep in sync on bump.
-  return '0.1.2'
+  return '0.1.3'
 }
 
 function readStored(): StoredResult | null {
@@ -144,13 +144,13 @@ function shouldRecheck(stored: StoredResult | null): boolean {
  * and simply report "no update".
  */
 export function useUpdateCheck(enabled = true): { info: UpdateInfo; check: () => Promise<void> } {
-  const [running, setRunning] = useState('0.1.2')
+  const [running, setRunning] = useState('0.1.3')
   const [info, setInfo] = useState<UpdateInfo>({
     available: false,
     latestVersion: '',
     downloadUrl: '',
     notes: '',
-    runningVersion: '0.1.2',
+    runningVersion: '0.1.3',
   })
   const mounted = useRef(true)
   useEffect(() => {
@@ -170,13 +170,13 @@ export function useUpdateCheck(enabled = true): { info: UpdateInfo; check: () =>
     // running version hasn't changed since), surface it immediately rather than
     // re-fetching — we only want a network round-trip when needed.
     if (!shouldRecheck(stored)) {
-      if (stored && isNewer(stored.latestVersion, rv || '0.1.2')) {
+      if (stored && isNewer(stored.latestVersion, rv || '0.1.3')) {
         setInfo({
           available: true,
           latestVersion: stored.latestVersion,
           downloadUrl: stored.url,
           notes: stored.notes,
-          runningVersion: rv || '0.1.2',
+          runningVersion: rv || '0.1.3',
         })
       }
       return
@@ -188,13 +188,13 @@ export function useUpdateCheck(enabled = true): { info: UpdateInfo; check: () =>
       const { url } = pickPlatform(cfg, platform)
       writeStored({ latestVersion: latest, url, notes: cfg.notes ?? '', checkedAt: Date.now() })
       if (!mounted.current) return
-      const available = Boolean(latest) && isNewer(latest, rv || '0.1.2')
+      const available = Boolean(latest) && isNewer(latest, rv || '0.1.3')
       setInfo({
         available,
         latestVersion: latest,
         downloadUrl: available ? url : '',
         notes: available ? (cfg.notes ?? '') : '',
-        runningVersion: rv || '0.1.2',
+        runningVersion: rv || '0.1.3',
       })
     } catch {
       // Network/other failure: stay quiet; the next call re-checks.
