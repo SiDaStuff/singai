@@ -1,20 +1,38 @@
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { defineConfig } from 'vitest/config'
 
 // Sing AI frontend build configuration.
 // In development, API requests are proxied to the local Axum backend.
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
+
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   // Desktop regression tests import workspace modules; keep hooks and the test
   // renderer on one React instance despite the desktop's separate dependencies.
-  resolve: { dedupe: ['react', 'react-dom', 'lucide-react'] },
+  resolve: {
+    dedupe: ['react', 'react-dom', 'lucide-react'],
+    alias: [
+      // lucide-react's barrel re-exports ALL ~1400 icons as one eager module,
+      // which becomes the app's single largest JS chunk. Resolve it to
+      // src/lib/icons.ts, which re-exports only the icons this app uses via
+      // direct per-icon paths (lucide-react/dist/esm/icons/*.js). Identical
+      // component APIs; the browser only downloads the icons that are used.
+      //
+      // A RegExp anchored to the EXACT package name is required: a string
+      // ind matches only as a literal prefix, and a bare string would also
+      // rewrite the deeper lucide-react/dist/esm/icons/... specifiers used
+      // by icons.ts itself.
+      { find: /^lucide-react$/, replacement: path.resolve(__dirname, 'src/lib/icons.ts') },
+    ],
+  },
   optimizeDeps: {
     include: [
       'react',
       'react-dom',
       'react-dom/client',
-      'lucide-react',
       'idb',
       'react-markdown',
       'remark-gfm',

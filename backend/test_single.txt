@@ -1,0 +1,1619 @@
+﻿cargo :     Finished `test` profile [unoptimized + debuginfo] target(s) in 0.44s
+At line:1 char:13
++ cd backend; cargo test --test api model_driven_tool_loop_executes_cal ...
++             ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (    Finished `t...get(s) in 0.44s:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+     Running tests\api.rs (target\debug\build\sing-ai-backend/6495405494f5dc68\out\api-6495405494f5dc68.exe)
+
+running 1 test
+
+thread 'model_driven_tool_loop_executes_calculator_and_answers' (668) panicked at tests\api.rs:2887:5:
+expected a terminal done event; got: event: thinking
+data: Let me think about your request.
+data: 
+data: IΓÇÖll a
+
+event: thinking
+data: ddress ΓÇ£Please compute (2 + 3) * 4 for m
+
+event: thinking
+data: e.ΓÇ¥ step by step, keep the reply concise
+
+event: thinking
+data: , and present it cleanly.
+data: 
+data: (IΓÇÖm the Sing
+
+event: thinking
+data:  AI mock assistant streaming my reasonin
+
+event: thinking
+data: g before the answer.)
+
+event: tool
+data: {"args":{"expression":"(2 + 3) * 4"},"id":"call_mock_calc","name":"calculator","status":"start"}
+
+event: tool
+data: {"args":{"expression":"(2 + 3) * 
+4"},"display_result":null,"id":"call_mock_calc","name":"calculator","result":"{\"expression\":\"(2 + 3) * 
+4\",\"result\":20.0}","status":"success"}
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: IΓÇÖll a
+
+event: thinking
+data: ddress ΓÇ£Please compute (2 + 3) * 4 for m
+
+event: thinking
+data: e.ΓÇ¥ step by step, keep the reply concise
+
+event: thinking
+data: , and present it cleanly.
+data: 
+data: (IΓÇÖm the Sing
+
+event: thinking
+data:  AI mock assistant streaming my reasonin
+
+event: thinking
+data: g before the answer.)
+
+event: delta
+data: The calculation result is **{"expression
+
+event: delta
+data: ":"(2 + 3) * 4","result":20.0}**.
+data: 
+data: (This
+
+event: delta
+data:  answer was produced **after** the mock 
+
+event: delta
+data: model ran the calculator tool and receiv
+
+event: delta
+data: ed the result back ΓÇö the full multi-step
+
+event: delta
+data:  tool loop is working end to end.)
+
+event: activity
+data: Continuing the work
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: IΓÇÖll a
+
+event: thinking
+data: ddress ΓÇ£Please compute (2 + 3) * 4 for m
+
+event: thinking
+data: e.ΓÇ¥ step by step, keep the reply concise
+
+event: thinking
+data: , and present it cleanly.
+data: 
+data: (IΓÇÖm the Sing
+
+event: thinking
+data:  AI mock assistant streaming my reasonin
+
+event: thinking
+data: g before the answer.)
+
+event: answer_reset
+data: {}
+
+event: delta
+data: You said: Please compute (2 + 3) * 4 for
+
+event: delta
+data:  me.
+data: 
+data: This is a **simulated streaming re
+
+event: delta
+data: sponse** from the Sing AI mock provider,
+
+event: delta
+data:  running in development mode.
+data: 
+data: - Configu
+
+event: delta
+data: red model: `logfare/auto`
+data: - The streamin
+
+event: delta
+data: g pipeline, markdown rendering, code hig
+
+event: delta
+data: hlighting, stop/cancel, and copy actions
+
+event: delta
+data:  all work against data like this.
+data: 
+data: ```ru
+
+event: delta
+data: st
+data: fn hello(name: &str) -> String {
+data:     
+
+event: delta
+data: format!("Hello, {name}!")
+data: }
+data: ```
+data: 
+data: When a 
+
+event: delta
+data: real provider is authorized and configur
+
+event: delta
+data: ed, the same UI will stream live complet
+
+event: delta
+data: ions through this exact code path.
+
+event: activity
+data: Continuing the work
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: IΓÇÖll a
+
+event: thinking
+data: ddress ΓÇ£Please compute (2 + 3) * 4 for m
+
+event: thinking
+data: e.ΓÇ¥ step by step, keep the reply concise
+
+event: thinking
+data: , and present it cleanly.
+data: 
+data: (IΓÇÖm the Sing
+
+event: thinking
+data:  AI mock assistant streaming my reasonin
+
+event: thinking
+data: g before the answer.)
+
+event: answer_reset
+data: {}
+
+event: delta
+data: You said: Please compute (2 + 3) * 4 for
+
+event: delta
+data:  me.
+data: 
+data: This is a **simulated streaming re
+
+event: delta
+data: sponse** from the Sing AI mock provider,
+
+event: delta
+data:  running in development mode.
+data: 
+data: - Configu
+
+event: delta
+data: red model: `logfare/auto`
+data: - The streamin
+
+event: delta
+data: g pipeline, markdown rendering, code hig
+
+event: delta
+data: hlighting, stop/cancel, and copy actions
+
+event: delta
+data:  all work against data like this.
+data: 
+data: ```ru
+
+event: delta
+data: st
+data: fn hello(name: &str) -> String {
+data:     
+
+event: delta
+data: format!("Hello, {name}!")
+data: }
+data: ```
+data: 
+data: When a 
+
+event: delta
+data: real provider is authorized and configur
+
+event: delta
+data: ed, the same UI will stream live complet
+
+event: delta
+data: ions through this exact code path.
+
+event: activity
+data: Continuing the work
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: IΓÇÖll a
+
+event: thinking
+data: ddress ΓÇ£Please compute (2 + 3) * 4 for m
+
+event: thinking
+data: e.ΓÇ¥ step by step, keep the reply concise
+
+event: thinking
+data: , and present it cleanly.
+data: 
+data: (IΓÇÖm the Sing
+
+event: thinking
+data:  AI mock assistant streaming my reasonin
+
+event: thinking
+data: g before the answer.)
+
+event: answer_reset
+data: {}
+
+event: delta
+data: You said: Please compute (2 + 3) * 4 for
+
+event: delta
+data:  me.
+data: 
+data: This is a **simulated streaming re
+
+event: delta
+data: sponse** from the Sing AI mock provider,
+
+event: delta
+data:  running in development mode.
+data: 
+data: - Configu
+
+event: delta
+data: red model: `logfare/auto`
+data: - The streamin
+
+event: delta
+data: g pipeline, markdown rendering, code hig
+
+event: delta
+data: hlighting, stop/cancel, and copy actions
+
+event: delta
+data:  all work against data like this.
+data: 
+data: ```ru
+
+event: delta
+data: st
+data: fn hello(name: &str) -> String {
+data:     
+
+event: delta
+data: format!("Hello, {name}!")
+data: }
+data: ```
+data: 
+data: When a 
+
+event: delta
+data: real provider is authorized and configur
+
+event: delta
+data: ed, the same UI will stream live complet
+
+event: delta
+data: ions through this exact code path.
+
+event: activity
+data: Continuing the work
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: IΓÇÖll a
+
+event: thinking
+data: ddress ΓÇ£Please compute (2 + 3) * 4 for m
+
+event: thinking
+data: e.ΓÇ¥ step by step, keep the reply concise
+
+event: thinking
+data: , and present it cleanly.
+data: 
+data: (IΓÇÖm the Sing
+
+event: thinking
+data:  AI mock assistant streaming my reasonin
+
+event: thinking
+data: g before the answer.)
+
+event: answer_reset
+data: {}
+
+event: delta
+data: You said: Please compute (2 + 3) * 4 for
+
+event: delta
+data:  me.
+data: 
+data: This is a **simulated streaming re
+
+event: delta
+data: sponse** from the Sing AI mock provider,
+
+event: delta
+data:  running in development mode.
+data: 
+data: - Configu
+
+event: delta
+data: red model: `logfare/auto`
+data: - The streamin
+
+event: delta
+data: g pipeline, markdown rendering, code hig
+
+event: delta
+data: hlighting, stop/cancel, and copy actions
+
+event: delta
+data:  all work against data like this.
+data: 
+data: ```ru
+
+event: delta
+data: st
+data: fn hello(name: &str) -> String {
+data:     
+
+event: delta
+data: format!("Hello, {name}!")
+data: }
+data: ```
+data: 
+data: When a 
+
+event: delta
+data: real provider is authorized and configur
+
+event: delta
+data: ed, the same UI will stream live complet
+
+event: delta
+data: ions through this exact code path.
+
+event: activity
+data: Continuing the work
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: IΓÇÖll a
+
+event: thinking
+data: ddress ΓÇ£Please compute (2 + 3) * 4 for m
+
+event: thinking
+data: e.ΓÇ¥ step by step, keep the reply concise
+
+event: thinking
+data: , and present it cleanly.
+data: 
+data: (IΓÇÖm the Sing
+
+event: thinking
+data:  AI mock assistant streaming my reasonin
+
+event: thinking
+data: g before the answer.)
+
+event: answer_reset
+data: {}
+
+event: delta
+data: You said: Please compute (2 + 3) * 4 for
+
+event: delta
+data:  me.
+data: 
+data: This is a **simulated streaming re
+
+event: delta
+data: sponse** from the Sing AI mock provider,
+
+event: delta
+data:  running in development mode.
+data: 
+data: - Configu
+
+event: delta
+data: red model: `logfare/auto`
+data: - The streamin
+
+event: delta
+data: g pipeline, markdown rendering, code hig
+
+event: delta
+data: hlighting, stop/cancel, and copy actions
+
+event: delta
+data:  all work against data like this.
+data: 
+data: ```ru
+
+event: delta
+data: st
+data: fn hello(name: &str) -> String {
+data:     
+
+event: delta
+data: format!("Hello, {name}!")
+data: }
+data: ```
+data: 
+data: When a 
+
+event: delta
+data: real provider is authorized and configur
+
+event: delta
+data: ed, the same UI will stream live complet
+
+event: delta
+data: ions through this exact code path.
+
+event: activity
+data: Continuing the work
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: IΓÇÖll a
+
+event: thinking
+data: ddress ΓÇ£Please compute (2 + 3) * 4 for m
+
+event: thinking
+data: e.ΓÇ¥ step by step, keep the reply concise
+
+event: thinking
+data: , and present it cleanly.
+data: 
+data: (IΓÇÖm the Sing
+
+event: thinking
+data:  AI mock assistant streaming my reasonin
+
+event: thinking
+data: g before the answer.)
+
+event: answer_reset
+data: {}
+
+event: delta
+data: You said: Please compute (2 + 3) * 4 for
+
+event: delta
+data:  me.
+data: 
+data: This is a **simulated streaming re
+
+event: delta
+data: sponse** from the Sing AI mock provider,
+
+event: delta
+data:  running in development mode.
+data: 
+data: - Configu
+
+event: delta
+data: red model: `logfare/auto`
+data: - The streamin
+
+event: delta
+data: g pipeline, markdown rendering, code hig
+
+event: delta
+data: hlighting, stop/cancel, and copy actions
+
+event: delta
+data:  all work against data like this.
+data: 
+data: ```ru
+
+event: delta
+data: st
+data: fn hello(name: &str) -> String {
+data:     
+
+event: delta
+data: format!("Hello, {name}!")
+data: }
+data: ```
+data: 
+data: When a 
+
+event: delta
+data: real provider is authorized and configur
+
+event: delta
+data: ed, the same UI will stream live complet
+
+event: delta
+data: ions through this exact code path.
+
+event: activity
+data: Continuing the work
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: IΓÇÖll a
+
+event: thinking
+data: ddress ΓÇ£Please compute (2 + 3) * 4 for m
+
+event: thinking
+data: e.ΓÇ¥ step by step, keep the reply concise
+
+event: thinking
+data: , and present it cleanly.
+data: 
+data: (IΓÇÖm the Sing
+
+event: thinking
+data:  AI mock assistant streaming my reasonin
+
+event: thinking
+data: g before the answer.)
+
+event: answer_reset
+data: {}
+
+event: delta
+data: You said: Please compute (2 + 3) * 4 for
+
+event: delta
+data:  me.
+data: 
+data: This is a **simulated streaming re
+
+event: delta
+data: sponse** from the Sing AI mock provider,
+
+event: delta
+data:  running in development mode.
+data: 
+data: - Configu
+
+event: delta
+data: red model: `logfare/auto`
+data: - The streamin
+
+event: delta
+data: g pipeline, markdown rendering, code hig
+
+event: delta
+data: hlighting, stop/cancel, and copy actions
+
+event: delta
+data:  all work against data like this.
+data: 
+data: ```ru
+
+event: delta
+data: st
+data: fn hello(name: &str) -> String {
+data:     
+
+event: delta
+data: format!("Hello, {name}!")
+data: }
+data: ```
+data: 
+data: When a 
+
+event: delta
+data: real provider is authorized and configur
+
+event: delta
+data: ed, the same UI will stream live complet
+
+event: delta
+data: ions through this exact code path.
+
+event: activity
+data: Continuing the work
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: IΓÇÖll a
+
+event: thinking
+data: ddress ΓÇ£Please compute (2 + 3) * 4 for m
+
+event: thinking
+data: e.ΓÇ¥ step by step, keep the reply concise
+
+event: thinking
+data: , and present it cleanly.
+data: 
+data: (IΓÇÖm the Sing
+
+event: thinking
+data:  AI mock assistant streaming my reasonin
+
+event: thinking
+data: g before the answer.)
+
+event: answer_reset
+data: {}
+
+event: delta
+data: You said: Please compute (2 + 3) * 4 for
+
+event: delta
+data:  me.
+data: 
+data: This is a **simulated streaming re
+
+event: delta
+data: sponse** from the Sing AI mock provider,
+
+event: delta
+data:  running in development mode.
+data: 
+data: - Configu
+
+event: delta
+data: red model: `logfare/auto`
+data: - The streamin
+
+event: delta
+data: g pipeline, markdown rendering, code hig
+
+event: delta
+data: hlighting, stop/cancel, and copy actions
+
+event: delta
+data:  all work against data like this.
+data: 
+data: ```ru
+
+event: delta
+data: st
+data: fn hello(name: &str) -> String {
+data:     
+
+event: delta
+data: format!("Hello, {name}!")
+data: }
+data: ```
+data: 
+data: When a 
+
+event: delta
+data: real provider is authorized and configur
+
+event: delta
+data: ed, the same UI will stream live complet
+
+event: delta
+data: ions through this exact code path.
+
+event: activity
+data: Continuing the work
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: IΓÇÖll a
+
+event: thinking
+data: ddress ΓÇ£Please compute (2 + 3) * 4 for m
+
+event: thinking
+data: e.ΓÇ¥ step by step, keep the reply concise
+
+event: thinking
+data: , and present it cleanly.
+data: 
+data: (IΓÇÖm the Sing
+
+event: thinking
+data:  AI mock assistant streaming my reasonin
+
+event: thinking
+data: g before the answer.)
+
+event: answer_reset
+data: {}
+
+event: delta
+data: You said: Please compute (2 + 3) * 4 for
+
+event: delta
+data:  me.
+data: 
+data: This is a **simulated streaming re
+
+event: delta
+data: sponse** from the Sing AI mock provider,
+
+event: delta
+data:  running in development mode.
+data: 
+data: - Configu
+
+event: delta
+data: red model: `logfare/auto`
+data: - The streamin
+
+event: delta
+data: g pipeline, markdown rendering, code hig
+
+event: delta
+data: hlighting, stop/cancel, and copy actions
+
+event: delta
+data:  all work against data like this.
+data: 
+data: ```ru
+
+event: delta
+data: st
+data: fn hello(name: &str) -> String {
+data:     
+
+event: delta
+data: format!("Hello, {name}!")
+data: }
+data: ```
+data: 
+data: When a 
+
+event: delta
+data: real provider is authorized and configur
+
+event: delta
+data: ed, the same UI will stream live complet
+
+event: delta
+data: ions through this exact code path.
+
+event: activity
+data: Continuing the work
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: IΓÇÖll a
+
+event: thinking
+data: ddress ΓÇ£Please compute (2 + 3) * 4 for m
+
+event: thinking
+data: e.ΓÇ¥ step by step, keep the reply concise
+
+event: thinking
+data: , and present it cleanly.
+data: 
+data: (IΓÇÖm the Sing
+
+event: thinking
+data:  AI mock assistant streaming my reasonin
+
+event: thinking
+data: g before the answer.)
+
+event: answer_reset
+data: {}
+
+event: delta
+data: You said: Please compute (2 + 3) * 4 for
+
+event: delta
+data:  me.
+data: 
+data: This is a **simulated streaming re
+
+event: delta
+data: sponse** from the Sing AI mock provider,
+
+event: delta
+data:  running in development mode.
+data: 
+data: - Configu
+
+event: delta
+data: red model: `logfare/auto`
+data: - The streamin
+
+event: delta
+data: g pipeline, markdown rendering, code hig
+
+event: delta
+data: hlighting, stop/cancel, and copy actions
+
+event: delta
+data:  all work against data like this.
+data: 
+data: ```ru
+
+event: delta
+data: st
+data: fn hello(name: &str) -> String {
+data:     
+
+event: delta
+data: format!("Hello, {name}!")
+data: }
+data: ```
+data: 
+data: When a 
+
+event: delta
+data: real provider is authorized and configur
+
+event: delta
+data: ed, the same UI will stream live complet
+
+event: delta
+data: ions through this exact code path.
+
+event: activity
+data: Continuing the work
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: IΓÇÖll a
+
+event: thinking
+data: ddress ΓÇ£Please compute (2 + 3) * 4 for m
+
+event: thinking
+data: e.ΓÇ¥ step by step, keep the reply concise
+
+event: thinking
+data: , and present it cleanly.
+data: 
+data: (IΓÇÖm the Sing
+
+event: thinking
+data:  AI mock assistant streaming my reasonin
+
+event: thinking
+data: g before the answer.)
+
+event: answer_reset
+data: {}
+
+event: delta
+data: You said: Please compute (2 + 3) * 4 for
+
+event: delta
+data:  me.
+data: 
+data: This is a **simulated streaming re
+
+event: delta
+data: sponse** from the Sing AI mock provider,
+
+event: delta
+data:  running in development mode.
+data: 
+data: - Configu
+
+event: delta
+data: red model: `logfare/auto`
+data: - The streamin
+
+event: delta
+data: g pipeline, markdown rendering, code hig
+
+event: delta
+data: hlighting, stop/cancel, and copy actions
+
+event: delta
+data:  all work against data like this.
+data: 
+data: ```ru
+
+event: delta
+data: st
+data: fn hello(name: &str) -> String {
+data:     
+
+event: delta
+data: format!("Hello, {name}!")
+data: }
+data: ```
+data: 
+data: When a 
+
+event: delta
+data: real provider is authorized and configur
+
+event: delta
+data: ed, the same UI will stream live complet
+
+event: delta
+data: ions through this exact code path.
+
+event: activity
+data: Continuing the work
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: IΓÇÖll a
+
+event: thinking
+data: ddress ΓÇ£Please compute (2 + 3) * 4 for m
+
+event: thinking
+data: e.ΓÇ¥ step by step, keep the reply concise
+
+event: thinking
+data: , and present it cleanly.
+data: 
+data: (IΓÇÖm the Sing
+
+event: thinking
+data:  AI mock assistant streaming my reasonin
+
+event: thinking
+data: g before the answer.)
+
+event: answer_reset
+data: {}
+
+event: delta
+data: You said: Please compute (2 + 3) * 4 for
+
+event: delta
+data:  me.
+data: 
+data: This is a **simulated streaming re
+
+event: delta
+data: sponse** from the Sing AI mock provider,
+
+event: delta
+data:  running in development mode.
+data: 
+data: - Configu
+
+event: delta
+data: red model: `logfare/auto`
+data: - The streamin
+
+event: delta
+data: g pipeline, markdown rendering, code hig
+
+event: delta
+data: hlighting, stop/cancel, and copy actions
+
+event: delta
+data:  all work against data like this.
+data: 
+data: ```ru
+
+event: delta
+data: st
+data: fn hello(name: &str) -> String {
+data:     
+
+event: delta
+data: format!("Hello, {name}!")
+data: }
+data: ```
+data: 
+data: When a 
+
+event: delta
+data: real provider is authorized and configur
+
+event: delta
+data: ed, the same UI will stream live complet
+
+event: delta
+data: ions through this exact code path.
+
+event: activity
+data: Continuing the work
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: IΓÇÖll a
+
+event: thinking
+data: ddress ΓÇ£Please compute (2 + 3) * 4 for m
+
+event: thinking
+data: e.ΓÇ¥ step by step, keep the reply concise
+
+event: thinking
+data: , and present it cleanly.
+data: 
+data: (IΓÇÖm the Sing
+
+event: thinking
+data:  AI mock assistant streaming my reasonin
+
+event: thinking
+data: g before the answer.)
+
+event: answer_reset
+data: {}
+
+event: delta
+data: You said: Please compute (2 + 3) * 4 for
+
+event: delta
+data:  me.
+data: 
+data: This is a **simulated streaming re
+
+event: delta
+data: sponse** from the Sing AI mock provider,
+
+event: delta
+data:  running in development mode.
+data: 
+data: - Configu
+
+event: delta
+data: red model: `logfare/auto`
+data: - The streamin
+
+event: delta
+data: g pipeline, markdown rendering, code hig
+
+event: delta
+data: hlighting, stop/cancel, and copy actions
+
+event: delta
+data:  all work against data like this.
+data: 
+data: ```ru
+
+event: delta
+data: st
+data: fn hello(name: &str) -> String {
+data:     
+
+event: delta
+data: format!("Hello, {name}!")
+data: }
+data: ```
+data: 
+data: When a 
+
+event: delta
+data: real provider is authorized and configur
+
+event: delta
+data: ed, the same UI will stream live complet
+
+event: delta
+data: ions through this exact code path.
+
+event: activity
+data: Continuing the work
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: IΓÇÖll a
+
+event: thinking
+data: ddress ΓÇ£Please compute (2 + 3) * 4 for m
+
+event: thinking
+data: e.ΓÇ¥ step by step, keep the reply concise
+
+event: thinking
+data: , and present it cleanly.
+data: 
+data: (IΓÇÖm the Sing
+
+event: thinking
+data:  AI mock assistant streaming my reasonin
+
+event: thinking
+data: g before the answer.)
+
+event: answer_reset
+data: {}
+
+event: delta
+data: You said: Please compute (2 + 3) * 4 for
+
+event: delta
+data:  me.
+data: 
+data: This is a **simulated streaming re
+
+event: delta
+data: sponse** from the Sing AI mock provider,
+
+event: delta
+data:  running in development mode.
+data: 
+data: - Configu
+
+event: delta
+data: red model: `logfare/auto`
+data: - The streamin
+
+event: delta
+data: g pipeline, markdown rendering, code hig
+
+event: delta
+data: hlighting, stop/cancel, and copy actions
+
+event: delta
+data:  all work against data like this.
+data: 
+data: ```ru
+
+event: delta
+data: st
+data: fn hello(name: &str) -> String {
+data:     
+
+event: delta
+data: format!("Hello, {name}!")
+data: }
+data: ```
+data: 
+data: When a 
+
+event: delta
+data: real provider is authorized and configur
+
+event: delta
+data: ed, the same UI will stream live complet
+
+event: delta
+data: ions through this exact code path.
+
+event: activity
+data: Continuing the work
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: IΓÇÖll a
+
+event: thinking
+data: ddress ΓÇ£Please compute (2 + 3) * 4 for m
+
+event: thinking
+data: e.ΓÇ¥ step by step, keep the reply concise
+
+event: thinking
+data: , and present it cleanly.
+data: 
+data: (IΓÇÖm the Sing
+
+event: thinking
+data:  AI mock assistant streaming my reasonin
+
+event: thinking
+data: g before the answer.)
+
+event: answer_reset
+data: {}
+
+event: delta
+data: You said: Please compute (2 + 3) * 4 for
+
+event: delta
+data:  me.
+data: 
+data: This is a **simulated streaming re
+
+event: delta
+data: sponse** from the Sing AI mock provider,
+
+test model_driven_tool_loop_executes_calculator_and_answers ... FAILED
+
+failures:
+
+failures:
+    model_driven_tool_loop_executes_calculator_and_answers
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 91 filtered out; finished in 21.02s
+
+event: delta
+data:  running in development mode.
+data: 
+data: - Configu
+
+event: delta
+data: red model: `logfare/auto`
+data: - The streamin
+
+event: delta
+data: g pipeline, markdown rendering, code hig
+
+event: delta
+data: hlighting, stop/cancel, and copy actions
+
+event: delta
+data:  all work against data like this.
+data: 
+data: ```ru
+
+event: delta
+data: st
+data: fn hello(name: &str) -> String {
+data:     
+
+event: delta
+data: format!("Hello, {name}!")
+data: }
+data: ```
+data: 
+data: When a 
+
+event: delta
+data: real provider is authorized and configur
+
+event: delta
+data: ed, the same UI will stream live complet
+
+event: delta
+data: ions through this exact code path.
+
+event: activity
+data: Continuing the work
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: IΓÇÖll a
+
+event: thinking
+data: ddress ΓÇ£Please compute (2 + 3) * 4 for m
+
+event: thinking
+data: e.ΓÇ¥ step by step, keep the reply concise
+
+event: thinking
+data: , and present it cleanly.
+data: 
+data: (IΓÇÖm the Sing
+
+event: thinking
+data:  AI mock assistant streaming my reasonin
+
+event: thinking
+data: g before the answer.)
+
+event: answer_reset
+data: {}
+
+event: delta
+data: You said: Please compute (2 + 3) * 4 for
+
+event: delta
+data:  me.
+data: 
+data: This is a **simulated streaming re
+
+event: delta
+data: sponse** from the Sing AI mock provider,
+
+event: delta
+data:  running in development mode.
+data: 
+data: - Configu
+
+event: delta
+data: red model: `logfare/auto`
+data: - The streamin
+
+event: delta
+data: g pipeline, markdown rendering, code hig
+
+event: delta
+data: hlighting, stop/cancel, and copy actions
+
+event: delta
+data:  all work against data like this.
+data: 
+data: ```ru
+
+event: delta
+data: st
+data: fn hello(name: &str) -> String {
+data:     
+
+event: delta
+data: format!("Hello, {name}!")
+data: }
+data: ```
+data: 
+data: When a 
+
+event: delta
+data: real provider is authorized and configur
+
+event: delta
+data: ed, the same UI will stream live complet
+
+event: delta
+data: ions through this exact code path.
+
+event: activity
+data: Continuing the work
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: IΓÇÖll a
+
+event: thinking
+data: ddress ΓÇ£Please compute (2 + 3) * 4 for m
+
+event: thinking
+data: e.ΓÇ¥ step by step, keep the reply concise
+
+event: thinking
+data: , and present it cleanly.
+data: 
+data: (IΓÇÖm the Sing
+
+event: thinking
+data:  AI mock assistant streaming my reasonin
+
+event: thinking
+data: g before the answer.)
+
+event: answer_reset
+data: {}
+
+event: delta
+data: You said: Please compute (2 + 3) * 4 for
+
+event: delta
+data:  me.
+data: 
+data: This is a **simulated streaming re
+
+event: delta
+data: sponse** from the Sing AI mock provider,
+
+event: delta
+data:  running in development mode.
+data: 
+data: - Configu
+
+event: delta
+data: red model: `logfare/auto`
+data: - The streamin
+
+event: delta
+data: g pipeline, markdown rendering, code hig
+
+event: delta
+data: hlighting, stop/cancel, and copy actions
+
+event: delta
+data:  all work against data like this.
+data: 
+data: ```ru
+
+event: delta
+data: st
+data: fn hello(name: &str) -> String {
+data:     
+
+event: delta
+data: format!("Hello, {name}!")
+data: }
+data: ```
+data: 
+data: When a 
+
+event: delta
+data: real provider is authorized and configur
+
+event: delta
+data: ed, the same UI will stream live complet
+
+event: delta
+data: ions through this exact code path.
+
+event: activity
+data: Continuing the work
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: IΓÇÖll a
+
+event: thinking
+data: ddress ΓÇ£Please compute (2 + 3) * 4 for m
+
+event: thinking
+data: e.ΓÇ¥ step by step, keep the reply concise
+
+event: thinking
+data: , and present it cleanly.
+data: 
+data: (IΓÇÖm the Sing
+
+event: thinking
+data:  AI mock assistant streaming my reasonin
+
+event: thinking
+data: g before the answer.)
+
+event: answer_reset
+data: {}
+
+event: delta
+data: You said: Please compute (2 + 3) * 4 for
+
+event: delta
+data:  me.
+data: 
+data: This is a **simulated streaming re
+
+event: delta
+data: sponse** from the Sing AI mock provider,
+
+event: delta
+data:  running in development mode.
+data: 
+data: - Configu
+
+event: delta
+data: red model: `logfare/auto`
+data: - The streamin
+
+event: delta
+data: g pipeline, markdown rendering, code hig
+
+event: delta
+data: hlighting, stop/cancel, and copy actions
+
+event: delta
+data:  all work against data like this.
+data: 
+data: ```ru
+
+event: delta
+data: st
+data: fn hello(name: &str) -> String {
+data:     
+
+event: delta
+data: format!("Hello, {name}!")
+data: }
+data: ```
+data: 
+data: When a 
+
+event: delta
+data: real provider is authorized and configur
+
+event: delta
+data: ed, the same UI will stream live complet
+
+event: delta
+data: ions through this exact code path.
+
+event: activity
+data: Continuing the work
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: IΓÇÖll a
+
+event: thinking
+data: ddress ΓÇ£Please compute (2 + 3) * 4 for m
+
+event: thinking
+data: e.ΓÇ¥ step by step, keep the reply concise
+
+event: thinking
+data: , and present it cleanly.
+data: 
+data: (IΓÇÖm the Sing
+
+event: thinking
+data:  AI mock assistant streaming my reasonin
+
+event: thinking
+data: g before the answer.)
+
+event: answer_reset
+data: {}
+
+event: delta
+data: You said: Please compute (2 + 3) * 4 for
+
+event: delta
+data:  me.
+data: 
+data: This is a **simulated streaming re
+
+event: delta
+data: sponse** from the Sing AI mock provider,
+
+event: delta
+data:  running in development mode.
+data: 
+data: - Configu
+
+event: delta
+data: red model: `logfare/auto`
+data: - The streamin
+
+event: delta
+data: g pipeline, markdown rendering, code hig
+
+event: delta
+data: hlighting, stop/cancel, and copy actions
+
+event: delta
+data:  all work against data like this.
+data: 
+data: ```ru
+
+event: delta
+data: st
+data: fn hello(name: &str) -> String {
+data:     
+
+event: delta
+data: format!("Hello, {name}!")
+data: }
+data: ```
+data: 
+data: When a 
+
+event: delta
+data: real provider is authorized and configur
+
+event: delta
+data: ed, the same UI will stream live complet
+
+event: delta
+data: ions through this exact code path.
+
+event: activity
+data: Continuing the work
+
+
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+error: test failed, to rerun pass `--test api`

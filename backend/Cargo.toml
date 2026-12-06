@@ -51,6 +51,9 @@ futures = "0.3"
 url = "2"
 mime = "0.3"
 percent-encoding = "2"
+# Document text extraction (pure Rust, in-memory, bounded)
+zip = { version = "2", default-features = false, features = ["deflate", "deflate64"] }
+flate2 = "1"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

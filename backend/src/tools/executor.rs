@@ -62,6 +62,14 @@ pub async fn run_tool_call(
 /// calling. Only tools the user is permitted to use are included.
 pub async fn permitted_schemas(registry: &ToolRegistry, ctx: &ToolContext) -> Vec<(String, Value)> {
     let mut out = Vec::new();
+    // The exclusive `end_turn` control signal is the model's own finality
+    // declaration. It is not a user-gated capability: a tool-capable model must
+    // always be able to call it to end its turn (the loop intercepts it and
+    // never executes it as a normal tool). It is always included when the
+    // registry has it.
+    if let Some(schema) = registry.schema(crate::tools::definitions::end_turn::END_TURN_TOOL) {
+        out.push((crate::tools::definitions::end_turn::END_TURN_TOOL.to_string(), schema));
+    }
     for def in registry.definitions() {
         let exists = registry.exists(def.id);
         let enabled = registry
@@ -76,6 +84,9 @@ pub async fn permitted_schemas(registry: &ToolRegistry, ctx: &ToolContext) -> Ve
         // gets "not configured", and wastes a turn. web_search needs a Tavily key;
         // weather always works (Open-Meteo needs no key) so it is not gated.
         if def.id == "web_search" && !web_search_configured(ctx) {
+            continue;
+        }
+        if def.id == "search_attachments" && !search_attachments_configured(ctx).await {
             continue;
         }
         if let Ok(true) =
@@ -98,4 +109,10 @@ fn web_search_configured(ctx: &ToolContext) -> bool {
         .api_key
         .as_deref()
         .is_some_and(|k| !k.trim().is_empty())
+}
+
+/// Whether the embedding pipeline is configured (the admin-set embedding model
+/// + key in app_config). Reads the DB since the admin can change it at runtime.
+async fn search_attachments_configured(ctx: &ToolContext) -> bool {
+    crate::embedding::embedding_configured(&ctx.db, &ctx.config).await
 }

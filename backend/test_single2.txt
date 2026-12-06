@@ -1,0 +1,248 @@
+﻿cargo :    Compiling sing-ai-backend v0.1.0 (C:\Users\silas\Downloads\singai\backend)
+At line:1 char:13
++ cd backend; cargo test --test api model_driven_tool_loop_executes_cal ...
++             ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (   Compiling si...singai\backend):String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+error: linking with `link.exe` failed: exit code: 1104
+  |
+  = note: "C:\\Program Files\\Microsoft Visual 
+Studio\\18\\Community\\VC\\Tools\\MSVC\\14.50.35717\\bin\\HostX64\\x64\\link.exe" "/NOLOGO" "C:\\Users\\silas\\Download
+s\\singai\\backend\\target\\debug\\build\\sing-ai-backend/6495405494f5dc68\\out\\rustcjQnRqb\\symbols.o" "<148 object 
+files omitted>" 
+"<sysroot>\\lib\\rustlib\\x86_64-pc-windows-msvc\\lib/{libtest-*,libgetopts-*,librustc_std_workspace_std-*}.rlib" "C:\\
+Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\sing-ai-backend\\738c482517d4de24\\out/libsing_ai_backe
+nd-738c482517d4de24.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\zip/2179e7dd8effb0d0\\ou
+t/libzip-2179e7dd8effb0d0.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\deflate64/27b7d2f2
+baff380e\\out/libdeflate64-27b7d2f2baff380e.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\
+zopfli/ad51506fc02e015e\\out/libzopfli-ad51506fc02e015e.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\de
+bug\\build\\bumpalo/841919f8b6a5e0ce\\out/libbumpalo-841919f8b6a5e0ce.rlib" "C:\\Users\\silas\\Downloads\\singai\\backe
+nd\\target\\debug\\build\\dotenvy/4fed3ba1e054920e\\out/libdotenvy-4fed3ba1e054920e.rlib" "C:\\Users\\silas\\Downloads\
+\singai\\backend\\target\\debug\\build\\async-stream/81a380601db4f3a7\\out/libasync_stream-81a380601db4f3a7.rlib" "C:\\
+Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\anyhow/c3c90c59f79c08e4\\out/libanyhow-c3c90c59f79c08e4
+.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\tracing-subscriber/e5eb20a33ce176b1\\out/li
+btracing_subscriber-e5eb20a33ce176b1.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\tracing
+-serde/90514af4a4a44e79\\out/libtracing_serde-90514af4a4a44e79.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\tar
+get\\debug\\build\\sharded-slab/f83d0baa351781a8\\out/libsharded_slab-f83d0baa351781a8.rlib" "C:\\Users\\silas\\Downloa
+ds\\singai\\backend\\target\\debug\\build\\lazy_static/1b4559e793036338\\out/liblazy_static-1b4559e793036338.rlib" "C:\
+\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\matchers/f778081a0e8312cb\\out/libmatchers-f778081a0e8
+312cb.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\regex-automata/0466419abad9701a\\out/l
+ibregex_automata-0466419abad9701a.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\regex-synt
+ax/b600e0d39508da6f\\out/libregex_syntax-b600e0d39508da6f.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\
+debug\\build\\nu-ansi-term/e3ce82c356351ff6\\out/libnu_ansi_term-e3ce82c356351ff6.rlib" "C:\\Users\\silas\\Downloads\\s
+ingai\\backend\\target\\debug\\build\\thread_local/82cd30a73b644e81\\out/libthread_local-82cd30a73b644e81.rlib" "C:\\Us
+ers\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\tracing-log/c295b5c2488e9838\\out/libtracing_log-c295b5c2
+488e9838.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\aes-gcm/a04a9f74d77ec7a0\\out/libae
+s_gcm-a04a9f74d77ec7a0.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\ctr/8c8ad8e2ee1187bf\
+\out/libctr-8c8ad8e2ee1187bf.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\ghash/f1ce7abd8
+fb71f60\\out/libghash-f1ce7abd8fb71f60.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\polyv
+al/ace36d5b78435cb6\\out/libpolyval-ace36d5b78435cb6.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug
+\\build\\opaque-debug/db174e56aef9754a\\out/libopaque_debug-db174e56aef9754a.rlib" "C:\\Users\\silas\\Downloads\\singai
+\\backend\\target\\debug\\build\\universal-hash/ff6435399fe08a27\\out/libuniversal_hash-ff6435399fe08a27.rlib" "C:\\Use
+rs\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\aes/143b0e4ca6160e8b\\out/libaes-143b0e4ca6160e8b.rlib" "C
+:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\cipher/55800afc52cb7e39\\out/libcipher-55800afc52cb7
+e39.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\inout/e6d95727ab25ae53\\out/libinout-e6d
+95727ab25ae53.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\aead/3b9d9813d03bcc92\\out/lib
+aead-3b9d9813d03bcc92.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\axum/7fd0dac1d308cecc\
+\out/libaxum-7fd0dac1d308cecc.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\serde_path_to_
+error/77265c94305e1049\\out/libserde_path_to_error-77265c94305e1049.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend
+\\target\\debug\\build\\matchit/1162cb954172fbb7\\out/libmatchit-1162cb954172fbb7.rlib" "C:\\Users\\silas\\Downloads\\s
+ingai\\backend\\target\\debug\\build\\axum-core/1b46893d49a6bbfa\\out/libaxum_core-1b46893d49a6bbfa.rlib" "C:\\Users\\s
+ilas\\Downloads\\singai\\backend\\target\\debug\\build\\rand/e671320513c12515\\out/librand-e671320513c12515.rlib" "C:\\
+Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\rand_chacha/9233f2d08c5015dd\\out/librand_chacha-9233f2
+d08c5015dd.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\ppv-lite86/204637c152909caa\\out/
+libppv_lite86-204637c152909caa.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\zerocopy/eb99
+85d21e3251b0\\out/libzerocopy-eb9985d21e3251b0.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\buil
+d\\argon2/f3c682b56f1712b0\\out/libargon2-f3c682b56f1712b0.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\
+\debug\\build\\blake2/d04d07c2066f5a4d\\out/libblake2-d04d07c2066f5a4d.rlib" "C:\\Users\\silas\\Downloads\\singai\\back
+end\\target\\debug\\build\\password-hash/9ee83367ee342d7b\\out/libpassword_hash-9ee83367ee342d7b.rlib" "C:\\Users\\sila
+s\\Downloads\\singai\\backend\\target\\debug\\build\\base64ct/0f8ab7a99b3e585e\\out/libbase64ct-0f8ab7a99b3e585e.rlib" 
+"C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\lettre/22cc607864ad63cb\\out/liblettre-22cc607864a
+d63cb.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\hostname/75dc4f0b7b80bc9d\\out/libhost
+name-75dc4f0b7b80bc9d.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\fastrand/acd001f699977
+3e9\\out/libfastrand-acd001f6999773e9.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\quoted
+_printable/6d3a5d9460046475\\out/libquoted_printable-6d3a5d9460046475.rlib" "C:\\Users\\silas\\Downloads\\singai\\backe
+nd\\target\\debug\\build\\nom/4efa04241f4fca95\\out/libnom-4efa04241f4fca95.rlib" "C:\\Users\\silas\\Downloads\\singai\
+\backend\\target\\debug\\build\\email-encoding/8fb76c7b56dd5130\\out/libemail_encoding-8fb76c7b56dd5130.rlib" "C:\\User
+s\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\email_address/bfc4681cd8807c1d\\out/libemail_address-bfc468
+1cd8807c1d.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\sqlx/cf3d52f9445764c4\\out/libsql
+x-cf3d52f9445764c4.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\sqlx-sqlite/5a383fc39e5a5
+f21\\out/libsqlx_sqlite-5a383fc39e5a5f21.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\flu
+me/2c690c443cb29f38\\out/libflume-2c690c443cb29f38.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\
+build\\spin/2fb368bf4ef60b7e\\out/libspin-2fb368bf4ef60b7e.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\
+\debug\\build\\futures-intrusive/b3746e30458afeb7\\out/libfutures_intrusive-b3746e30458afeb7.rlib" "C:\\Users\\silas\\D
+ownloads\\singai\\backend\\target\\debug\\build\\libsqlite3-sys/f464f7a0b010acac\\out/liblibsqlite3_sys-f464f7a0b010aca
+c.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\atoi/044d596d7b887c3a\\out/libatoi-044d596
+d7b887c3a.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\num-traits/af55e165d89c7d55\\out/l
+ibnum_traits-af55e165d89c7d55.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\sqlx-core/b2ab
+8c031a40b3ba\\out/libsqlx_core-b2ab8c031a40b3ba.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\bui
+ld\\thiserror/cb079987f23bd784\\out/libthiserror-cb079987f23bd784.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\
+target\\debug\\build\\indexmap/90a66a9ad24b2693\\out/libindexmap-90a66a9ad24b2693.rlib" "C:\\Users\\silas\\Downloads\\s
+ingai\\backend\\target\\debug\\build\\hashbrown/291195c0299f0a32\\out/libhashbrown-291195c0299f0a32.rlib" "C:\\Users\\s
+ilas\\Downloads\\singai\\backend\\target\\debug\\build\\sha2/47ada81efa83a217\\out/libsha2-47ada81efa83a217.rlib" "C:\\
+Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\cpufeatures/aeb414791b4476c5\\out/libcpufeatures-aeb414
+791b4476c5.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\digest/354bc9cc09917896\\out/libd
+igest-354bc9cc09917896.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\block-buffer/baf2d271
+fd3d3760\\out/libblock_buffer-baf2d271fd3d3760.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\buil
+d\\crypto-common/4f050c975a77efcc\\out/libcrypto_common-4f050c975a77efcc.rlib" "C:\\Users\\silas\\Downloads\\singai\\ba
+ckend\\target\\debug\\build\\generic-array/baf035139e2c9acf\\out/libgeneric_array-baf035139e2c9acf.rlib" "C:\\Users\\si
+las\\Downloads\\singai\\backend\\target\\debug\\build\\typenum/20367c5eaf97f522\\out/libtypenum-20367c5eaf97f522.rlib" 
+"C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\rand_core/4322a32b67a8488d\\out/librand_core-4322a
+32b67a8488d.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\hashlink/a989e5a0d52bd5ba\\out/l
+ibhashlink-a989e5a0d52bd5ba.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\hashbrown/c48756
+c0fb407756\\out/libhashbrown-c48756c0fb407756.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build
+\\foldhash/802a71b5eca8b337\\out/libfoldhash-802a71b5eca8b337.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\targ
+et\\debug\\build\\equivalent/817acda4f49f1f63\\out/libequivalent-817acda4f49f1f63.rlib" "C:\\Users\\silas\\Downloads\\s
+ingai\\backend\\target\\debug\\build\\allocator-api2/cf676d8ad5003439\\out/liballocator_api2-cf676d8ad5003439.rlib" "C:
+\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\time/fe7ae6bbcde83800\\out/libtime-fe7ae6bbcde83800.r
+lib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\powerfmt/48c7c2630e653b56\\out/libpowerfmt-48
+c7c2630e653b56.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\num-conv/7d23a6346529a94e\\ou
+t/libnum_conv-7d23a6346529a94e.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\deranged/b42e
+eea8e4246667\\out/libderanged-b42eeea8e4246667.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\buil
+d\\time-core/2dbeb72a4162b022\\out/libtime_core-2dbeb72a4162b022.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\t
+arget\\debug\\build\\crossbeam-queue/2a176efd4aeb2a0e\\out/libcrossbeam_queue-2a176efd4aeb2a0e.rlib" "C:\\Users\\silas\
+\Downloads\\singai\\backend\\target\\debug\\build\\crossbeam-utils/eba01d0b7b7de35b\\out/libcrossbeam_utils-eba01d0b7b7
+de35b.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\either/20264422719a116a\\out/libeither
+-20264422719a116a.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\event-listener/6e805f94115
+9ee20\\out/libevent_listener-6e805f941159ee20.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build
+\\parking/d4f5d7fa921d2110\\out/libparking-d4f5d7fa921d2110.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target
+\\debug\\build\\reqwest\\fdb33fd51984a85f\\out/libreqwest-fdb33fd51984a85f.rlib" "C:\\Users\\silas\\Downloads\\singai\\
+backend\\target\\debug\\build\\serde_urlencoded/0fbbe73a5e9e2a31\\out/libserde_urlencoded-0fbbe73a5e9e2a31.rlib" "C:\\U
+sers\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\ryu/362924c16d1e40a5\\out/libryu-362924c16d1e40a5.rlib" 
+"C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\base64/c158f9c502e5d659\\out/libbase64-c158f9c502e
+5d659.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\hyper-rustls/661bc7c7327d9458\\out/lib
+hyper_rustls-661bc7c7327d9458.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\webpki-roots/2
+b39ff220e46e796\\out/libwebpki_roots-2b39ff220e46e796.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debu
+g\\build\\tokio-rustls/e829c288c9a83875\\out/libtokio_rustls-e829c288c9a83875.rlib" "C:\\Users\\silas\\Downloads\\singa
+i\\backend\\target\\debug\\build\\rustls/434d4ea3e0052754\\out/librustls-434d4ea3e0052754.rlib" "C:\\Users\\silas\\Down
+loads\\singai\\backend\\target\\debug\\build\\subtle/45d62cbb2d902754\\out/libsubtle-45d62cbb2d902754.rlib" "C:\\Users\
+\silas\\Downloads\\singai\\backend\\target\\debug\\build\\rustls-webpki/d312ff8adb39bafc\\out/libwebpki-d312ff8adb39baf
+c.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\ring/c72ca837338600a0\\out/libring-c72ca83
+7338600a0.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\getrandom/760804a9bcf6acb0\\out/li
+bgetrandom-760804a9bcf6acb0.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\untrusted/09a35d
+10d66b4bf2\\out/libuntrusted-09a35d10d66b4bf2.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build
+\\rustls-pki-types/c8e39595b8f00b39\\out/librustls_pki_types-c8e39595b8f00b39.rlib" "C:\\Users\\silas\\Downloads\\singa
+i\\backend\\target\\debug\\build\\zeroize/ef2d939e05cb1603\\out/libzeroize-ef2d939e05cb1603.rlib" "C:\\Users\\silas\\Do
+wnloads\\singai\\backend\\target\\debug\\build\\encoding_rs/70428f6783e45e5b\\out/libencoding_rs-70428f6783e45e5b.rlib"
+ "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\simdutf8/5d7af213ebc10aab\\out/libsimdutf8-5d7af2
+13ebc10aab.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\core_detect/5206b2636f9e935b\\out
+/libcore_detect-5206b2636f9e935b.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\serde_json/
+89d727241c60ff50\\out/libserde_json-89d727241c60ff50.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug
+\\build\\zmij/4473c5315a992209\\out/libzmij-4473c5315a992209.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\targe
+t\\debug\\build\\serde/17378463233815e9\\out/libserde-17378463233815e9.rlib" "C:\\Users\\silas\\Downloads\\singai\\back
+end\\target\\debug\\build\\mime_guess/4a2d57f33fc8e336\\out/libmime_guess-4a2d57f33fc8e336.rlib" "C:\\Users\\silas\\Dow
+nloads\\singai\\backend\\target\\debug\\build\\unicase/462e71a3ac51759f\\out/libunicase-462e71a3ac51759f.rlib" "C:\\Use
+rs\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\mime/dbe7e4ea7e58d036\\out/libmime-dbe7e4ea7e58d036.rlib" 
+"C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\tower-http/27ecf92455762b24\\out/libtower_http-27e
+cf92455762b24.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\bitflags/6eb967e6348884f8\\out
+/libbitflags-6eb967e6348884f8.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\uuid/e83cbf690
+464bfb5\\out/libuuid-e83cbf690464bfb5.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\getran
+dom/682398edfeb6fc1b\\out/libgetrandom-682398edfeb6fc1b.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\de
+bug\\build\\serde_core/d12199d438a36a88\\out/libserde_core-d12199d438a36a88.rlib" "C:\\Users\\silas\\Downloads\\singai\
+\backend\\target\\debug\\build\\async-compression/2e99aa54d8ad07eb\\out/libasync_compression-2e99aa54d8ad07eb.rlib" "C:
+\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\compression-codecs/0c42167f6f45db9b\\out/libcompressi
+on_codecs-0c42167f6f45db9b.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\flate2/53777613e2
+3ef2a3\\out/libflate2-53777613e23ef2a3.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\miniz
+_oxide/85bf67f834073c6d\\out/libminiz_oxide-85bf67f834073c6d.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\targe
+t\\debug\\build\\simd-adler32/1cae9535f1e2551e\\out/libsimd_adler32-1cae9535f1e2551e.rlib" "C:\\Users\\silas\\Downloads
+\\singai\\backend\\target\\debug\\build\\crc32fast/c905dd9408ea16e6\\out/libcrc32fast-c905dd9408ea16e6.rlib" "C:\\Users
+\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\compression-core/13f16943e7e5bb8c\\out/libcompression_core-1
+3f16943e7e5bb8c.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\tower/4aed464aea308928\\out/
+libtower-4aed464aea308928.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\tower-layer/f1a0bc
+2cdcd5644d\\out/libtower_layer-f1a0bc2cdcd5644d.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\bui
+ld\\hyper-util/2c3d86625075bf71\\out/libhyper_util-2c3d86625075bf71.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend
+\\target\\debug\\build\\base64/5cfcccbae95a0061\\out/libbase64-5cfcccbae95a0061.rlib" "C:\\Users\\silas\\Downloads\\sin
+gai\\backend\\target\\debug\\build\\ipnet/45c38c6987b844fa\\out/libipnet-45c38c6987b844fa.rlib" "C:\\Users\\silas\\Down
+loads\\singai\\backend\\target\\debug\\build\\tower-service/3d7c7b0b9a331c52\\out/libtower_service-3d7c7b0b9a331c52.rli
+b" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\tracing/ad0997acb38792db\\out/libtracing-ad0997
+acb38792db.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\tracing-core/b8ae05b9b3fdcee7\\ou
+t/libtracing_core-b8ae05b9b3fdcee7.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\once_cell
+/eab454589b4b43eb\\out/libonce_cell-eab454589b4b43eb.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug
+\\build\\hyper/dd51ee85031e5fd7\\out/libhyper-dd51ee85031e5fd7.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\tar
+get\\debug\\build\\want/d70dbda2e87ce550\\out/libwant-d70dbda2e87ce550.rlib" "C:\\Users\\silas\\Downloads\\singai\\back
+end\\target\\debug\\build\\try-lock/9fb9ae6cbe91034b\\out/libtry_lock-9fb9ae6cbe91034b.rlib" "C:\\Users\\silas\\Downloa
+ds\\singai\\backend\\target\\debug\\build\\httparse/9e0500f9eafd15d8\\out/libhttparse-9e0500f9eafd15d8.rlib" "C:\\Users
+\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\httpdate/0fcfd83f0624e573\\out/libhttpdate-0fcfd83f0624e573.
+rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\atomic-waker/736f356af5fe0190\\out/libatomic
+_waker-736f356af5fe0190.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\tokio-util/a78f123b7
+f579085\\out/libtokio_util-a78f123b7f579085.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\
+tokio/74ed0d63565847a7\\out/libtokio-74ed0d63565847a7.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debu
+g\\build\\socket2/e4965c517b3c7c71\\out/libsocket2-e4965c517b3c7c71.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend
+\\target\\debug\\build\\mio/6280a79a74b72b8d\\out/libmio-6280a79a74b72b8d.rlib" "C:\\Users\\silas\\Downloads\\singai\\b
+ackend\\target\\debug\\build\\windows-sys/54092242e2debe34\\out/libwindows_sys-54092242e2debe34.rlib" "C:\\Users\\silas
+\\Downloads\\singai\\backend\\target\\debug\\build\\parking_lot/925d587f77148514\\out/libparking_lot-925d587f77148514.r
+lib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\parking_lot_core/e8dc63840c645589\\out/libpar
+king_lot_core-e8dc63840c645589.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\windows-link/
+2970197bc9f37b90\\out/libwindows_link-2970197bc9f37b90.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\deb
+ug\\build\\cfg-if/c8bd55c15862100f\\out/libcfg_if-c8bd55c15862100f.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\
+\target\\debug\\build\\lock_api/bec5e3f13f1e6398\\out/liblock_api-bec5e3f13f1e6398.rlib" "C:\\Users\\silas\\Downloads\\
+singai\\backend\\target\\debug\\build\\scopeguard/7bbfd62634c6fcab\\out/libscopeguard-7bbfd62634c6fcab.rlib" "C:\\Users
+\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\http-body-util/d170ac7aba0f2b72\\out/libhttp_body_util-d170a
+c7aba0f2b72.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\http-body/fca140f26ea3cb7a\\out/
+libhttp_body-fca140f26ea3cb7a.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\log/3240f6bd0e
+ff7093\\out/liblog-3240f6bd0eff7093.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\url/8dc4
+e0d60e3a555a\\out/liburl-8dc4e0d60e3a555a.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\id
+na/0019c9b344306c0c\\out/libidna-0019c9b344306c0c.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\b
+uild\\idna_adapter/d0d7433f36320c87\\out/libidna_adapter-d0d7433f36320c87.rlib" "C:\\Users\\silas\\Downloads\\singai\\b
+ackend\\target\\debug\\build\\icu_properties/a3da8558412dd905\\out/libicu_properties-a3da8558412dd905.rlib" "C:\\Users\
+\silas\\Downloads\\singai\\backend\\target\\debug\\build\\icu_properties_data/6049c129f363aec7\\out/libicu_properties_d
+ata-6049c129f363aec7.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\icu_normalizer/d4ec08b3
+e25c9007\\out/libicu_normalizer-d4ec08b3e25c9007.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\bu
+ild\\smallvec/08178e681bbad27d\\out/libsmallvec-08178e681bbad27d.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\t
+arget\\debug\\build\\icu_normalizer_data/418f2fa57c6429b0\\out/libicu_normalizer_data-418f2fa57c6429b0.rlib" "C:\\Users
+\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\icu_collections/2a7ddeed282df5a0\\out/libicu_collections-2a7
+ddeed282df5a0.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\utf8_iter/3d032186a392d618\\ou
+t/libutf8_iter-3d032186a392d618.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\utf_types/f3
+e78200b723bf61\\out/libutf_types-f3e78200b723bf61.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\b
+uild\\potential_utf/9ab9ffc9ace979de\\out/libpotential_utf-9ab9ffc9ace979de.rlib" "C:\\Users\\silas\\Downloads\\singai\
+\backend\\target\\debug\\build\\icu_provider/f33a738a2f5292fd\\out/libicu_provider-f33a738a2f5292fd.rlib" "C:\\Users\\s
+ilas\\Downloads\\singai\\backend\\target\\debug\\build\\icu_locale_core/127be54f1072a4c0\\out/libicu_locale_core-127be5
+4f1072a4c0.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\tinystr/d2fca29b1037a3b1\\out/lib
+tinystr-d2fca29b1037a3b1.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\litemap/34f723a005a
+519f0\\out/liblitemap-34f723a005a519f0.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\write
+able/2065c09409dcd4f6\\out/libwriteable-2065c09409dcd4f6.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\d
+ebug\\build\\zerovec/8e2849a600b25376\\out/libzerovec-8e2849a600b25376.rlib" "C:\\Users\\silas\\Downloads\\singai\\back
+end\\target\\debug\\build\\zerotrie/d5890dc9a7de1890\\out/libzerotrie-d5890dc9a7de1890.rlib" "C:\\Users\\silas\\Downloa
+ds\\singai\\backend\\target\\debug\\build\\yoke/80ae27afd7e55fb4\\out/libyoke-80ae27afd7e55fb4.rlib" "C:\\Users\\silas\
+\Downloads\\singai\\backend\\target\\debug\\build\\stable_deref_trait/26a9df4943aa0bc5\\out/libstable_deref_trait-26a9d
+f4943aa0bc5.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\zerofrom/dab0abccc280b9f6\\out/l
+ibzerofrom-dab0abccc280b9f6.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\form_urlencoded/
+26b03b01d27cad3f\\out/libform_urlencoded-26b03b01d27cad3f.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\
+debug\\build\\percent-encoding/147986d5fbff8d41\\out/libpercent_encoding-147986d5fbff8d41.rlib" "C:\\Users\\silas\\Down
+loads\\singai\\backend\\target\\debug\\build\\http/e4e0d57fa2faffa1\\out/libhttp-e4e0d57fa2faffa1.rlib" "C:\\Users\\sil
+as\\Downloads\\singai\\backend\\target\\debug\\build\\itoa/b3ce467e042e560e\\out/libitoa-b3ce467e042e560e.rlib" "C:\\Us
+ers\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\bytes/11479dc0da910cef\\out/libbytes-11479dc0da910cef.rli
+b" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\sync_wrapper/d9c86488460d1553\\out/libsync_wrap
+per-d9c86488460d1553.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\futures\\e4abb1ed162866
+9b\\out/libfutures-e4abb1ed1628669b.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\futures-
+executor/3b66c1dd1974ce7b\\out/libfutures_executor-3b66c1dd1974ce7b.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend
+\\target\\debug\\build\\futures-util/cdf410559afb6505\\out/libfutures_util-cdf410559afb6505.rlib" "C:\\Users\\silas\\Do
+wnloads\\singai\\backend\\target\\debug\\build\\memchr/3487370bb5910fc2\\out/libmemchr-3487370bb5910fc2.rlib" "C:\\User
+s\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\futures-io/79d78a00c22ba4d9\\out/libfutures_io-79d78a00c22b
+a4d9.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\slab/5c10e26b4a1e19cf\\out/libslab-5c10
+e26b4a1e19cf.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\futures-channel/2005f26ef0648b1
+d\\out/libfutures_channel-2005f26ef0648b1d.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\p
+in-project-lite/005d564969f928d9\\out/libpin_project_lite-005d564969f928d9.rlib" "C:\\Users\\silas\\Downloads\\singai\\
+backend\\target\\debug\\build\\futures-sink/98462bd3dc79ac28\\out/libfutures_sink-98462bd3dc79ac28.rlib" "C:\\Users\\si
+las\\Downloads\\singai\\backend\\target\\debug\\build\\futures-task/bec83f4f363dbb38\\out/libfutures_task-bec83f4f363db
+b38.rlib" "C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\futures-core/4c1db5620321a6ba\\out/libfu
+tures_core-4c1db5620321a6ba.rlib" "<sysroot>\\lib\\rustlib\\x86_64-pc-windows-msvc\\lib/{libstd-*,libpanic_unwind-*,lib
+cfg_if-*,libwindows_link-*,librustc_demangle-*,libstd_detect-*,libhashbrown-*,librustc_std_workspace_alloc-*,libunwind-
+*,librustc_std_workspace_core-*,liballoc-*,libcore-*,libcompiler_builtins-*}.rlib" "kernel32.lib" "bcrypt.lib" 
+"advapi32.lib" "kernel32.lib" "kernel32.lib" "ntdll.lib" "userenv.lib" "ws2_32.lib" "dbghelp.lib" 
+"synchronization.lib" "/defaultlib:msvcrt" "/NXCOMPAT" 
+"/LIBPATH:C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\ring/f52340120e8e503d\\out" 
+"/LIBPATH:C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\libsqlite3-sys/4a61c24817b00f0b\\out" 
+"/LIBPATH:C:\\Program Files\\Microsoft Visual Studio\\18\\Community\\VC\\Tools\\MSVC\\14.50.35717\\atlmfc\\lib\\x64" "/
+OUT:C:\\Users\\silas\\Downloads\\singai\\backend\\target\\debug\\build\\sing-ai-backend/6495405494f5dc68\\out\\api-6495
+405494f5dc68.exe" "/OPT:REF,NOICF" "/DEBUG" "/PDBALTPATH:%_PDB%" 
+"/NATVIS:<sysroot>\\lib\\rustlib\\etc\\intrinsic.natvis" "/NATVIS:<sysroot>\\lib\\rustlib\\etc\\liballoc.natvis" 
+"/NATVIS:<sysroot>\\lib\\rustlib\\etc\\libcore.natvis" "/NATVIS:<sysroot>\\lib\\rustlib\\etc\\libstd.natvis"
+  = note: some arguments are omitted. use `--verbose` to show all linker arguments
+  = note: LINK : fatal error LNK1104: cannot open file 'C:\Users\silas\Downloads\singai\backend\target\debug\build\sing
+-ai-backend\6495405494f5dc68\out\api-6495405494f5dc68.exe'
+          
+
+error: could not compile `sing-ai-backend` (test "api") due to 1 previous error
+warning: build failed, waiting for other jobs to finish...

@@ -11,6 +11,7 @@ pub mod capabilities;
 pub mod chat;
 pub mod config;
 pub mod database;
+pub mod embedding;
 pub mod errors;
 pub mod middleware;
 pub mod models;

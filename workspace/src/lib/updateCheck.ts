@@ -5,6 +5,12 @@
 // actually running, remembers the most recent result, and exposes an
 // "update available" state the UI can surface. The check is throttled so the
 // desktop app does not hit the API on every launch.
+//
+// Download resolution deliberately does NOT sniff the OS/architecture
+// (navigator.platform / userAgent). Instead the installer link is matched by
+// VERSION: the row whose `version` equals the version being downloaded — the
+// new version when an update exists, otherwise the running build's own version
+// ("download the same version as the current build").
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { releasesApi, type ReleasesConfig } from './api'
@@ -20,7 +26,7 @@ export interface UpdateInfo {
   available: boolean
   /** The latest published version string (from the server), if published. */
   latestVersion: string
-  /** Direct download URL for the current platform, when available. */
+  /** Direct download URL for the version being offered (no OS detection). */
   downloadUrl: string
   /** Release notes, when published. */
   notes: string
@@ -92,42 +98,23 @@ export function isNewer(newer: string, current: string): boolean {
   return false
 }
 
-/** The running CPU architecture as a short tag (x64 / arm64 / x86 / …). */
-function currentArch(): string {
-  const ua = typeof navigator !== 'undefined' ? (navigator.userAgent || '').toLowerCase() : ''
-  const p = typeof navigator !== 'undefined' ? (navigator.platform || '').toLowerCase() : ''
-  if (ua.includes('arm64') || ua.includes('aarch64') || p.includes('arm64') || p.includes('aarch64')) return 'arm64'
-  if (ua.includes('armv7') || ua.includes('arm')) return 'armv7'
-  if (ua.includes('win64') || ua.includes('x86_64') || ua.includes('x64') || p.includes('x64') || p.includes('win64')) return 'x64'
-  if (ua.includes('i686') || ua.includes('i386') || ua.includes('x86') || p.includes('i686')) return 'x86'
-  return 'x64'
-}
-
-function pickPlatform(cfg: ReleasesConfig, platform: string): { url: string } {
-  const row = cfg.platforms.find((p) => p.enabled && p.platform === platform)
-  if (!row) return { url: '' }
-  // Prefer the per-architecture link matching the running arch; fall back to the
-  // default platform URL when no arch-specific link is configured.
-  const arch = currentArch()
-  const archRow = (row.architectures ?? []).find((a) => a.url && a.arch.toLowerCase() === arch)
-  return { url: archRow?.url || row.url || '' }
-}
-
-/** Sniff the current platform from the running shell. In the Tauri webview
- *  `navigator.platform`/`userAgent` reports the host OS, so this works both in
- *  the desktop shell and in a plain browser. */
-export async function currentPlatform(): Promise<string> {
-  try {
-    const p = typeof navigator !== 'undefined' ? (navigator.platform || '').toLowerCase() : ''
-    const ua = typeof navigator !== 'undefined' ? (navigator.userAgent || '').toLowerCase() : ''
-    if (p.includes('win') || ua.includes('windows')) return 'windows'
-    if (p.includes('mac') || ua.includes('mac os')) return 'macos'
-    if (p.includes('linux') || ua.includes('linux')) return 'linux'
-    if (p.includes('android') || ua.includes('android')) return 'android'
-  } catch {
-    /* fall through */
-  }
-  return 'windows'
+/** Resolve the download URL for a specific app version from the release
+ *  metadata, WITHOUT detecting the OS/architecture. The first enabled platform
+ *  row whose `version` matches the requested version wins; its direct URL is
+ *  used (falling back to the first usable per-architecture link). When no row
+ *  is versioned for the requested version, the first enabled platform row with
+ *  any usable link is used so a single-row release config still works. */
+export function pickReleaseByVersion(cfg: ReleasesConfig, version: string): { url: string } {
+  const usable = (row: { url?: string; architectures?: Array<{ url?: string }> }): string =>
+    row.url?.trim() || row.architectures?.find((a) => a.url?.trim())?.url?.trim() || ''
+  const row = cfg.platforms.find(
+    (p) => p.enabled && p.version.trim() === version.trim() && usable(p),
+  )
+  if (row) return { url: usable(row) }
+  // Fallback: any enabled row with a usable link (covers configs where the
+  // admin publishes a single build without per-row version strings).
+  const any = cfg.platforms.find((p) => p.enabled && usable(p))
+  return { url: any ? usable(any) : '' }
 }
 
 function shouldRecheck(stored: StoredResult | null): boolean {
@@ -142,6 +129,10 @@ function shouldRecheck(stored: StoredResult | null): boolean {
  * `enabled` can be false to skip the network call until the user is signed in
  * or the shell is ready. The hook never throws; network failures are swallowed
  * and simply report "no update".
+ *
+ * The download URL is matched by VERSION (never OS detection): when a newer
+ * version exists it resolves to that newer version's installer; otherwise it
+ * resolves to the release row for the running build itself.
  */
 export function useUpdateCheck(enabled = true): { info: UpdateInfo; check: () => Promise<void> } {
   const [running, setRunning] = useState('0.1.3')
@@ -184,8 +175,11 @@ export function useUpdateCheck(enabled = true): { info: UpdateInfo; check: () =>
     try {
       const cfg = await releasesApi.get()
       const latest = cfg.latest_version || ''
-      const platform = await currentPlatform()
-      const { url } = pickPlatform(cfg, platform)
+      // Resolve the installer by VERSION — no OS/architecture detection. When a
+      // newer version is published, download that version; otherwise the same
+      // version as the current build.
+      const targetVersion = latest && isNewer(latest, rv || '0.1.3') ? latest : rv || '0.1.3'
+      const { url } = pickReleaseByVersion(cfg, targetVersion)
       writeStored({ latestVersion: latest, url, notes: cfg.notes ?? '', checkedAt: Date.now() })
       if (!mounted.current) return
       const available = Boolean(latest) && isNewer(latest, rv || '0.1.3')
@@ -206,7 +200,28 @@ export function useUpdateCheck(enabled = true): { info: UpdateInfo; check: () =>
 
   useEffect(() => {
     if (!enabled) return
-    void check()
+    // Defer the update check to the browser's idle window so the network
+    // round-trip and the lazy `@tauri-apps/api/app` import never contend with
+    // first paint. Fall back to a short timeout where requestIdleCallback is
+    // unavailable (older webviews). `globalThis` avoids TS narrowing `window`
+    // to `never` when probing for requestIdleCallback.
+    let scheduled = false
+    const run = () => void check()
+    const g = globalThis as {
+      requestIdleCallback?: (cb: () => void) => number
+      cancelIdleCallback?: (id: number) => void
+      setTimeout: (cb: () => void, ms: number) => number
+      clearTimeout: (id: number) => void
+    }
+    const idle = g.requestIdleCallback
+      ? g.requestIdleCallback(run)
+      : g.setTimeout(run, 1200)
+    scheduled = typeof idle === 'number'
+    return () => {
+      if (!scheduled) return
+      if (g.cancelIdleCallback) g.cancelIdleCallback(idle)
+      else g.clearTimeout(idle)
+    }
   }, [enabled, check])
 
   return { info, check }

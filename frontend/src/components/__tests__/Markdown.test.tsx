@@ -1,7 +1,15 @@
-import { describe, it, expect } from 'vitest'
+import { beforeAll, describe, it, expect } from 'vitest'
 import { render, screen, waitFor } from '@testing-library/react'
 import { Markdown } from '../Markdown'
 import { ThemeProvider } from '../../lib/theme'
+
+// Markdown is a lazy wrapper around MarkdownImpl (the heavy react-markdown +
+// KaTeX pipeline). Preload the lazy chunk once so tests render it synchronously
+// instead of racing the dynamic import — important under parallel jsdom workers
+// where the default waitFor timeout can be flaky.
+beforeAll(async () => {
+  await import('../MarkdownImpl')
+})
 
 function renderMd(content: string) {
   return render(
@@ -12,8 +20,10 @@ function renderMd(content: string) {
 }
 
 describe('Markdown', () => {
-  it('renders paragraphs and bold text', () => {
+  it('renders paragraphs and bold text', async () => {
     renderMd('Hello **world**.\n\nSecond paragraph.')
+    // MarkdownImpl is lazy: wait for the rendered text before asserting.
+    await waitFor(() => expect(screen.getByText('world')).toBeInTheDocument())
     const bold = screen.getByText('world')
     expect(bold.tagName).toBe('STRONG')
     expect(screen.getByText('Second paragraph.')).toBeInTheDocument()

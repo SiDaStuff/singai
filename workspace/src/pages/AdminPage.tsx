@@ -18,13 +18,13 @@ import {
   type SupportMessage,
 } from '../lib/api'
 import { useAuth } from '../lib/auth'
-import { ThemeToggle } from '../components/AuthShell'
 import { SingAIMark } from '../components/SingAILogo'
 import { EndpointsTab } from '../components/AdminEndpoints'
 import { UsageTab } from '../components/AdminUsage'
 import { AutoTab } from '../components/AdminAuto'
 import { DownloadsAdmin } from '../components/AdminDownloads'
 import { WebSearchSettings } from '../components/AdminWebSearch'
+import { EmbeddingSettings } from '../components/EmbeddingSettings'
 import { errorMessage, useMutation } from '../lib/mutation'
 import { useToast } from '../lib/toast'
 import { useConfirm } from '../lib/confirm'
@@ -47,7 +47,7 @@ export function AdminPage() {
 
   return (
     <div className="min-h-full bg-surface-0">
-      <header className="sticky top-0 z-10 border-b border-surface-2 bg-surface-0/90 px-6 py-3 backdrop-blur">
+      <header className="sticky top-0 z-10 border-b border-surface-2 bg-surface-0/90 px-6 py-3 pt-[max(var(--safe-top),0.75rem)] backdrop-blur">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-3">
             <a href="#/" className="rounded-lg p-2 text-ink-500 hover:bg-surface-2">
@@ -61,7 +61,6 @@ export function AdminPage() {
               </div>
             </div>
           </div>
-          <ThemeToggle />
         </div>
         <nav className="mt-2 flex gap-1">
           {(
@@ -1024,6 +1023,7 @@ function ToolsTab() {
         globally here; per-user overrides are managed per account.
       </p>
       <WebSearchSettings />
+      <EmbeddingSettings />
       <div className="grid gap-2">
         {tools.map((t) => {
           const u = usageMap.get(t.id)

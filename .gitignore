@@ -96,3 +96,6 @@ frontend/e2e/vite.isolated.*.mjs
 *~
 .DS_Store
 Thumbs.db
+
+.test-target/
+target_test/

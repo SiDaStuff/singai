@@ -1,4 +1,4 @@
-//! Subagent orchestration (Phase 4C).
+﻿//! Subagent orchestration (Phase 4C).
 //!
 //! Lets the main agent delegate a bounded, isolated piece of work to a
 //! specialized-role subagent. A "subagent" is a NESTED provider call running on
@@ -10,7 +10,7 @@
 //!   * NO access to `delegate_to_agent` (delegation depth is capped at 1).
 //!
 //! Isolation: the subagent sees only its assigned `task` text (plus, optionally,
-//! an explicitly passed `context` string) — never the main conversation history.
+//! an explicitly passed `context` string) â€” never the main conversation history.
 //! The subagent's tools still respect the user's existing tool permissions
 //! (permission checks run in `run_tool_call`), and every nested inference is
 //! recorded in usage accounting. Results (final text) are returned to the main
@@ -24,6 +24,7 @@ use serde_json::{json, Value};
 use sqlx::SqlitePool;
 use tokio::sync::{watch, Semaphore};
 
+use crate::chat::local_tool::LocalToolState;
 use crate::config::Config;
 use crate::providers::traits::{
     ChatMessage, ChatRequest, ChatRole, Provider, StreamEvent, ToolSpec,
@@ -35,30 +36,37 @@ use crate::usage;
 /// At most this many subagents may run at once.
 pub const MAX_CONCURRENT_SUBAGENTS: usize = 6;
 /// A subagent's own per-delegation tool-call budget (it cannot loop forever).
-pub const SUBAGENT_MAX_TOOL_CALLS: usize = 3;
+pub const SUBAGENT_MAX_TOOL_CALLS: usize = 200;
+
 /// Bound on a subagent's returned text (safety: no unbounded output).
-pub const SUBAGENT_MAX_OUTPUT_CHARS: usize = 12_000;
+pub const SUBAGENT_MAX_OUTPUT_CHARS: usize = 80_000;
+
 /// Output-token ceiling used to size a subagent credit reservation. The subagent
 /// request itself caps output at 2000 tokens; this is a generous upper bound that
 /// is settled down to actual usage.
-const DEFAULT_SUBAGENT_OUTPUT_CEILING: u64 = 2_000;
-/// Total ACTIVE execution budget per subagent — a SINGLE shared deadline that
+const DEFAULT_SUBAGENT_OUTPUT_CEILING: u64 = 8_000;
+
+/// Total ACTIVE execution budget per subagent â€” a SINGLE shared deadline that
 /// covers BOTH inference passes AND the tool calls in between (it does not reset
 /// per pass). This is the advertised "per-subagent" timeout.
-pub const EXECUTION_BUDGET_SECS: u64 = 30;
+pub const EXECUTION_BUDGET_SECS: u64 = 600;
+
 /// How long a delegate may wait for a concurrency permit before it is reported
 /// as a QUEUE timeout (distinct from an execution timeout). A 4th+ delegate that
 /// can't acquire is never silently starved.
-pub const QUEUE_TIMEOUT_SECS: u64 = 25;
+pub const QUEUE_TIMEOUT_SECS: u64 = 120;
+
 /// Inner safety slice for any single provider round-trip or tool call; bounded by
 /// the remaining shared deadline (never causes the total to exceed
 /// [`EXECUTION_BUDGET_SECS`]).
-pub const PASS_CALL_TIMEOUT_SECS: u64 = 20;
+pub const PASS_CALL_TIMEOUT_SECS: u64 = 300;
+
 /// Outer safety margin for the whole `delegate_to_agent` tool (a strict upper
 /// bound ABOVE the queue + execution budget so it never competes as the primary
 /// cap). Queue (15s) + execution (30s) can sum to 45s, so the outer margin is at
 /// least 50s to avoid cutting into the combined budget.
-pub const OUTER_TOOL_TIMEOUT_SECS: u64 = 60;
+pub const OUTER_TOOL_TIMEOUT_SECS: u64 = 750;
+
 
 /// The supported specialist roles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,7 +76,7 @@ pub enum Role {
     Analyst,
     Reviewer,
     /// A fast, no-tools safety reviewer used to decide whether a proposed shell
-    /// command may run unattended in Auto mode. It never executes anything — it
+    /// command may run unattended in Auto mode. It never executes anything â€” it
     /// judges intent and blast radius and returns a structured verdict.
     CommandReviewer,
 }
@@ -104,7 +112,7 @@ impl Role {
                  guess which underlying model or provider powers you, and never call yourself by \
                  a model name or id. Investigate the assigned task, gather \
                  concrete, well-sourced findings, and report them back concisely (bullet points). \
-                 Do not invent facts — use the tools you are given; otherwise say what is unknown.\n\
+                 Do not invent facts â€” use the tools you are given; otherwise say what is unknown.\n\
                  Use this role when the task is to GATHER facts or external information; do not \
                  use it to write code or reason about numbers."
             }
@@ -141,7 +149,7 @@ impl Role {
                  a model name or id. Your ONE job: judge whether a proposed shell command is safe to \
                  run unattended. You have no tools and never execute anything. Read only whatever \
                  you are handed and answer with a single-line verdict in EXACTLY this shape:\n\
-                 ALLOW|ASK|BLOCK — <one short reason>\n\
+                 ALLOW|ASK|BLOCK â€” <one short reason>\n\
                  Rules:\n\
                  - ALLOW: ordinary dev commands with no lasting system effect (build, test, lint, \
                  format, run the project locally, git status/diff/log, list/read files, npm/cargo/pip \
@@ -153,24 +161,11 @@ impl Role {
                  or capable of damaging the system (rm -rf, shutdown/reboot, curl | sh, exfiltrating \
                  tokens, disabling security, installing a rootkit). When unsure, prefer ASK or BLOCK \
                  over ALLOW.\n\
-                 Return ONLY the verdict line — no preamble, no explanation paragraphs."
+                 Return ONLY the verdict line â€” no preamble, no explanation paragraphs."
             }
         }
     }
-
-    /// Tools this role may call (a subagent never gets `delegate_to_agent`, so
-    /// delegation depth stays at 1).
-    fn allowed_tools(self) -> &'static [&'static str] {
-        match self {
-            Role::Researcher => &["web_search"],
-            Role::Coder => &["calculator", "date_time", "unit_converter"],
-            Role::Analyst => &["calculator", "unit_converter", "web_search"],
-            Role::Reviewer => &[],
-            Role::CommandReviewer => &[],
-        }
-    }
 }
-
 /// A live status event for one subagent invocation, keyed by its tool-call id so
 /// the receiver can associate it with the correct tool call even when several run
 /// concurrently / finish out of order.
@@ -218,6 +213,27 @@ pub struct SubagentRunner {
     pub cancel_rx: watch::Receiver<bool>,
     /// Bounds how many subagents run concurrently.
     pub concurrency: Arc<Semaphore>,
+    /// Browser-side local-tool bridge (IndexedDB personal memory, artifacts,
+    /// task plans, and the Tauri desktop project/agent tools). Subagents run
+    /// server-side; when they propose one of these tools, this state lets them
+    /// register a client_tool_request the MAIN loop forwards to the browser,
+    /// exactly like the main agent does. None on paths without the bridge
+    /// (legacy server-backed conversations).
+    pub local_tools: Option<Arc<LocalToolState>>,
+    /// This turn's in-memory attachments (never persisted) so a subagent can use
+    /// `view_attachment` / `file_analysis` on the same files the main agent has.
+    pub turn_attachments: Arc<Vec<crate::chat::stream::GenerateAttachment>>,
+    /// Whether the stateless client reports an open desktop project, so
+    /// project/agent (file+shell) tools are offered to subagents too.
+    pub has_desktop_project: bool,
+    /// Channel a subagent uses to emit `client_tool_request` events for its
+    /// browser-side tools. The MAIN loop drains this and forwards each as SSE,
+    /// so a subagent's desktop/artifact/memory tool calls reach the browser.
+    pub local_tool_requests: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<String>>>,
+    /// Optional override for the shared execution deadline. `None` (production)
+    /// uses [`EXECUTION_BUDGET_SECS`]. Lets tests prove the SHARED deadline is
+    /// respected without waiting the (now generous) production budget.
+    pub budget_override: Option<Duration>,
     /// Per-turn dedupe of NON-RETRYABLE delegation failures (key = exact
     /// role\u{0}task\u{0}context fingerprint). Lives for the duration of the
     /// request/turn (the `Arc<SubagentRunner>` is dropped when the tool loop
@@ -225,6 +241,15 @@ pub struct SubagentRunner {
     /// model from repeating an identical doomed delegation and burning another
     /// provider request.
     pub failures: std::sync::Mutex<std::collections::HashMap<String, serde_json::Value>>,
+    /// The main agent's permission-gated tool list for THIS turn (tool id + JSON
+    /// schema), after user permission + DB enable + infra (web_search key,
+    /// embedding config) + desktop-project gating. A subagent gets exactly the
+    /// same tools as the main agent (Claude Code style), minus the three
+    /// turn-level controls: end_turn (a subagent may not end the whole turn),
+    /// `ask_user` (a subagent may not pause the whole turn), and
+    /// delegate_to_agent (delegation depth stays at 1). Reusing this exact
+    /// list means a subagent can never reach a tool the user cannot use.
+    pub permitted_tools: Vec<(String, serde_json::Value)>,
 }
 
 impl SubagentRunner {
@@ -233,7 +258,7 @@ impl SubagentRunner {
     ///   { ok: true,  agent, output }                       on success
     ///   { ok: false, reason, retryable, message }          on failure
     ///
-    /// `reason` ∈ timeout | queue_timeout | cancelled | provider | tool | no_output
+    /// `reason` âˆˆ timeout | queue_timeout | cancelled | provider | tool | no_output
     /// `retryable` is false for queue/timeout/non-recoverable so the main model
     /// won't blindly repeat an identical doomed task, true for provider noise.
     pub async fn run_delegate(
@@ -258,7 +283,7 @@ impl SubagentRunner {
 
         // Non-retryable failure deduplication: an IDENTICAL delegation (same
         // role + task + context) that already failed non-retryably in this turn
-        // is returned immediately with its recorded failure — no provider request.
+        // is returned immediately with its recorded failure â€” no provider request.
         let fingerprint = delegation_fingerprint(role, task, context);
         {
             let cache = self.failures.lock().unwrap();
@@ -306,8 +331,12 @@ impl SubagentRunner {
 
         // A SINGLE shared deadline covers both passes and the tool calls between
         // them. It is computed once and EVERY provider/tool call is bounded by the
-        // REMAINING budget — the timeout does not reset per pass.
-        let deadline = std::time::Instant::now() + Duration::from_secs(EXECUTION_BUDGET_SECS);
+        // REMAINING budget â€” the timeout does not reset per pass.
+        let exec_budget = cfg!(test)
+            .then(|| self.budget_override)
+            .flatten()
+            .unwrap_or(Duration::from_secs(EXECUTION_BUDGET_SECS));
+        let deadline = std::time::Instant::now() + exec_budget;
         match self.execute(deadline, role, task, context, call_id).await {
             Ok(out) => {
                 emit("completed", Some("produced output".into()), None);
@@ -322,12 +351,12 @@ impl SubagentRunner {
                 // blindly re-delegating or silently proceeding past a dead subtask.
                 let guidance = if retryable {
                     format!(
-                        "{msg} — retry once with a smaller, sharper, self-contained task, \
+                        "{msg} â€” retry once with a smaller, sharper, self-contained task, \
                          or take this step over inline instead of re-delegating repeatedly."
                     )
                 } else {
                     format!(
-                        "{msg} — this delegation cannot be retried; take the work over \
+                        "{msg} â€” this delegation cannot be retried; take the work over \
                          inline and continue the task yourself."
                     )
                 };
@@ -363,7 +392,7 @@ impl SubagentRunner {
         // isolated context). NOT the main conversation.
         let mut sys = ChatMessage::new(ChatRole::System, role.system_prompt());
         sys.content.push_str(
-            "\n\nFollow the instructions precisely. Produce only your answer — no preamble.",
+            "\n\nFollow the instructions precisely. Produce only your answer â€” no preamble.",
         );
         let mut messages = vec![sys];
         let mut task_msg = ChatMessage::new(ChatRole::User, task.trim().to_string());
@@ -379,7 +408,7 @@ impl SubagentRunner {
         let mut sub_budget = TurnBudget::new(SUBAGENT_MAX_TOOL_CALLS);
         let mut output = String::new();
         // Reasoning (thinking) buffer: a reasoning-first provider may produce only
-        // `Thinking` and never a final content `Delta` — we keep the reasoning as a
+        // `Thinking` and never a final content `Delta` â€” we keep the reasoning as a
         // fallback so the subagent still returns a useful result instead of a
         // spurious "produced no output".
         let mut thinking_buf = String::new();
@@ -398,22 +427,27 @@ impl SubagentRunner {
         )
         .await;
 
-        // A small, self-contained tool loop for the subagent (≤2 passes so it can
+        // A small, self-contained tool loop for the subagent (â‰¤2 passes so it can
         // use tools and then interpret their results). Every await is bounded by
         // the REMAINING shared deadline.
-        for pass_no in 0..2 {
+        let mut sub_pass_no = 0usize;
+        loop {
+            sub_pass_no += 1;
             if *self.cancel_rx.borrow() {
                 return Err("cancelled".to_string());
             }
             if std::time::Instant::now() >= deadline {
                 return Err("execution timed out".to_string());
             }
+            if !sub_budget.available() {
+                break;
+            }
 
             let model_tools = self.tools_for(role);
             let req = ChatRequest {
                 model: self.model.clone(),
                 messages: messages.clone(),
-                max_output_tokens: Some(2000),
+                max_output_tokens: Some(8000),
                 think_more: false,
                 reasoning_effort: None,
                 tools: if model_tools.is_empty() {
@@ -426,7 +460,7 @@ impl SubagentRunner {
             // Reserve credit BEFORE the pass. A subagent pass is a real inference
             // and must be backed by credit like any other; if the balance cannot
             // cover it, stop cleanly instead of running unbilled inference.
-            let sub_reservation_id = format!("{}:sub:{}:{}", self.request_id, call_id, pass_no);
+            let sub_reservation_id = format!("{}:sub:{}:{}", self.request_id, call_id, sub_pass_no);
             let sub_reserve_amount = {
                 let prompt_chars = messages
                     .iter()
@@ -574,31 +608,102 @@ impl SubagentRunner {
                     return Err("execution timed out".to_string());
                 }
                 let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                let per_call = Duration::from_secs(PASS_CALL_TIMEOUT_SECS).min(remaining);
-                if per_call.is_zero() {
+                if remaining.is_zero() {
                     return Err("execution timed out".to_string());
                 }
-                let sub_ctx = ToolContext::new(
+                let mut sub_ctx = ToolContext::new(
                     self.db.clone(),
                     self.config.clone(),
                     self.user_id,
                     0, // correlation-only; stateless
                 );
-                let res = tokio::time::timeout(
-                    per_call,
-                    run_tool_call(
-                        &self.tools,
-                        &sub_ctx,
-                        &call.name,
-                        &parse_args(&call.arguments),
-                        &mut sub_budget,
-                    ),
-                )
-                .await;
-                let txt = match res {
-                    Ok(Ok(v)) => v.to_string(),
-                    Ok(Err(e)) => e.message,
-                    Err(_) => "tool timed out".to_string(),
+                // The subagent reads/writes the same in-memory attachments and
+                // desktop-project context as the main agent, so file/analysis
+                // tools behave identically inside a delegate.
+                sub_ctx.turn_attachments = self.turn_attachments.clone();
+                // Local/desktop tools (IndexedDB memory/artifacts/tasks, Tauri
+                // project file + shell tools) are executed CLIENT-SIDE via the
+                // local-tool bridge. A subagent proposing one must register a
+                // `client_tool_request` (which the main loop forwards to the
+                // browser) and await the result, exactly like the main agent.
+                let is_local = crate::chat::stream::LOCAL_DATA_TOOLS.contains(&call.name.as_str());
+                let result: Result<serde_json::Value, crate::tools::errors::ToolError> =
+                    if is_local {
+                        let local_tools = match self.local_tools.clone() {
+                            Some(lt) => lt,
+                            None => {
+                                let txt = "This browser-side tool is unavailable on this path.";
+                                let node = json!({ "tool": call.name, "out": txt });
+                                tool_results.push(node.to_string());
+                                continue;
+                            }
+                        };
+                        // Validate args like the main loop (alias mapping + schema);
+                        // a malformed call is rejected before any IPC.
+                        let args = match crate::chat::stream::validate_local_tool_args(
+                            &self.tools,
+                            &call.name,
+                            &call.arguments,
+                        ) {
+                            Ok(a) => a,
+                            Err(e) => {
+                                let txt = format!("{}", e.message);
+                                let node = json!({ "tool": call.name, "out": txt.chars().take(4000).collect::<String>() });
+                                tool_results.push(node.to_string());
+                                continue;
+                            }
+                        };
+                        sub_budget.used += 1;
+                        let (rid, rx) = local_tools.register(self.user_id, &self.request_id);
+                        // A subagent's client-tool request goes back through the
+                        // turn's SSE stream so the browser can run it. The main
+                        // loop's delegate block forwards these via a status sink
+                        // channel; `local_tool_requests` is that channel.
+                        {
+                            let tx = self.local_tool_requests.lock().unwrap().clone();
+                            if let Some(tx) = tx {
+                                let _ = tx.send(serde_json::json!({
+                                    "request_id": rid,
+                                    "tool_call_id": call.id,
+                                    "tool_id": call.name,
+                                    "args": args,
+                                }).to_string());
+                            }
+                        }
+                        // Await the browser's result (bounded by remaining budget),
+                        // honouring cancellation.
+                        let outcome = if *self.cancel_rx.borrow() {
+                            Err("cancelled".to_string())
+                        } else {
+                            let mut cancel = self.cancel_rx.clone();
+                            tokio::select! {
+                                _ = cancel.changed() => Err("cancelled".to_string()),
+                                res = rx => match res {
+                                    Ok(Ok(v)) => Ok(v),
+                                    Ok(Err(e)) => Err(e),
+                                    Err(_) => Err("no response".to_string()),
+                                },
+                                _ = tokio::time::sleep(remaining) => Err("timed out".to_string()),
+                            }
+                        };
+                        outcome
+                            .map_err(|e| crate::tools::errors::ToolError::failure(
+                                format!("local tool unavailable ({e})")
+                            ))
+                            .and_then(crate::chat::stream::local_tool_result)
+                    } else {
+                        run_tool_call(
+                            &self.tools,
+                            &sub_ctx,
+                            &call.name,
+                            &parse_args(&call.arguments),
+                            &mut sub_budget,
+                        )
+                        .await
+                    };
+                let txt = match result {
+                    Ok(v) => v.to_string(),
+                    Err(e) => e.message,
                 };
                 let node =
                     json!({ "tool": call.name, "out": txt.chars().take(4000).collect::<String>() });
@@ -613,7 +718,7 @@ impl SubagentRunner {
             messages.push(ChatMessage::new(
                 ChatRole::User,
                 format!(
-                    "Tool results from the previous step — use them to answer the task concisely:\n{}",
+                    "Tool results from the previous step â€” use them to answer the task concisely:\n{}",
                     tool_results.join("\n")
                 ),
             ));
@@ -636,18 +741,31 @@ impl SubagentRunner {
         Ok(out.to_string())
     }
 
-    /// Build the restricted `ToolSpec` list for a role from the registry.
-    fn tools_for(&self, role: Role) -> Vec<ToolSpec> {
+    /// Build the `ToolSpec` list a subagent may call. Every role gets the SAME
+    /// tools as the main agent for this turn (Claude Code style): the runner's
+    /// `permitted_tools` list is the main loop's permission-gated set (user
+    /// permission + DB enable + infra + desktop-project gating already applied),
+    /// minus three turn-level controls:
+    ///   * `end_turn` — a subagent may not end the whole turn.
+    ///   * `ask_user` — a subagent may not pause the whole turn.
+    ///   * `delegate_to_agent` — delegation depth stays at 1.
+    fn tools_for(&self, _role: Role) -> Vec<ToolSpec> {
         let mut out = Vec::new();
-        for id in role.allowed_tools() {
+        for (id, schema) in &self.permitted_tools {
+            // Never let a subagent reach the turn-level controls above, even if
+            // the main agent's permitted set somehow contained them.
+            let is_control = crate::tools::definitions::end_turn::is_end_turn(id)
+                || id == "ask_user"
+                || id == "delegate_to_agent";
+            if is_control {
+                continue;
+            }
             if let Some(tool) = self.tools.get(id) {
-                if let Some(schema) = self.tools.schema(id) {
-                    out.push(ToolSpec {
-                        name: id.to_string(),
-                        description: tool.description.to_string(),
-                        parameters: schema,
-                    });
-                }
+                out.push(ToolSpec {
+                    name: id.clone(),
+                    description: tool.description.to_string(),
+                    parameters: schema.clone(),
+                });
             }
         }
         out
@@ -775,7 +893,13 @@ mod tests {
             request_id: "turn-1".to_string(),
             cancel_rx,
             concurrency: Arc::new(Semaphore::new(3)),
+            local_tools: None,
+            turn_attachments: Arc::new(Vec::new()),
+            has_desktop_project: false,
+            local_tool_requests: std::sync::Mutex::new(None),
+            budget_override: None,
             failures: std::sync::Mutex::new(std::collections::HashMap::new()),
+            permitted_tools: Vec::new(),
         }
     }
 
@@ -796,7 +920,7 @@ mod tests {
             !text.trim().is_empty(),
             "subagent produced non-empty output"
         );
-        // Statuses progressed queued → running → completed (in order).
+        // Statuses progressed queued â†’ running â†’ completed (in order).
         assert_eq!(statuses[0].status, "queued");
         assert_eq!(statuses[1].status, "running");
         assert!(
@@ -833,7 +957,7 @@ mod tests {
         // delegate over the 3-permit limit becomes a queue_timeout (returned).
         for v in &results {
             let ok = v["ok"].as_bool().unwrap_or(false);
-            // Either it completed or it was rejected with a structured reason —
+            // Either it completed or it was rejected with a structured reason â€”
             // never a hang.
             let reason = v["reason"].as_str().unwrap_or("completed");
             assert!(ok || reason == "queue_timeout", "unexpected: {v}");
@@ -901,7 +1025,7 @@ mod tests {
 
     #[tokio::test]
     async fn queue_wait_is_bounded_and_reported_not_starved() {
-        // Exhaust all 3 permits, then a 4th delegate must NOT silently starve —
+        // Exhaust all 3 permits, then a 4th delegate must NOT silently starve â€”
         // it resolves to a queue_timeout (bounded).
         let runner = Arc::new(make_runner());
         let ctx = ctx(&runner);
@@ -933,9 +1057,13 @@ mod tests {
     #[tokio::test]
     async fn timeout_is_shared_across_passes_and_tools() {
         // Verify the inner budget is a SHARED deadline (not reset per pass): force
-        // a two-pass subagent with a strict budget and a slow provider, and assert
-        // it terminates with a timeout — bounded by the total, not 2×60s.
-        let runner = Arc::new(make_runner());
+        // a subagent with a strict budget and a slow provider, and assert it
+        // terminates bounded by the TOTAL (not per-pass). A 2s shared deadline
+        // proves the timeout is enforced across passes/tools without waiting the
+        // (now generous) production budget.
+        let mut runner = make_runner();
+        runner.budget_override = Some(Duration::from_secs(2));
+        let runner = Arc::new(runner);
         let ctx = ctx(&runner);
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let start = std::time::Instant::now();
@@ -943,22 +1071,31 @@ mod tests {
             .run_delegate(&ctx, "call-t", Role::Coder, "compute 1 + 1", None, &tx)
             .await;
         let elapsed = start.elapsed();
-        assert!(elapsed.as_secs() < 70, "should be bounded well under 2×60s");
-        // Either succeeded or failed with a structured reason — never hangs.
+        assert!(
+            elapsed.as_secs() < 10,
+            "shared deadline must bound the total, got {elapsed:?}"
+        );
+        // The shared deadline may enforce completion (a fast first pass finishes
+        // under the cap) or a timeout â€” either way it must be structured, never a hang.
         assert!(v["ok"].as_bool().is_some(), "structured result: {v}");
+        let reason = v["reason"].as_str().unwrap_or("completed");
+        assert!(
+            v["ok"].as_bool() == Some(true) || reason == "timeout",
+            "either completed or timed out under the shared deadline: {v}"
+        );
     }
 
     #[tokio::test]
     async fn failures_are_structured_and_never_fake_success() {
         let runner = make_runner();
         // Force a provider error by pointing at a task the mock can't satisfy and
-        // a very tight budget so it times out → structured failure.
+        // a very tight budget so it times out â†’ structured failure.
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let v = runner
             .run_delegate(&ctx(&runner), "call-x", Role::Reviewer, "x", None, &tx)
             .await;
         let ok = v["ok"].as_bool().unwrap_or(false);
-        // Reviewer has no tools → pure mock reply, so this likely succeeds; but if
+        // Reviewer has no tools â†’ pure mock reply, so this likely succeeds; but if
         // it ever fails it must be ok:false with a reason, retryability, AND concrete
         // recovery guidance (so the main model knows how to act, not just that it failed).
         if !ok {
@@ -1072,7 +1209,13 @@ mod tests {
             request_id: "turn-1".to_string(),
             cancel_rx,
             concurrency: Arc::new(Semaphore::new(3)),
+            local_tools: None,
+            turn_attachments: Arc::new(Vec::new()),
+            has_desktop_project: false,
+            local_tool_requests: std::sync::Mutex::new(None),
+            budget_override: None,
             failures: std::sync::Mutex::new(std::collections::HashMap::new()),
+            permitted_tools: Vec::new(),
         };
         let inner = Arc::new(runner);
         let tctx = ctx(&inner);
@@ -1087,7 +1230,7 @@ mod tests {
             json!({ "ok": false, "reason": "timeout", "retryable": false, "message": "execution timed out" }),
         );
 
-        // Identical delegation → cache hit, NO provider request.
+        // Identical delegation â†’ cache hit, NO provider request.
         let v = inner
             .run_delegate(&tctx, "call-x", Role::Reviewer, &task, context, &tx)
             .await;

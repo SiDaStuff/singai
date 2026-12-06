@@ -1,13 +1,11 @@
 import {
   LogOut,
   MessageSquarePlus,
-  Moon,
   Pencil,
   Plus,
   Search,
   Settings,
   Shield,
-  Sun,
   Trash2,
   Pin,
   PinOff,
@@ -20,7 +18,6 @@ import { useEffect, useRef, useState } from 'react'
 import { SingAIMark } from './SingAILogo'
 import { SidebarSkeleton } from './ChatSkeleton'
 import { useAuth } from '../lib/auth'
-import { useTheme } from '../lib/theme'
 import { useToast } from '../lib/toast'
 import { useConfirm } from '../lib/confirm'
 
@@ -68,7 +65,6 @@ export function Sidebar({
   loading,
 }: SidebarProps) {
   const { user, logout } = useAuth()
-  const { theme, toggle } = useTheme()
   const toast = useToast()
   const confirm = useConfirm()
   const [query, setQuery] = useState('')
@@ -126,7 +122,7 @@ export function Sidebar({
       )}
 
       <aside
-        className={`fixed inset-y-0 left-0 z-40 flex w-72 flex-col bg-surface-1 transition-transform duration-200 lg:static lg:translate-x-0 ${
+        className={`fixed inset-y-0 left-0 z-40 flex w-72 flex-col bg-surface-1 transition-transform duration-200 lg:static lg:translate-x-0 pt-[var(--safe-top)] lg:pt-0 ${
           open ? 'translate-x-0' : '-translate-x-full'
         }`}
       >
@@ -268,13 +264,6 @@ export function Sidebar({
         </nav>
 
         <div className="border-t border-surface-2 p-2">
-          <button
-            onClick={toggle}
-            className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm text-ink-700 hover:bg-surface-2"
-          >
-            {theme === 'dark' ? <Sun size={16} /> : <Moon size={16} />}
-            {theme === 'dark' ? 'Light mode' : 'Dark mode'}
-          </button>
           {user?.role === 'admin' && (
             <button
               onClick={() => (window.location.hash = '#/admin')}

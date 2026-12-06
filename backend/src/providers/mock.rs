@@ -1,4 +1,4 @@
-//! The mock provider.
+﻿//! The mock provider.
 //!
 //! This provider simulates a streaming chat model well enough to exercise the
 //! entire interface: it streams a plausible, deterministic-ish response token by
@@ -147,6 +147,7 @@ impl Provider for MockProvider {
             m.role == ChatRole::System
                 && (m.content.contains("may still be incomplete")
                     || m.content.contains("COMPLETE final answer")
+                    || m.content.contains("You have not called end_turn yet")
                     || m.content
                         .contains("finished reasoning without calling a tool"))
         });
@@ -169,7 +170,28 @@ impl Provider for MockProvider {
         };
 
         // A nudged pass must not re-propose the tool (it would loop).
-        let tool_calls = if nudged { Vec::new() } else { tool_calls };
+        let mut tool_calls = if nudged { Vec::new() } else { tool_calls };
+        // Model-declared finality: a sentinel that delivers its COMPLETE final
+        // answer (a nudged pass that wrote the real answer, or a think_recover
+        // completion) ends the turn explicitly via the exclusive `end_turn` tool.
+        // Without this, the loop would keep nudging (the model never says it is
+        // done), spinning to the no-progress cap instead of terminating on the
+        // model's own signal.
+        let delivered_final = nudged
+            && (nudge_test
+                || continue_test
+                || think_recover
+                || request
+                    .messages
+                    .iter()
+                    .any(|m| m.content.to_lowercase().contains("stalktest")));
+        if delivered_final {
+            tool_calls.push(ProviderToolCall {
+                id: "call_mock_end_turn_delivered".into(),
+                name: crate::tools::definitions::end_turn::END_TURN_TOOL.to_string(),
+                arguments: "{}".to_string(),
+            });
+        }
         let stream = stream_reply(
             if empty_turn || think_only || (think_recover && !nudged) {
                 String::new()
@@ -222,10 +244,10 @@ impl Provider for MockProvider {
 
 /// Map a normalized user-message string to the single in-registry tool the mock
 /// "wants" to call for it, from its sentinels. This is the only place that maps
-/// sentinels → tools.
+/// sentinels â†’ tools.
 fn wanted_tool(content_lower: &str) -> Option<ProviderToolCall> {
     if content_lower.contains("stalktest") {
-        // "stalktest": reproduce the reported stall — the model runs a REAL tool
+        // "stalktest": reproduce the reported stall â€” the model runs a REAL tool
         // (here generate_image via the media capability) and then writes only a
         // long, UNFINISHED plan ("I'll build ... Step 1: generate imagery") with no
         // terminal punctuation, instead of the actual deliverable. Exercises the
@@ -292,7 +314,7 @@ fn wanted_tool(content_lower: &str) -> Option<ProviderToolCall> {
     } else if content_lower.contains("noretry") {
         // Non-retryable tool failure test: propose web_search (granted to all
         // users by migration 0007). The test seeds the per-user credit cap, so
-        // `enforce_credits` fails with code "unavailable" — proving the loop
+        // `enforce_credits` fails with code "unavailable" â€” proving the loop
         // attaches the NON-RETRYABLE note to the fed-back result (the user-side
         // "web search monthly credit limit reached" duplicate-boxes bug).
         Some(ProviderToolCall {
@@ -572,7 +594,7 @@ fn decide_tool_calls(request: &ChatRequest) -> Vec<ProviderToolCall> {
             }
             if tool_name == "begin_task_execution" {
                 // Only this branch proposes begin_task_execution (for the benchmark
-                // plan), and its result carries no plan.tasks — so continue the
+                // plan), and its result carries no plan.tasks â€” so continue the
                 // sequence unconditionally here.
                 return vec![ProviderToolCall {
                     id: "call_mock_research_in_progress".into(),
@@ -580,7 +602,7 @@ fn decide_tool_calls(request: &ChatRequest) -> Vec<ProviderToolCall> {
                     arguments: r#"{"plan_id":"benchmark-plan","task_id":"task-research","to":"in_progress","result":"Starting research"}"#.into(),
                 }];
             }
-            // Research is in progress → complete it (evidence required).
+            // Research is in progress â†’ complete it (evidence required).
             if tool_name == "update_task" && research.as_deref() == Some("in_progress") {
                 return vec![ProviderToolCall {
                     id: "call_mock_research_complete".into(),
@@ -588,7 +610,7 @@ fn decide_tool_calls(request: &ChatRequest) -> Vec<ProviderToolCall> {
                     arguments: r#"{"plan_id":"benchmark-plan","task_id":"task-research","summary":"Research evidence gathered and reviewed"}"#.into(),
                 }];
             }
-            // Research completed and design is now ready → start design.
+            // Research completed and design is now ready â†’ start design.
             if tool_name == "complete_task"
                 && research.as_deref() == Some("completed")
                 && design.as_deref() == Some("ready")
@@ -599,7 +621,7 @@ fn decide_tool_calls(request: &ChatRequest) -> Vec<ProviderToolCall> {
                     arguments: r#"{"plan_id":"benchmark-plan","task_id":"task-design","to":"in_progress","result":"Dependency met; starting design"}"#.into(),
                 }];
             }
-            // Design is in progress → complete it.
+            // Design is in progress â†’ complete it.
             if tool_name == "update_task" && design.as_deref() == Some("in_progress") {
                 return vec![ProviderToolCall {
                     id: "call_mock_design_complete".into(),
@@ -613,10 +635,57 @@ fn decide_tool_calls(request: &ChatRequest) -> Vec<ProviderToolCall> {
     // Only the initial bare-user pass proposes a tool; once any tool-result
     // exists the mock answers from the results instead (multi-pass termination).
     if last.role != ChatRole::User {
+        // The nudge-first sentinels (nudgetest / nudgecontinuetest / stalktest)
+        // must NOT end_turn right after their tool result: they write an
+        // unfinished intro / plan so the completion nudge fires, and only the
+        // NUDGED pass (delivered_final) ends the turn. Every other tool-result
+        // pass is a well-behaved finished model: declare done via end_turn.
+        let nudge_first = request.messages.iter().any(|m| {
+            let t = m.content.to_lowercase();
+            t.contains("nudgetest") || t.contains("nudgecontinuetest") || t.contains("stalktest")
+        });
+        if !nudge_first && is_offered(crate::tools::definitions::end_turn::END_TURN_TOOL, tools) {
+            return vec![ProviderToolCall {
+                id: "call_mock_end_turn_after_tool".into(),
+                name: crate::tools::definitions::end_turn::END_TURN_TOOL.to_string(),
+                arguments: "{}".to_string(),
+            }];
+        }
         return Vec::new();
     }
 
     let wanted = last.content.to_lowercase();
+    // 'endturntest': a tool-capable model that runs a real tool, then on the next
+    // pass (tool result in hand) calls the exclusive end_turn to declare itself
+    // finished. Exercises the model-declared-finality loop: the turn ends only
+    // when the model says so via end_turn.
+    if wanted.contains("endturntest") {
+        // After real tool work (a calculator call), the next pass ends the turn
+        // explicitly via end_turn â€” the well-behaved model contract.
+        let has_tool_result = request
+            .messages
+            .iter()
+            .any(|m| m.role == ChatRole::Tool);
+        if has_tool_result {
+            if is_offered(crate::tools::definitions::end_turn::END_TURN_TOOL, tools) {
+                return vec![ProviderToolCall {
+                    id: "call_mock_end_turn".into(),
+                    name: crate::tools::definitions::end_turn::END_TURN_TOOL.to_string(),
+                    arguments: "{}".to_string(),
+                }];
+            }
+        } else {
+            // First user pass: run the calculator (real work).
+            if is_offered("calculator", tools) {
+                return vec![ProviderToolCall {
+                    id: "call_mock_endturn_calc".into(),
+                    name: "calculator".into(),
+                    arguments: r#"{"expression": "2 + 2"}"#.into(),
+                }];
+            }
+        }
+    }
+
     if wanted.contains("paralleltest") {
         if is_offered("delegate_to_agent", tools) {
             return vec![
@@ -639,8 +708,8 @@ fn decide_tool_calls(request: &ChatRequest) -> Vec<ProviderToolCall> {
         }];
     }
     // "stalktest": propose the real tool exactly ONCE (via the media activation),
-    // then STOP proposing tools so the reply path (long unfinished plan → on the
-    // completion nudge → real answer) runs. Without this guard the mock would keep
+    // then STOP proposing tools so the reply path (long unfinished plan â†’ on the
+    // completion nudge â†’ real answer) runs. Without this guard the mock would keep
     // re-proposing generate_image on every pass and never reach the answer reply.
     if request
         .messages
@@ -655,12 +724,40 @@ fn decide_tool_calls(request: &ChatRequest) -> Vec<ProviderToolCall> {
     }
 
     let Some(call) = wanted_tool(&wanted) else {
+        // thinkrecover: the FIRST pass reasons without answering (a thinking-only
+        // stall) so the backend nudges; the NUDGED pass then writes the recovery
+        // answer and delivered_final ends the turn with end_turn. Returning
+        // end_turn here would skip the nudge and drop the recovery text.
+        let think_recover_first = request.messages.iter().any(|m| {
+            m.role == ChatRole::User
+                && m.content.to_lowercase().contains("thinkrecover")
+        }) && !request.messages.iter().any(|m| {
+            m.role == ChatRole::System
+                && (m.content.contains("may still be incomplete")
+                    || m.content.contains("COMPLETE final answer")
+                    || m.content.contains("You have not called end_turn yet")
+                    || m.content.contains("finished reasoning without calling a tool"))
+        });
+        if think_recover_first {
+            return Vec::new();
+        }
+        // A well-behaved model answers and then declares itself done via the
+        // exclusive `end_turn` tool. This is the ONLY way a tool-capable turn
+        // ends on its own (model-declared finality). Offer end_turn when the
+        // model supports tools; a tool-less path has no loop at all.
+        if is_offered(crate::tools::definitions::end_turn::END_TURN_TOOL, tools) {
+            return vec![ProviderToolCall {
+                id: "call_mock_end_turn_plain".into(),
+                name: crate::tools::definitions::end_turn::END_TURN_TOOL.to_string(),
+                arguments: "{}".to_string(),
+            }];
+        }
         return Vec::new();
     };
     if is_offered(&call.name, tools) {
         return vec![call];
     }
-    // Not offered yet → activate the owning capability group first.
+    // Not offered yet â†’ activate the owning capability group first.
     let Some(group) = group_for_tool(&call.name) else {
         return Vec::new();
     };
@@ -684,8 +781,8 @@ fn build_thinking(request: &ChatRequest, think_more: bool) -> String {
         .unwrap_or_default();
     let base = format!(
         "Let me think about your request.\n\n\
-I’ll address “{last_user}” step by step, keep the reply concise, and present it cleanly.\n\n\
-(I’m the Sing AI mock assistant streaming my reasoning before the answer.)"
+Iâ€™ll address â€œ{last_user}â€ step by step, keep the reply concise, and present it cleanly.\n\n\
+(Iâ€™m the Sing AI mock assistant streaming my reasoning before the answer.)"
     );
     if think_more {
         format!(
@@ -723,7 +820,7 @@ fn build_reply(request: &ChatRequest) -> String {
                     product, and a contact block. I've delivered the file."
                 .to_string();
         }
-        // The long, unfinished plan — exactly the reported stall.
+        // The long, unfinished plan â€” exactly the reported stall.
         return "I'll build a stunning single-page website for Miriams Bees. Here's my plan: \
                 Generate custom hero/branding imagery, Build a polished animated single-file \
                 website, Deliver the final file. Let me activate the tools I need:Step 1: \
@@ -757,7 +854,7 @@ fn build_reply(request: &ChatRequest) -> String {
             }
             return format!(
                 "The calculation result is **{summary}**.\n\n\
-(This answer was produced **after** the mock model ran the calculator tool and received the result back — \
+(This answer was produced **after** the mock model ran the calculator tool and received the result back â€” \
 the full multi-step tool loop is working end to end.)"
             );
         }
@@ -847,7 +944,7 @@ fn stream_reply(
             tokio::time::sleep(Duration::from_millis(35)).await;
         }
 
-        // "trailtask": emit the full answer text first, THEN the tool call —
+        // "trailtask": emit the full answer text first, THEN the tool call â€”
         // mirroring a real model that already wrote its final answer but still
         // proposes a local task tool in the same pass.
         if trail_text {

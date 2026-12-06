@@ -1044,6 +1044,22 @@ async fn stream_chat(
         }
     };
 
+    // When the admin enabled the embedding pipeline, index the turn's attached
+    // documents (extract → chunk → embed → store) so the `search_attachments`
+    // tool can answer questions about them. Bounded by the upload semaphore the
+    // turn already holds; failures are logged and never fail the chat turn.
+    if !attachments.is_empty() {
+        let _ = crate::embedding::index_attachments(
+            &state.db,
+            &state.config,
+            &crate::embedding::http_client(),
+            user.id,
+            conversation_id,
+            &attachments,
+        )
+        .await;
+    }
+
     // Cancellation: propagate upstream if the client disconnects.
     let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
 

@@ -33,10 +33,12 @@ use crate::usage::{self, Outcome};
 /// LOW/UNSET effort: a simple question should still answer fast, but a real
 /// agentic task (building an artifact, running a plan) legitimately needs far
 /// more than the historic 5, so even "low" gets a healthy runway. High but not
-/// infinite (anti-runaway).
-const MAX_TOOL_CALLS: usize = 60;
+/// infinite (anti-runaway). The agent now decides when it is finished via the
+/// exclusive `end_turn` tool; this cap exists only to stop a pathological loop,
+/// so it is deliberately generous.
+const MAX_TOOL_CALLS: usize = 1200;
 /// Status bookkeeping must not consume the tools needed to perform the work.
-const MAX_TASK_TOOL_CALLS: usize = 300;
+const MAX_TASK_TOOL_CALLS: usize = 3000;
 /// Output-token ceiling used to size a credit reservation when the model catalog
 /// does not declare `max_output_tokens`. Deliberately generous: a reservation is
 /// an upper bound that is settled down to actual usage, so it must never be a
@@ -88,17 +90,17 @@ async fn reserve_pass_credit(
 /// needs" without being cut off mid-work. High but not unbounded (anti-runaway).
 /// The real terminator is the user's credit balance: the turn ends on
 /// insufficient credits, so a working agent never silently stops mid-plan.
-const MAX_TOOL_CALLS_HIGH: usize = 240;
+const MAX_TOOL_CALLS_HIGH: usize = 4000;
 /// Tool budget for MEDIUM effort (still generous, bounded).
-const MAX_TOOL_CALLS_MEDIUM: usize = 90;
+const MAX_TOOL_CALLS_MEDIUM: usize = 2500;
 
 /// Maximum subagent delegations per turn, default (LOW/UNSET). Kept SEPARATE from
 /// the regular tool budget so a subagent-heavy workflow cannot exhaust it.
-const MAX_SUBAGENT_CALLS_PER_TURN: usize = 40;
+const MAX_SUBAGENT_CALLS_PER_TURN: usize = 300;
 /// Subagent delegations for HIGH/ULTRA effort.
-const MAX_SUBAGENT_CALLS_PER_TURN_HIGH: usize = 120;
+const MAX_SUBAGENT_CALLS_PER_TURN_HIGH: usize = 1000;
 /// Subagent delegations for MEDIUM effort.
-const MAX_SUBAGENT_CALLS_PER_TURN_MEDIUM: usize = 60;
+const MAX_SUBAGENT_CALLS_PER_TURN_MEDIUM: usize = 600;
 
 /// Bound on the ULTRA self-check/refine loop. Generous so a high-effort (ULTRA)
 /// agent can review/refine its answer until satisfied, while still terminating.
@@ -405,7 +407,7 @@ const CONCLUDING_PASS_MIN_CHARS: usize = 60;
 /// conversation search, historical message retrieval). On the STATELESS path these
 /// are executed client-side via the local-data tool bridge (`client_tool_request`
 /// / `POST /api/chat/tool-result`), never server-side.
-const LOCAL_DATA_TOOLS: &[&str] = &[
+pub const LOCAL_DATA_TOOLS: &[&str] = &[
     "personal_memory",
     "conversation_search",
     "historical_message_retrieval",
@@ -459,7 +461,7 @@ fn is_task_tool(name: &str) -> bool {
         .any(|(group, tools)| *group == "tasks" && tools.contains(&name))
 }
 
-fn local_tool_result(
+pub fn local_tool_result(
     value: serde_json::Value,
 ) -> Result<serde_json::Value, crate::tools::errors::ToolError> {
     if let Some(error) = value.get("error").and_then(serde_json::Value::as_str) {
@@ -1101,17 +1103,35 @@ fn run_tool_loop(
         // persistently broken endpoint still terminates with a clear message.
         let mut silent_retries = 0usize;
         const MAX_SILENT_RETRIES: usize = 3;
-        // Agentic completion: when a tool-working turn hits a pass with NO tool
-        // calls, the model may have either finished or paused mid-task. We give it a
-        // bounded number of explicit "finish or continue" nudges so it keeps working
-        // until it genuinely completes (like Claude Code / Codex), without looping
-        // forever. A substantive final answer ends the turn immediately. Generous so
-        // a long, multi-step plan is genuinely finished before the nudges stop.
+        // Agentic completion: the turn ends ONLY when the model says so via the
+        // exclusive `end_turn` tool (or the user cancels / a budget cap trips).
+        // A no-tool pass that merely stops writing is treated as paused mid-task:
+        // the loop nudges the model to either continue with the next tool call or
+        // explicitly call `end_turn` when it is truly done. This removes the
+        // historical punctuation/length heuristic that ended turns early.
+        //
+        // The tool budget is the primary anti-runaway bound. `MAX_COMPLETION_PROMPTS`
+        // now only bounds *nudge repetitions*, not the turn itself. `end_turn` is
+        // the model's own finality signal.
         let mut completion_prompts = 0usize;
-        const MAX_COMPLETION_PROMPTS: usize = 8;
+        const MAX_COMPLETION_PROMPTS: usize = 40;
         let mut thinking_only_retries = 0usize;
         const MAX_THINKING_ONLY_RETRIES: usize = 2;
-        const SUBSTANTIVE_ANSWER_MIN: usize = 120;
+        // No longer used for finality (replaced by `end_turn`); kept for the
+        // residual "announce-without-action" text analysis and tests.
+        // Safety net for a pathological model that never calls `end_turn` and
+        // never produces genuinely NEW text or tool work: a bounded number of
+        // repeated no-progress passes ends the turn (the model must still get a
+        // final answer). Generous enough that a long deliberate pause in the
+        // middle of a real task never trips it. High/ULTRA effort gets a larger
+        // cap so a long, self-directed loop stays open as long as the model
+        // actually keeps making progress.
+        let (max_no_progress_passes, _) = match reasoning_effort.as_deref() {
+            Some("high") | Some("ultra") => (60usize, ()),
+            Some("medium") => (40usize, ()),
+            _ => (25usize, ()),
+        };
+        let mut no_progress_passes = 0usize;
         // Bounds the total number of EXTRA ULTRA passes (verification + final
         // self-review) so the multi-stage pipeline stays finite, never unbounded.
         let mut ultra_extra_passes = 0usize;
@@ -1130,23 +1150,16 @@ fn run_tool_loop(
         let mut last_pass_tools_bytes = 0usize;
         let mut tool_ctx = ToolContext::new(db.clone(), config.clone(), user_id, conversation_id);
         tool_ctx.turn_attachments = turn_attachments.clone();
-        // Phase 4C: give the `delegate_to_agent` tool a bounded, isolated
-        // subagent runner bound to this turn's provider/model/cancellation.
-        tool_ctx.subagents = Some(Arc::new(crate::subagent::SubagentRunner {
-            provider: provider.clone(),
-            model: model.clone(),
-            model_id,
-            tools: tools.clone(),
-            db: db.clone(),
-            config: config.clone(),
-            user_id,
-            request_id: request_id.clone(),
-            cancel_rx: cancel_rx.clone(),
-            concurrency: Arc::new(tokio::sync::Semaphore::new(
-                crate::subagent::MAX_CONCURRENT_SUBAGENTS,
-            )),
-            failures: std::sync::Mutex::new(std::collections::HashMap::new()),
-        }));
+        // Desktop Workspace read-only project tools: expose ONLY when the
+        // stateless client reports an open desktop project folder, so web chats
+        // never see desktop-only tools. Computed here so subagents can share the
+        // same gate (they offer file+shell tools only on desktop turns).
+        let has_desktop_project = is_stateless
+            && model_supports_tools
+            && messages
+                .iter()
+                .any(|m| m.content.contains("[Desktop workspace open:"));
+
 
         // Provider-independent usage accounting for this turn. One recorder owns
         // the turn's identity + rate snapshot; every inference pass (primary,
@@ -1205,14 +1218,7 @@ fn run_tool_loop(
         } else {
             Vec::new()
         };
-        // Desktop Workspace read-only project tools: expose ONLY when the
-        // stateless client reports an open desktop project folder, so web chats
-        // never see desktop-only tools.
-        let has_desktop_project = is_stateless
-            && model_supports_tools
-            && messages
-                .iter()
-                .any(|m| m.content.contains("[Desktop workspace open:"));
+
         if has_desktop_project {
             for id in crate::tools::definitions::project_tools::DESKTOP_PROJECT_TOOLS
                 .iter()
@@ -1246,11 +1252,51 @@ fn run_tool_loop(
             }
         }
         active_tools.sort_unstable();
+        // Phase 4C: give the `delegate_to_agent` tool a bounded, isolated
+        // subagent runner bound to this turn's provider/model/cancellation.
+        // It carries the main agent's PERMISSION-GATED tool set (`permitted`),
+        // so a subagent gets exactly the same tools as the main agent (Claude
+        // Code style), minus the turn-level controls (`end_turn` / `ask_user` /
+        // `delegate_to_agent`) that `tools_for` strips.
+        tool_ctx.subagents = Some(Arc::new(crate::subagent::SubagentRunner {
+            provider: provider.clone(),
+            model: model.clone(),
+            model_id,
+            tools: tools.clone(),
+            db: db.clone(),
+            config: config.clone(),
+            user_id,
+            request_id: request_id.clone(),
+            cancel_rx: cancel_rx.clone(),
+            concurrency: Arc::new(tokio::sync::Semaphore::new(
+                crate::subagent::MAX_CONCURRENT_SUBAGENTS,
+            )),
+            // Subagents share the turn's browser-side local-tool bridge so they
+            // can use the same project/artifact/memory/task tools as the main
+            // agent (their client_tool_request events are forwarded as SSE by
+            // the delegate block below).
+            local_tools: if is_stateless {
+                Some(local_tools.clone())
+            } else {
+                None
+            },
+            turn_attachments: turn_attachments.clone(),
+            has_desktop_project,
+            local_tool_requests: std::sync::Mutex::new(None),
+            failures: std::sync::Mutex::new(std::collections::HashMap::new()),
+            budget_override: None,
+            permitted_tools: permitted.clone(),
+        }));
+
         let mut activations_used = 0usize;
         // Hard-stop guard so a pathological model that ONLY requests capability
         // groups (never runs a real tool) cannot loop forever: once the activation
         // budget is exhausted, the turn terminates.
         let mut activation_hard_stop = false;
+        // Set when the model calls the exclusive end_turn signal. Ends the
+        // generation loop immediately (declared finality) regardless of where
+        // it appears in the pass's calls.
+        let mut turn_ended = false;
 
         // Build the per-pass tool list (active groups + the activation tool).
         // `permitted_map` is DB-gated, so activation can never expose a tool the
@@ -1765,7 +1811,6 @@ fn run_tool_loop(
                     silent_retries += 1;
                     accumulated.clear();
                     pass_accumulated.clear();
-                    supersede_text = None;
                     tracing::warn!(
                         retry = silent_retries,
                         "provider returned a 'model is starting up' placeholder; retrying"
@@ -1800,130 +1845,80 @@ fn run_tool_loop(
             );
 
             // No tool calls this pass.
+            //
+            // The exclusive end_turn signal is checked BEFORE this branch: a
+            // pass whose ONLY call is end_turn is a declared-finality pass, not
+            // an empty pass. The check below (inside the empty branch) is a
+            // defensive backstop for a provider that slipstreamed it with no
+            // other calls; the real termination happens here.
+            if crate::tools::definitions::end_turn::is_end_turn(
+                calls_this_pass.first().map(|c| c.name.as_str()).unwrap_or(""),
+            ) {
+                break;
+            }
             if calls_this_pass.is_empty() {
-                // Agentic-completion contract (Claude Code / Codex style): if this
-                // turn actually ran tools (agentic task) and the just-produced text is
-                // a short/transitional line rather than a real final answer, the model
-                // likely paused mid-task — nudge it to either produce its complete
-                // final answer or continue with the next tool call, and keep looping.
-                // Simple conversations (no tool work) and substantive answers end
-                // immediately, so ordinary turns aren't slowed down.
+                // ------------------------------------------------------------------
+                // Model-declared finality (replaces the punctuation/length heuristic).
                 //
-                // CRITICAL announce-without-action guard: a no-tool pass after real
-                // tool work must NOT be accepted as a final answer when the text is
-                // just an unfinished plan/announcement (e.g. "I'll build ... Step 1:
-                // generate imagery" then stop). Such text is either SHORT (mid-task)
-                // or does NOT end on terminal sentence punctuation (an open plan).
-                // Only a text that reads like a COMPLETE answer — ending on
-                // . ! ? … — is allowed to finalize immediately. Bounded by
-                // MAX_COMPLETION_PROMPTS either way.
-                let just_primed = activated_capability_this_turn || declared_execution_this_turn;
+                // The turn ends on its own ONLY when the model calls the exclusive
+                // `end_turn` tool. A pass that stops writing WITHOUT `end_turn` is
+                // treated as *paused mid-task*: the loop records any text it wrote,
+                // keeps the turn open, and nudges the model to either continue with
+                // the next tool call or explicitly call `end_turn` when it is truly
+                // done. This is what fixes "it wants to continue but just ends": the
+                // model's own declaration, not an ambivalent prose analysis, decides.
+                //
+                // Safety: bounded by the tool budget (primary), the no-progress cap
+                // below, and the user's credit balance (the turn ends on insufficient
+                // credits). A model that genuinely finishes calls `end_turn`; one that
+                // keeps working simply keeps calling tools.
+                // ------------------------------------------------------------------
+
                 let textual = pass_accumulated.trim();
-                // Judge completeness against the DELIVERED answer (`accumulated`),
-                // which is this pass's text when it wrote one, else the previous
-                // answer. Using only this pass's fragment wrongly nudged a turn
-                // whose full answer was already complete (e.g. a pass that wrote a
-                // short transitional line after the real answer, or a reasoning
-                // pass split from the answer). This is what produced spurious
-                // "Continuing the work" after a finished response.
+                // The turn ends IMMEDIATELY when the model calls `end_turn`: it is an
+                // explicit declaration of finality, no heuristics needed. `end_turn`
+                // can never appear with other tool calls (it is exclusive), but a
+                // defensive check here makes the loop robust to a provider that slips.
+                if crate::tools::definitions::end_turn::is_end_turn(
+                    calls_this_pass.first().map(|c| c.name.as_str()).unwrap_or(""),
+                ) {
+                    break;
+                }
+                // The DELIVERED answer (`accumulated`) is this pass's text when it
+                // wrote one, else the previous answer. Used only for debugging and
+                // the announce-without-action analysis below.
                 let delivered = accumulated.trim();
-                let assess = if textual.is_empty() { delivered } else { textual };
-                // The best COMPLETE substantive answer seen anywhere this turn. If
-                // one exists, the turn has already answered the user and must not be
-                // nudged merely because a later pass emitted a short transitional
-                // line ("Would you like me to…", "Anything else?"). This is the
-                // spurious "Continuing the work" after a finished response.
-                let best_final = {
-                    let is_final = |s: &str| -> bool {
-                        s.chars().count() >= SUBSTANTIVE_ANSWER_MIN
-                            && s
-                                .chars()
-                                .rev()
-                                .find(|c| !c.is_whitespace())
-                                .map(|c| {
-                                    matches!(
-                                        c,
-                                        '.' | '!' | '?' | '\u{2026}' | ')' | ']' | '}' | '"' | '*' | '`' | ':' | ';'
-                                    )
-                                })
-                                .unwrap_or(false)
-                    };
-                    is_final(delivered) || is_final(textual)
-                };
-                // A complete answer may end on terminal punctuation OR on a
-                // closing delimiter (a parenthesis, bracket, quote, emphasis mark,
-                // or code fence). Treating ")" or "*" as unfinished nudged the model
-                // to restate an already-complete answer, which is what produced the
-                // duplicated responses the user reported.
-                let ended_complete = assess
-                    .chars()
-                    .rev()
-                    .find(|c| !c.is_whitespace())
-                    .map(|c| {
-                        matches!(
-                            c,
-                            '.' | '!' | '?' | '\u{2026}' | ')' | ']' | '}' | '"' | '*' | '`' | ':' | ';'
-                        )
-                    })
-                    .unwrap_or(false);
-                let short_or_unfinished =
-                    assess.chars().count() < SUBSTANTIVE_ANSWER_MIN || !ended_complete;
-                // Never nudge when a complete, substantive answer already exists.
-                let delivered_answer_is_final = best_final;
-                let normal_transitional = !delivered_answer_is_final
-                    && produced_work
-                    && completion_prompts < MAX_COMPLETION_PROMPTS
-                    && short_or_unfinished;
+                let _assess = if textual.is_empty() { delivered } else { textual };
+                // A provider that ended the pass because it hit its output cap
+                // (`length`) or was cut off (`incomplete`) is a STRONG continuation
+                // signal: the model was NOT finished, it was truncated mid-work. The
+                // loop MUST continue (with a nudge to finish), never treat the
+                // truncated text as a final answer.
+                let truncated_mid_work = matches!(
+                    finish_reason,
+                    Some(crate::providers::traits::FinishReason::Length)
+                        | Some(crate::providers::traits::FinishReason::Incomplete)
+                );
+                let produced_any_text = !textual.is_empty();
                 tracing::debug!(
                     textual_chars = textual.chars().count(),
                     delivered_chars = delivered.chars().count(),
-                    assess_is_delivered = textual.is_empty(),
-                    ended_complete,
-                    delivered_answer_is_final,
                     produced_work,
                     completion_prompts,
                     pass_saw_thinking,
-                    normal_transitional,
-                    primed_transitional_hint = just_primed && !produced_work,
-                    textual_tail = %assess.chars().rev().take(12).collect::<String>().chars().rev().collect::<String>(),
-                    "completion decision"
+                    truncated_mid_work,
+                    "completion decision (model-declared finality)"
                 );
-                let primed_transitional = just_primed
-                    && completion_prompts < MAX_COMPLETION_PROMPTS
-                    && !produced_work
-                    // A COMPLETE, substantive answer ends the turn — even if a
-                    // capability was activated but not used. Nudging "use the
-                    // unlocked tool" after the model already answered in full is
-                    // the spurious "Continuing the work" loop. (Also covers the
-                    // failed-tool case: a substantive report after a failed tool is
-                    // a real answer, not an unused-capability promise.)
-                    && !delivered_answer_is_final;
                 // ROOT-CAUSE GUARD: a no-tool pass that merely ANNOUNCES the next
                 // action ("let me check what's in this folder", "I'll look at the
                 // files") is not a final answer — the model promised a step and
-                // must actually call the tool. This fires even on the FIRST pass
-                // (no prior tool work), which previously slipped through because
-                // every other nudge required `produced_work` or a primed
-                // capability. Bounded by MAX_COMPLETION_PROMPTS so it can't loop.
-                let announced_without_action = !produced_work
-                    && completion_prompts < MAX_COMPLETION_PROMPTS
+                // must actually call the tool. This fires even on the FIRST pass.
+                let announced_without_action =
+                    completion_prompts < MAX_COMPLETION_PROMPTS
                     && !textual.is_empty()
-                    && !delivered_answer_is_final
-                    // Only treat it as an announce-without-action when the text is
-                    // genuinely an UNFINISHED ANNOUNCEMENT — it does NOT end on
-                    // terminal punctuation and the marker appears in the opening
-                    // intent. A short COMPLETE answer ends on ".?!" and must never
-                    // be nudged, even if it incidentally contains "i'll"/"i
-                    // should". Without this, a casual reply ("w" → "You typed just
-                    // 'w'...") was nudged as if it promised work, looping on
-                    // "Continuing the work".
-                    && !ended_complete
                     && is_announcement(textual);
-                // A thinking-only pass (model reasoned about what to do, e.g.
-                // "First step is activating artifacts... Time to get to work!",
-                // then ended with zero text and zero tool calls) is a known
-                // reasoning-model stall. Nudge it automatically (bounded) before
-                // surfacing a `thinking_only` terminal to the user.
+                // A thinking-only pass (model reasoned but produced no text/tools)
+                // is a known reasoning-model stall. Nudge it automatically (bounded).
                 let thinking_only_stall = pass_saw_thinking
                     && textual.is_empty()
                     && thinking_only_retries < MAX_THINKING_ONLY_RETRIES
@@ -1941,12 +1936,22 @@ fn run_tool_loop(
                 } else {
                     None
                 };
-                if normal_transitional
-                    || primed_transitional
+                // Adopt this pass's text as the answer. The answer is therefore the
+                // LAST pass that wrote text, never a concatenation of every pass.
+                // (A model that writes a plan, runs a tool, then restates the plan
+                // would otherwise print the plan twice.)
+                if produced_any_text {
+                    accumulated = pass_accumulated.clone();
+
+                }
+                // A truncated pass or a no-tool pass that did not call `end_turn`
+                // keeps the loop alive: nudge the model to either continue working
+                // or declare itself done. Genuine finality is the model's own call.
+                let should_continue = truncated_mid_work
                     || thinking_only_stall
                     || announced_without_action
-                    || (task_prompt.is_some() && completion_prompts < MAX_COMPLETION_PROMPTS)
-                {
+                    || (task_prompt.is_some() && completion_prompts < MAX_COMPLETION_PROMPTS);
+                if should_continue {
                     completion_prompts += 1;
                     if thinking_only_stall {
                         thinking_only_retries += 1;
@@ -1958,12 +1963,15 @@ fn run_tool_loop(
                          would take a step (for example, check or look at something) but did not \
                          call any tool. Do that step NOW by calling the appropriate tool (e.g. \
                          list_project_files, get_project_structure, read_file, run_command) and \
-                         then continue the task. If it is done, produce the user's COMPLETE final \
-                         answer. Do not end the turn with only an announcement."
+                         then continue the task. If it is done, call end_turn to end the turn."
                     } else if thinking_only_stall {
                         "You finished reasoning without calling a tool or writing a response. \
-                         Do not repeat your reasoning — immediately call the required tool or \
-                         write the complete final answer for the user."
+                         Do not repeat your reasoning — immediately call the required tool, \
+                         write the complete final answer, or call end_turn if the task is truly done."
+                    } else if truncated_mid_work {
+                        "Your previous response was cut off because it hit the output limit. \
+                         If you have more to say or more work to do, continue now; otherwise \
+                         deliver your COMPLETE final answer and then call end_turn."
                     } else if declared_execution_this_turn {
                         "You DECLARED a task execution but have not actually run it. \
                          Now call the task-execution tools (update_task / complete_task) \
@@ -1976,21 +1984,38 @@ fn run_tool_loop(
                     } else {
                         "The task you have been working on may still be incomplete. \
                          If it is done, now produce the user's COMPLETE final answer \
-                         (this ends the turn). If more work is required, call the next \
-                         tool to continue. Do not merely restate progress or say what \
-                         you are going to do next — actually finish the task or make \
-                         the needed tool call."
+                         and then call end_turn to end the turn. If more work is \
+                         required, call the next tool to continue. Do not merely \
+                         restate progress or say what you are going to do next — \
+                         actually finish the task or make the needed tool call."
                     };
                     messages.push(ChatMessage::new(ChatRole::System, msg));
                     supersede_text = Some(pass_accumulated.clone());
-                    // The turn is NOT finished: it is starting another internal
-                    // pass. Tell the client so the UI shows live progress instead
-                    // of looking frozen on the last settled row.
                     yield Ok(Event::default().event("activity").data("Continuing the work"));
                     continue;
                 }
-                // Otherwise the model is finished: persist + settle + done.
-                break;
+                // No `end_turn`, no nudge condition: this is a *paused* turn. The
+                // model stopped without declaring itself done. Keep the turn open a
+                // bounded number of times (progress-based safety cap), then settle
+                // with whatever the model delivered so the user is never stuck in a
+                // silent infinite loop. Each no-progress pass without a tool call
+                // increments the cap.
+                no_progress_passes += 1;
+                if no_progress_passes >= max_no_progress_passes {
+                    // The model is not calling `end_turn` and not making progress.
+                    // Deliver what it wrote (if anything) as the final answer.
+                    accumulated = pass_accumulated.clone();
+                    break;
+                }
+                messages.push(ChatMessage::new(
+                    ChatRole::System,
+                    "You have not called end_turn yet. If you have finished answering, \
+                     call end_turn now. If you still have work to do, call the next tool \
+                     and continue.",
+                ));
+                supersede_text = Some(pass_accumulated.clone());
+                yield Ok(Event::default().event("activity").data("Continuing the work"));
+                continue;
             }
 
             // The model proposed one or more tool calls. Run them.
@@ -2008,6 +2033,14 @@ fn run_tool_loop(
                     calls_this_pass.iter().filter(|c| c.name == "delegate_to_agent").collect();
                 if !delegates.is_empty() {
                     let (status_tx, mut status_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+                    // Subagent browser-side tool bridge: when a subagent proposes a
+                    // local/desktop tool, it sends a `client_tool_request` payload
+                    // here; this block forwards it as SSE so the browser executes it
+                    // and POSTs the result back, exactly like a main-agent call.
+                    let (sub_tool_tx, mut sub_tool_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+                    if let Some(runner) = tool_ctx.subagents.as_ref() {
+                        *runner.local_tool_requests.lock().unwrap() = Some(sub_tool_tx.clone());
+                    }
                     // Bound the batch by the separate, effort-scaled subagent cap (NOT
                     // the regular tool budget), so delegations never consume the budget
                     // the main agent needs for follow-up tools. Excess delegates beyond
@@ -2089,6 +2122,18 @@ fn run_tool_loop(
                                     None => break,
                                 }
                             }
+                            maybe_tool = sub_tool_rx.recv() => {
+                                match maybe_tool {
+                                    Some(payload) => {
+                                        // Forward a subagent's browser-side tool
+                                        // request as SSE so the client executes it
+                                        // and POSTs the result back (same protocol
+                                        // as main-agent local tools).
+                                        yield Ok(Event::default().event("client_tool_request").data(payload));
+                                    }
+                                    None => {}
+                                }
+                            }
                             maybe_res = futs.next() => {
                                 match maybe_res {
                                     Some((call_id, name, result)) => {
@@ -2144,6 +2189,15 @@ fn run_tool_loop(
                 // Stop mid-pass once the per-turn cap is reached, even if the
                 // model dumped many calls in one response.
                 let task_call = is_task_tool(&call.name);
+                // The exclusive end_turn signal: the model declared itself
+                // finished. It never runs as a tool; it immediately ends the
+                // turn. If the model slipstreamed it alongside real calls, only
+                // end_turn is honored — the others are dropped (the model
+                // explicitly said it is done).
+                if crate::tools::definitions::end_turn::is_end_turn(&call.name) {
+                    turn_ended = true;
+                    break;
+                }
                 if (task_call && !task_budget.available()) || (!task_call && !budget.available()) {
                     break;
                 }
@@ -2478,6 +2532,13 @@ fn run_tool_loop(
                 } else if !ok {
                     failed_work = true;
                 }
+            }
+
+            // The model called end_turn (possibly alongside other calls):
+            // declared finality - end the generation loop now. Any text this
+            // pass wrote was already adopted into ccumulated above.
+            if turn_ended {
+                break;
             }
 
             // Append the assistant tool-call message and each tool-result message
@@ -3349,7 +3410,7 @@ fn format_reset_date(ts: i64) -> String {
 /// Local tools must cross the same schema boundary as server tools BEFORE an
 /// SSE request is registered. A rejected call feeds a validation error back to
 /// the model immediately, without invoking IPC, waiting, or guessing a path.
-fn validate_local_tool_args(
+pub fn validate_local_tool_args(
     tools: &crate::tools::registry::ToolRegistry,
     name: &str,
     raw: &str,

@@ -1,0 +1,17 @@
+﻿cargo :    Compiling sing-ai-backend v0.1.0 (C:\Users\silas\Downloads\singai\backend)
+At line:1 char:13
++ cd backend; cargo test --lib providers::mock 2>&1 | Out-File -FilePat ...
++             ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (   Compiling si...singai\backend):String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 9.33s
+     Running unittests src\lib.rs 
+(target\debug\build\sing-ai-backend/2bf3e04fe9b00fcd\out\sing_ai_backend-2bf3e04fe9b00fcd.exe)
+
+running 2 tests
+test providers::mock::tool_sentinel_tests::empty_tools_means_no_call ... ok
+test providers::mock::tool_sentinel_tests::delegate_sentinel_proposes_tool ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 223 filtered out; finished in 0.00s
+

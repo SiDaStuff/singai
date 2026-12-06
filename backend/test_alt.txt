@@ -1,0 +1,1435 @@
+﻿cargo :    Compiling proc-macro2 v1.0.107
+At line:1 char:92
++ ... rget_test"; cargo test --test api model_driven_tool_loop_executes_cal ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (   Compiling proc-macro2 v1.0.107:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+   Compiling unicode-ident v1.0.27
+   Compiling quote v1.0.47
+   Compiling cfg-if v1.0.5
+   Compiling windows-link v0.2.1
+   Compiling pin-project-lite v0.2.17
+   Compiling futures-core v0.3.34
+   Compiling scopeguard v1.2.0
+   Compiling memchr v2.8.3
+   Compiling version_check v0.9.5
+   Compiling lock_api v0.4.14
+   Compiling getrandom v0.2.17
+   Compiling parking_lot_core v0.9.12
+   Compiling stable_deref_trait v1.2.1
+   Compiling typenum v1.20.1
+   Compiling bytes v1.12.1
+   Compiling windows-sys v0.61.2
+   Compiling generic-array v0.14.7
+   Compiling once_cell v1.21.4
+   Compiling smallvec v1.16.5
+   Compiling serde_core v1.0.229
+   Compiling utf_types v1.0.0
+   Compiling writeable v0.6.4
+   Compiling litemap v0.8.3
+   Compiling utf8_iter v1.1.0
+   Compiling slab v0.4.12
+   Compiling futures-io v0.3.34
+   Compiling futures-task v0.3.34
+   Compiling icu_normalizer_data v2.4.0
+   Compiling itoa v1.0.19
+   Compiling rand_core v0.6.4
+   Compiling syn v3.0.10
+   Compiling syn v2.0.119
+   Compiling icu_properties_data v2.4.0
+   Compiling find-msvc-tools v0.1.15
+   Compiling shlex v2.0.1
+   Compiling log v0.4.35
+   Compiling cc v1.11.2
+   Compiling percent-encoding v2.3.2
+   Compiling parking_lot v0.12.5
+   Compiling futures-sink v0.3.34
+   Compiling subtle v2.6.1
+   Compiling socket2 v0.6.5
+   Compiling mio v1.2.5
+   Compiling crypto-common v0.1.7
+   Compiling serde v1.0.229
+   Compiling futures-channel v0.3.34
+   Compiling form_urlencoded v1.2.2
+   Compiling tracing-core v0.1.36
+   Compiling cpufeatures v0.2.17
+   Compiling block-buffer v0.10.4
+   Compiling equivalent v1.0.3
+   Compiling crossbeam-utils v0.8.23
+   Compiling zmij v1.0.23
+   Compiling time-core v0.1.9
+   Compiling num-conv v0.2.2
+   Compiling ring v0.17.14
+   Compiling time-macros v0.2.32
+   Compiling synstructure v0.14.0
+   Compiling http v1.5.0
+   Compiling thiserror v2.0.21
+   Compiling crc32fast v1.5.5
+   Compiling hashbrown v0.17.1
+   Compiling powerfmt v0.2.1
+   Compiling allocator-api2 v0.2.21
+   Compiling autocfg v1.5.1
+   Compiling tracing-attributes v0.1.31
+   Compiling foldhash v0.1.5
+   Compiling num-traits v0.2.19
+   Compiling http-body v1.1.0
+   Compiling zerofrom-derive v0.1.8
+   Compiling yoke-derive v0.8.4
+   Compiling zerovec-derive v0.11.7
+   Compiling displaydoc v0.2.7
+   Compiling tokio-macros v2.7.2
+   Compiling serde_derive v1.0.229
+   Compiling futures-macro v0.3.34
+   Compiling tracing v0.1.44
+   Compiling tokio v1.54.1
+   Compiling thiserror-impl v2.0.21
+   Compiling hashbrown v0.15.5
+   Compiling zerofrom v0.1.8
+   Compiling indexmap v2.14.2
+   Compiling futures-util v0.3.34
+   Compiling yoke v0.8.4
+   Compiling zerovec v0.11.9
+   Compiling zerotrie v0.2.5
+   Compiling simd-adler32 v0.3.10
+   Compiling vcpkg v0.2.15
+   Compiling parking v2.2.1
+   Compiling tinystr v0.8.5
+   Compiling potential_utf v0.1.6
+   Compiling crc-catalog v2.5.0
+   Compiling icu_locale_core v2.4.0
+   Compiling icu_collections v2.4.0
+   Compiling getrandom v0.4.3
+   Compiling rustversion v1.0.23
+   Compiling zeroize v1.9.1
+   Compiling ryu v1.0.23
+   Compiling pkg-config v0.3.34
+   Compiling rustls-pki-types v1.16.0
+   Compiling libsqlite3-sys v0.30.1
+   Compiling either v1.19.0
+   Compiling serde_urlencoded v0.7.1
+   Compiling crc v3.4.0
+   Compiling event-listener v5.4.2
+   Compiling crossbeam-queue v0.3.14
+   Compiling icu_provider v2.4.0
+   Compiling hashlink v0.10.0
+   Compiling icu_properties v2.4.0
+   Compiling icu_normalizer v2.4.0
+   Compiling spin v0.9.9
+   Compiling tower-service v0.3.3
+   Compiling untrusted v0.9.0
+   Compiling adler2 v2.0.1
+   Compiling httparse v1.10.1
+   Compiling miniz_oxide v0.9.1
+   Compiling digest v0.10.7
+   Compiling idna_adapter v1.2.2
+   Compiling idna v1.1.0
+   Compiling url v2.5.8
+   Compiling deranged v0.5.9
+   Compiling httpdate v1.0.3
+   Compiling try-lock v0.2.5
+   Compiling libc v0.2.191
+   Compiling base64 v0.23.1
+   Compiling rustls v0.23.46
+   Compiling tokio-stream v0.1.19
+   Compiling time v0.3.55
+   Compiling want v0.3.2
+   Compiling rustls-webpki v0.103.17
+   Compiling uuid v1.29.2
+   Compiling atoi v2.0.0
+   Compiling flate2 v1.1.11
+   Compiling sha2 v0.10.9
+   Compiling futures-intrusive v0.5.0
+   Compiling sync_wrapper v1.0.2
+   Compiling atomic-waker v1.1.2
+   Compiling heck v0.5.0
+   Compiling serde_json v1.0.154
+   Compiling base64 v0.22.1
+   Compiling mime v0.3.18
+   Compiling zerocopy v0.8.63
+   Compiling tower-layer v0.3.3
+   Compiling hyper v1.12.0
+   Compiling futures-executor v0.3.34
+   Compiling tokio-util v0.7.20
+   Compiling flume v0.11.1
+   Compiling http-body-util v0.1.5
+   Compiling inout v0.1.4
+   Compiling unicase v2.10.0
+   Compiling sqlx-core v0.8.6
+   Compiling once_cell_polyfill v1.70.2
+   Compiling compression-core v0.4.34
+   Compiling utf8parse v0.2.2
+   Compiling anstyle v1.0.14
+   Compiling ipnet v2.12.2
+   Compiling anstyle-parse v1.0.0
+   Compiling anstyle-wincon v3.0.11
+   Compiling compression-codecs v0.4.47
+   Compiling hyper-util v0.1.21
+   Compiling tower v0.5.3
+   Compiling mime_guess v2.0.5
+   Compiling cipher v0.4.4
+   Compiling encoding_rs v0.8.44
+   Compiling sqlx-sqlite v0.8.6
+   Compiling webpki-roots v1.0.12
+   Compiling async-trait v0.1.92
+   Compiling universal-hash v0.5.1
+   Compiling anstyle-query v1.1.5
+   Compiling colorchoice v1.0.5
+   Compiling is_terminal_polyfill v1.70.2
+   Compiling hex v0.4.3
+   Compiling tokio-rustls v0.26.6
+   Compiling opaque-debug v0.3.1
+   Compiling regex-syntax v0.8.11
+   Compiling dotenvy v0.15.7
+   Compiling polyval v0.6.2
+   Compiling anstream v1.0.0
+   Compiling async-compression v0.4.52
+   Compiling lazy_static v1.5.1
+   Compiling ppv-lite86 v0.2.21
+   Compiling regex-automata v0.4.18
+   Compiling sqlx-macros-core v0.8.6
+   Compiling core_detect v1.0.0
+   Compiling strsim v0.11.1
+   Compiling bitflags v2.13.2
+   Compiling zip v2.6.1
+   Compiling multiversion_no_op v1.0.0
+   Compiling anyhow v1.0.104
+   Compiling base64ct v1.8.3
+   Compiling bumpalo v3.20.3
+   Compiling clap_lex v1.1.1
+   Compiling simdutf8 v0.1.5
+   Compiling zopfli v0.8.4
+   Compiling clap_builder v4.6.7
+   Compiling password-hash v0.5.0
+   Compiling sqlx-macros v0.8.6
+   Compiling matchers v0.2.0
+   Compiling tower-http v0.6.11
+   Compiling rand_chacha v0.3.1
+   Compiling sharded-slab v0.1.7
+   Compiling axum-core v0.4.5
+   Compiling ghash v0.5.1
+   Compiling hyper-rustls v0.27.10
+   Compiling ctr v0.9.2
+   Compiling aes v0.8.4
+   Compiling clap_derive v4.6.7
+   Compiling email-encoding v0.4.3
+   Compiling blake2 v0.10.6
+   Compiling tracing-serde v0.2.0
+   Compiling async-stream-impl v0.3.6
+   Compiling axum-macros v0.4.2
+   Compiling tracing-log v0.2.0
+   Compiling aead v0.5.2
+   Compiling serde_path_to_error v0.1.20
+   Compiling nu-ansi-term v0.50.3
+   Compiling nom v8.0.0
+   Compiling hostname v0.4.2
+   Compiling thread_local v1.1.10
+   Compiling fastrand v2.5.0
+   Compiling matchit v0.7.3
+   Compiling quoted_printable v0.5.2
+   Compiling deflate64 v0.1.12
+   Compiling email_address v0.2.9
+   Compiling clap v4.6.7
+   Compiling tracing-subscriber v0.3.23
+   Compiling async-stream v0.3.6
+   Compiling axum v0.7.9
+   Compiling aes-gcm v0.10.3
+   Compiling argon2 v0.5.3
+   Compiling reqwest v0.12.28
+   Compiling sqlx v0.8.6
+   Compiling rand v0.8.8
+   Compiling futures v0.3.34
+   Compiling lettre v0.11.23
+   Compiling sing-ai-backend v0.1.0 (C:\Users\silas\Downloads\singai\backend)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2m 17s
+     Running tests\api.rs (target_test\debug\build\sing-ai-backend/6495405494f5dc68\out\api-6495405494f5dc68.exe)
+
+running 1 test
+
+thread 'model_driven_tool_loop_executes_calculator_and_answers' (27184) panicked at tests\api.rs:2887:5:
+expected a terminal done event; got: event: thinking
+data: Let me think about your request.
+data: 
+data: I├óΓé¼Γäóll
+
+event: thinking
+data:  address ├óΓé¼┼ôPlease compute (2 + 3) * 4 f
+
+event: thinking
+data: or me.├óΓé¼┬¥ step by step, keep the reply c
+
+event: thinking
+data: oncise, and present it cleanly.
+data: 
+data: (I├óΓé¼Γäóm 
+
+event: thinking
+data: the Sing AI mock assistant streaming my 
+
+event: thinking
+data: reasoning before the answer.)
+
+event: tool
+data: {"args":{"expression":"(2 + 3) * 4"},"id":"call_mock_calc","name":"calculator","status":"start"}
+
+event: tool
+data: {"args":{"expression":"(2 + 3) * 
+4"},"display_result":null,"id":"call_mock_calc","name":"calculator","result":"{\"expression\":\"(2 + 3) * 
+4\",\"result\":20.0}","status":"success"}
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: I├óΓé¼Γäóll
+
+event: thinking
+data:  address ├óΓé¼┼ôPlease compute (2 + 3) * 4 f
+
+event: thinking
+data: or me.├óΓé¼┬¥ step by step, keep the reply c
+
+event: thinking
+data: oncise, and present it cleanly.
+data: 
+data: (I├óΓé¼Γäóm 
+
+event: thinking
+data: the Sing AI mock assistant streaming my 
+
+event: thinking
+data: reasoning before the answer.)
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: I├óΓé¼Γäóll
+
+event: thinking
+data:  address ├óΓé¼┼ôPlease compute (2 + 3) * 4 f
+
+event: thinking
+data: or me.├óΓé¼┬¥ step by step, keep the reply c
+
+event: thinking
+data: oncise, and present it cleanly.
+data: 
+data: (I├óΓé¼Γäóm 
+
+event: thinking
+data: the Sing AI mock assistant streaming my 
+
+event: thinking
+data: reasoning before the answer.)
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: I├óΓé¼Γäóll
+
+event: thinking
+data:  address ├óΓé¼┼ôPlease compute (2 + 3) * 4 f
+
+event: thinking
+data: or me.├óΓé¼┬¥ step by step, keep the reply c
+
+event: thinking
+data: oncise, and present it cleanly.
+data: 
+data: (I├óΓé¼Γäóm 
+
+event: thinking
+data: the Sing AI mock assistant streaming my 
+
+event: thinking
+data: reasoning before the answer.)
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: I├óΓé¼Γäóll
+
+event: thinking
+data:  address ├óΓé¼┼ôPlease compute (2 + 3) * 4 f
+
+event: thinking
+data: or me.├óΓé¼┬¥ step by step, keep the reply c
+
+event: thinking
+data: oncise, and present it cleanly.
+data: 
+data: (I├óΓé¼Γäóm 
+
+event: thinking
+data: the Sing AI mock assistant streaming my 
+
+event: thinking
+data: reasoning before the answer.)
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: I├óΓé¼Γäóll
+
+event: thinking
+data:  address ├óΓé¼┼ôPlease compute (2 + 3) * 4 f
+
+event: thinking
+data: or me.├óΓé¼┬¥ step by step, keep the reply c
+
+event: thinking
+data: oncise, and present it cleanly.
+data: 
+data: (I├óΓé¼Γäóm 
+
+event: thinking
+data: the Sing AI mock assistant streaming my 
+
+event: thinking
+data: reasoning before the answer.)
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: I├óΓé¼Γäóll
+
+event: thinking
+data:  address ├óΓé¼┼ôPlease compute (2 + 3) * 4 f
+
+event: thinking
+data: or me.├óΓé¼┬¥ step by step, keep the reply c
+
+event: thinking
+data: oncise, and present it cleanly.
+data: 
+data: (I├óΓé¼Γäóm 
+
+event: thinking
+data: the Sing AI mock assistant streaming my 
+
+event: thinking
+data: reasoning before the answer.)
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: I├óΓé¼Γäóll
+
+event: thinking
+data:  address ├óΓé¼┼ôPlease compute (2 + 3) * 4 f
+
+event: thinking
+data: or me.├óΓé¼┬¥ step by step, keep the reply c
+
+event: thinking
+data: oncise, and present it cleanly.
+data: 
+data: (I├óΓé¼Γäóm 
+
+event: thinking
+data: the Sing AI mock assistant streaming my 
+
+event: thinking
+data: reasoning before the answer.)
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: I├óΓé¼Γäóll
+
+event: thinking
+data:  address ├óΓé¼┼ôPlease compute (2 + 3) * 4 f
+
+event: thinking
+data: or me.├óΓé¼┬¥ step by step, keep the reply c
+
+event: thinking
+data: oncise, and present it cleanly.
+data: 
+data: (I├óΓé¼Γäóm 
+
+event: thinking
+data: the Sing AI mock assistant streaming my 
+
+event: thinking
+data: reasoning before the answer.)
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: I├óΓé¼Γäóll
+
+event: thinking
+data:  address ├óΓé¼┼ôPlease compute (2 + 3) * 4 f
+
+event: thinking
+data: or me.├óΓé¼┬¥ step by step, keep the reply c
+
+event: thinking
+data: oncise, and present it cleanly.
+data: 
+data: (I├óΓé¼Γäóm 
+
+event: thinking
+data: the Sing AI mock assistant streaming my 
+
+event: thinking
+data: reasoning before the answer.)
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: I├óΓé¼Γäóll
+
+event: thinking
+data:  address ├óΓé¼┼ôPlease compute (2 + 3) * 4 f
+
+event: thinking
+data: or me.├óΓé¼┬¥ step by step, keep the reply c
+
+event: thinking
+data: oncise, and present it cleanly.
+data: 
+data: (I├óΓé¼Γäóm 
+
+event: thinking
+data: the Sing AI mock assistant streaming my 
+
+event: thinking
+data: reasoning before the answer.)
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: I├óΓé¼Γäóll
+
+event: thinking
+data:  address ├óΓé¼┼ôPlease compute (2 + 3) * 4 f
+
+event: thinking
+data: or me.├óΓé¼┬¥ step by step, keep the reply c
+
+event: thinking
+data: oncise, and present it cleanly.
+data: 
+data: (I├óΓé¼Γäóm 
+
+event: thinking
+data: the Sing AI mock assistant streaming my 
+
+event: thinking
+data: reasoning before the answer.)
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: I├óΓé¼Γäóll
+
+event: thinking
+data:  address ├óΓé¼┼ôPlease compute (2 + 3) * 4 f
+
+event: thinking
+data: or me.├óΓé¼┬¥ step by step, keep the reply c
+
+event: thinking
+data: oncise, and present it cleanly.
+data: 
+data: (I├óΓé¼Γäóm 
+
+event: thinking
+data: the Sing AI mock assistant streaming my 
+
+event: thinking
+data: reasoning before the answer.)
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: I├óΓé¼Γäóll
+
+event: thinking
+data:  address ├óΓé¼┼ôPlease compute (2 + 3) * 4 f
+
+event: thinking
+data: or me.├óΓé¼┬¥ step by step, keep the reply c
+
+event: thinking
+data: oncise, and present it cleanly.
+data: 
+data: (I├óΓé¼Γäóm 
+
+event: thinking
+data: the Sing AI mock assistant streaming my 
+
+event: thinking
+data: reasoning before the answer.)
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: I├óΓé¼Γäóll
+
+event: thinking
+data:  address ├óΓé¼┼ôPlease compute (2 + 3) * 4 f
+
+event: thinking
+data: or me.├óΓé¼┬¥ step by step, keep the reply c
+
+event: thinking
+data: oncise, and present it cleanly.
+data: 
+data: (I├óΓé¼Γäóm 
+
+event: thinking
+data: the Sing AI mock assistant streaming my 
+
+event: thinking
+data: reasoning before the answer.)
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: I├óΓé¼Γäóll
+
+event: thinking
+data:  address ├óΓé¼┼ôPlease compute (2 + 3) * 4 f
+
+event: thinking
+data: or me.├óΓé¼┬¥ step by step, keep the reply c
+
+event: thinking
+data: oncise, and present it cleanly.
+data: 
+data: (I├óΓé¼Γäóm 
+
+event: thinking
+data: the Sing AI mock assistant streaming my 
+
+event: thinking
+data: reasoning before the answer.)
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: I├óΓé¼Γäóll
+
+event: thinking
+data:  address ├óΓé¼┼ôPlease compute (2 + 3) * 4 f
+
+event: thinking
+data: or me.├óΓé¼┬¥ step by step, keep the reply c
+
+event: thinking
+data: oncise, and present it cleanly.
+data: 
+data: (I├óΓé¼Γäóm 
+
+event: thinking
+data: the Sing AI mock assistant streaming my 
+
+event: thinking
+data: reasoning before the answer.)
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: I├óΓé¼Γäóll
+
+event: thinking
+data:  address ├óΓé¼┼ôPlease compute (2 + 3) * 4 f
+
+event: thinking
+data: or me.├óΓé¼┬¥ step by step, keep the reply c
+
+event: thinking
+data: oncise, and present it cleanly.
+data: 
+data: (I├óΓé¼Γäóm 
+
+event: thinking
+data: the Sing AI mock assistant streaming my 
+
+event: thinking
+data: reasoning before the answer.)
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: I├óΓé¼Γäóll
+
+event: thinking
+data:  address ├óΓé¼┼ôPlease compute (2 + 3) * 4 f
+
+event: thinking
+data: or me.├óΓé¼┬¥ step by step, keep the reply c
+
+event: thinking
+data: oncise, and present it cleanly.
+data: 
+data: (I├óΓé¼Γäóm 
+
+event: thinking
+data: the Sing AI mock assistant streaming my 
+
+event: thinking
+data: reasoning before the answer.)
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: I├óΓé¼Γäóll
+
+event: thinking
+data:  address ├óΓé¼┼ôPlease compute (2 + 3) * 4 f
+
+event: thinking
+data: or me.├óΓé¼┬¥ step by step, keep the reply c
+
+event: thinking
+data: oncise, and present it cleanly.
+data: 
+data: (I├óΓé¼Γäóm 
+
+event: thinking
+data: the Sing AI mock assistant streaming my 
+
+event: thinking
+data: reasoning before the answer.)
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: I├óΓé¼Γäóll
+
+event: thinking
+data:  address ├óΓé¼┼ôPlease compute (2 + 3) * 4 f
+
+event: thinking
+data: or me.├óΓé¼┬¥ step by step, keep the reply c
+
+event: thinking
+data: oncise, and present it cleanly.
+data: 
+data: (I├óΓé¼Γäóm 
+
+event: thinking
+data: the Sing AI mock assistant streaming my 
+
+event: thinking
+data: reasoning before the answer.)
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: I├óΓé¼Γäóll
+
+event: thinking
+data:  address ├óΓé¼┼ôPlease compute (2 + 3) * 4 f
+
+event: thinking
+data: or me.├óΓé¼┬¥ step by step, keep the reply c
+
+event: thinking
+data: oncise, and present it cleanly.
+data: 
+data: (I├óΓé¼Γäóm 
+
+event: thinking
+data: the Sing AI mock assistant streaming my 
+
+event: thinking
+data: reasoning before the answer.)
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: I├óΓé¼Γäóll
+
+event: thinking
+data:  address ├óΓé¼┼ôPlease compute (2 + 3) * 4 f
+
+event: thinking
+data: or me.├óΓé¼┬¥ step by step, keep the reply c
+
+event: thinking
+data: oncise, and present it cleanly.
+data: 
+data: (I├óΓé¼Γäóm 
+
+event: thinking
+data: the Sing AI mock assistant streaming my 
+
+event: thinking
+data: reasoning before the answer.)
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: I├óΓé¼Γäóll
+
+event: thinking
+data:  address ├óΓé¼┼ôPlease compute (2 + 3) * 4 f
+
+event: thinking
+data: or me.├óΓé¼┬¥ step by step, keep the reply c
+
+event: thinking
+data: oncise, and present it cleanly.
+data: 
+data: (I├óΓé¼Γäóm 
+
+event: thinking
+data: the Sing AI mock assistant streaming my 
+
+event: thinking
+data: reasoning before the answer.)
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: I├óΓé¼Γäóll
+
+event: thinking
+data:  address ├óΓé¼┼ôPlease compute (2 + 3) * 4 f
+
+event: thinking
+data: or me.├óΓé¼┬¥ step by step, keep the reply c
+
+event: thinking
+data: oncise, and present it cleanly.
+data: 
+data: (I├óΓé¼Γäóm 
+
+event: thinking
+data: the Sing AI mock assistant streaming my 
+
+event: thinking
+data: reasoning before the answer.)
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: I├óΓé¼Γäóll
+
+event: thinking
+data:  address ├óΓé¼┼ôPlease compute (2 + 3) * 4 f
+
+event: thinking
+data: or me.├óΓé¼┬¥ step by step, keep the reply c
+
+event: thinking
+data: oncise, and present it cleanly.
+data: 
+data: (I├óΓé¼Γäóm 
+
+event: thinking
+data: the Sing AI mock assistant streaming my 
+
+event: thinking
+data: reasoning before the answer.)
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: I├óΓé¼Γäóll
+
+event: thinking
+data:  address ├óΓé¼┼ôPlease compute (2 + 3) * 4 f
+
+event: thinking
+data: or me.├óΓé¼┬¥ step by step, keep the reply c
+
+event: thinking
+data: oncise, and present it cleanly.
+data: 
+data: (I├óΓé¼Γäóm 
+
+event: thinking
+data: the Sing AI mock assistant streaming my 
+
+event: thinking
+data: reasoning before the answer.)
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: I├óΓé¼Γäóll
+
+event: thinking
+data:  address ├óΓé¼┼ôPlease compute (2 + 3) * 4 f
+
+event: thinking
+data: or me.├óΓé¼┬¥ step by step, keep the reply c
+
+event: thinking
+data: oncise, and present it cleanly.
+data: 
+data: (I├óΓé¼Γäóm 
+
+event: thinking
+data: the Sing AI mock assistant streaming my 
+
+event: thinking
+data: reasoning before the answer.)
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: I├óΓé¼Γäóll
+
+event: thinking
+data:  address ├óΓé¼┼ôPlease compute (2 + 3) * 4 f
+
+event: thinking
+data: or me.├óΓé¼┬¥ step by step, keep the reply c
+
+event: thinking
+data: oncise, and present it cleanly.
+data: 
+data: (I├óΓé¼Γäóm 
+
+event: thinking
+data: the Sing AI mock assistant streaming my 
+
+event: thinking
+data: reasoning before the answer.)
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: I├óΓé¼Γäóll
+
+event: thinking
+data:  address ├óΓé¼┼ôPlease compute (2 + 3) * 4 f
+
+event: thinking
+data: or me.├óΓé¼┬¥ step by step, keep the reply c
+
+event: thinking
+data: oncise, and present it cleanly.
+data: 
+data: (I├óΓé¼Γäóm 
+
+event: thinking
+data: the Sing AI mock assistant streaming my 
+
+event: thinking
+data: reasoning before the answer.)
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: I├óΓé¼Γäóll
+
+event: thinking
+data:  address ├óΓé¼┼ôPlease compute (2 + 3) * 4 f
+
+event: thinking
+data: or me.├óΓé¼┬¥ step by step, keep the reply c
+
+event: thinking
+data: oncise, and present it cleanly.
+data: 
+data: (I├óΓé¼Γäóm 
+
+event: thinking
+data: the Sing AI mock assistant streaming my 
+
+event: thinking
+data: reasoning before the answer.)
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: I├óΓé¼Γäóll
+
+event: thinking
+data:  address ├óΓé¼┼ôPlease compute (2 + 3) * 4 f
+
+event: thinking
+data: or me.├óΓé¼┬¥ step by step, keep the reply c
+
+event: thinking
+data: oncise, and present it cleanly.
+data: 
+data: (I├óΓé¼Γäóm 
+
+event: thinking
+data: the Sing AI mock assistant streaming my 
+
+event: thinking
+data: reasoning before the answer.)
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: I├óΓé¼Γäóll
+
+event: thinking
+data:  address ├óΓé¼┼ôPlease compute (2 + 3) * 4 f
+
+event: thinking
+data: or me.├óΓé¼┬¥ step by step, keep the reply c
+
+event: thinking
+data: oncise, and present it cleanly.
+data: 
+data: (I├óΓé¼Γäóm 
+
+event: thinking
+data: the Sing AI mock assistant streaming my 
+
+event: thinking
+data: reasoning before the answer.)
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: I├óΓé¼Γäóll
+
+event: thinking
+data:  address ├óΓé¼┼ôPlease compute (2 + 3) * 4 f
+
+event: thinking
+data: or me.├óΓé¼┬¥ step by step, keep the reply c
+
+event: thinking
+data: oncise, and present it cleanly.
+data: 
+data: (I├óΓé¼Γäóm 
+
+event: thinking
+data: the Sing AI mock assistant streaming my 
+
+event: thinking
+data: reasoning before the answer.)
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: I├óΓé¼Γäóll
+
+event: thinking
+data:  address ├óΓé¼┼ôPlease compute (2 + 3) * 4 f
+
+event: thinking
+data: or me.├óΓé¼┬¥ step by step, keep the reply c
+
+event: thinking
+data: oncise, and present it cleanly.
+data: 
+data: (I├óΓé¼Γäóm 
+
+event: thinking
+data: the Sing AI mock assistant streaming my 
+
+event: thinking
+data: reasoning before the answer.)
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: I├óΓé¼Γäóll
+
+event: thinking
+data:  address ├óΓé¼┼ôPlease compute (2 + 3) * 4 f
+
+event: thinking
+data: or me.├óΓé¼┬¥ step by step, keep the reply c
+
+event: thinking
+data: oncise, and present it cleanly.
+data: 
+data: (I├óΓé¼Γäóm 
+
+event: thinking
+data: the Sing AI mock assistant streaming my 
+
+event: thinking
+data: reasoning before the answer.)
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: I├óΓé¼Γäóll
+
+event: thinking
+data:  address ├óΓé¼┼ôPlease compute (2 + 3) * 4 f
+
+event: thinking
+data: or me.├óΓé¼┬¥ step by step, keep the reply c
+
+event: thinking
+data: oncise, and present it cleanly.
+data: 
+data: (I├óΓé¼Γäóm 
+
+event: thinking
+data: the Sing AI mock assistant streaming my 
+
+event: thinking
+data: reasoning before the answer.)
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: I├óΓé¼Γäóll
+
+event: thinking
+data:  address ├óΓé¼┼ôPlease compute (2 + 3) * 4 f
+
+event: thinking
+data: or me.├óΓé¼┬¥ step by step, keep the reply c
+
+event: thinking
+data: oncise, and present it cleanly.
+data: 
+data: (I├óΓé¼Γäóm 
+
+event: thinking
+data: the Sing AI mock assistant streaming my 
+
+event: thinking
+data: reasoning before the answer.)
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: I├óΓé¼Γäóll
+
+event: thinking
+data:  address ├óΓé¼┼ôPlease compute (2 + 3) * 4 f
+
+event: thinking
+data: or me.├óΓé¼┬¥ step by step, keep the reply c
+
+event: thinking
+data: oncise, and present it cleanly.
+data: 
+data: (I├óΓé¼Γäóm 
+
+event: thinking
+data: the Sing AI mock assistant streaming my 
+
+event: thinking
+data: reasoning before the answer.)
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: I├óΓé¼Γäóll
+
+test model_driven_tool_loop_executes_calculator_and_answers ... FAILED
+event: thinking
+data:  address ├óΓé¼┼ôPlease compute (2 + 3) * 4 f
+
+event: thinking
+
+failures:
+
+failures:
+    model_driven_tool_loop_executes_calculator_and_answers
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 91 filtered out; finished in 21.33s
+
+data: or me.├óΓé¼┬¥ step by step, keep the reply c
+
+event: thinking
+data: oncise, and present it cleanly.
+data: 
+data: (I├óΓé¼Γäóm 
+
+event: thinking
+data: the Sing AI mock assistant streaming my 
+
+event: thinking
+data: reasoning before the answer.)
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: I├óΓé¼Γäóll
+
+event: thinking
+data:  address ├óΓé¼┼ôPlease compute (2 + 3) * 4 f
+
+event: thinking
+data: or me.├óΓé¼┬¥ step by step, keep the reply c
+
+event: thinking
+data: oncise, and present it cleanly.
+data: 
+data: (I├óΓé¼Γäóm 
+
+event: thinking
+data: the Sing AI mock assistant streaming my 
+
+event: thinking
+data: reasoning before the answer.)
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: I├óΓé¼Γäóll
+
+event: thinking
+data:  address ├óΓé¼┼ôPlease compute (2 + 3) * 4 f
+
+event: thinking
+data: or me.├óΓé¼┬¥ step by step, keep the reply c
+
+event: thinking
+data: oncise, and present it cleanly.
+data: 
+data: (I├óΓé¼Γäóm 
+
+event: thinking
+data: the Sing AI mock assistant streaming my 
+
+event: thinking
+data: reasoning before the answer.)
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: I├óΓé¼Γäóll
+
+event: thinking
+data:  address ├óΓé¼┼ôPlease compute (2 + 3) * 4 f
+
+event: thinking
+data: or me.├óΓé¼┬¥ step by step, keep the reply c
+
+event: thinking
+data: oncise, and present it cleanly.
+data: 
+data: (I├óΓé¼Γäóm 
+
+event: thinking
+data: the Sing AI mock assistant streaming my 
+
+event: thinking
+data: reasoning before the answer.)
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: I├óΓé¼Γäóll
+
+event: thinking
+data:  address ├óΓé¼┼ôPlease compute (2 + 3) * 4 f
+
+event: thinking
+data: or me.├óΓé¼┬¥ step by step, keep the reply c
+
+event: thinking
+data: oncise, and present it cleanly.
+data: 
+data: (I├óΓé¼Γäóm 
+
+event: thinking
+data: the Sing AI mock assistant streaming my 
+
+event: thinking
+data: reasoning before the answer.)
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: I├óΓé¼Γäóll
+
+event: thinking
+data:  address ├óΓé¼┼ôPlease compute (2 + 3) * 4 f
+
+event: thinking
+data: or me.├óΓé¼┬¥ step by step, keep the reply c
+
+event: thinking
+data: oncise, and present it cleanly.
+data: 
+data: (I├óΓé¼Γäóm 
+
+event: thinking
+data: the Sing AI mock assistant streaming my 
+
+event: thinking
+data: reasoning before the answer.)
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: I├óΓé¼Γäóll
+
+event: thinking
+data:  address ├óΓé¼┼ôPlease compute (2 + 3) * 4 f
+
+event: thinking
+data: or me.├óΓé¼┬¥ step by step, keep the reply c
+
+event: thinking
+data: oncise, and present it cleanly.
+data: 
+data: (I├óΓé¼Γäóm 
+
+event: thinking
+data: the Sing AI mock assistant streaming my 
+
+event: thinking
+data: reasoning before the answer.)
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: I├óΓé¼Γäóll
+
+event: thinking
+data:  address ├óΓé¼┼ôPlease compute (2 + 3) * 4 f
+
+event: thinking
+data: or me.├óΓé¼┬¥ step by step, keep the reply c
+
+event: thinking
+data: oncise, and present it cleanly.
+data: 
+data: (I├óΓé¼Γäóm 
+
+event: thinking
+data: the Sing AI mock assistant streaming my 
+
+event: thinking
+data: reasoning before the answer.)
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: I├óΓé¼Γäóll
+
+event: thinking
+data:  address ├óΓé¼┼ôPlease compute (2 + 3) * 4 f
+
+event: thinking
+data: or me.├óΓé¼┬¥ step by step, keep the reply c
+
+event: thinking
+data: oncise, and present it cleanly.
+data: 
+data: (I├óΓé¼Γäóm 
+
+event: thinking
+data: the Sing AI mock assistant streaming my 
+
+event: thinking
+data: reasoning before the answer.)
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: I├óΓé¼Γäóll
+
+event: thinking
+data:  address ├óΓé¼┼ôPlease compute (2 + 3) * 4 f
+
+event: thinking
+data: or me.├óΓé¼┬¥ step by step, keep the reply c
+
+event: thinking
+data: oncise, and present it cleanly.
+data: 
+data: (I├óΓé¼Γäóm 
+
+event: thinking
+data: the Sing AI mock assistant streaming my 
+
+event: thinking
+data: reasoning before the answer.)
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: I├óΓé¼Γäóll
+
+event: thinking
+data:  address ├óΓé¼┼ôPlease compute (2 + 3) * 4 f
+
+event: thinking
+data: or me.├óΓé¼┬¥ step by step, keep the reply c
+
+event: thinking
+data: oncise, and present it cleanly.
+data: 
+data: (I├óΓé¼Γäóm 
+
+event: thinking
+data: the Sing AI mock assistant streaming my 
+
+event: thinking
+data: reasoning before the answer.)
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: I├óΓé¼Γäóll
+
+event: thinking
+data:  address ├óΓé¼┼ôPlease compute (2 + 3) * 4 f
+
+event: thinking
+data: or me.├óΓé¼┬¥ step by step, keep the reply c
+
+event: thinking
+data: oncise, and present it cleanly.
+data: 
+data: (I├óΓé¼Γäóm 
+
+event: thinking
+data: the Sing AI mock assistant streaming my 
+
+event: thinking
+data: reasoning before the answer.)
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: I├óΓé¼Γäóll
+
+event: thinking
+data:  address ├óΓé¼┼ôPlease compute (2 + 3) * 4 f
+
+event: thinking
+data: or me.├óΓé¼┬¥ step by step, keep the reply c
+
+event: thinking
+data: oncise, and present it cleanly.
+data: 
+data: (I├óΓé¼Γäóm 
+
+event: thinking
+data: the Sing AI mock assistant streaming my 
+
+event: thinking
+data: reasoning before the answer.)
+
+event: thinking
+data: Let me think about your request.
+data: 
+data: I├óΓé¼Γäóll
+
+event: thinking
+data:  address ├óΓé¼┼ôPlease compute (2 + 3) * 4 f
+
+event: thinking
+data: or me.├óΓé¼┬¥ step by step, keep the reply c
+
+event: thinking
+data: oncise, and present it cleanly.
+data: 
+data: (I├óΓé¼Γäóm 
+
+event: thinking
+data: the Sing AI mock assistant streaming my 
+
+event: thinking
+data: reasoning before the answer.)
+
+
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+error: test failed, to rerun pass `--test api`

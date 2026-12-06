@@ -1,0 +1,298 @@
+﻿cargo :     Finished `test` profile [unoptimized + debuginfo] target(s) in 0.48s
+At line:1 char:13
++ cd backend; cargo test 2>&1 | Out-File -FilePath test_output.txt -Enc ...
++             ~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (    Finished `t...get(s) in 0.48s:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+     Running unittests src\lib.rs 
+(target\debug\build\sing-ai-backend/2bf3e04fe9b00fcd\out\sing_ai_backend-2bf3e04fe9b00fcd.exe)
+
+running 225 tests
+test auth::service::tests::normalize_lowercases ... ok
+test auth::service::tests::username_validation ... ok
+test auth::throttle::tests::locks_after_threshold_and_clears_on_success ... ok
+test auto_probe::tests::grade_is_always_true_now_that_strength_is_manual_only ... ok
+test auth::tokens::tests::two_tokens_are_distinct ... ok
+test auth::tokens::tests::generate_and_hash_are_deterministic_for_token ... ok
+test auto_probe::tests::probe_set_is_a_single_fixed_prompt ... ok
+test auto_probe::tests::speed_saturation_is_bounded ... ok
+test auto_router::tests::auto_variant_balances_all_three ... ok
+test auto_router::tests::best_skips_unavailable_providers ... ok
+test auto_router::tests::best_returns_none_when_all_unavailable ... ok
+test auto_router::tests::context_limit_caps_eligibility_at_500k ... ok
+test auto_router::tests::fast_variant_prefers_speed_reliability_over_strength ... ok
+test auto_router::tests::legacy_profile_names_are_normalized ... ok
+test auto_router::tests::measured_scores_require_trusted_samples ... ok
+test auto_router::tests::image_turn_with_no_vision_model_returns_empty_not_text_fallback ... ok
+test auto_router::tests::image_turn_restricts_to_vision_capable ... ok
+test auto_router::tests::strong_variant_prefers_high_manual_strength ... ok
+test auto_router::tests::strong_treats_unset_strength_as_zero ... ok
+test capabilities::tests::a_second_activation_is_idempotent ... ok
+test capabilities::tests::activates_multiple_groups_in_one_request ... ok
+test capabilities::tests::empty_or_missing_groups_is_rejected ... ok
+test capabilities::tests::activates_an_existing_group ... ok
+test capabilities::tests::activation_schema_enumerates_valid_group_names ... ok
+test capabilities::tests::never_activates_a_disallowed_or_disabled_tool ... ok
+test capabilities::tests::unknown_group_is_reported ... ok
+test capabilities::tests::group_catalog_describes_what_each_group_does ... ok
+test chat::local_tool::tests::register_resolve_delivers_and_is_not_replayable ... ok
+test chat::local_tool::tests::resolve_rejects_another_account ... ok
+test chat::local_tool::tests::expired_request_times_out_and_cannot_be_replayed ... ok
+test chat::stream::tests::announcement_without_action_is_detected ... ok
+test chat::stream::tests::effort_modes_each_shape_the_approach ... ok
+test chat::stream::tests::bounded_args_keeps_short_scalars_and_drops_payloads ... ok
+test chat::stream::tests::identical_tool_calls_share_a_key_regardless_of_argument_order ... ok
+test chat::stream::tests::memory_prompt_matches_directly_available_core_tools ... ok
+test chat::stream::tests::normalize_tool_arguments_preserves_valid_json_and_defaults_empty ... ok
+test chat::stream::tests::local_tool_errors_are_failures_and_valid_large_results_remain_intact ... ok
+test chat::stream::tests::reset_dates_format_as_iso_days ... ok
+test chat::stream::tests::local_tool_arguments_are_validated_before_the_client_bridge ... ok
+test chat::stream::tests::parse_and_validate_recovers_windows_backslashes_aliases_and_xml_params ... ok
+test chat::stream::tests::pending_tasks_require_reconciliation_until_the_execution_scope_is_terminal ... ok
+test chat::stream::tests::ultra_stage_output_only_replaces_the_answer_when_plausible ... ok
+test chat::stream::tests::provider_errors_are_sanitized_and_bounded ... ok
+test chat::stream::tests::validation_error_names_the_declared_arguments ... ok
+test chat::stream::tests::warming_up_placeholder_is_detected ... ok
+test config::tests::decode_hex_key_accepts_64_hex_chars ... ok
+test config::tests::decode_hex_key_rejects_bad_input ... ok
+test config::tests::environment_parsing_is_strict ... ok
+test embedding::tests::cosine_similarity_is_correct ... ok
+test embedding::tests::chunking_produces_overlapping_bounded_chunks ... ok
+test embedding::tests::extraction_supports_text_formats ... ok
+test embedding::tests::rtf_extraction_strips_control_words ... ok
+test config::tests::production_validation_requires_master_key ... ok
+test config::tests::dotenv_file_values_load_into_environment ... ok
+test embedding::tests::zip_ooxml_extraction_reads_text ... ok
+test providers::credentials::tests::roundtrip_preserves_plaintext ... ok
+test embedding::tests::embed_texts_calls_endpoint_and_parses_vectors ... ok
+test providers::credentials::tests::wrong_key_fails ... ok
+test providers::endpoints::tests::normalizes_endpoint_names ... ok
+test providers::endpoints::tests::operation_path_falls_back_to_defaults ... ok
+test providers::endpoints::tests::parses_stored_headers ... ok
+test providers::endpoints::tests::parses_stored_operation_paths ... ok
+test providers::endpoints::tests::validates_base_urls ... ok
+test providers::endpoints::tests::validates_extra_headers_and_rejects_injection ... ok
+test providers::endpoints::tests::validates_operation_paths ... ok
+test providers::logfare::failure_classification_tests::a_400_is_a_confirmed_rejection ... ok
+test providers::logfare::failure_classification_tests::a_429_is_a_confirmed_rejection ... ok
+test providers::logfare::failure_classification_tests::a_503_is_ambiguous_not_a_confirmed_rejection ... ok
+test providers::logfare::failure_classification_tests::retries_are_counted ... ok
+test providers::logfare::http_tests::complete_parses_non_streaming_json ... ok
+test providers::logfare::http_tests::dsml_filter_recovers_leaked_tool_calls_and_strips_markup ... ok
+test providers::logfare::http_tests::empty_response_still_emits_done_and_no_crash ... ok
+test providers::logfare::http_tests::every_effort_level_reaches_the_provider_body ... ok
+test models::tests::non_default_model_still_requires_a_grant ... ok
+test providers::logfare::http_tests::high_effort_sends_reasoning_effort_high ... ok
+test models::tests::default_model_is_available_without_an_explicit_grant ... ok
+test embedding::tests::full_pipeline_indexes_and_searches_text_attachment ... ok
+test providers::logfare::http_tests::incremental_streams_preserve_initial_and_all_content ... ok
+test models::tests::slashed_model_identifier_resolves_whole_not_by_first_slash ... ok
+test providers::logfare::http_tests::multiple_events_in_one_chunk_are_all_processed ... ok
+test providers::logfare::http_tests::omitted_index_repeating_function_name_across_fragments_merges_into_one_call ... ok
+test providers::logfare::http_tests::no_effort_sends_no_reasoning_fields ... ok
+test providers::endpoints::tests::endpoint_protocol_is_persisted_and_defaults_for_existing_clients ... ok
+test providers::logfare::http_tests::reasoning_tokens_extracted_from_all_usage_shapes ... ok
+test providers::logfare::http_tests::reasoning_content_boundary_does_not_drop_the_first_answer_token ... ok
+test providers::logfare::http_tests::responses_body_maps_history_tools_images_and_reasoning ... ok
+test providers::logfare::http_tests::responses_complete_parses_output_text_and_usage ... ok
+test providers::logfare::http_tests::responses_incomplete_falls_back_to_final_text_and_marks_output_limit ... ok
+test providers::logfare::http_tests::responses_stream_events_assemble_tool_calls_and_usage ... ok
+test providers::logfare::http_tests::responds_to_cancellation ... ok
+test providers::logfare::http_tests::responses_stream_posts_responses_shape_and_assembles_tool_calls ... ok
+test providers::logfare::http_tests::sends_the_selected_model_not_the_endpoint_default ... ok
+test providers::logfare::http_tests::split_utf8_is_preserved ... ok
+test providers::logfare::http_tests::initial_delay_does_not_hold_incremental_delivery ... ok
+test providers::logfare::http_tests::stream_usage_frame_captures_reasoning_tokens ... ok
+test providers::logfare::http_tests::streams_openai_sse_deltas ... ok
+test providers::logfare::http_tests::think_more_fallback_sends_high_effort ... ok
+test providers::logfare::retry_accounting_tests::no_retries_reports_zero ... ok
+test providers::logfare::retry_accounting_tests::retries_last_call_counts_transient_retries ... ok
+test providers::logfare::tests::find_line_end_detects_newline_boundaries ... ok
+test providers::logfare::tests::gemini_style_tool_calls_without_index_or_id_are_preserved ... ok
+test providers::logfare::tests::http_errors_never_include_api_key ... ok
+test providers::logfare::tests::incomplete_tool_call_is_dropped_on_stop_finish ... ok
+test providers::logfare::tests::parse_data_line_assembles_tool_calls_fragments_then_emits ... ok
+test providers::logfare::tests::parse_data_line_captures_length_finish_reason ... ok
+test providers::logfare::tests::parse_data_line_channel_transition_across_chunks_preserves_first_token ... ok
+test providers::logfare::tests::parse_data_line_combined_reasoning_and_content_preserves_both ... ok
+test providers::logfare::tests::parse_data_line_extracts_delta_and_done ... ok
+test providers::logfare::tests::parse_data_line_handles_space_and_crlf_forms ... ok
+test providers::logfare::tests::parse_data_line_reasoning_only_and_content_only ... ok
+test providers::logfare::tests::tool_calls_are_not_dropped_when_other_delta_fields_coexist ... ok
+test providers::logfare::tests::tool_calls_emitted_when_finish_reason_is_stop_not_tool_calls ... ok
+test providers::logfare::tests::tool_calls_flushed_on_done_without_finish_reason ... ok
+test providers::mock::tool_sentinel_tests::delegate_sentinel_proposes_tool ... ok
+test providers::mock::tool_sentinel_tests::empty_tools_means_no_call ... ok
+test providers::rotate::tests::failover_records_misses_and_errors_when_all_candidates_fail ... ok
+test providers::rotate::tests::failover_skips_failing_candidate_and_reports_the_served_ref ... ok
+test providers::logfare::http_tests::retries_429_then_succeeds ... ok
+test subagent::tests::delegate_researcher_returns_output ... ok
+test providers::logfare::failure_classification_tests::a_connection_failure_is_a_confirmed_rejection ... ok
+test subagent::tests::non_retryable_failure_is_deduplicated_across_identical_calls ... ok
+test subagent::tests::failures_are_structured_and_never_fake_success ... ok
+test subagent::tests::outer_timeout_covers_queue_plus_execution_budget ... ok
+test subagent::tests::one_delegate_completes_while_another_runs ... ok
+test subagent::tests::role_parsing ... ok
+test subagent::tests::subagent_never_delegates_recursively ... ok
+test providers::logfare::http_tests::gives_up_after_three_transient_failures ... ok
+test tools::definitions::calculator::tests::arithmetic ... ok
+test tools::definitions::conversation_search::tests::excerpt_handles_multibyte_content_without_panicking ... ok
+test tools::definitions::conversation_search::tests::excerpt_midpoints ... ok
+test tools::definitions::date_time::tests::date_diff_works ... ok
+test tools::definitions::date_time::tests::empty_args_pass_validation_and_default_to_now ... ok
+test tools::definitions::date_time::tests::offset_parses ... ok
+test tools::definitions::file_analysis::tests::analyzes_in_memory_attachment_without_persistence ... ok
+test tools::definitions::file_analysis::tests::decodes_text_formats ... ok
+test tools::definitions::file_analysis::tests::summarize_reports_counts_and_excerpt ... ok
+test tools::definitions::generate_image::test_mocked_http::generate_image_calls_openai_images_endpoint_with_flux_model ... ok
+test providers::logfare::http_tests::http_429_respects_retry_after_and_never_leaks_key ... ok
+test providers::logfare::http_tests::provider_error_surfaces_instead_of_streaming ... ok
+test providers::logfare::http_tests::stream_ends_on_http_503 ... ok
+test tools::definitions::generate_image::test_mocked_http::generate_image_rejects_no_configured_model ... ok
+test tools::definitions::generate_image_variation::test_mocked_http::generate_image_variation_posts_original_image_and_returns_new_variation ... ok
+test tools::definitions::image_common::tests::b64_json_is_preferred_when_a_response_carries_both_url_and_b64 ... ok
+test tools::definitions::image_common::tests::extract_images_carries_the_right_mime ... ok
+test tools::definitions::image_common::tests::image_modalities_are_detected ... ok
+test tools::definitions::image_common::tests::image_provider_404_is_actionable_and_non_retryable ... ok
+test tools::definitions::image_common::tests::image_url_policy_blocks_ssrf_and_off_host_credentials ... ok
+test tools::definitions::image_common::tests::relative_image_urls_are_absolutized_against_the_endpoint_origin ... ok
+test tools::definitions::image_common::tests::url_images_are_downloaded_and_inlined_as_base64 ... ok
+test tools::definitions::generate_image_variation::test_mocked_http::generate_image_variation_requires_an_attached_image ... ok
+test tools::definitions::image_common::tests::alias_image_is_seeded_for_generation_and_editing ... ok
+test tools::definitions::image_common::tests::vision_resolves_a_granted_chat_model_with_image_input ... ok
+test tools::definitions::image_edit::test_mocked_http::image_edit_posts_multipart_and_returns_edited_image ... ok
+test tools::definitions::inspect_image::test_mocked_http::inspect_image_refuses_to_inspect_without_an_attached_image ... ok
+test tools::definitions::memory::tests::memory_is_scoped_to_user ... ok
+test tools::definitions::search_attachments::tests::round_similarity_three_decimals ... ok
+test tools::definitions::inspect_image::test_mocked_http::inspect_image_sends_actual_image_to_vision_model_and_returns_grounded_analysis ... ok
+test subagent::tests::many_delegates_resolve_without_deadlock ... ok
+test tools::definitions::transcribe_audio::test_mocked_http::provider_error_text_is_passed_through_verbatim ... ok
+test tools::definitions::unit_converter::tests::length_convert ... ok
+test tools::definitions::unit_converter::tests::storage_decimal_binary ... ok
+test tools::definitions::unit_converter::tests::temperature ... ok
+test tools::definitions::web_search::test_mocked_http::credit_limit_counts_paid_searches_not_rejected_retries ... ok
+test tools::definitions::transcribe_audio::test_mocked_http::transcribe_requires_an_attached_audio ... ok
+test tools::definitions::web_search::test_mocked_http::parses_tavily_response_into_clickable_citations ... ok
+test tools::permissions::tests::disabled_globally_denies ... ok
+test tools::definitions::web_search::test_mocked_http::reuses_cache_and_respects_credit_limit ... ok
+test tools::schemas::tests::argument_transport_recovery_is_unambiguous_and_still_validates ... ok
+test tools::permissions::tests::per_user_override_revokes ... ok
+test tools::schemas::tests::json_param_embeds_custom_schema_and_validates ... ok
+test tools::schemas::tests::validates_and_fills_defaults ... ok
+test usage::accounting::ledger_tests::auto_mode_records_the_model_that_actually_served_the_pass ... ok
+test usage::accounting::ledger_tests::a_new_rate_version_does_not_change_historical_charges ... ok
+test tools::definitions::python_sandbox::test::runs_simple_code ... ok
+test usage::accounting::ledger_tests::records_one_row_per_pass_with_sequential_indices ... ok
+test usage::accounting::tests::cached_tokens_are_a_subset_of_input_not_additive ... ok
+test usage::accounting::tests::cached_tokens_are_charged_at_the_cached_rate_only ... ok
+test usage::accounting::tests::cached_tokens_cannot_exceed_input ... ok
+test usage::accounting::tests::estimate_is_labeled_and_derived_from_chars ... ok
+test usage::accounting::tests::explicit_zero_usage_is_preserved_not_estimated ... ok
+test usage::accounting::tests::micro_credits_convert_to_credits_for_display ... ok
+test usage::accounting::tests::missing_usage_is_not_normalizable ... ok
+test usage::accounting::tests::mixed_cached_and_uncached_input_is_split_correctly ... ok
+test usage::accounting::tests::pass_kind_round_trips ... ok
+test usage::accounting::tests::provider_usage_normalizes_into_one_shape ... ok
+test usage::accounting::ledger_tests::records_never_store_conversation_content ... ok
+test usage::accounting::tests::reasoning_tokens_are_a_subset_of_output_not_additive ... ok
+test usage::accounting::tests::reasoning_tokens_are_not_double_counted_in_credits ... ok
+test usage::accounting::tests::reasoning_tokens_cannot_exceed_output ... ok
+test usage::accounting::tests::rejected_attempts_are_not_billable_but_ambiguous_ones_are ... ok
+test usage::accounting::tests::resolve_usage_prefers_provider_and_falls_back_to_estimate ... ok
+test usage::accounting::tests::usage_source_round_trips ... ok
+test usage::accounting::tests::weighted_calculation_is_exact_for_fractional_rates ... ok
+test usage::accounting::tests::weighted_calculation_rounds_half_up ... ok
+test usage::accounting::tests::zero_usage_costs_nothing ... ok
+test usage::accounting::ledger_tests::totals_sum_every_pass_of_a_turn ... ok
+test usage::wallet::integration_tests::insufficient_credit_blocks_a_new_pass ... ok
+test usage::wallet::integration_tests::multi_pass_turn_reserves_and_settles_each_pass ... ok
+test usage::wallet::integration_tests::rejected_pass_releases_without_charge ... ok
+test usage::wallet::overage_tests::existing_account_initialization_previews_and_runs_once ... ok
+test subagent::tests::timeout_is_shared_across_passes_and_tools ... ok
+test usage::wallet::overage_tests::initialization_is_idempotent_per_period ... ok
+test usage::wallet::overage_tests::no_overage_row_when_usage_fits_the_reservation ... ok
+test usage::wallet::overage_tests::overage_is_recorded_and_visible_to_admins ... ok
+test usage::wallet::overage_tests::summary_percentage_is_period_scoped_and_clamped ... ok
+test usage::wallet::overage_tests::summary_reports_allowance_and_consumption ... ok
+test usage::wallet::tests::concurrent_reservations_cannot_overspend ... ok
+test usage::wallet::tests::duplicate_grant_with_same_idempotency_key_is_a_noop ... ok
+test usage::wallet::tests::duplicate_reservation_id_is_idempotent ... ok
+test usage::wallet::tests::expired_credit_is_not_spendable_and_expiry_is_recorded ... ok
+test usage::wallet::tests::period_keys_and_boundaries_are_correct ... ok
+test usage::wallet::tests::grant_adds_spendable_credit_and_ledger_entry ... ok
+test usage::wallet::tests::insufficient_balance_is_rejected_without_partial_reservation ... ok
+test usage::wallet::tests::monthly_allowance_is_granted_once_per_period_and_expires ... ok
+test usage::wallet::tests::release_refunds_the_whole_reservation ... ok
+test usage::wallet::tests::reservation_holds_credit_and_settlement_returns_the_unused_part ... ok
+test usage::wallet::tests::revoke_removes_unspent_credit_and_records_it ... ok
+test usage::wallet::tests::settling_twice_is_rejected_and_never_double_charges ... ok
+test usage::wallet::tests::settlement_never_drives_the_balance_negative ... ok
+test usage::wallet::tests::spending_consumes_the_earliest_expiring_lot_first ... ok
+test usage::wallet::tests::unused_allowance_expires_at_reset_without_rollover ... ok
+test tools::definitions::tools_all_test::every_tool_handles_a_representative_valid_call ... ok
+test tools::definitions::image_common::tests::b64_images_pass_through_and_a_failed_download_is_an_error ... ok
+test auth::throttle::tests::bounded_under_many_keys has been running for over 60 seconds
+test subagent::tests::queue_wait_is_bounded_and_reported_not_starved has been running for over 60 seconds
+test auth::throttle::tests::bounded_under_many_keys ... ok
+test subagent::tests::queue_wait_is_bounded_and_reported_not_starved ... ok
+
+test result: ok. 225 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 122.28s
+
+     Running unittests src\bin\admin_cli.rs 
+(target\debug\build\sing-ai-backend/6785526ff30ad0a4\out\admin_cli-6785526ff30ad0a4.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\main.rs 
+(target\debug\build\sing-ai-backend/2c92a93a54ea5681\out\sing_ai_backend-2c92a93a54ea5681.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\agent_quality_benchmark.rs 
+(target\debug\build\sing-ai-backend/c7439e2adf842e68\out\agent_quality_benchmark-c7439e2adf842e68.exe)
+
+running 1 test
+test agent_quality_benchmark has been running for over 60 seconds
+test agent_quality_benchmark ... FAILED
+
+failures:
+
+---- agent_quality_benchmark stdout ----
+# Sing AI Agent Quality Benchmark
+
+Mode: **mock** | Database: **in-memory** | Live provider opt-in: **disabled**
+
+| Scenario | Result | Response | TTFT | Provider passes | Tool calls | Capability activations | Subagents | Output chars | Reason |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| 1. Simple conversation | PASS | 25406 ms | Some(104) ms | 1 | 0 | 0 | 0 | 12350 chars | Completed with streamed output |
+| 2. Research/capability activation | PASS | 43787 ms | Some(92) ms | 2 | 1 | 0 | 0 | 21187 chars | Retrieved deterministic evidence and used 'blue' in the final answer |
+| 3. Parallel subagent delegation | FAIL | 45017 ms | Some(92) ms | 3 | 2 | 0 | 2 | 16634 chars | Parallel delegation did not reach terminal done |
+| 4. Multi-task plan execution | FAIL | 45019 ms | Some(94) ms | 7 | 6 | 0 | 0 | 15448 chars | Executed research before design; both completion states and evidence were reported |
+| 5. low effort mode | PASS | 18202 ms | Some(95) ms | 1 | 0 | 0 | 0 | 6675 chars | Effort turn completed with one intact output stream |
+| 5. medium effort mode | PASS | 28877 ms | Some(108) ms | 1 | 0 | 0 | 0 | 10680 chars | Effort turn completed with one intact output stream |
+| 5. high effort mode | FAIL | 45015 ms | Some(105) ms | 1 | 0 | 0 | 0 | 11748 chars | Effort turn missing done or output integrity |
+| 5. ultra effort mode | FAIL | 45014 ms | Some(92) ms | 1 | 0 | 0 | 0 | 11748 chars | Effort turn missing done or output integrity |
+| 6. Auto model selection | PASS | 40333 ms | Some(95) ms | 1 | 0 | 0 | 0 | 20680 chars | Auto resolved and streamed a completion |
+| 7. Long response/continuation | FAIL | 45009 ms | Some(94) ms | 1 | 0 | 0 | 0 | 69534 chars | Long response did not preserve the required continuation output |
+| 8. Provider failure honesty | PASS | 3542 ms | None ms | 1 | 0 | 0 | 0 | 0 chars | Provider error was surfaced without a false done success |
+| 9. Tool failure honesty | PASS | 26519 ms | Some(92) ms | 2 | 1 | 0 | 0 | 12896 chars | Invalid tool arguments produced an explicit tool error and honest terminal state |
+| 10. Subagent failure honesty | FAIL | 14438 ms | Some(107) ms | 2 | 1 | 0 | 1 | 5439 chars | Invalid subagent role failed explicitly and was not counted as successful output |
+
+Report: target\agent-quality-benchmark.md
+
+thread 'agent_quality_benchmark' (31000) panicked at tests\agent_quality_benchmark.rs:789:9:
+6 benchmark scenario(s) failed
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    agent_quality_benchmark
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 472.12s
+
+error: test failed, to rerun pass `--test agent_quality_benchmark`

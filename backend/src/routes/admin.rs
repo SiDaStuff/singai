@@ -112,6 +112,16 @@ pub fn router() -> Router<AppState> {
             "/api/admin/web-search",
             get(get_web_search_config).patch(set_web_search_config),
         )
+        // embedding model (Admin → Embedding settings): config + test + purge
+        .route(
+            "/api/admin/embedding",
+            get(get_embedding_config).patch(set_embedding_config),
+        )
+        .route("/api/admin/embedding/test", post(test_embedding_connection))
+        .route(
+            "/api/admin/embedding/chunks",
+            delete(clear_embedding_chunks),
+        )
         // usage & credit management (Phase 3)
         .route(
             "/api/admin/credit/config",
@@ -1805,4 +1815,149 @@ async fn list_overages(
             .await
             .map_err(|_| ApiError::internal())?,
     ))
+}
+
+// ---------------------------------------------------------------------------
+// Embedding model settings (Admin → Embedding settings)
+// ---------------------------------------------------------------------------
+/// The admin-facing embedding config DTO. The API key is never sent back; the
+/// UI shows `key_configured` and a masked field instead.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct EmbeddingConfigDto {
+    enabled: bool,
+    endpoint: String,
+    model: String,
+    /// True when a key is stored (the key itself is never serialized out).
+    key_configured: bool,
+    chunk_size: usize,
+    chunk_overlap: usize,
+}
+
+impl From<crate::embedding::EmbeddingConfig> for EmbeddingConfigDto {
+    fn from(c: crate::embedding::EmbeddingConfig) -> Self {
+        EmbeddingConfigDto {
+            enabled: c.enabled,
+            endpoint: c.endpoint,
+            model: c.model,
+            key_configured: c.key_configured,
+            chunk_size: c.chunk_size,
+            chunk_overlap: c.chunk_overlap,
+        }
+    }
+}
+
+async fn get_embedding_config(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+) -> Result<Json<EmbeddingConfigDto>, ApiError> {
+    require_admin(&user)?;
+    let cfg = crate::embedding::load_config(&state.db, &state.config).await;
+    Ok(Json(cfg.into()))
+}
+
+#[derive(serde::Deserialize)]
+struct SetEmbeddingConfigReq {
+    enabled: bool,
+    endpoint: String,
+    model: String,
+    /// The API key (optional). Empty string = clear the key; absent = keep.
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default = "crate::embedding::default_chunk_size")]
+    chunk_size: usize,
+    #[serde(default = "crate::embedding::default_chunk_overlap")]
+    chunk_overlap: usize,
+}
+
+async fn set_embedding_config(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Json(body): Json<SetEmbeddingConfigReq>,
+) -> Result<Json<EmbeddingConfigDto>, ApiError> {
+    require_admin(&user)?;
+    let cfg = crate::embedding::load_config(&state.db, &state.config).await;
+    let updated = crate::embedding::EmbeddingConfig {
+        enabled: body.enabled,
+        endpoint: body.endpoint,
+        model: body.model,
+        encrypted_key: cfg.encrypted_key,
+        key_configured: cfg.key_configured,
+        chunk_size: body.chunk_size,
+        chunk_overlap: body.chunk_overlap,
+    };
+    let key = body.api_key.unwrap_or_default();
+    // The UI sends an empty string when the admin did not type a new key.
+    let new_key: Option<String> = if key.trim().is_empty() {
+        None
+    } else {
+        Some(key)
+    };
+    let saved = crate::embedding::save_config(&state.db, &state.config, updated, new_key)
+        .await
+        .map_err(ApiError::bad_request)?;
+    audit::log(
+        &state.db,
+        user.id,
+        "embedding.config_changed",
+        None,
+        Some(&serde_json::json!({
+            "enabled": saved.enabled,
+            "endpoint": saved.endpoint,
+            "model": saved.model,
+            "chunk_size": saved.chunk_size,
+            "chunk_overlap": saved.chunk_overlap,
+        })),
+    )
+    .await
+    .ok();
+    Ok(Json(saved.into()))
+}
+
+/// Test the configured embedding endpoint with a tiny input, so the admin can
+/// validate the key/endpoint/model combo before enabling it.
+async fn test_embedding_connection(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_admin(&user)?;
+    let cfg = crate::embedding::load_config(&state.db, &state.config).await;
+    if !cfg.is_ready() {
+        return Err(ApiError::bad_request(
+            "embedding is not configured (enable it and set endpoint/model/key)",
+        ));
+    }
+    let Some(key) = crate::embedding::decrypt_key(&state.config, &cfg) else {
+        return Err(ApiError::bad_request("embedding API key is not available"));
+    };
+    let http = crate::embedding::http_client();
+    let input = vec!["test".to_string()];
+    let started = std::time::Instant::now();
+    let vectors = crate::embedding::embed_texts(&http, &cfg.base_url(), &cfg.model, &key, &input)
+        .await
+        .map_err(ApiError::bad_request)?;
+    let dim = vectors.first().map(|v| v.len()).unwrap_or(0);
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "dimensions": dim,
+        "latency_ms": started.elapsed().as_millis() as u64,
+    })))
+}
+
+/// Delete every embedding chunk (privacy/data reset).
+async fn clear_embedding_chunks(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+) -> Result<StatusCode, ApiError> {
+    require_admin(&user)?;
+    crate::embedding::purge_all(&state.db).await.map_err(|e| {
+        ApiError::new(
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            e,
+        )
+    })?;
+    audit::log(&state.db, user.id, "embedding.chunks_cleared", None, None)
+        .await
+        .ok();
+    Ok(StatusCode::NO_CONTENT)
 }

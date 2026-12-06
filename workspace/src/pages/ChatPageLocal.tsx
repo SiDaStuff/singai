@@ -2475,7 +2475,7 @@ export function ChatPageLocal() {
         />
 
       <main className="flex h-full min-w-0 flex-1 flex-col bg-surface-0">
-        <header className="flex items-center gap-2 border-b border-surface-2 px-3 py-2 lg:hidden">
+        <header className="flex items-center gap-2 border-b border-surface-2 px-3 py-2 pt-[max(var(--safe-top),0.5rem)] lg:hidden">
           <button onClick={() => setSidebarOpen(true)} className="rounded-lg p-2 text-ink-500 hover:bg-surface-2">
             <Menu size={20} />
           </button>

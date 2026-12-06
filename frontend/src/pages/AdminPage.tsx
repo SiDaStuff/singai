@@ -25,6 +25,7 @@ import { UsageTab } from '../components/AdminUsage'
 import { AutoTab } from '../components/AdminAuto'
 import { DownloadsAdmin } from '../components/AdminDownloads'
 import { WebSearchSettings } from '../components/AdminWebSearch'
+import { EmbeddingSettings } from '../components/EmbeddingSettings'
 import { errorMessage, useMutation } from '../lib/mutation'
 import { useToast } from '../lib/toast'
 import { useConfirm } from '../lib/confirm'
@@ -1024,6 +1025,7 @@ function ToolsTab() {
         globally here; per-user overrides are managed per account.
       </p>
       <WebSearchSettings />
+      <EmbeddingSettings />
       <div className="grid gap-2">
         {tools.map((t) => {
           const u = usageMap.get(t.id)

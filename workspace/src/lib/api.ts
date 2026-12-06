@@ -619,6 +619,25 @@ export interface WebSearchConfig {
   api_key_configured: boolean
 }
 
+/** Admin embedding-model settings (Admin → Embedding settings). The API key is
+ *  never returned by the backend; `api_key` is only sent when the admin types a
+ *  new one. */
+export interface EmbeddingConfig {
+  enabled: boolean
+  endpoint: string
+  model: string
+  key_configured: boolean
+  chunk_size: number
+  chunk_overlap: number
+}
+
+/** Result of testing the configured embedding endpoint. */
+export interface EmbeddingTestResult {
+  ok: boolean
+  dimensions: number
+  latency_ms: number
+}
+
 export const adminApi = {
   async stats(): Promise<AdminStats> {
     return request('/admin/stats')
@@ -863,6 +882,20 @@ export const adminApi = {
   },
   async setWebSearchConfig(config: WebSearchConfig): Promise<WebSearchConfig> {
     return request('/admin/web-search', { method: 'PATCH', body: JSON.stringify(config) })
+  },
+
+  // ---- Embedding model (document Q&A) ----
+  async getEmbeddingConfig(): Promise<EmbeddingConfig> {
+    return request('/admin/embedding')
+  },
+  async setEmbeddingConfig(config: Omit<EmbeddingConfig, 'key_configured'> & { api_key?: string }): Promise<EmbeddingConfig> {
+    return request('/admin/embedding', { method: 'PATCH', body: JSON.stringify(config) })
+  },
+  async testEmbedding(): Promise<EmbeddingTestResult> {
+    return request('/admin/embedding/test', { method: 'POST' })
+  },
+  async clearEmbeddingChunks(): Promise<void> {
+    await request('/admin/embedding/chunks', { method: 'DELETE' })
   },
 }
 // ----------------------------------------------------------------------

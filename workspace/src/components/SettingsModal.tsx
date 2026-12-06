@@ -1,7 +1,6 @@
 import { useRef, useState } from 'react'
 import { X } from 'lucide-react'
 import { useAuth } from '../lib/auth'
-import { useTheme } from '../lib/theme'
 import { setDevMode, notifyDevMode, useDevMode } from '../lib/devMode'
 import { useChatUi, setChatUi, type ChatUiPreferences } from '../lib/chatUi'
 import { LocalStoragePane } from './LocalStoragePane'
@@ -55,7 +54,6 @@ export function SettingsModal({
   onLocalDataCleared?: () => void | Promise<void>
 }) {
   const { user, updateUsername, updateProfile } = useAuth()
-  const { theme, toggle } = useTheme()
   const [username, setUsername] = useState(user?.username ?? '')
   const [usernameError, setUsernameError] = useState<string | null>(null)
   const [usernameBusy, setUsernameBusy] = useState(false)
@@ -341,15 +339,6 @@ export function SettingsModal({
             </div>
           </div>
 
-          <div className="flex items-center justify-between">
-            <span className="text-ink-700">Appearance</span>
-            <button
-              onClick={toggle}
-              className="rounded-lg border border-surface-3 px-3 py-1.5 text-ink-700 hover:bg-surface-2"
-            >
-              {theme === 'dark' ? 'Dark' : 'Light'}
-            </button>
-          </div>
 
           <div className="flex items-center justify-between">
             <div>
