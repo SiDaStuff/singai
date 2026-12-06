@@ -1117,21 +1117,6 @@ fn run_tool_loop(
         const MAX_COMPLETION_PROMPTS: usize = 40;
         let mut thinking_only_retries = 0usize;
         const MAX_THINKING_ONLY_RETRIES: usize = 2;
-        // No longer used for finality (replaced by `end_turn`); kept for the
-        // residual "announce-without-action" text analysis and tests.
-        // Safety net for a pathological model that never calls `end_turn` and
-        // never produces genuinely NEW text or tool work: a bounded number of
-        // repeated no-progress passes ends the turn (the model must still get a
-        // final answer). Generous enough that a long deliberate pause in the
-        // middle of a real task never trips it. High/ULTRA effort gets a larger
-        // cap so a long, self-directed loop stays open as long as the model
-        // actually keeps making progress.
-        let (max_no_progress_passes, _) = match reasoning_effort.as_deref() {
-            Some("high") | Some("ultra") => (60usize, ()),
-            Some("medium") => (40usize, ()),
-            _ => (25usize, ()),
-        };
-        let mut no_progress_passes = 0usize;
         // Bounds the total number of EXTRA ULTRA passes (verification + final
         // self-review) so the multi-stage pipeline stays finite, never unbounded.
         let mut ultra_extra_passes = 0usize;
@@ -1947,10 +1932,12 @@ fn run_tool_loop(
                 // A truncated pass or a no-tool pass that did not call `end_turn`
                 // keeps the loop alive: nudge the model to either continue working
                 // or declare itself done. Genuine finality is the model's own call.
-                let should_continue = truncated_mid_work
-                    || thinking_only_stall
-                    || announced_without_action
-                    || (task_prompt.is_some() && completion_prompts < MAX_COMPLETION_PROMPTS);
+                // OpenAI-style finality: the model decides when the turn is over. The loop
+                // is kept open to continue ONLY when the provider reported the prior response
+                // was genuinely truncated (hit the output cap or cut off mid-stream). Heuristic
+                // nudges (announced-but-did-not-act, thinking-only, no end_turn) no longer
+                // force a continuation pass.
+                let should_continue = truncated_mid_work;
                 if should_continue {
                     completion_prompts += 1;
                     if thinking_only_stall {
@@ -1994,28 +1981,11 @@ fn run_tool_loop(
                     yield Ok(Event::default().event("activity").data("Continuing the work"));
                     continue;
                 }
-                // No `end_turn`, no nudge condition: this is a *paused* turn. The
-                // model stopped without declaring itself done. Keep the turn open a
-                // bounded number of times (progress-based safety cap), then settle
-                // with whatever the model delivered so the user is never stuck in a
-                // silent infinite loop. Each no-progress pass without a tool call
-                // increments the cap.
-                no_progress_passes += 1;
-                if no_progress_passes >= max_no_progress_passes {
-                    // The model is not calling `end_turn` and not making progress.
-                    // Deliver what it wrote (if anything) as the final answer.
-                    accumulated = pass_accumulated.clone();
-                    break;
-                }
-                messages.push(ChatMessage::new(
-                    ChatRole::System,
-                    "You have not called end_turn yet. If you have finished answering, \
-                     call end_turn now. If you still have work to do, call the next tool \
-                     and continue.",
-                ));
-                supersede_text = Some(pass_accumulated.clone());
-                yield Ok(Event::default().event("activity").data("Continuing the work"));
-                continue;
+            // OpenAI-style finality: the model stopped without emitting a tool call and the
+            // response was not truncated. The turn ends here with the latest answer, just as
+            // a provider-managed chat completes - no did-not-call-end_turn nudge, no extra
+            // pass, no activity badge.
+            break;
             }
 
             // The model proposed one or more tool calls. Run them.

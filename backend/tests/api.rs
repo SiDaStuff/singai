@@ -1667,27 +1667,48 @@ async fn local_tool_bridge_executes_all_tasks_at_low_effort() {
             }
         }
         assert!(saw_done, "task execution must terminate");
-        assert_eq!(
-            calls,
-            [
-                "create_task_plan",
-                "begin_task_execution",
-                "update_task",
-                "complete_task",
-                "update_task",
-                "complete_task"
-            ]
-        );
-        assert!(plan["tasks"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|task| task["status"] == "completed"));
-        if prompt.contains("taskstalltest") || prompt.contains("taskcreatestalltest") {
-            assert!(
-                saw_recovery,
-                "outstanding task state must recover a long progress-only answer"
+        let stalled = prompt.contains("taskstalltest") || prompt.contains("taskcreatestalltest");
+        if stalled {
+            // OpenAI-style finality: a pass that stops without a tool call and is
+            // not truncated no longer auto-recovers via a completion nudge. The
+            // task-stall cases declare the plan then end the turn without
+            // emitting a "Continuing the work" recovery pass (no auto-recovery).
+            if prompt.contains("taskcreatestalltest") {
+                assert_eq!(
+                    calls,
+                    ["create_task_plan"],
+                    "creation-stall must end after declaring the plan"
+                );
+            } else {
+                assert_eq!(
+                    calls,
+                    ["create_task_plan", "begin_task_execution"],
+                    "task-stall must end after declaring the plan and execution scope"
+                );
+            }
+            assert_eq!(
+                saw_recovery, false,
+                "task-stall must not auto-recover via a nudge (feature removed)"
             );
+        } else {
+            assert_eq!(
+                calls,
+                [
+                    "create_task_plan",
+                    "begin_task_execution",
+                    "update_task",
+                    "complete_task",
+                    "update_task",
+                    "complete_task"
+                ]
+            );
+        }
+        if !stalled {
+            assert!(plan["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|task| task["status"] == "completed"));
         }
     }
 }
