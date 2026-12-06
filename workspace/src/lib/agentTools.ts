@@ -19,6 +19,7 @@ export const AGENT_TOOLS = [
   'edit_file',
   'delete_file',
   'run_command',
+  'make_dir',
 ] as const
 
 export type AgentToolId = (typeof AGENT_TOOLS)[number]
@@ -87,6 +88,7 @@ function toolLabel(toolId: string, args: Record<string, unknown>): string {
     case 'create_file': return `Creating ${String(args['path'] ?? 'file')}`
     case 'edit_file': return `Editing ${String(args['path'] ?? 'file')}`
     case 'delete_file': return `Deleting ${String(args['path'] ?? 'path')}`
+    case 'make_dir': return `Creating folder ${String(args['path'] ?? '')}`
     case 'run_command': return `Running: ${String(args['command'] ?? '').slice(0, 60)}`
     default: return 'Working on project'
   }
@@ -129,11 +131,11 @@ async function runAgentTool(
   args: Record<string, unknown>,
 ): Promise<Record<string, unknown>> {
   const label = toolLabel(toolId, args)
-  const required = toolId === 'create_file' ? ['path', 'content'] : toolId === 'edit_file' ? ['path', 'search', 'replace'] : toolId === 'delete_file' ? ['path'] : ['command']
+  const required = toolId === 'create_file' ? ['path', 'content'] : toolId === 'edit_file' ? ['path', 'search', 'replace'] : toolId === 'delete_file' ? ['path'] : toolId === 'make_dir' ? ['path'] : ['command']
   const invalid = required.filter((key) => typeof args[key] !== 'string' || (key !== 'content' && key !== 'replace' && !(args[key] as string).trim()))
   if (invalid.length) return { ok: false, error: `Invalid ${toolId} arguments: ${invalid.join(', ')} must be supplied as strings. Retry with the complete declared JSON arguments; no action was taken.` }
   if (getAgentMode() === 'plan') return { ok: false, error: 'Plan mode is read-only; no action was taken.' }
-  if (toolId !== 'run_command' && !currentRunId) return { ok: false, error: 'No active edit-review run; no file was changed.' }
+  if (toolId !== 'run_command' && toolId !== 'make_dir' && !currentRunId) return { ok: false, error: 'No active edit-review run; no file was changed.' }
   const reviewRun = currentRunId!
   notify(label)
   try {
@@ -169,6 +171,16 @@ async function runAgentTool(
         if (!approved) return { ok: false, error: 'the user declined this deletion' }
         const r = await workspaceApi.deletePath(path, reviewRun)
         return { ok: r.ok, path: r.path, ...changeSummary(r.change) }
+      }
+      case 'make_dir': {
+        const path = String(args['path'] ?? '')
+        if (!path) return { ok: false, error: 'missing "path"' }
+        if (getAgentMode() !== 'yolo' && !editsAutoApproved()) {
+          const approved = await requestApproval('edit', `Create folder ${path}`)
+          if (!approved) return { ok: false, error: 'the user declined this folder creation' }
+        }
+        const r = await workspaceApi.makeDir(path)
+        return { ok: r.ok, path: r.path }
       }
       case 'run_command': {
         const command = String(args['command'] ?? '')

@@ -13,7 +13,7 @@ use super::params;
 
 /// Tool IDs for the desktop agent write/exec tools.
 pub const DESKTOP_AGENT_TOOLS: &[&str] =
-    &["create_file", "edit_file", "delete_file", "run_command"];
+    &["create_file", "edit_file", "delete_file", "run_command", "make_dir"];
 
 /// Register the desktop agent tools with schemas the model can call.
 pub fn register(reg: &mut ToolRegistry) {
@@ -21,7 +21,7 @@ pub fn register(reg: &mut ToolRegistry) {
         id: "create_file",
         display_name: "Create file",
         description:
-            "Create a NEW text file inside the opened desktop project with complete final content (UTF-8, up to 50 MB). Fails if the file already exists — use edit_file for existing files. .env and credential files are refused.",
+            "Create a NEW text file inside the opened desktop project with complete final content (UTF-8, up to 50 MB). Fails if the file already exists — use edit_file for existing files, and .env / credential files are refused. Supply the FULL final content in one call (never a partial skeleton) and use a real relative `path` under the project root (e.g. \"src/util.ts\"). For larger work, prefer building with edit_file once the file exists.",
         params: vec![
             params::string("path", "relative file path inside the project (e.g. src/main.rs)", true),
             params::string("content", "the COMPLETE final content of the new file", true),
@@ -34,11 +34,11 @@ pub fn register(reg: &mut ToolRegistry) {
         id: "edit_file",
         display_name: "Edit file",
         description:
-            "Make a TARGETED edit to an existing file in the opened desktop project by replacing one exact piece of text with another. `search` must occur EXACTLY ONCE — copy it verbatim from read_project_file. Pass an empty `replace` to delete the matched text.",
+            "Make a TARGETED edit to an existing file by replacing one exact piece of text with another. WORKFLOW — always: (1) read_project_file the file first so `search` is the file's CURRENT text, copied VERBATIM; (2) include enough surrounding lines that `search` is UNIQUE; (3) set `search` to the old text and `replace` to the new text. REQUIREMENTS: `search` must occur EXACTLY ONCE in the file. If it errors ('occurs 0 times' / 'occurs N times'), do NOT retry blindly — read the file again to see the actual current text and re-run edit_file with an exact, unique search block. Pass an empty `replace` (\"\") to delete the matched text. Verify afterwards with read_project_file.",
         params: vec![
             params::string("path", "relative file path inside the project", true),
-            params::string("search", "the exact text to find (must occur exactly once)", true),
-            params::string("replace", "the replacement text; empty string deletes the match", true),
+            params::string("search", "the exact current text to find and replace (must occur exactly once; copy verbatim from read_project_file)", true),
+            params::string("replace", "the replacement text; pass \"\" to delete the match", true),
         ],
         timeout: std::time::Duration::from_secs(30),
         run: local_only_run,
@@ -48,10 +48,24 @@ pub fn register(reg: &mut ToolRegistry) {
         id: "delete_file",
         display_name: "Delete file",
         description:
-            "Delete a file (or empty directory) inside the opened desktop project. ALWAYS requires explicit user approval regardless of the permission mode.",
+            "Delete a file (or an empty directory) inside the opened desktop project. ALWAYS requires explicit user approval regardless of the permission mode — the user always confirms first. Use delete_file only when you are sure the target is no longer wanted.",
         params: vec![params::string(
             "path",
             "relative path inside the project to delete",
+            true,
+        )],
+        timeout: std::time::Duration::from_secs(30),
+        run: local_only_run,
+    });
+
+    reg.register(ToolExecution {
+        id: "make_dir",
+        display_name: "Make directory",
+        description:
+            "Create a new directory (and any missing parents) inside the opened desktop project, e.g. \"src/components\". Use this BEFORE create_file when the target folder does not exist yet, instead of forcing the model to write files into a missing parent or run a shell `mkdir`. Fails outside the workspace scope and for forbidden paths. The result returns the created path.",
+        params: vec![params::string(
+            "path",
+            "relative directory path inside the project to create (e.g. src/components)",
             true,
         )],
         timeout: std::time::Duration::from_secs(30),

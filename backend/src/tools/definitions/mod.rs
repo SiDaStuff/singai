@@ -8,6 +8,7 @@
 pub mod agent_tools;
 pub mod artifact_management;
 pub mod ask_user;
+pub mod advanced_project_tools;
 pub mod calculator;
 pub mod command_review;
 pub mod conversation_search;
@@ -59,6 +60,7 @@ pub fn build_registry() -> ToolRegistry {
     document_management::register(&mut reg);
     artifact_management::register(&mut reg);
     project_tools::register(&mut reg);
+    advanced_project_tools::register(&mut reg);
     agent_tools::register(&mut reg);
     delegate_to_agent::register(&mut reg);
     end_turn::register(&mut reg);

@@ -226,7 +226,8 @@ fn run_tool_sync(name: &str, args: &serde_json::Value) -> ToolEnvelope {
     let result: Result<serde_json::Value, String> = match name {
         "list_project_files" => {
             let dir = args.get("dir").and_then(|v| v.as_str()).unwrap_or("");
-            crate::tools::list_project_files(dir)
+            let depth = args.get("depth").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+            crate::tools::list_project_files(dir, depth)
                 .map(|r| serde_json::to_value(r).unwrap_or(serde_json::Value::Null))
         }
         "read_project_file" => match args.get("path").and_then(|v| v.as_str()) {
@@ -241,6 +242,37 @@ fn run_tool_sync(name: &str, args: &serde_json::Value) -> ToolEnvelope {
         },
         "get_project_structure" => crate::tools::get_project_structure()
             .map(|r| serde_json::to_value(r).unwrap_or(serde_json::Value::Null)),
+        "read_project_file_page" => match (args.get("path").and_then(|v| v.as_str()), args.get("start_line"), args.get("end_line")) {
+            (Some(rel), _, _) => {
+                let start = args.get("start_line").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+                let end = args.get("end_line").and_then(|v| v.as_u64()).unwrap_or((start.saturating_add(200)) as u64) as usize;
+                crate::tools::read_project_file_page(rel, start, end)
+                    .map(|r| serde_json::to_value(r).unwrap_or(serde_json::Value::Null))
+            }
+            (None, _, _) => Err("missing 'path' argument".to_string()),
+        },
+        "read_multiple_files" => match args.get("paths") {
+            Some(serde_json::Value::Array(paths)) => {
+                let rels: Vec<String> = paths
+                    .iter()
+                    .filter_map(|p| p.as_str().map(|s| s.to_string()))
+                    .collect();
+                crate::tools::read_multiple_files(&rels)
+                    .map(|r| serde_json::to_value(r).unwrap_or(serde_json::Value::Null))
+            }
+            _ => Err("missing 'paths' array argument".to_string()),
+        },
+        "project_find" => {
+            let query = args.get("query").and_then(|v| v.as_str());
+            let in_dir = args.get("in_dir").and_then(|v| v.as_str());
+            let glob = args.get("glob").and_then(|v| v.as_str());
+            let max_results = args.get("max_results").and_then(|v| v.as_u64()).map(|v| v as usize);
+            match query {
+                Some(q) => crate::tools::project_find(q, in_dir, glob, max_results)
+                    .map(|r| serde_json::to_value(r).unwrap_or(serde_json::Value::Null)),
+                None => Err("missing 'query' argument".to_string()),
+            }
+        },
         "get_project_info" => match scope::root() {
             Ok(root) => {
                 let name = root

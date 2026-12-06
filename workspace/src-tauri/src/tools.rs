@@ -183,7 +183,8 @@ pub struct StructureNode {
 // ---------------------------------------------------------------------------
 
 /// `list_project_files`: list entries within `dir` (relative to the root).
-pub fn list_project_files(dir: &str) -> Result<ListResult, String> {
+/// `depth` (1-4) expands subdirectories recursively in the same call.
+pub fn list_project_files(dir: &str, depth: usize) -> Result<ListResult, String> {
     let path = scope::resolve_inside(dir)?;
     if !path.is_dir() {
         return Err(format!("\"{dir}\" is not a directory"));
@@ -191,19 +192,40 @@ pub fn list_project_files(dir: &str) -> Result<ListResult, String> {
     let root = scope::root()?;
     let mut entries: Vec<ListedEntry> = Vec::new();
     let mut truncated = false;
-    let Ok(read) = std::fs::read_dir(&path) else {
-        return Err(format!("could not read directory \"{dir}\""));
+    let depth = depth.clamp(1, 4);
+    if list_dir_rec(&root, &path, depth, &mut entries) {
+        truncated = true;
+    }
+    // Dirs first, then files, both alphabetical.
+    entries.sort_by(|a, b| {
+        (!a.is_dir)
+            .cmp(&(!b.is_dir))
+            .then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    Ok(ListResult {
+        dir: dir.trim().to_string(),
+        entries,
+        truncated,
+    })
+}
+
+/// Recursive listing used by `list_project_files`; returns true when the bound
+/// was hit (so the caller marks the result truncated).
+fn list_dir_rec(
+    root: &Path,
+    dir_path: &Path,
+    depth_left: usize,
+    entries: &mut Vec<ListedEntry>,
+) -> bool {
+    let Ok(read) = std::fs::read_dir(dir_path) else {
+        return false;
     };
     for entry in read.flatten() {
         if entries.len() >= MAX_LIST_ENTRIES {
-            truncated = true;
-            break;
+            return true;
         }
         let Ok(ft) = entry.file_type() else { continue };
         let name = entry.file_name().to_string_lossy().to_string();
-        // Same filtering as the explorer: build/VCS dirs and secrets never appear.
-        // Binary files are skipped for the AI listing (the spec: skip binaries) —
-        // the explorer UI still shows them.
         if ft.is_dir() && is_ignorable_name(&name) {
             continue;
         }
@@ -217,7 +239,7 @@ pub fn list_project_files(dir: &str) -> Result<ListResult, String> {
         }
         let rel = entry
             .path()
-            .strip_prefix(&root)
+            .strip_prefix(root)
             .map(|p| p.to_string_lossy().replace('\\', "/"))
             .unwrap_or_else(|_| name.clone());
         let size = if ft.is_file() {
@@ -232,17 +254,31 @@ pub fn list_project_files(dir: &str) -> Result<ListResult, String> {
             size,
         });
     }
-    // Dirs first, then files, both alphabetical.
-    entries.sort_by(|a, b| {
-        (!a.is_dir)
-            .cmp(&(!b.is_dir))
-            .then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
-    Ok(ListResult {
-        dir: dir.trim().to_string(),
-        entries,
-        truncated,
-    })
+    // Recurse into subdirectories when depth allows.
+    if depth_left > 1 {
+        let mut dirs: Vec<_> = std::fs::read_dir(dir_path)
+            .map(|rd| {
+                rd.flatten()
+                    .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        dirs.sort_by(|a, b| {
+            a.file_name()
+                .to_string_lossy()
+                .to_lowercase()
+                .cmp(&b.file_name().to_string_lossy().to_lowercase())
+        });
+        for sub in dirs {
+            if entries.len() >= MAX_LIST_ENTRIES {
+                return true;
+            }
+            if list_dir_rec(root, &sub.path(), depth_left - 1, entries) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// `read_project_file`: read a text file with 1-based line numbers. Secrets are
@@ -322,6 +358,359 @@ fn normalize_rel(rel: &str) -> Result<String, String> {
         .strip_prefix(&root)
         .map(|p| p.to_string_lossy().replace('\\', "/"))
         .unwrap_or_else(|_| rel.to_string()))
+}
+
+/// Maximum lines returned by one `read_project_file_page` window.
+pub const MAX_PAGE_LINES: usize = 500;
+/// Maximum files read by one `read_multiple_files` call.
+pub const MAX_MULTI_READ_FILES: usize = 5;
+
+/// `read_project_file_page`: read a specific line window of one file with
+/// 1-based numbering. Bounded like the full read (40 KB / whole file), but the
+/// *returned* window is capped at [`MAX_PAGE_LINES`] lines.
+pub fn read_project_file_page(
+    rel: &str,
+    start_line: usize,
+    end_line: usize,
+) -> Result<PageResult, String> {
+    let path = scope::resolve_inside(rel)?;
+    if !path.is_file() {
+        return Err(format!("\"{rel}\" is not a file"));
+    }
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    if is_forbidden_file(&name) {
+        return Err(format!(
+            "\"{name}\" cannot be read: it may contain credentials or environment secrets."
+        ));
+    }
+    let meta = std::fs::metadata(&path).map_err(|e| format!("could not read file: {e}"))?;
+    if meta.len() > crate::tree::TreeLimits::max_read_bytes() {
+        return Err(format!(
+            "file is too large to read in full ({} KB; limit {} KB). Read specific line ranges via search instead.",
+            meta.len() / 1024,
+            crate::tree::TreeLimits::max_read_bytes() / 1024,
+        ));
+    }
+    let bytes = std::fs::read(&path).map_err(|e| format!("could not read file: {e}"))?;
+    let probe = &bytes[..bytes.len().min(4096)];
+    if probe.contains(&0u8) {
+        return Err(format!("\"{name}\" appears to be a binary file and is not displayed."));
+    }
+    let content = String::from_utf8_lossy(&bytes);
+    let total_lines = content.lines().count();
+    // Clamp the requested window: 1-based, inclusive, bounded width.
+    let start = start_line.max(1);
+    let end = end_line.min(total_lines).max(start.saturating_sub(1));
+    let window_end = end.min(start.saturating_add(MAX_PAGE_LINES - 1));
+    let lines: Vec<String> = content
+        .lines()
+        .skip(start.saturating_sub(1))
+        .take(window_end.saturating_sub(start).saturating_add(1))
+        .map(|l| {
+            let t = l.trim_end();
+            if t.len() > 500 {
+                format!("{}…", &t[..500.min(t.len())])
+            } else {
+                t.to_string()
+            }
+        })
+        .collect();
+    Ok(PageResult {
+        file: normalize_rel(rel)?,
+        language: language_for(&name),
+        start_line: start,
+        end_line: start.saturating_add(lines.len().saturating_sub(1)),
+        total_lines,
+        truncated: window_end < end || total_lines > MAX_PAGE_LINES,
+        lines,
+    })
+}
+
+/// The result of `read_project_file_page`.
+#[derive(Debug, Serialize)]
+pub struct PageResult {
+    pub file: String,
+    /// Prism-style language id (informational).
+    pub language: String,
+    /// The 1-based first line actually returned.
+    pub start_line: usize,
+    /// The 1-based last line actually returned.
+    pub end_line: usize,
+    pub total_lines: usize,
+    /// True when the window was clamped (start/end beyond the file or too wide).
+    pub truncated: bool,
+    /// The window's lines (bounded count/length). lines[0] is `start_line`.
+    pub lines: Vec<String>,
+}
+
+/// One file's read in a `read_multiple_files` result.
+#[derive(Debug, Serialize)]
+pub struct MultiReadEntry {
+    pub file: String,
+    pub language: String,
+    pub total_lines: usize,
+    pub truncated: bool,
+    /// Bounded lines; for large files only the first [`MAX_READ_LINES`] lines.
+    pub lines: Vec<String>,
+}
+
+/// The result of `read_multiple_files`: one entry per requested file, in order.
+#[derive(Debug, Serialize)]
+pub struct MultiReadResult {
+    pub entries: Vec<MultiReadEntry>,
+}
+
+/// `read_multiple_files`: read up to [`MAX_MULTI_READ_FILES`] small text files.
+/// Per-file failures are collected into the entry (the call still succeeds).
+pub fn read_multiple_files(paths: &[String]) -> Result<MultiReadResult, String> {
+    if paths.is_empty() {
+        return Err("paths must contain at least one file".into());
+    }
+    if paths.len() > MAX_MULTI_READ_FILES {
+        return Err(format!(
+            "too many files ({}); read at most {MAX_MULTI_READ_FILES} per call",
+            paths.len()
+        ));
+    }
+    let mut entries = Vec::with_capacity(paths.len());
+    for rel in paths {
+        match read_project_file(rel) {
+            Ok(r) => entries.push(MultiReadEntry {
+                file: r.file,
+                language: r.language,
+                total_lines: r.total_lines,
+                truncated: r.truncated,
+                lines: r.lines,
+            }),
+            Err(e) => entries.push(MultiReadEntry {
+                file: rel.clone(),
+                language: "text".into(),
+                total_lines: 0,
+                truncated: false,
+                lines: vec![format!("<error: {e}>")],
+            }),
+        }
+    }
+    Ok(MultiReadResult { entries })
+}
+
+/// A match from `project_find`.
+#[derive(Debug, Clone, Serialize)]
+pub struct FindHit {
+    pub file: String,
+    pub line: usize,
+    pub text: String,
+}
+
+/// The result of `project_find`.
+#[derive(Debug, Serialize)]
+pub struct FindResult {
+    pub query: String,
+    pub in_dir: Option<String>,
+    pub glob: Option<String>,
+    pub files_matched: Vec<String>,
+    pub matches: Vec<FindHit>,
+    pub truncated: bool,
+    pub skipped_files: usize,
+}
+
+/// `project_find`: scoped, bounded search. `in_dir` restricts the walk to one
+/// relative subdirectory; `glob` filters by a simple `*`-glob on the relative
+/// path; `max_results` caps the matches (default/soft cap [`MAX_SEARCH_MATCHES`]).
+pub fn project_find(
+    query: &str,
+    in_dir: Option<&str>,
+    glob: Option<&str>,
+    max_results: Option<usize>,
+) -> Result<FindResult, String> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return Err("query is empty".into());
+    }
+    if needle.len() > 200 {
+        return Err("query is too long (max 200 chars)".into());
+    }
+    let root = scope::root()?;
+    // Resolve the optional subdirectory against the scope (never outside it).
+    let (scan_root, scan_rel) = match in_dir {
+        Some(dir) if !dir.trim().is_empty() => {
+            let abs = scope::resolve_inside(dir)?;
+            if !abs.is_dir() {
+                return Err(format!("\"{dir}\" is not a directory"));
+            }
+            let rel_prefix = abs
+                .strip_prefix(&root)
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| dir.to_string());
+            (abs, rel_prefix)
+        }
+        _ => (root.clone(), String::new()),
+    };
+    let cap = max_results.unwrap_or(MAX_SEARCH_MATCHES).clamp(1, 200);
+    let mut result = FindResult {
+        query: query.trim().to_string(),
+        in_dir: in_dir.map(|d| d.trim().to_string()),
+        glob: glob.map(|g| g.trim().to_string()),
+        files_matched: Vec::new(),
+        matches: Vec::new(),
+        truncated: false,
+        skipped_files: 0,
+    };
+    let mut visited = 0usize;
+    find_dir(
+        &root,
+        &scan_root,
+        scan_rel,
+        &needle,
+        glob,
+        cap,
+        &mut result,
+        &mut visited,
+        1,
+    );
+    result
+        .matches
+        .sort_by(|a, b| a.file.cmp(&b.file).then(a.line.cmp(&b.line)));
+    Ok(result)
+}
+
+/// Glob match for the optional `glob` filter (simple `*` within one segment).
+fn simple_glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    fn inner(p: &[char], t: &[char]) -> bool {
+        if let Some((&first, rest)) = p.split_first() {
+            if first == '*' {
+                for i in 0..=t.len() {
+                    // `*` matches within one path segment (no `/`).
+                    if t[..i].contains(&'/') {
+                        break;
+                    }
+                    if inner(rest, &t[i..]) {
+                        return true;
+                    }
+                }
+                false
+            } else {
+                !t.is_empty() && t[0] == first && inner(rest, &t[1..])
+            }
+        } else {
+            t.is_empty()
+        }
+    }
+    inner(&p, &t)
+}
+
+fn find_dir(
+    root: &Path,
+    abs: &Path,
+    rel: String,
+    needle: &str,
+    glob: Option<&str>,
+    max_results: usize,
+    result: &mut FindResult,
+    visited: &mut usize,
+    depth: usize,
+) {
+    if depth > MAX_SEARCH_DEPTH || result.truncated || *visited >= MAX_SEARCH_FILES {
+        return;
+    }
+    let Ok(read) = std::fs::read_dir(abs) else {
+        return;
+    };
+    for entry in read.flatten() {
+        if result.truncated || *visited >= MAX_SEARCH_FILES {
+            return;
+        }
+        let Ok(ft) = entry.file_type() else { continue };
+        let name = entry.file_name().to_string_lossy().to_string();
+        let child_rel = if rel.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel}/{name}")
+        };
+        if ft.is_dir() {
+            if is_ignorable_name(&name) {
+                continue;
+            }
+            find_dir(
+                root,
+                &entry.path(),
+                child_rel,
+                needle,
+                glob,
+                max_results,
+                result,
+                visited,
+                depth + 1,
+            );
+            continue;
+        }
+        if is_forbidden_file(&name) || !is_text_file(&name) {
+            continue;
+        }
+        // Optional glob filter on the relative path.
+        if let Some(g) = glob {
+            let g = g.trim();
+            if !g.is_empty() {
+                let basename = name.to_lowercase();
+                let rel_lower = child_rel.to_lowercase();
+                let g_lower = g.to_lowercase();
+                let matches = simple_glob_match(&g_lower, &rel_lower)
+                    || simple_glob_match(&g_lower, &basename);
+                if !matches {
+                    continue;
+                }
+            }
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        if meta.len() > MAX_SEARCH_FILE_BYTES {
+            result.skipped_files += 1;
+            continue;
+        }
+        *visited += 1;
+        let Ok(bytes) = std::fs::read(entry.path()) else {
+            continue;
+        };
+        if bytes
+            .get(..bytes.len().min(4096))
+            .unwrap_or(&[])
+            .contains(&0u8)
+        {
+            result.skipped_files += 1;
+            continue;
+        }
+        let content = String::from_utf8_lossy(&bytes);
+        let mut file_hits = 0usize;
+        for (i, line) in content.lines().enumerate() {
+            if result.matches.len() >= max_results {
+                result.truncated = true;
+                break;
+            }
+            if line.to_lowercase().contains(needle) {
+                let text = {
+                    let t = line.trim();
+                    if t.len() > 240 {
+                        format!("{}…", &t[..240.min(t.len())])
+                    } else {
+                        t.to_string()
+                    }
+                };
+                result.matches.push(FindHit {
+                    file: child_rel.clone(),
+                    line: i + 1,
+                    text,
+                });
+                file_hits += 1;
+                if file_hits == 1 {
+                    result.files_matched.push(child_rel.clone());
+                }
+            }
+        }
+    }
 }
 
 /// `search_project_files`: bounded content search over text files.
@@ -596,7 +985,7 @@ mod tests {
         let dir = test_project();
         let _scope_guard = SCOPE_LOCK.lock().unwrap();
         scope::set_root(&dir).unwrap();
-        let r = list_project_files("").unwrap();
+        let r = list_project_files("", 1).unwrap();
         let names: Vec<&str> = r.entries.iter().map(|e| e.name.as_str()).collect();
         assert!(
             names.contains(&"src") && names.contains(&"Cargo.toml") && names.contains(&"README.md")
@@ -700,6 +1089,83 @@ mod tests {
         scope::set_root(&dir).unwrap();
         assert!(scope::resolve_inside("../../etc").is_err());
         assert!(read_project_file("../../../etc/passwd").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn page_reads_return_the_requested_window() {
+        let dir = test_project();
+        let _scope_guard = SCOPE_LOCK.lock().unwrap();
+        scope::set_root(&dir).unwrap();
+        // src/auth/mod.rs is 8 lines. Ask for lines 3..6.
+        let r = read_project_file_page("src/auth/mod.rs", 3, 6).unwrap();
+        assert_eq!(r.start_line, 3);
+        assert_eq!(r.end_line, 6);
+        assert_eq!(r.lines.len(), 4);
+        assert_eq!(r.lines[0], "    let token = issue_token();");
+        assert_eq!(r.total_lines, 8);
+        assert!(!r.truncated);
+        // Clamped: start beyond EOF yields an empty window but total_lines is right.
+        let r2 = read_project_file_page("src/auth/mod.rs", 100, 200).unwrap();
+        assert!(r2.lines.is_empty());
+        assert_eq!(r2.total_lines, 8);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_read_collects_files_and_reports_missing_ones() {
+        let dir = test_project();
+        let _scope_guard = SCOPE_LOCK.lock().unwrap();
+        scope::set_root(&dir).unwrap();
+        let r = read_multiple_files(&[
+            "src/main.rs".to_string(),
+            "src/auth/mod.rs".to_string(),
+            "missing.rs".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(r.entries.len(), 3);
+        assert_eq!(r.entries[0].file, "src/main.rs");
+        assert_eq!(r.entries[1].file, "src/auth/mod.rs");
+        assert!(r.entries[2].lines[0].contains("error"), "{}", r.entries[2].lines[0]);
+        // Too many files is a hard error.
+        let many: Vec<String> = (0..6).map(|i| format!("f{i}.rs")).collect();
+        assert!(read_multiple_files(&many).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_find_scopes_globs_and_caps() {
+        let dir = test_project();
+        let _scope_guard = SCOPE_LOCK.lock().unwrap();
+        scope::set_root(&dir).unwrap();
+        // Whole-project search.
+        let r = project_find("issue_token", None, None, None).unwrap();
+        assert!(r.files_matched.iter().any(|f| f == "src/auth/mod.rs"));
+        // Scoped to src only.
+        let r2 = project_find("token", Some("src"), None, None).unwrap();
+        assert!(!r2.matches.iter().any(|m| m.file.starts_with("README")));
+        // Glob filter: only .rs files.
+        let r3 = project_find("authentication", None, Some("*.rs"), None).unwrap();
+        assert!(r3.matches.iter().all(|m| m.file.ends_with(".rs")));
+        // Cap: ask for just 1 match.
+        let r4 = project_find("token", None, None, Some(1)).unwrap();
+        assert!(r4.matches.len() <= 1);
+        assert!(r4.truncated || r4.matches.len() == 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_depth_expands_subdirectories() {
+        let dir = test_project();
+        let _scope_guard = SCOPE_LOCK.lock().unwrap();
+        scope::set_root(&dir).unwrap();
+        // depth 1 = just the immediate entries (src/, Cargo.toml, README.md).
+        let r1 = list_project_files("", 1).unwrap();
+        assert!(r1.entries.iter().any(|e| e.name == "src"));
+        assert!(!r1.entries.iter().any(|e| e.rel == "src/auth/mod.rs"));
+        // depth 3 expands src/auth/mod.rs.
+        let r3 = list_project_files("", 3).unwrap();
+        assert!(r3.entries.iter().any(|e| e.rel == "src/auth/mod.rs"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

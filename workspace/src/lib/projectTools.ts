@@ -23,6 +23,9 @@ export const PROJECT_TOOLS = [
   'search_project_files',
   'get_project_structure',
   'get_project_info',
+  'read_project_file_page',
+  'read_multiple_files',
+  'project_find',
 ] as const
 
 export type ProjectToolId = (typeof PROJECT_TOOLS)[number]
@@ -98,6 +101,12 @@ export function toolActivityLabel(toolId: string, args: Record<string, unknown>)
       return 'Exploring project structure'
     case 'get_project_info':
       return 'Inspecting dependencies and entry points'
+    case 'read_project_file_page':
+      return `Reading ${String(args['path'] ?? 'file')} (page ${String(args['start_line'] ?? 1)}-${String(args['end_line'] ?? '')})`
+    case 'read_multiple_files':
+      return `Reading ${Array.isArray(args['paths']) ? (args['paths'] as unknown[]).length : '?'} files`
+    case 'project_find':
+      return `Finding "${String(args['query'] ?? '').slice(0, 40)}"${args['in_dir'] ? ` in ${String(args['in_dir'])}` : ''}`
     default:
       return 'Inspecting project'
   }
@@ -176,9 +185,31 @@ export async function handleProjectToolRequest(
       }
     }
   }
-  for (const key of ['path', 'dir', 'pattern'] as const) {
+  // read_multiple_files: accept a single `paths` array (or a space/newline list).
+  if (req.tool_id === 'read_multiple_files' && !Array.isArray(args['paths'])) {
+    if (typeof args['paths'] === 'string') {
+      args['paths'] = args['paths'].split(/[\s,]+/).filter(Boolean)
+    }
+  }
+  // project_find: prefer the declared `query` over `pattern`.
+  if (req.tool_id === 'project_find' && args['query'] == null) {
+    for (const k of ['pattern', 'term', 'search']) {
+      if (args[k] != null) {
+        args['query'] = args[k]
+        break
+      }
+    }
+  }
+  for (const key of ['path', 'dir', 'pattern', 'query', 'in_dir', 'glob'] as const) {
     const v = args[key]
     if (v != null && typeof v !== 'string') args = { ...args, [key]: String(v) }
+  }
+  for (const key of ['start_line', 'end_line', 'max_results'] as const) {
+    const v = args[key]
+    if (v != null && typeof v !== 'number') {
+      const n = Number(v)
+      if (Number.isFinite(n)) args = { ...args, [key]: n }
+    }
   }
   const result = await runProjectTool(req.tool_id, args)
   try { resultListener?.(req.tool_id, args, result, req.tool_call_id) } catch { /* view errors never block tool results */ }
@@ -220,11 +251,23 @@ export function projectContextLines(): { role: 'user'; content: string } | null 
     }
   }
   lines.push(
-    'You can inspect this project with read-only tools: get_project_structure (overview), ' +
-      'list_project_files (dir listing, args: dir), read_project_file (args: path), ' +
-      'search_project_files (args: pattern), get_project_info. ' +
-      'Discover which files matter with these tools rather than assuming; cite real file paths ' +
-      'and line numbers when explaining findings. Results from earlier tool calls in this turn remain valid.',
+    'DESKTOP PROJECT WORKFLOW. Start read-only to understand the project; switch to write/exec tools only when you are ready to act. Follow this order:\n' +
+      '  1. get_project_info and get_project_structure ONCE to learn the stack and layout.\n' +
+      '  2. list_project_files (args: dir — omit for the root; depth 1-4 to expand subfolders) to get exact relative paths.\n' +
+      '  3. read_project_file (arg: path) to see a file\u2019s current text and line numbers. When it returns `truncated: true`, read the rest with read_project_file_page (args: path, start_line, end_line).\n' +
+      '  4. search_project_files (arg: pattern — a short case-insensitive substring) to find symbols or references.\n' +
+      '  5. To read several small files at once (≤5), use read_multiple_files (arg: paths — an array). To search only one folder or filter by glob, use project_find (args: query, in_dir, glob, max_results).\n' +
+      '\n' +
+      'PATH RULE: every path you pass must be RELATIVE to the project root and taken VERBATIM from a tool result. Never guess or invent a path.\n' +
+      '\n' +
+      'TO CHANGE FILES, pick the right tool:\n' +
+      '  - make_dir: create a missing folder (arg: path) BEFORE create_file into it.\n' +
+      '  - create_file: make a NEW file. Pass the complete final content in one go.\n' +
+      '  - edit_file: change part of an EXISTING file. The search string must match EXACTLY ONCE in the file\u2019s current text — read the file first, copy the text verbatim, and include enough surrounding context to make it unique.\n' +
+      '  - delete_file: remove a file. This ALWAYS asks the user for confirmation first.\n' +
+      '  - run_command: run a shell command (PowerShell on Windows); set timeout_secs for long builds.\n' +
+      '\n' +
+      'REPORTING: cite real file paths and line numbers when you explain findings. Results from earlier tool calls in this turn remain valid — refer back to them instead of re-reading.',
   )
   return { role: 'user', content: lines.join('\n') }
 }

@@ -442,6 +442,9 @@ pub const LOCAL_DATA_TOOLS: &[&str] = &[
     "read_project_file",
     "search_project_files",
     "get_project_structure",
+    "read_project_file_page",
+    "read_multiple_files",
+    "project_find",
     // In-browser Python via Pyodide: executed client-side (WebAssembly). First
     // call loads Pyodide, so give it a longer await budget.
     "run_python_browser",
@@ -453,6 +456,7 @@ pub const LOCAL_DATA_TOOLS: &[&str] = &[
     "edit_file",
     "delete_file",
     "run_command",
+    "make_dir",
 ];
 
 fn is_task_tool(name: &str) -> bool {
@@ -1208,6 +1212,7 @@ fn run_tool_loop(
             for id in crate::tools::definitions::project_tools::DESKTOP_PROJECT_TOOLS
                 .iter()
                 .chain(crate::tools::definitions::agent_tools::DESKTOP_AGENT_TOOLS.iter())
+                .chain(crate::tools::definitions::advanced_project_tools::DESKTOP_ADVANCED_PROJECT_TOOLS.iter())
             {
                 if !permitted.iter().any(|(existing, _)| existing == id) {
                     if let Some(schema) = tools.schema(id) {
@@ -1230,6 +1235,7 @@ fn run_tool_loop(
             for id in crate::tools::definitions::project_tools::DESKTOP_PROJECT_TOOLS
                 .iter()
                 .chain(crate::tools::definitions::agent_tools::DESKTOP_AGENT_TOOLS.iter())
+                .chain(crate::tools::definitions::advanced_project_tools::DESKTOP_ADVANCED_PROJECT_TOOLS.iter())
             {
                 if permitted_map.contains_key(id) && !active_tools.contains(id) {
                     active_tools.push(id);
