@@ -592,6 +592,8 @@ export interface AdminEndpoint {
   extra_headers: string
   /** Per-operation request paths as a JSON object string (empty = defaults). */
   operation_paths: string
+  /** Outbound User-Agent override (empty = reqwest default). */
+  user_agent: string
   /** Chat API wire protocol selected for this endpoint. */
   chat_protocol: 'chat_completions' | 'responses'
   api_key_configured: boolean
@@ -914,6 +916,7 @@ export interface StreamUpdate {
     | 'ask_user'
     | 'model'
     | 'heartbeat'
+    | 'reconnecting'
   text?: string
   status?: string
   message_id?: number
@@ -1106,104 +1109,128 @@ function streamSse(
   let done = false
 
   ;(async () => {
-    try {
-      // Attach the desktop session token as a Bearer header. The packaged app's
-      // requests are cross-site, so the HttpOnly session cookie is NOT sent;
-      // auth rides on this header. Without it the stream is unauthenticated and
-      // the backend rejects it with "authentication required".
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' }
-      if (sessionToken) headers.Authorization = `Bearer ${sessionToken}`
-      const res = await fetch(`${BASE}${path}`, {
-        method: 'POST',
-        credentials: CREDENTIALS,
-        headers,
-        body: JSON.stringify(body),
-        signal: controller.signal,
-      })
+    // Resilience: a network blip mid-generation must not silently orphan the
+    // turn. BEFORE any content has arrived, re-POSTing the same request is safe
+    // (idempotent at the content level), so we retry with backoff. AFTER content
+    // has started, a re-POST would duplicate; instead emit a non-terminal
+    // `reconnecting` status and then a terminal error, preserving partial text.
+    const RETRY_BEFORE_CONTENT = 2
+    let attempt = 0
+    let sawContent = false
 
-      if (!res.ok) {
-        let message = `Stream failed (${res.status})`
-        try {
-          const b = await res.json()
-          message = b?.error?.message ?? message
-        } catch {
-          /* ignore */
+    const runOnce = async (): Promise<boolean> => {
+      let terminal = false
+      try {
+        // Attach the desktop session token as a Bearer header. The packaged app's
+        // requests are cross-site, so the HttpOnly session cookie is NOT sent;
+        // auth rides on this header. Without it the stream is unauthenticated and
+        // the backend rejects it with "authentication required".
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+        if (sessionToken) headers.Authorization = `Bearer ${sessionToken}`
+        const res = await fetch(`${BASE}${path}`, {
+          method: 'POST',
+          credentials: CREDENTIALS,
+          headers,
+          body: JSON.stringify(body),
+          signal: controller.signal,
+        })
+
+        if (!res.ok) {
+          let message = `Stream failed (${res.status})`
+          try {
+            const b = await res.json()
+            message = b?.error?.message ?? message
+          } catch {
+            /* ignore */
+          }
+          throw new ApiError(res.status, 'stream', message)
         }
-        throw new ApiError(res.status, 'stream', message)
-      }
 
-      const reader = res.body?.getReader()
-      if (!reader) {
-        throw new Error('No response body for stream')
-      }
-      const decoder = new TextDecoder()
-      let buffer = ''
-      let terminalSeen = false
-      const startedAt = import.meta.env.DEV ? performance.now() : 0
-      let firstDeltaAt = 0
-      // Dev-only, content-free diagnostics (Part 9): event counts + terminal state.
-      const diag = { deltas: 0, thinking: 0, done: false, error: false, bytes: 0 }
-
-      // Wrap onEvent so that a backend terminal event (`done`/`error`) stops the
-      // reader loop — a proxy/upstream may otherwise keep the SSE open with
-      // heartbeats after the model has finished, which previously left the UI in
-      // a permanent loading state.
-      const emit: typeof onEvent = (u) => {
-        if (u.type === 'done' || u.type === 'error') {
-          terminalSeen = true
-          diag.done = true
-          diag.error = u.type === 'error'
+        const reader = res.body?.getReader()
+        if (!reader) {
+          throw new Error('No response body for stream')
         }
-        if (u.type === 'delta') diag.deltas++
-        if (u.type === 'thinking') diag.thinking++
-        onEvent(u)
-      }
+        const decoder = new TextDecoder()
+        let buffer = ''
+        let terminalSeen = false
+        const startedAt = import.meta.env.DEV ? performance.now() : 0
+        let firstDeltaAt = 0
+        const diag = { deltas: 0, thinking: 0, done: false, error: false, bytes: 0 }
 
-      while (!done) {
-        const { value, done: streamDone } = await reader.read()
-        if (streamDone || terminalSeen) break
-        diag.bytes += value.byteLength
-        buffer += decoder.decode(value, { stream: true })
-        // Parse either LF or CRLF frame boundaries in arrival order. A single
-        // scanner avoids leaving a complete CRLF frame buffered when a later LF
-        // boundary is also present in the same network chunk (or vice versa).
-        while (!terminalSeen) {
-          const lfEnd = buffer.indexOf('\n\n')
-          const crlfEnd = buffer.indexOf('\r\n\r\n')
-          if (lfEnd === -1 && crlfEnd === -1) break
+        const emit: typeof onEvent = (u) => {
+          if (u.type === 'delta' || u.type === 'thinking' || u.type === 'tool' || u.type === 'image' || u.type === 'activity') {
+            sawContent = true
+          }
+          if (u.type === 'done' || u.type === 'error') {
+            terminalSeen = true
+            diag.done = true
+            diag.error = u.type === 'error'
+          }
+          if (u.type === 'delta') diag.deltas++
+          if (u.type === 'thinking') diag.thinking++
+          onEvent(u)
+        }
 
-          const useCrlf = crlfEnd !== -1 && (lfEnd === -1 || crlfEnd <= lfEnd)
-          const frameEnd = useCrlf ? crlfEnd : lfEnd
-          const delimiterLength = useCrlf ? 4 : 2
-          const frame = buffer.slice(0, frameEnd)
-          buffer = buffer.slice(frameEnd + delimiterLength)
-          const emitted = handleFrame(frame, emit)
-          if (emitted && firstDeltaAt === 0 && import.meta.env.DEV) {
-            firstDeltaAt = performance.now()
-            console.log(
-              `[sing-ai] first content event received at ${Math.round(performance.now() - startedAt)}ms after request sent`,
-            )
+        while (!done) {
+          const { value, done: streamDone } = await reader.read()
+          if (streamDone || terminalSeen) break
+          diag.bytes += value.byteLength
+          buffer += decoder.decode(value, { stream: true })
+          while (!terminalSeen) {
+            const lfEnd = buffer.indexOf('\n\n')
+            const crlfEnd = buffer.indexOf('\r\n\r\n')
+            if (lfEnd === -1 && crlfEnd === -1) break
+
+            const useCrlf = crlfEnd !== -1 && (lfEnd === -1 || crlfEnd <= lfEnd)
+            const frameEnd = useCrlf ? crlfEnd : lfEnd
+            const delimiterLength = useCrlf ? 4 : 2
+            const frame = buffer.slice(0, frameEnd)
+            buffer = buffer.slice(frameEnd + delimiterLength)
+            const emitted = handleFrame(frame, emit)
+            if (emitted && firstDeltaAt === 0 && import.meta.env.DEV) {
+              firstDeltaAt = performance.now()
+              console.log(`[sing-ai] first content event received at ${Math.round(performance.now() - startedAt)}ms after request sent`)
+            }
           }
         }
+        if (!terminalSeen && buffer.trim()) handleFrame(buffer, emit)
+        if (import.meta.env.DEV) {
+          console.log(`[sing-ai] stream done: ${JSON.stringify({ ...diag, bytes: diag.bytes, firstDeltaMs: firstDeltaAt ? Math.round(firstDeltaAt - startedAt) : null, terminalSeen })}`)
+        }
+        if (!terminalSeen) onEvent({ type: 'done', status: 'success' })
+        if (terminalSeen) {
+          controller.abort()
+        }
+        terminal = true
+      } catch (e) {
+        if (done || isTerminalAbort(e)) {
+          return true
+        }
+        throw e
       }
-      // Final frame if the stream ended without a trailing blank line.
-      if (!terminalSeen && buffer.trim()) handleFrame(buffer, emit)
-      if (import.meta.env.DEV) {
-        console.log(`[sing-ai] stream done: ${JSON.stringify({ ...diag, bytes: diag.bytes, firstDeltaMs: firstDeltaAt ? Math.round(firstDeltaAt - startedAt) : null, terminalSeen })}`)
-      }
-      // If the backend already sent a terminal event (done/error), don't emit a
-      // competing success-done that could override a failure state.
-      if (!terminalSeen) onEvent({ type: 'done', status: 'success' })
-      // Release the connection immediately at the terminal event. Without this,
-      // the SSE socket stays open on the backend's 30s keep-alive and the turn's
-      // resources are not released promptly (helped keep the generating
-      // indicator / in-flight generation alive after a finished answer). Silent:
-      // we already delivered the terminal to `onEvent`, so suppress the AbortError.
-      if (terminalSeen) {
-        controller.abort()
+      return terminal
+    }
+
+    try {
+      while (!done) {
+        try {
+          const terminal = await runOnce()
+          if (terminal || done) break
+        } catch (e) {
+          if (!sawContent && attempt < RETRY_BEFORE_CONTENT) {
+            attempt += 1
+            const backoffMs = 500 * 2 ** (attempt - 1)
+            onEvent({ type: 'reconnecting', status: `Connection lost — retrying (${attempt}/${RETRY_BEFORE_CONTENT})…` })
+            await new Promise((r) => setTimeout(r, backoffMs))
+            continue
+          }
+          if (sawContent) {
+            onEvent({ type: 'reconnecting', status: 'Connection lost — your partial answer is preserved.' })
+          }
+          throw e
+        }
       }
     } catch (e) {
-      // A deliberate terminal abort is not an error; surface only genuine failures.
       if (!done && !isTerminalAbort(e)) {
         onError(e instanceof Error ? e : new Error(String(e)))
       }

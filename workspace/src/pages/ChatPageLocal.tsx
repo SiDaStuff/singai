@@ -1662,6 +1662,12 @@ export function ChatPageLocal() {
                 : m,
             ),
           )
+        } else if (u.type === 'reconnecting') {
+          // A network blip mid-generation: keep the turn streaming and let the
+          // existing reconnect-continue banner explain the state. If the
+          // connection truly dropped, the terminal error that follows preserves
+          // the partial answer for Continue.
+          setReconnectContinue((prev) => prev)
         } else if (u.type === 'error') {
           // A terminal backend error (provider failure, insufficient credit, …).
           // Surface the backend's explanation instead of a generic failure, and

@@ -2304,6 +2304,48 @@ fn run_tool_loop(
                     let request_id = match validate_local_tool_args(&tools, &call.name, &call.arguments) {
                         Err(error) => Err(error),
                         Ok(args) => {
+                        // In-browser Python should be able to use the files the user
+                        // attached this turn. The browser cannot read server memory,
+                        // so fold the DECODABLE text attachments into the request
+                        // args as _attachments (filename -> extracted text, bounded).
+                        // Binary/PDF/image files are skipped; the model sees them via
+                        // the manifest and the dedicated view/image tools instead.
+                        let mut args = args;
+                        if call.name == "run_python_browser" {
+                            let mut attachments_map = serde_json::Map::new();
+                            for a in turn_attachments.iter() {
+                                let Some(text) = attachment_text(a) else { continue };
+                                const PY_UPLOAD_CHARS_PER_FILE: usize = 60_000;
+                                const PY_UPLOAD_CHARS_TOTAL: usize = 150_000;
+                                let mut body: String = text.chars().take(PY_UPLOAD_CHARS_PER_FILE).collect();
+                                let truncated = text.chars().count() > body.chars().count();
+                                if truncated {
+                                    body.push_str("\n[truncated - read the full file with view_attachment]");
+                                }
+                                if attachments_map.len() >= 8 {
+                                    break;
+                                }
+                                let current: usize = attachments_map
+                                    .values()
+                                    .filter_map(|v| v.as_str())
+                                    .map(|s| s.chars().count())
+                                    .sum();
+                                if current + body.chars().count() > PY_UPLOAD_CHARS_TOTAL {
+                                    break;
+                                }
+                                let key = if a.name.is_empty() {
+                                    a.id.clone()
+                                } else {
+                                    a.name.clone()
+                                };
+                                attachments_map.insert(key, serde_json::Value::String(body));
+                            }
+                            if !attachments_map.is_empty() {
+                                if let Some(obj) = args.as_object_mut() {
+                                    obj.insert("_attachments".to_string(), serde_json::Value::Object(attachments_map));
+                                }
+                            }
+                        }
                         let (rid, rx) = local_tools.register(user_id, &request_id);
                         // Emit the client_tool_request event with validated args.
                         let treq = serde_json::json!({

@@ -833,14 +833,26 @@ export async function executeLocalTool(
         if (code.length > 20_000) return { error: 'code is too large' }
         try {
           const py = await getPyodide()
-          // Run against py.globals itself and read _so/_se back from the SAME
-          // globals — the previous version created the buffers in a separate dict
-          // passed to runPythonAsync but read them from py.globals, so stdout and
-          // stderr always came back empty (the tool "did nothing").
+          // Uploaded files (folded server-side from this turn's decodable text
+          // attachments) are made available to the script as an `uploads` dict
+          // keyed by filename. The browser cannot read server memory, so the
+          // backend already embedded the text into `_attachments`.
+          const attachmentsArg = args['_attachments']
+          const hasUploads = attachmentsArg && typeof attachmentsArg === 'object'
+          // Run against py.globals itself and read _so/_se/_PNGS back from the
+          // SAME globals - prior versions created buffers in a separate dict but
+          // read them from py.globals, so stdout/stderr always came back empty.
           const driver = `
-import io as _io, contextlib as _cl, traceback as _tb
+import io as _io, contextlib as _cl, traceback as _tb, base64 as _b64, json as _json
 _SO = _io.StringIO(); _SE = _io.StringIO()
+_PNGS = []
+def singai_render_png(data_b64):
+    """Render a base64-encoded PNG inline in the chat (returns the data URL for use in the script)."""
+    raw = _b64.b64decode(data_b64)
+    _PNGS.append(raw)
+    return "data:image/png;base64," + data_b64
 try:
+    uploads = _json.loads(_UPLOADS_JSON) if _UPLOADS_JSON else {}
     _code = compile(_SRC, "<user>", "exec")
     with _cl.redirect_stdout(_SO), _cl.redirect_stderr(_SE):
         exec(_code, {"__name__": "__main__"})
@@ -848,12 +860,41 @@ except BaseException:
     _SE.write(_tb.format_exc())
 `
           py.globals.set('_SRC', code)
+          // Uploaded files arrive as `_attachments` (filename -> extracted text).
+          // The browser cannot read server memory, so the backend folded the text
+          // into the request. Pass them as a JSON string the driver parses into an
+          // `uploads` dict (avoids constructing a PyProxy and matches the loose
+          // PyodideLike typing).
+          const uploadsJson = JSON.stringify(hasUploads ? attachmentsArg : {})
+          py.globals.set('_UPLOADS_JSON', uploadsJson)
           await py.runPythonAsync(driver)
           const stdoutGlobal = py.globals.get('_SO')
           const stderrGlobal = py.globals.get('_SE')
+          const pngsGlobal = py.globals.get('_PNGS')
           const stdout = stdoutGlobal ? String(stdoutGlobal.callmethod('getvalue')) : ''
-          const stderr = stderrGlobal ? String(stderrGlobal.callmethod('getvalue')) : ''
-          return { ok: true, stdout, stderr }
+          let stderr = stderrGlobal ? String(stderrGlobal.callmethod('getvalue')) : ''
+          // Collect any PNGs the script rendered via singai_render_png() into the
+          // `images` result field - the SSE loop already emits these as `image`
+          // events and MessageBubble renders them inline. Bound total size so the
+          // combined result stays under the 128 KiB tool-result channel cap.
+          const images: { b64_json: string; mime: string }[] = []
+          let imagesBytes = 0
+          const MAX_IMAGE_BYTES = 96 * 1024
+          if (pngsGlobal && typeof pngsGlobal.callmethod === 'function') {
+            const len = Number(pngsGlobal.callmethod('__len__')?.toString?.() ?? 0)
+            for (let i = 0; i < len && i < 4; i++) {
+              const item = pngsGlobal.callmethod('__getitem__', i)
+              const b64 = typeof item.toString === 'function' ? item.toString() : String(item)
+              if (!b64) continue
+              if (imagesBytes + b64.length > MAX_IMAGE_BYTES) {
+                stderr += `\n[singai_render_png: skipped an image exceeding the ${MAX_IMAGE_BYTES} byte inline cap]`
+                break
+              }
+              images.push({ b64_json: b64, mime: 'image/png' })
+              imagesBytes += b64.length
+            }
+          }
+          return { ok: true, stdout, stderr, ...(images.length > 0 ? { images } : {}) }
         } catch (e) {
           return { ok: false, error: e instanceof Error ? e.message : String(e) }
         }

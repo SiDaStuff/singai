@@ -110,7 +110,7 @@ pub const GROUP_DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "media",
-        "generate/edit/inspect images, analyze attached files, run a Python sandbox",
+        "generate/edit/inspect images, analyze attached files, run Python (browser or sandbox) and render charts inline",
     ),
     (
         "personal",
@@ -145,6 +145,7 @@ fn tool_gloss(id: &str) -> &str {
         "inspect_image" => "inspect/analyze an image",
         "file_analysis" => "analyze an attached file",
         "python_sandbox" => "run Python",
+        "run_python_browser" => "run Python in the browser",
         "personal_memory" => "save/read personal memory",
         "conversation_search" => "search past conversations",
         "historical_message_retrieval" => "retrieve past messages",

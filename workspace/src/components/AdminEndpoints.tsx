@@ -354,6 +354,7 @@ function EndpointEditor({ endpoint, onDone }: { endpoint: AdminEndpoint | 'new';
   const [sortOrder, setSortOrder] = useState(isNew ? 0 : endpoint.sort_order)
   const [notes, setNotes] = useState(isNew ? '' : endpoint.notes)
   const [extraHeaders, setExtraHeaders] = useState(isNew ? '' : endpoint.extra_headers)
+  const [userAgent, setUserAgent] = useState(isNew ? '' : ((endpoint as { user_agent?: string }).user_agent ?? ''))
   const [operationPaths, setOperationPaths] = useState(isNew ? '' : (endpoint.operation_paths ?? ''))
   const [chatProtocol, setChatProtocol] = useState<'chat_completions' | 'responses'>(
     isNew ? 'chat_completions' : endpoint.chat_protocol ?? 'chat_completions',
@@ -424,6 +425,7 @@ function EndpointEditor({ endpoint, onDone }: { endpoint: AdminEndpoint | 'new';
         sort_order: sortOrder,
         notes,
         extra_headers: extraHeaders,
+        user_agent: userAgent.trim() || undefined,
         operation_paths: operationPaths,
         chat_protocol: chatProtocol,
         // Only send a key when the admin typed one (empty = leave unchanged).
@@ -548,6 +550,11 @@ function EndpointEditor({ endpoint, onDone }: { endpoint: AdminEndpoint | 'new';
           <label className="block text-sm sm:col-span-2">
             <span className="mb-1 block font-medium text-ink-700">Extra headers (JSON object)</span>
             <textarea value={extraHeaders} onChange={(e) => setExtraHeaders(e.target.value)} rows={2} placeholder={'{"X-Organization": "acme"}'} className={`${inputCls} font-mono`} />
+          </label>
+          <label className="block text-sm sm:col-span-2">
+            <span className="mb-1 block font-medium text-ink-700">User-Agent (optional)</span>
+            <input value={userAgent} onChange={(e) => setUserAgent(e.target.value)} placeholder="Mozilla/5.0 ... or leave blank for default" className={`${inputCls} font-mono`} />
+            <span className="mt-1 block text-[11px] text-ink-400">Some upstreams reject generic HTTP client User-Agents with 403. Set the exact User-Agent the provider accepts (e.g. a browser string). Blank sends the default.</span>
           </label>
           <label className="block text-sm sm:col-span-2">
             <span className="mb-1 block font-medium text-ink-700">Custom operation paths (JSON)</span>

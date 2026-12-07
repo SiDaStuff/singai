@@ -275,6 +275,9 @@ export function ChatPageLocal() {
    *  resume it in the same bubble after reconnect. */
   const [reconnectContinue, setReconnectContinue] = useState<{ assistantId: string; content: string } | null>(null)
 
+  /** A live "Connection lost" banner while a network blip is being handled. */
+  const [reconnectNotice, setReconnectNotice] = useState<string | null>(null)
+
   /** Update the activity trace and refresh its grouped view (imperative, turn-scoped). */
   /** Replace the live turn's segments (ref first so the stream never reads stale). */
   const applySegments = useCallback((fn: (s: TurnSegment[]) => TurnSegment[]) => {
@@ -1492,8 +1495,15 @@ export function ChatPageLocal() {
                 : m,
             ),
           )
+        } else if (u.type === 'reconnecting') {
+          // A network blip mid-generation: keep the partial content and the
+          // streaming state alive (non-terminal). The UI shows a banner; if the
+          // connection truly dropped, a terminal error follows and preserves the
+          // partial answer for Continue.
+          setReconnectNotice(u.status ?? 'Connection lost — reconnecting…')
         } else if (u.type === 'error') {
           // A terminal backend error (provider failure, insufficient credit, …).
+          setReconnectNotice(null)
           // Surface the backend's explanation instead of a generic failure, and
           // settle the turn so no spinner is left running.
           setStreaming(false)
@@ -1519,6 +1529,7 @@ export function ChatPageLocal() {
           return
         } else if (u.type === 'done') {
           setStreaming(false)
+          setReconnectNotice(null)
           setStreamingConv(null)
           turnConvRef.current = null
           streamingAssistantId.current = null
@@ -2345,6 +2356,16 @@ export function ChatPageLocal() {
               </div>
             ) : (
               <div ref={scroll.contentRef} className={`mx-auto flex max-w-3xl flex-col ${chatUi.compactMode ? 'gap-3' : 'gap-6'} px-4 py-6`}>
+                  {reconnectNotice && (
+                    <div className="mb-1 flex items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[12px] text-amber-700">
+                      <span>{reconnectNotice}</span>
+                      <button
+                        onClick={() => setReconnectNotice(null)}
+                        className="shrink-0 rounded px-1.5 text-[12px] font-medium hover:bg-amber-500/20"
+                        aria-label="Dismiss connection notice"
+                      >Dismiss</button>
+                    </div>
+                  )}
                 {messages.map((m) => (
                   <MessageBubble
                     key={m.id}

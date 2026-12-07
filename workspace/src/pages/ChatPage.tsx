@@ -42,6 +42,8 @@ interface LocalMessage extends Message {
   outputImages?: string[]
   /** True while an image tool is generating (shows a loading note instead of the image). */
   imaging?: boolean
+  /** A live "Connection lost" banner while a network blip is being handled. */
+  reconnectNotice?: string
 }
 
 export function ChatPage() {
@@ -337,6 +339,17 @@ export function ChatPage() {
                 : m,
             ),
           )
+        } else if (update.type === 'reconnecting') {
+          // A network blip mid-generation: keep the partial content and keep the
+          // streaming state alive (non-terminal). If the connection truly dropped,
+          // a terminal error follows and preserves the partial answer for Continue.
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === assistantLocalId
+                ? { ...m, streaming: true, pending: false, reconnectNotice: update.status }
+                : m,
+            ),
+          )
         } else if (update.type === 'error') {
           // A terminal backend error (provider failure, insufficient credit, …).
           // Surface the backend's explanation instead of a generic failure.
@@ -545,6 +558,16 @@ export function ChatPage() {
             </div>
           ) : (
             <div ref={scroll.contentRef} className={`mx-auto flex max-w-3xl flex-col ${chatUi.compactMode ? 'gap-3' : 'gap-6'} px-4 py-6`}>
+              {messages.some((m) => m.reconnectNotice) && (
+                <div className="mb-1 flex items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[12px] text-amber-700">
+                  <span>{messages.find((m) => m.reconnectNotice)?.reconnectNotice}</span>
+                  <button
+                    onClick={() => setMessages((prev) => prev.map((m) => ({ ...m, reconnectNotice: undefined })))}
+                    className="shrink-0 rounded px-1.5 text-[12px] font-medium hover:bg-amber-500/20"
+                    aria-label="Dismiss connection notice"
+                  >Dismiss</button>
+                </div>
+              )}
               {messages.map((m) => (
                 <MessageBubble
                   key={m.id}

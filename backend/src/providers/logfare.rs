@@ -73,6 +73,10 @@ pub struct OpenAiCompatProvider {
     /// Extra request headers an endpoint may require (e.g. an organization id or
     /// a vendor-specific API-version header). Never logged.
     extra_headers: Vec<(String, String)>,
+    /// Optional outbound User-Agent override (empty = reqwest default). Some
+    /// upstreams reject generic client User-Agents with 403; the admin can set
+    /// one the endpoint accepts (e.g. a browser string).
+    user_agent: String,
     /// Per-operation request paths (operation → path). Empty means the built-in
     /// defaults apply.
     operation_paths: std::collections::HashMap<String, String>,
@@ -106,6 +110,8 @@ pub struct EndpointConfig {
     pub retry_count: usize,
     /// Extra headers to send with every request.
     pub extra_headers: Vec<(String, String)>,
+    /// Optional outbound User-Agent override (empty = reqwest default).
+    pub user_agent: String,
     /// Per-operation request paths (operation → path). Empty means the built-in
     /// defaults (`/chat/completions`, …) apply.
     pub operation_paths: std::collections::HashMap<String, String>,
@@ -129,6 +135,7 @@ impl EndpointConfig {
             timeout: std::time::Duration::from_secs(120),
             retry_count: 3,
             extra_headers: Vec::new(),
+            user_agent: String::new(),
             operation_paths: std::collections::HashMap::new(),
             chat_protocol: ChatProtocol::ChatCompletions,
         }
@@ -178,6 +185,7 @@ impl OpenAiCompatProvider {
             default_model: cfg.default_model,
             retry_count: cfg.retry_count.max(1),
             extra_headers: cfg.extra_headers,
+            user_agent: cfg.user_agent,
             operation_paths: cfg.operation_paths,
             chat_protocol: cfg.chat_protocol,
             client,
@@ -204,6 +212,7 @@ impl OpenAiCompatProvider {
             timeout,
             retry_count,
             extra_headers: Vec::new(),
+            user_agent: String::new(),
             operation_paths: std::collections::HashMap::new(),
             chat_protocol: ChatProtocol::ChatCompletions,
         })
@@ -254,6 +263,11 @@ impl OpenAiCompatProvider {
 
     /// Apply the endpoint's extra headers to a request builder.
     fn with_headers(&self, mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if !self.user_agent.trim().is_empty() {
+            // Only override when the endpoint explicitly configures one; a blank
+            // value keeps reqwest's default so existing endpoints are unaffected.
+            req = req.header(reqwest::header::USER_AGENT, self.user_agent.trim());
+        }
         for (k, v) in &self.extra_headers {
             req = req.header(k.as_str(), v.as_str());
         }
@@ -1776,18 +1790,104 @@ fn error_chain(e: &dyn std::error::Error) -> String {
 }
 
 /// Strip anything that could look like a credential from an upstream error body.
-/// We never forward the raw upstream body wholesale; we only keep a short,
-/// trimmed excerpt if it looks like plain prose.
+/// We never forward the raw upstream body wholesale; we return a bounded excerpt.
+/// If the body looks like it may embed credentials, redact those patterns rather
+/// than dropping the whole body — an admin diagnosing a 403 needs the upstream
+/// detail (e.g. "user agent not allowed", "missing header X-Org") instead of a
+/// generic "no detail".
 fn sanitize_body(body: &str) -> Option<String> {
     let trimmed = body.trim().trim_end_matches('\n');
-    if trimmed.is_empty()
-        || trimmed.len() > 200
-        || trimmed.contains("Bearer")
-        || trimmed.contains("api_key")
-    {
+    if trimmed.is_empty() {
         return None;
     }
-    Some(trimmed.to_string())
+    // Redact obvious credential patterns so they never leak into errors.
+    let mut redacted = trimmed.replace("Bearer ", "Bearer <redacted>");
+
+    // Redact `name=value` / `name:value` assignments for known secret field
+    // names. The value is whatever follows up to a delimiter (space, comma,
+    // quote, brace, newline); a value of 6+ characters is treated as a secret
+    // and replaced. This keeps surrounding prose (e.g. "user agent rejected")
+    // intact so the admin sees the real reason, not "no detail".
+    const SECRET_FIELDS: &[&str] = &[
+        "api_key", "apikey", "api-key", "key", "token", "secret", "password", "authorization",
+    ];
+    for field in SECRET_FIELDS {
+        let mut out = String::with_capacity(redacted.len());
+        let mut rest = redacted.as_str();
+        while let Some(pos) = rest.to_ascii_lowercase().find(&field.to_ascii_lowercase()) {
+            out.push_str(&rest[..pos]);
+            let after = &rest[pos + field.len()..];
+            // Skip whitespace/quote between the field name and the separator.
+            let (skip, after_sep) = skip_ws_quotes(after);
+            let sep = after_sep.chars().next();
+            match sep {
+                Some('=') | Some(':') => {
+                    let (_, value_rest) = skip_ws_quotes(&after_sep[1..]);
+                    let value_end = value_rest
+                        .char_indices()
+                        .take_while(|(_, ch)| {
+                            !matches!(*ch, ',' | '}' | ']' | '"' | '\'' | '\n' | '\r' | ' ')
+                        })
+                        .map(|(i, ch)| i + ch.len_utf8())
+                        .last()
+                        .unwrap_or(0);
+                    let value = &value_rest[..value_end];
+                    if value.chars().count() >= 6 {
+                        out.push_str(field);
+                        out.push_str(&rest[pos + field.len()..pos + field.len() + skip]);
+                        out.push_str(&after_sep[..1]); // the separator
+                        out.push_str("<redacted>");
+                        rest = &value_rest[value_end..];
+                    } else {
+                        out.push_str(&rest[..pos + field.len()]);
+                        rest = after;
+                    }
+                }
+                _ => {
+                    out.push_str(&rest[..pos + field.len()]);
+                    rest = after;
+                }
+            }
+        }
+        out.push_str(rest);
+        redacted = out;
+    }
+
+    // Redact any remaining `sk-`-prefixed token (a bare API key echoed in a JSON
+    // body), but leave ordinary words alone.
+    let mut cleaned = String::with_capacity(redacted.len());
+    let mut rest = redacted.as_str();
+    while let Some(pos) = rest.find("sk-") {
+        cleaned.push_str(&rest[..pos]);
+        let tail = &rest[pos..];
+        let token_end = tail
+            .char_indices()
+            .take_while(|(_, ch)| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_')
+            .map(|(i, ch)| i + ch.len_utf8())
+            .last()
+            .unwrap_or(3);
+        cleaned.push_str(if token_end >= 6 { "<redacted>" } else { &tail[..token_end] });
+        rest = &tail[token_end..];
+    }
+    cleaned.push_str(rest);
+
+    // Bound length: upstream bodies are usually short JSON/prose; keep the first
+    // 300 chars so the real reason is visible without flooding logs.
+    let bounded: String = cleaned.chars().take(300).collect();
+    Some(bounded.trim().to_string())
+}
+
+/// Skip leading whitespace and quote characters; return (skipped_len, rest).
+fn skip_ws_quotes(s: &str) -> (usize, &str) {
+    let mut idx = 0;
+    for ch in s.chars() {
+        if ch == ' ' || ch == '\t' || ch == '"' || ch == '\'' {
+            idx += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (idx, &s[idx..])
 }
 
 #[cfg(test)]
@@ -2481,6 +2581,40 @@ mod http_tests {
         assert_eq!(c.content, "Hi there");
         assert_eq!(c.input_tokens, Some(5));
         assert_eq!(c.output_tokens, Some(2));
+    }
+
+    #[tokio::test]
+    async fn endpoint_user_agent_is_sent_when_configured() {
+        use axum::http::HeaderMap;
+        let captured: std::sync::Arc<std::sync::Mutex<Option<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let cap = captured.clone();
+        let app = Router::new().route(
+            "/chat/completions",
+            post(|headers: HeaderMap, body: Json<serde_json::Value>| async move {
+                assert_eq!(body.0["stream"], false);
+                *cap.lock().unwrap() = headers
+                    .get("user-agent")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.to_string());
+                Json(serde_json::json!({
+                    "choices": [{ "message": { "content": "ok" } }]
+                }))
+            }),
+        );
+        let base = start_server(app).await;
+        let provider = OpenAiCompatProvider::from_endpoint(EndpointConfig {
+            user_agent: "XingBrowser/5.0 (compatible)".into(),
+            ..EndpointConfig::new("xingtest", "test-key", base)
+        });
+        let c = provider.complete(sample_request()).await.unwrap();
+        assert_eq!(c.content, "ok");
+        let sent = captured.lock().unwrap().clone();
+        assert_eq!(
+            sent.as_deref(),
+            Some("XingBrowser/5.0 (compatible)"),
+            "the configured User-Agent must be sent upstream"
+        );
     }
 
     #[tokio::test]

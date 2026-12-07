@@ -43,6 +43,11 @@ pub struct EndpointRow {
     /// [`default_operation_path`]). NULL/empty means "use the defaults".
     pub operation_paths: Option<String>,
     pub chat_protocol: String,
+    /// Optional outbound User-Agent override for this endpoint. Empty means the
+    /// reqwest default is sent. Some upstreams (e.g. certain OpenAI-compatible
+    /// gateways) reject requests whose User-Agent looks like a generic client,
+    /// so the admin can set a value they accept (e.g. what a browser sends).
+    pub user_agent: Option<String>,
     pub encrypted_credentials: Option<String>,
 }
 
@@ -66,6 +71,8 @@ pub struct EndpointDto {
     /// Empty means the built-in defaults apply.
     pub operation_paths: String,
     pub chat_protocol: ChatProtocol,
+    /// Outbound User-Agent override (empty = reqwest default).
+    pub user_agent: String,
     /// Whether a key is stored. The key itself is never returned.
     pub api_key_configured: bool,
     /// Whether this endpoint is currently usable (enabled + key present).
@@ -105,6 +112,9 @@ pub struct EndpointInput {
     /// the override (built-in defaults apply).
     #[serde(default)]
     pub operation_paths: Option<String>,
+    /// Outbound User-Agent override for this endpoint (empty = reqwest default).
+    #[serde(default)]
+    pub user_agent: Option<String>,
     #[serde(default)]
     pub chat_protocol: Option<ChatProtocol>,
     /// A new API key. Empty string clears the stored key; `None` leaves it as-is.
@@ -300,7 +310,7 @@ fn default_model(name: &str) -> String {
 pub async fn load_rows(db: &SqlitePool) -> Result<Vec<EndpointRow>, sqlx::Error> {
     sqlx::query_as::<_, EndpointRow>(
         "SELECT provider, label, base_url, default_model, timeout_seconds, retry_count,
-                enabled, sort_order, notes, extra_headers, operation_paths, chat_protocol, encrypted_credentials
+                enabled, sort_order, notes, extra_headers, operation_paths, chat_protocol, user_agent, encrypted_credentials
          FROM provider_connections
          ORDER BY sort_order, provider",
     )
@@ -359,6 +369,7 @@ pub fn to_dto(row: &EndpointRow) -> EndpointDto {
         notes: row.notes.clone().unwrap_or_default(),
         extra_headers: row.extra_headers.clone().unwrap_or_default(),
         operation_paths: row.operation_paths.clone().unwrap_or_default(),
+        user_agent: row.user_agent.clone().unwrap_or_default(),
         chat_protocol: ChatProtocol::from_stored(&row.chat_protocol),
         api_key_configured: row.encrypted_credentials.is_some(),
         configured: row.enabled != 0 && row.encrypted_credentials.is_some(),
@@ -434,6 +445,7 @@ pub async fn build_registry(config: &Config, db: &SqlitePool) -> ProviderRegistr
             retry_count: row.retry_count.max(1) as usize,
             extra_headers: parse_headers(row.extra_headers.as_deref()),
             operation_paths: parse_operation_paths(row.operation_paths.as_deref()),
+            user_agent: row.user_agent.clone().unwrap_or_default(),
             chat_protocol: ChatProtocol::from_stored(&row.chat_protocol),
         };
         let provider: ProviderBox = if keys.len() == 1 {
@@ -531,8 +543,8 @@ pub async fn upsert(
                 "INSERT INTO provider_connections
                  (user_id, provider, label, authorization_status, encrypted_credentials,
                   base_url, default_model, timeout_seconds, retry_count, enabled,
-                  sort_order, notes, extra_headers, operation_paths, chat_protocol, created_at, updated_at)
-                 VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                  sort_order, notes, extra_headers, operation_paths, chat_protocol, user_agent, created_at, updated_at)
+                 VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(&name)
             .bind(
@@ -564,6 +576,7 @@ pub async fn upsert(
             .bind(extra_headers.as_deref())
             .bind(operation_paths.as_deref())
             .bind(chat_protocol.as_deref().unwrap_or("chat_completions"))
+            .bind(input.user_agent.as_deref().map(str::trim).filter(|v| !v.is_empty()))
             .bind(now)
             .bind(now)
             .execute(db)
@@ -584,6 +597,7 @@ pub async fn upsert(
                    extra_headers = COALESCE(?, extra_headers),
                    operation_paths = CASE WHEN ? THEN ? ELSE operation_paths END,
                    chat_protocol = COALESCE(?, chat_protocol),
+                   user_agent = CASE WHEN ? THEN ? ELSE user_agent END,
                    encrypted_credentials = CASE WHEN ? THEN ? ELSE encrypted_credentials END,
                    authorization_status = CASE WHEN ? THEN
                        (CASE WHEN ? IS NULL THEN 'not_authorized' ELSE 'authorized' END)
@@ -615,6 +629,8 @@ pub async fn upsert(
             .bind(input.operation_paths.is_some())
             .bind(operation_paths.as_deref())
             .bind(chat_protocol.as_deref())
+            .bind(input.user_agent.is_some())
+            .bind(input.user_agent.as_deref().map(str::trim).filter(|v| !v.is_empty()))
             .bind(key_action)
             .bind(encrypted.as_deref())
             .bind(key_action)
@@ -629,7 +645,7 @@ pub async fn upsert(
 
     let row = sqlx::query_as::<_, EndpointRow>(
         "SELECT provider, label, base_url, default_model, timeout_seconds, retry_count,
-                enabled, sort_order, notes, extra_headers, operation_paths, chat_protocol, encrypted_credentials
+                enabled, sort_order, notes, extra_headers, operation_paths, chat_protocol, user_agent, encrypted_credentials
          FROM provider_connections WHERE provider = ? LIMIT 1",
     )
     .bind(&name)

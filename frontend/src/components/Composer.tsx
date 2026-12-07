@@ -137,6 +137,58 @@ function isAcceptedMime(mime: string): boolean {
   return mime.startsWith('text/')
 }
 
+/** The "/" command menu: quick prompts that pre-fill the composer. */
+const CMD_LIST: { id: string; label: string; hint: string; prompt: string }[] = [
+  {
+    id: '/help',
+    label: 'Help',
+    hint: 'What Sing AI can do, shortcuts, and tips',
+    prompt: 'What can you help me with? List your capabilities and the keyboard shortcuts.',
+  },
+  {
+    id: '/new',
+    label: 'New chat',
+    hint: 'Start a fresh conversation',
+    prompt: '',
+  },
+  {
+    id: '/summarize',
+    label: 'Summarize',
+    hint: 'Summarize this conversation so far',
+    prompt: 'Summarize our conversation so far, concisely.',
+  },
+  {
+    id: '/continue',
+    label: 'Continue',
+    hint: 'Pick up where the last answer stopped',
+    prompt: 'Continue where you left off.',
+  },
+  {
+    id: '/think',
+    label: 'Think harder',
+    hint: 'Re-answer with more reasoning',
+    prompt: 'Re-answer the previous question with deeper reasoning.',
+  },
+  {
+    id: '/images',
+    label: 'Generate an image',
+    hint: 'Describe an image to create',
+    prompt: 'Generate an image of ',
+  },
+  {
+    id: '/code',
+    label: 'Write code',
+    hint: 'Ask for code with an explanation',
+    prompt: 'Write code that ',
+  },
+  {
+    id: '/explain',
+    label: 'Explain',
+    hint: 'Explain a concept simply',
+    prompt: 'Explain this simply, with examples: ',
+  },
+]
+
 export function Composer({
   models,
   model,
@@ -169,6 +221,8 @@ export function Composer({
   const audioRef = useRef<HTMLInputElement>(null)
   const taRef = useRef<HTMLTextAreaElement>(null)
   const [addMenuOpen, setAddMenuOpen] = useState(false)
+  /** "/" command menu open state (typing '/' at the start opens it). */
+  const [cmdOpen, setCmdOpen] = useState(false)
   const addMenuRef = useRef<HTMLDivElement>(null)
   useEffect(() => {
     if (!addMenuOpen) return
@@ -409,9 +463,30 @@ export function Composer({
   }
 
   const onKeyDown = (e: React.KeyboardEvent) => {
+    // Shortcuts: Enter send, Shift+Enter newline, Ctrl/Cmd+Enter send,
+    // Esc stop/cancel when streaming, Ctrl/Cmd+Shift+A attach a file.
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault()
       submit()
+      return
+    }
+    if (e.key === 'Escape' && streaming) {
+      e.preventDefault()
+      onStop()
+      return
+    }
+    if (e.key.toLowerCase() === 'a' && (e.ctrlKey || e.metaKey) && e.shiftKey) {
+      e.preventDefault()
+      if (!streaming && !atFileLimit) fileRef.current?.click()
+      return
+    }
+    // '/' opens the command menu (only when the composer is empty/at start).
+    if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const ta = taRef.current
+      if (ta && (ta.selectionStart ?? 0) === 0) setCmdOpen(true)
+    }
+    if (e.key === 'Escape' && cmdOpen) {
+      setCmdOpen(false)
     }
   }
 
@@ -487,6 +562,38 @@ export function Composer({
             disabled={!available}
             className="block max-h-50 w-full resize-none bg-transparent px-4 pb-1 pt-3 text-[0.95rem] text-ink-900 outline-none placeholder:text-ink-400 disabled:cursor-not-allowed"
           />
+          {cmdOpen && (
+            <div className="relative">
+              <div
+                role="menu"
+                className="absolute bottom-full left-3 z-30 mb-1.5 w-72 rounded-xl border border-surface-3 bg-surface-0 p-1 shadow-lg"
+                data-testid="cmd-menu"
+              >
+                <div className="px-3 pb-1 pt-2 text-[10px] font-semibold uppercase tracking-wide text-ink-400">
+                  Commands
+                </div>
+                {CMD_LIST.map((c) => (
+                  <button
+                    key={c.id}
+                    role="menuitem"
+                    type="button"
+                    onClick={() => {
+                      setCmdOpen(false)
+                      setText(c.prompt)
+                    }}
+                    className="flex w-full items-start gap-2 rounded-lg px-3 py-2 text-left text-[12.5px] text-ink-800 transition-colors hover:bg-surface-2"
+                    data-testid={`cmd-${c.id}`}
+                  >
+                    <span className="mt-0.5 shrink-0 font-mono text-brand-500">{c.id}</span>
+                    <span>
+                      <span className="block font-medium text-ink-800">{c.label}</span>
+                      <span className="block text-[11px] leading-snug text-ink-500">{c.hint}</span>
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
           <div className="flex items-center justify-between px-3 pb-2 pt-1">
             <div className="flex min-w-0 items-center gap-2">
               <ModelSelect
@@ -616,7 +723,7 @@ export function Composer({
             {streaming ? (
               <button
                 onClick={onStop}
-                title="Stop generating"
+                aria-keyshortcuts="Escape" title="Stop generating"
                 className="inline-flex h-9 w-9 items-center justify-center rounded-full bg-brand-600 text-white transition-opacity hover:bg-brand-500"
               >
                 <Square size={15} fill="currentColor" />
@@ -625,7 +732,7 @@ export function Composer({
               <button
                 onClick={submit}
                 disabled={(!text.trim() && attachments.length === 0) || !canSend}
-                title={busyElsewhere ? 'Another chat is still generating' : 'Send'}
+                aria-keyshortcuts="Control+Enter Meta+Enter" title={busyElsewhere ? 'Another chat is still generating' : 'Send'}
                 className="inline-flex h-9 w-9 items-center justify-center rounded-full bg-brand-600 text-white transition-colors hover:bg-brand-500 disabled:cursor-not-allowed disabled:bg-surface-3 disabled:text-ink-400"
               >
                 <ArrowUp size={18} />
@@ -704,6 +811,13 @@ export function Composer({
         </div>
         <p className="mt-2 text-center text-[11px] text-ink-400">
           Sing AI can make mistakes. Check important information.
+        </p>
+        <p className="mt-1 text-center text-[10.5px] text-ink-300">
+          <kbd className="rounded border border-surface-3 bg-surface-1 px-1 font-sans text-[10px]">Enter</kbd> send &nbsp;·&nbsp;
+          <kbd className="rounded border border-surface-3 bg-surface-1 px-1 font-sans text-[10px]">Shift+Enter</kbd> newline &nbsp;·&nbsp;
+          <kbd className="rounded border border-surface-3 bg-surface-1 px-1 font-sans text-[10px]">Ctrl+Enter</kbd> send &nbsp;·&nbsp;
+          <kbd className="rounded border border-surface-3 bg-surface-1 px-1 font-sans text-[10px]">Esc</kbd> stop &nbsp;·&nbsp;
+          <span className="font-mono text-[10px]">/</span> commands
         </p>
       </div>
     </div>
