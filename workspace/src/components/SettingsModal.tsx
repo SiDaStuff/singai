@@ -6,6 +6,8 @@ import { useChatUi, setChatUi, type ChatUiPreferences } from '../lib/chatUi'
 import { LocalStoragePane } from './LocalStoragePane'
 import { UsageSection } from './UsageSection'
 import { PERSONALITY_OPTIONS } from '../lib/personalities'
+import { McpSettings } from './McpSettings'
+import { isDesktop } from '../lib/workspaceBridge'
 
 /** Common languages for the "assistant always replies in this language" setting. */
 const LANGUAGE_OPTIONS: { value: string; label: string }[] = [
@@ -358,6 +360,8 @@ export function SettingsModal({
               {devMode ? 'On' : 'Off'}
             </button>
           </div>
+
+          {isDesktop() && <McpSettings />}
 
           <div>
             <div className="text-xs font-medium uppercase tracking-wide text-ink-400">

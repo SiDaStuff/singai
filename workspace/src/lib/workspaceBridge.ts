@@ -129,10 +129,26 @@ export const workspaceApi = {
     return invoke<CommandGate>('check_command', { mode, command })
   },
   // ---------- Model Context Protocol (MCP) ----------
-  /** Save the MCP server config and (re)connect; returns discovered tools. */
-  async setMcpConfig(configs: McpConfigItem[]): Promise<McpToolInfo[]> {
+  async getMcpConfig(): Promise<McpConfigItem[]> {
+    const { invoke } = await import('@tauri-apps/api/core')
+    return invoke('get_mcp_config')
+  },
+  async getMcpStatus(): Promise<McpSnapshot> {
+    const { invoke } = await import('@tauri-apps/api/core')
+    return invoke('get_mcp_status')
+  },
+  async refreshMcpServers(): Promise<McpSnapshot> {
+    const { invoke } = await import('@tauri-apps/api/core')
+    return invoke('refresh_mcp_servers')
+  },
+  /** Save local configuration and reconnect the configured servers. */
+  async setMcpConfig(configs: McpConfigItem[]): Promise<McpSnapshot> {
     const { invoke } = await import('@tauri-apps/api/core')
     return invoke('set_mcp_config', { configs })
+  },
+  async mcpRequest(server: string, method: string, params: Record<string, unknown> = {}): Promise<unknown> {
+    const { invoke } = await import('@tauri-apps/api/core')
+    return invoke('mcp_request', { server, method, params })
   },
   /** List tools discovered across connected MCP servers. */
   async listMcpTools(): Promise<McpToolInfo[]> {
@@ -148,14 +164,25 @@ export const workspaceApi = {
 
 export interface McpConfigItem {
   name: string
-  /** args vector, e.g. ["npx","-y","@modelcontextprotocol/server-everything"] */
-  command: string[]
+  transport?: 'stdio' | 'http'
+  command?: string[]
+  env?: Record<string, string>
+  cwd?: string | null
+  url?: string | null
+  headers?: Record<string, string>
+  enabled?: boolean
+  timeout_secs?: number
 }
 export interface McpToolInfo {
   server: string
   name: string
-  description?: string
-  input_schema?: unknown
+  description?: string | null
+  input_schema: unknown
+}
+export interface McpSnapshot {
+  servers: { name: string; status: 'connected' | 'disabled' | 'disconnected' | 'error'; error?: string | null; tools: number; capabilities: Record<string, unknown>; server_info: unknown }[]
+  tools: McpToolInfo[]
+  errors: string[]
 }
 
 /** True when running on Android (Tauri mobile). The project-folder / agent

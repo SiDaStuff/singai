@@ -79,6 +79,95 @@ names, never by reading every file. When a project is open the model receives
 its name, root, stack, and entry points as context, and shows investigation
 activity (reading files, searching, exploring structure) naturally in the chat.
 
+## MCP servers
+
+Open **Settings → MCP servers** in the desktop app. Edit the JSON array, then
+select **Save and connect**. Remove an entry or set `enabled: false` and save to
+stop it; **Reconnect saved servers** restarts sessions and refreshes tool schemas.
+Saved servers reconnect when the first desktop chat turn initializes MCP.
+No project folder is required.
+
+```json
+[
+  {
+    "name": "local",
+    "transport": "stdio",
+    "command": ["node", "C:\\tools\\mcp-server.js"],
+    "env": {},
+    "cwd": "C:\\tools",
+    "enabled": true,
+    "timeout_secs": 30
+  },
+  {
+    "name": "remote",
+    "transport": "http",
+    "url": "https://example.com/mcp",
+    "headers": { "Authorization": "Bearer YOUR_TOKEN" },
+    "enabled": false,
+    "timeout_secs": 30
+  }
+]
+```
+
+Commands are executable/argument arrays; quotes are not parsed as a shell command.
+On Windows, prefer `node.exe` with a server script, or explicitly invoke `cmd.exe`
+with `/c` for an npm `.cmd` launcher. Install the server runtime separately.
+Only launch trusted servers: stdio processes inherit your account permissions and
+are outside Workspace's project filesystem boundary. Configuration, environment
+values and HTTP headers are stored in `mcp_servers.json` in Tauri's app config
+directory, unencrypted. They are not added to model context or sent to the Sing AI
+backend. Server results and schemas used by chat do enter the inference context.
+
+The client supports stdio and Streamable HTTP (JSON and SSE POST responses),
+initialization/negotiation for 2024-11-05, 2025-03-26, 2025-06-18 and 2025-11-25,
+HTTP session/version headers and session termination, paginated tool discovery,
+tool calls, resource and resource-template discovery, resource reads, prompt
+listing/retrieval, completion requests, logging level requests and ping. The
+settings browser accepts method parameters, including a returned `nextCursor` as
+`cursor` for another list page. MCP result objects preserve content blocks,
+structured content and `isError`; binary content is returned as data, not
+rendered as a new attachment. Protocol compatibility is limited to the versions
+listed above; this is not an implementation of every optional MCP capability or
+later protocol revisions.
+
+Chat uses `discover_mcp` for server/tool schemas and `mcp_request` for protocol
+operations through the normal local tool bridge. Plan mode permits discovery;
+other operations require approval in every mode. Ask mode also asks before
+sending list/ping requests. Server `readOnlyHint` annotations never grant
+permission. Global and per-user backend tool settings still apply. Deploy the
+updated backend and migration `0039_workspace_mcp.sql` for chat integration;
+the settings browser talks directly to the native client.
+
+Requests have configurable 1–120 second timeouts and 4 MiB frame/response limits.
+Connection/protocol/configuration failures are shown in settings, failed sessions
+are removed, and owned server processes are stopped on reconnect and normal exit.
+On Windows, a private Job Object also terminates descendant processes. Idle stdio
+pings and requests arriving in HTTP POST SSE streams receive protocol replies;
+unsupported client callbacks receive a method-not-found response. Expired HTTP
+sessions are reinitialized, but the original request is never silently replayed.
+Retry it explicitly after renewal. Configuration reads, saves, refreshes and
+requests are serialized by the native manager. Changes to a server's
+tool catalog require reconnecting or a fresh `tools/list` request.
+
+This implementation does not provide OAuth browser authorization/token refresh,
+the legacy HTTP+SSE transport, resumable/background GET event streams, resource
+subscriptions, sampling, elicitation, roots, or experimental MCP tasks. It does
+not advertise those client capabilities. Supply pre-authorized HTTP headers for
+servers that require authentication.
+
+Verification from the repository root (PowerShell):
+
+```powershell
+node --experimental-vm-modules --test workspace/scripts/test-mcp.mjs
+cargo test --manifest-path workspace/src-tauri/Cargo.toml --lib mcp::tests
+npm --prefix workspace run build
+$env:CARGO_TARGET_DIR = Join-Path $env:TEMP 'singai-mcp-test-target'
+cargo test --manifest-path backend/Cargo.toml --lib tools::definitions::mcp::tests
+```
+
+The native stdio fixture uses the installed Node runtime. HTTP fixtures use an
+in-process server on an ephemeral loopback port and no live services or database.
+
 ## Stage limitations
 
 - File panel is a **viewer** (no editing) — this task scoped to reuse +

@@ -14,6 +14,8 @@
 //
 // Vite aliases `lucide-react` to this module (see vite.config.ts) so every
 // existing `import { X } from 'lucide-react'` resolves here and tree-shakes.
+export { default as ArrowUpRight } from 'lucide-react/dist/esm/icons/arrow-up-right.js'
+export { default as GitBranch } from 'lucide-react/dist/esm/icons/git-branch.js'
 export { default as ArrowLeft } from 'lucide-react/dist/esm/icons/arrow-left.js'
 export { default as ArrowUp } from 'lucide-react/dist/esm/icons/arrow-up.js'
 export { default as AlertCircle } from 'lucide-react/dist/esm/icons/alert-circle.js'

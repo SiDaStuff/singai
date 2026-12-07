@@ -14,6 +14,7 @@ import { SingAIMark } from '../components/SingAILogo'
 import { MessageListSkeleton } from '../components/ChatSkeleton'
 // Workspace extension (desktop only): project folder explorer + code viewer.
 const WorkspaceExplorer = lazy(() => import('../components/WorkspaceExplorer').then((m) => ({ default: m.WorkspaceExplorer })))
+import { initializeMcp, enableMcpToolBridge, mcpContextLines } from '../lib/mcpTools'
 import { isDesktop, workspaceApi, type WorkspaceInfo } from '../lib/workspaceBridge'
 // Project intelligence (desktop only): the AI's read-only project tools.
 import {
@@ -917,6 +918,7 @@ export function ChatPageLocal() {
       beginAgentRun(accountId, convId)
       enableProjectToolBridge()
       enableAgentToolBridge()
+      enableMcpToolBridge()
       setProjectSettleListener(null)
       setAgentSettleListener(null)
       const enrich = (toolId: string, args: Record<string, unknown>, result: Record<string, unknown>, toolCallId?: string) => {
@@ -942,7 +944,7 @@ export function ChatPageLocal() {
       // modal can replace it later; confirm is reliable and blocking).
       setApprovalResolver(async ({ kind, title, detail }) =>
         window.confirm(
-          `${kind === 'command' ? 'Run command' : 'Allow edit'}?\n\n${title}${detail ? `\n\n${detail}` : ''}`,
+          `${kind === 'mcp' ? 'Allow MCP request' : kind === 'command' ? 'Run command' : 'Allow edit'}?\n\n${title}${detail ? `\n\n${detail}` : ''}`,
         ),
       )
     }
@@ -1142,6 +1144,9 @@ export function ChatPageLocal() {
     // name/root/stack and the read-only tool roster as a context line so
     // it can investigate with the tools instead of guessing.
     if (isDesktop()) {
+      await initializeMcp()
+      const mcp = mcpContextLines()
+      if (mcp) context.unshift(mcp)
       const proj = projectContextLines()
       if (proj) context.unshift(proj)
     }

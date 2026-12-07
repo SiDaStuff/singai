@@ -43,7 +43,7 @@ function emitResult(toolId: string, args: Record<string, unknown>, result: Recor
 }
 /** Approval prompt: the UI renders a card and resolves with the user's choice. */
 export type ApprovalResolver = (request: {
-  kind: 'edit' | 'command'
+  kind: 'edit' | 'command' | 'mcp'
   title: string
   detail?: string
 }) => Promise<boolean>
@@ -77,9 +77,13 @@ function settle(label: string): void {
 
 /** Ask the user for approval (Ask mode / elevated commands). Resolves false
  *  when no approval UI is installed (fail-closed). */
-async function requestApproval(kind: 'edit' | 'command', title: string, detail?: string): Promise<boolean> {
+async function requestApproval(kind: 'edit' | 'command' | 'mcp', title: string, detail?: string): Promise<boolean> {
   if (!approvalResolver) return false
   return approvalResolver({ kind, title, detail })
+}
+
+export async function requestExternalApproval(title: string, detail?: string): Promise<boolean> {
+  return requestApproval('mcp', title, detail)
 }
 
 /** Human label for one agent tool call. */

@@ -80,9 +80,11 @@ pub fn run() {
             }
             // Load the persisted MCP server config (if any) into managed state.
             if let Ok(dir) = app.path().app_config_dir() {
-                let configs = mcp::load_config(Some(&dir));
-                if let Ok(mut guard) = app.state::<McpState>().config.lock() {
-                    *guard = configs;
+                match mcp::load_config(Some(&dir)) {
+                    Ok(configs) => {
+                        if let Ok(mut guard) = app.state::<McpState>().config.lock() { *guard = configs; }
+                    }
+                    Err(error) => eprintln!("{error}"),
                 }
             }
             Ok(())
@@ -102,12 +104,23 @@ pub fn run() {
             commands::check_command,
             commands::list_edit_changes,
             commands::review_edits,
+            commands::get_mcp_config,
+            commands::get_mcp_status,
+            commands::refresh_mcp_servers,
+            commands::mcp_request,
             commands::set_mcp_config,
             commands::list_mcp_tools,
             commands::call_mcp_tool,
             commands::save_data_file,
             commands::copy_image_to_clipboard,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Workspace");
+        .build(tauri::generate_context!())
+        .expect("error while building Workspace")
+        .run(|app, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                if let Ok(mut manager) = app.state::<McpState>().manager.lock() {
+                    *manager = mcp::McpManager::new();
+                }
+            }
+        });
 }

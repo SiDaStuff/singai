@@ -16,6 +16,7 @@ pub mod date_time;
 pub mod delegate_to_agent;
 pub mod document_management;
 pub mod end_turn;
+pub mod mcp;
 pub mod memory;
 pub mod project_tools;
 pub mod run_python_browser;
@@ -59,6 +60,7 @@ pub fn build_registry() -> ToolRegistry {
     task_management::register(&mut reg);
     document_management::register(&mut reg);
     artifact_management::register(&mut reg);
+    mcp::register(&mut reg);
     project_tools::register(&mut reg);
     advanced_project_tools::register(&mut reg);
     agent_tools::register(&mut reg);

@@ -822,56 +822,103 @@ impl crate::agent_mode::Risk {
 // Model Context Protocol (MCP) commands.
 // ---------------------------------------------------------------------------
 
-/// Save the user's MCP server config (name + command) and (re)connect.
+/// Read persisted configuration, including load errors instead of hiding them.
+#[tauri::command]
+pub async fn get_mcp_config(app: tauri::AppHandle) -> Result<Vec<crate::mcp::McpConfig>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<crate::McpState>();
+        let _manager = st.manager.lock().map_err(|_| "MCP manager lock failed")?;
+        let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+        crate::mcp::load_config(Some(&dir))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 pub async fn set_mcp_config(
     app: tauri::AppHandle,
     configs: Vec<crate::mcp::McpConfig>,
-) -> Result<Vec<crate::mcp::McpToolInfo>, String> {
-    let st = app.state::<crate::McpState>();
-    {
-        let mut cfg = st.config.lock().unwrap();
-        *cfg = configs.clone();
-    }
-    // Persist to the app config dir.
-    if let Ok(dir) = app.path().app_config_dir() {
-        crate::mcp::save_config(Some(&dir), &configs);
-    }
-    // Rebuild sessions (drop old, reconnect to the new list).
-    let mut mgr = st.manager.lock().unwrap();
-    let log = |_msg: &str| {};
-    let (_, _errs) = {
-        // Simplest correct refresh: reset and connect to the new config.
-        // McpManager sessions are not clonable, so we start fresh.
-        *mgr = crate::mcp::McpManager::new();
-        mgr.refresh(&configs, &log)
-    };
-    let tools = mgr.list_tools();
-    Ok(tools)
+) -> Result<crate::mcp::McpSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::mcp::validate(&configs)?;
+        let st = app.state::<crate::McpState>();
+        let mut manager = st.manager.lock().map_err(|_| "MCP manager lock failed")?;
+        let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+        crate::mcp::save_config(Some(&dir), &configs)?;
+        *st.config
+            .lock()
+            .map_err(|_| "MCP configuration lock failed")? = configs.clone();
+        Ok(manager.refresh(&configs))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
-/// List tools discovered across all connected MCP servers (server::tool names).
+#[tauri::command]
+pub async fn refresh_mcp_servers(app: tauri::AppHandle) -> Result<crate::mcp::McpSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<crate::McpState>();
+        let mut manager = st.manager.lock().map_err(|_| "MCP manager lock failed")?;
+        let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+        let configs = crate::mcp::load_config(Some(&dir))?;
+        *st.config
+            .lock()
+            .map_err(|_| "MCP configuration lock failed")? = configs.clone();
+        Ok(manager.refresh(&configs))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn get_mcp_status(app: tauri::AppHandle) -> Result<crate::mcp::McpSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<crate::McpState>();
+        let manager = st.manager.lock().map_err(|_| "MCP manager lock failed")?;
+        Ok(manager.snapshot())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn mcp_request(
+    app: tauri::AppHandle,
+    server: String,
+    method: String,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<crate::McpState>();
+        let mut manager = st.manager.lock().map_err(|_| "MCP manager lock failed")?;
+        manager.request(&server, &method, params)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 pub async fn list_mcp_tools(app: tauri::AppHandle) -> Result<Vec<crate::mcp::McpToolInfo>, String> {
-    let st = app.state::<crate::McpState>();
-    let tools = st.manager.lock().unwrap().list_tools();
-    Ok(tools)
+    Ok(get_mcp_status(app).await?.tools)
 }
 
-/// Call a tool on a connected MCP server. `server_tool` is `server::tool`.
 #[tauri::command]
 pub async fn call_mcp_tool(
     app: tauri::AppHandle,
     server_tool: String,
     args: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let st = app.state::<crate::McpState>();
     let (server, tool) = server_tool
         .split_once("::")
-        .map(|(a, b)| (a.to_string(), b.to_string()))
-        .ok_or_else(|| "tool name must be 'server::tool'".to_string())?;
-    let mut mgr = st.manager.lock().unwrap();
-    crate::mcp::call(&mut mgr, &server, &tool, args)
+        .ok_or("Tool name must be server::tool")?;
+    mcp_request(
+        app,
+        server.into(),
+        "tools/call".into(),
+        serde_json::json!({"name":tool,"arguments":args}),
+    )
+    .await
 }
 
 // ---------------------------------------------------------------------------

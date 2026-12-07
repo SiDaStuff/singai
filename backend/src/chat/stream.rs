@@ -388,7 +388,7 @@ const LOCAL_TOOL_AWAIT_SECS: u64 = 8;
 const DESKTOP_AGENT_TOOL_AWAIT_SECS: u64 = 240;
 
 fn local_tool_await_secs(tool_name: &str) -> u64 {
-    if crate::tools::definitions::agent_tools::DESKTOP_AGENT_TOOLS.contains(&tool_name) {
+    if crate::tools::definitions::agent_tools::DESKTOP_AGENT_TOOLS.contains(&tool_name) || crate::tools::definitions::mcp::TOOLS.contains(&tool_name) {
         DESKTOP_AGENT_TOOL_AWAIT_SECS
     } else if tool_name == "run_python_browser" {
         // First call loads Pyodide in the browser (~10MB); give it room.
@@ -408,6 +408,8 @@ const CONCLUDING_PASS_MIN_CHARS: usize = 60;
 /// are executed client-side via the local-data tool bridge (`client_tool_request`
 /// / `POST /api/chat/tool-result`), never server-side.
 pub const LOCAL_DATA_TOOLS: &[&str] = &[
+    "discover_mcp",
+    "mcp_request",
     "personal_memory",
     "conversation_search",
     "historical_message_retrieval",
@@ -1221,6 +1223,11 @@ fn run_tool_loop(
                 }
             }
         }
+        let has_mcp = crate::tools::definitions::mcp::available(
+            is_stateless, model_supports_tools,
+            messages.iter().any(|m| m.content.contains("[Workspace MCP available]")),
+        );
+        permitted.retain(|(id, _)| !crate::tools::definitions::mcp::TOOLS.contains(&id.as_str()) || has_mcp);
         // Name -> schema for every permitted tool (authoritative DB/permission gate).
         let permitted_map: std::collections::HashMap<&str, &serde_json::Value> =
             permitted.iter().map(|(id, s)| (id.as_str(), s)).collect();
@@ -2301,6 +2308,8 @@ fn run_tool_loop(
                     // Signal to the caller (this branch) that no continuation
                     // should feed a result back; we pause instead.
                     Err(crate::tools::errors::ToolError::validation("__paused__"))
+                } else if crate::tools::definitions::mcp::TOOLS.contains(&call.name.as_str()) && !permitted_map.contains_key(call.name.as_str()) {
+                    Err(crate::tools::errors::ToolError::unavailable("MCP is not permitted on this turn"))
                 } else if LOCAL_DATA_TOOLS.contains(&call.name.as_str()) {
                     // Client-side execution (Part 1 bridge): register a short-lived
                     // pending request, tell the browser, and await its result. Count
@@ -2862,6 +2871,8 @@ fn run_tool_loop(
                         let task_call = is_task_tool(&call.name);
                         let result = if (task_call && !task_budget.available()) || (!task_call && !budget.available()) {
                             Err(crate::tools::errors::ToolError::failure("Tool call limit reached; report the remaining work honestly."))
+                        } else if crate::tools::definitions::mcp::TOOLS.contains(&call.name.as_str()) && !permitted_map.contains_key(call.name.as_str()) {
+                            Err(crate::tools::errors::ToolError::unavailable("MCP is not permitted on this turn"))
                         } else if LOCAL_DATA_TOOLS.contains(&call.name.as_str()) {
                             if task_call {
                                 task_budget.used += 1;
