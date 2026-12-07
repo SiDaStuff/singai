@@ -13,20 +13,27 @@ const base = {
 }
 
 describe('Composer shortcuts + /commands', () => {
-  it("types '/' at the start to open the command menu and pre-fills a command prompt", () => {
-    const onSend = vi.fn()
-    render(<Composer {...base} onSend={onSend} />)
-
+  it('shows filtered commands from mobile-style input and executes selection', () => {
+    const onCommand = vi.fn()
+    render(<Composer {...base} onSend={vi.fn()} onCommand={onCommand} />)
     const ta = screen.getByPlaceholderText('Message Sing AI…')
-    fireEvent.focus(ta)
-    fireEvent.keyDown(ta, { key: '/', ctrlKey: false, metaKey: false, altKey: false })
+    fireEvent.change(ta, { target: { value: '/comp' } })
+    expect(screen.getByTestId('cmd-/compact')).toBeTruthy()
+    expect(screen.queryByTestId('cmd-/new')).toBeNull()
+    fireEvent.click(screen.getByTestId('cmd-/compact'))
+    expect(onCommand).toHaveBeenCalledWith({ kind: 'compact' })
+    expect((ta as HTMLTextAreaElement).value).toBe('')
+  })
 
-    // The command menu appears.
-    expect(screen.getByTestId('cmd-menu')).toBeTruthy()
-    // Click /summarize.
-    fireEvent.click(screen.getByTestId('cmd-/summarize'))
-    // The composer is pre-filled with the summarize prompt.
-    expect((ta as HTMLTextAreaElement).value).toContain('Summarize our conversation')
+  it('executes a typed command rather than sending it as chat', () => {
+    const onCommand = vi.fn()
+    const onSend = vi.fn()
+    render(<Composer {...base} onSend={onSend} onCommand={onCommand} />)
+    const ta = screen.getByPlaceholderText('Message Sing AI…')
+    fireEvent.change(ta, { target: { value: '/new' } })
+    fireEvent.keyDown(ta, { key: 'Enter' })
+    expect(onCommand).toHaveBeenCalledWith({ kind: 'newChat' })
+    expect(onSend).not.toHaveBeenCalled()
   })
 
   it('Esc stops generation when streaming', () => {

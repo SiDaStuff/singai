@@ -19,6 +19,7 @@
         "minHeight": 600,
         "center": true,
         "resizable": true,
+        "dragDropEnabled": false,
         "fullscreen": false,
         "decorations": true,
         "theme": "Dark",

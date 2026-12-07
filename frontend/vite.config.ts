@@ -13,7 +13,7 @@ export default defineConfig({
   // Desktop regression tests import workspace modules; keep hooks and the test
   // renderer on one React instance despite the desktop's separate dependencies.
   resolve: {
-    dedupe: ['react', 'react-dom', 'lucide-react'],
+    dedupe: ['react', 'react-dom', 'lucide-react', 'react-markdown'],
     alias: [
       // lucide-react's barrel re-exports ALL ~1400 icons as one eager module,
       // which becomes the app's single largest JS chunk. Resolve it to

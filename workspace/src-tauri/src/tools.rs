@@ -360,14 +360,16 @@ fn normalize_rel(rel: &str) -> Result<String, String> {
         .unwrap_or_else(|_| rel.to_string()))
 }
 
-/// Maximum lines returned by one `read_project_file_page` window.
+/// Maximum lines and bytes returned by one `read_project_file_page` window.
 pub const MAX_PAGE_LINES: usize = 500;
+pub const MAX_PAGE_OUTPUT_BYTES: usize = 40 * 1024;
+/// Bound the source read independently of the much smaller page output.
+pub const MAX_PAGE_SOURCE_BYTES: u64 = 16 * 1024 * 1024;
 /// Maximum files read by one `read_multiple_files` call.
 pub const MAX_MULTI_READ_FILES: usize = 5;
 
-/// `read_project_file_page`: read a specific line window of one file with
-/// 1-based numbering. Bounded like the full read (40 KB / whole file), but the
-/// *returned* window is capped at [`MAX_PAGE_LINES`] lines.
+/// `read_project_file_page`: read a 1-based line window, independently limiting
+/// the source size and the returned page size.
 pub fn read_project_file_page(
     rel: &str,
     start_line: usize,
@@ -387,14 +389,24 @@ pub fn read_project_file_page(
         ));
     }
     let meta = std::fs::metadata(&path).map_err(|e| format!("could not read file: {e}"))?;
-    if meta.len() > crate::tree::TreeLimits::max_read_bytes() {
+    let file_size_bytes = meta.len();
+    let file_size_kb = file_size_bytes / 1024;
+    if file_size_bytes > MAX_PAGE_SOURCE_BYTES {
         return Err(format!(
-            "file is too large to read in full ({} KB; limit {} KB). Read specific line ranges via search instead.",
-            meta.len() / 1024,
-            crate::tree::TreeLimits::max_read_bytes() / 1024,
+            "file is too large to page ({} bytes; source limit {} bytes).",
+            file_size_bytes, MAX_PAGE_SOURCE_BYTES,
         ));
     }
-    let bytes = std::fs::read(&path).map_err(|e| format!("could not read file: {e}"))?;
+    // Limit the read itself as well as the metadata check, in case the file grows.
+    use std::io::Read;
+    let file = std::fs::File::open(&path).map_err(|e| format!("could not read file: {e}"))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_PAGE_SOURCE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("could not read file: {e}"))?;
+    if bytes.len() as u64 > MAX_PAGE_SOURCE_BYTES {
+        return Err(format!("file is too large to page (source limit {} bytes).", MAX_PAGE_SOURCE_BYTES));
+    }
     let probe = &bytes[..bytes.len().min(4096)];
     if probe.contains(&0u8) {
         return Err(format!("\"{name}\" appears to be a binary file and is not displayed."));
@@ -405,26 +417,34 @@ pub fn read_project_file_page(
     let start = start_line.max(1);
     let end = end_line.min(total_lines).max(start.saturating_sub(1));
     let window_end = end.min(start.saturating_add(MAX_PAGE_LINES - 1));
-    let lines: Vec<String> = content
-        .lines()
-        .skip(start.saturating_sub(1))
-        .take(window_end.saturating_sub(start).saturating_add(1))
-        .map(|l| {
-            let t = l.trim_end();
-            if t.len() > 500 {
-                format!("{}…", &t[..500.min(t.len())])
-            } else {
-                t.to_string()
-            }
-        })
-        .collect();
+    let mut lines = Vec::new();
+    let mut output_bytes = 0;
+    let mut clipped_line = false;
+    for line in content.lines().skip(start.saturating_sub(1))
+        .take(window_end.saturating_sub(start).saturating_add(1)) {
+        let remaining = MAX_PAGE_OUTPUT_BYTES - output_bytes;
+        if remaining == 0 { break; }
+        let line = line.trim_end();
+        let mut end = line.len().min(remaining);
+        while !line.is_char_boundary(end) { end -= 1; }
+        if end < line.len() { clipped_line = true; }
+        lines.push(line[..end].to_string());
+        output_bytes += end;
+        if clipped_line { break; }
+    }
     Ok(PageResult {
         file: normalize_rel(rel)?,
         language: language_for(&name),
         start_line: start,
-        end_line: start.saturating_add(lines.len().saturating_sub(1)),
+        end_line: if lines.is_empty() { start.saturating_sub(1) } else { start + lines.len() - 1 },
         total_lines,
-        truncated: window_end < end || total_lines > MAX_PAGE_LINES,
+        file_size_bytes,
+        file_size_kb,
+        max_page_lines: MAX_PAGE_LINES,
+        max_page_bytes: MAX_PAGE_OUTPUT_BYTES,
+        max_source_bytes: MAX_PAGE_SOURCE_BYTES,
+        truncated: clipped_line || (end >= start && lines.len() < end - start + 1),
+        line_truncated: clipped_line,
         lines,
     })
 }
@@ -440,8 +460,17 @@ pub struct PageResult {
     /// The 1-based last line actually returned.
     pub end_line: usize,
     pub total_lines: usize,
-    /// True when the window was clamped (start/end beyond the file or too wide).
+    /// File size in bytes (for context).
+    pub file_size_bytes: u64,
+    /// File size in KB (for display).
+    pub file_size_kb: u64,
+    pub max_page_lines: usize,
+    pub max_page_bytes: usize,
+    pub max_source_bytes: u64,
+    /// True when the requested in-file window could not be returned in full.
     pub truncated: bool,
+    /// True when the final returned line exceeded the page byte limit.
+    pub line_truncated: bool,
     /// The window's lines (bounded count/length). lines[0] is `start_line`.
     pub lines: Vec<String>,
 }
@@ -1109,6 +1138,35 @@ mod tests {
         let r2 = read_project_file_page("src/auth/mod.rs", 100, 200).unwrap();
         assert!(r2.lines.is_empty());
         assert_eq!(r2.total_lines, 8);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn page_reads_large_files_and_reports_limits() {
+        let dir = test_project();
+        let _scope_guard = SCOPE_LOCK.lock().unwrap();
+        let content = "界 and text\n".repeat(6000);
+        std::fs::write(dir.join("big.txt"), &content).unwrap();
+        scope::set_root(&dir).unwrap();
+        let page = read_project_file_page("big.txt", 1000, 1010).unwrap();
+        assert_eq!(page.total_lines, 6000);
+        assert_eq!(page.file_size_bytes, content.len() as u64);
+        assert_eq!(page.lines.len(), 11);
+        assert_eq!(page.lines[0], "界 and text");
+        assert!(!page.truncated);
+        assert_eq!(page.max_page_bytes, MAX_PAGE_OUTPUT_BYTES);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn page_reports_a_truncated_long_unicode_line() {
+        let dir = test_project();
+        let _scope_guard = SCOPE_LOCK.lock().unwrap();
+        std::fs::write(dir.join("long.txt"), "界".repeat(MAX_PAGE_OUTPUT_BYTES)).unwrap();
+        scope::set_root(&dir).unwrap();
+        let page = read_project_file_page("long.txt", 1, 1).unwrap();
+        assert!(page.truncated && page.line_truncated);
+        assert!(page.lines[0].len() <= MAX_PAGE_OUTPUT_BYTES);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

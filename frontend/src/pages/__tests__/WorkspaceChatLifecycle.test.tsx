@@ -15,7 +15,11 @@ vi.mock('../../../../workspace/src/lib/auth', () => ({
 }))
 vi.mock('../../../../workspace/src/lib/workspaceBridge', () => ({
   isDesktop: () => true,
-  workspaceApi: { setWorkspace: vi.fn() },
+  workspaceApi: {
+    setWorkspace: vi.fn(),
+    refreshMcpServers: vi.fn().mockResolvedValue({ servers: [], tools: [], errors: [] }),
+    getMcpStatus: vi.fn().mockResolvedValue({ servers: [], tools: [], errors: [] }),
+  },
 }))
 vi.mock('../../../../workspace/src/lib/api', async (original) => ({
   ...await original<typeof import('../../../../workspace/src/lib/api')>(),

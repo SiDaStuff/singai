@@ -542,7 +542,6 @@ impl SubagentRunner {
                         );
                     }
                     Err(error) => return Err(format!("provider error: {error}")),
-                    _ => {}
                 }
             }
             // Bound the output.

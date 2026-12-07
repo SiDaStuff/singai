@@ -1,6 +1,7 @@
 import { beforeAll, describe, it, expect } from 'vitest'
 import { render, screen, waitFor } from '@testing-library/react'
 import { Markdown } from '../Markdown'
+import { MarkdownImpl as WorkspaceMarkdown } from '../../../../workspace/src/components/MarkdownImpl'
 import { ThemeProvider } from '../../lib/theme'
 
 // Markdown is a lazy wrapper around MarkdownImpl (the heavy react-markdown +
@@ -20,6 +21,20 @@ function renderMd(content: string) {
 }
 
 describe('Markdown', () => {
+  for (const [label, Renderer] of [['web', Markdown], ['workspace', WorkspaceMarkdown]] as const) {
+    it(`${label} preserves table semantics and alignment in a keyboard-scrollable region`, async () => {
+      render(<Renderer content={'| Feature | Result |\n| :--- | ---: |\n| **Media** | `123` |'} />)
+      const table = await screen.findByRole('table')
+      const region = screen.getByRole('region', { name: 'Table (scroll horizontally)' })
+      expect(region).toHaveAttribute('tabindex', '0')
+      expect(region).toHaveClass('md-table-scroll')
+      expect(region).toContainElement(table)
+      expect(screen.getAllByRole('columnheader')).toHaveLength(2)
+      expect(screen.getByText('Media').tagName).toBe('STRONG')
+      expect(screen.getByRole('cell', { name: '123' })).toHaveStyle({ textAlign: 'right' })
+    })
+  }
+
   it('renders paragraphs and bold text', async () => {
     renderMd('Hello **world**.\n\nSecond paragraph.')
     // MarkdownImpl is lazy: wait for the rendered text before asserting.

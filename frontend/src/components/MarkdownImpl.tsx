@@ -177,6 +177,13 @@ function MarkdownInner({ content }: { content: string }) {
         </a>
       )
     },
+    table({ children, node: _node, ...props }) {
+      return (
+        <div className="md-table-scroll" role="region" aria-label="Table (scroll horizontally)" tabIndex={0}>
+          <table {...props}>{children}</table>
+        </div>
+      )
+    },
     pre({ children }) {
       // `children` is react-markdown's <code> element; pull its className
       // (language-*) and raw text so CodeBlock (which owns the box) can show one

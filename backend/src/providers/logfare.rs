@@ -829,15 +829,27 @@ fn stream_openai_events(
                 line_buf.extend_from_slice(&chunk);
             }
 
-            // Process every complete line; hold any trailing partial line for the
-            // next chunk (preserves split UTF-8 and events split across chunks).
+            // At EOF, process the final data line even if it lacks a newline.
+            if eof && !line_buf.is_empty() && !line_buf.ends_with(b"\n") {
+                line_buf.push(b'\n');
+            }
+            // Process every complete line; hold trailing bytes for the next chunk.
             while let Some(end) = find_line_end(&line_buf) {
                 let mut line: Vec<u8> = line_buf.drain(..end).collect();
                 if line.last() == Some(&b'\r') {
                     line.pop(); // CRLF
                 }
                 let parsed = match protocol {
-                    ChatProtocol::ChatCompletions => parse_data_line(&line, &mut output_tokens, &mut reasoning_tokens, &mut cached_input_tokens, &mut tool_assembler),
+                    ChatProtocol::ChatCompletions => {
+                        if let Some(data) = line.strip_prefix(b"data:") {
+                            if let Ok(payload) = serde_json::from_slice::<serde_json::Value>(trim_leading_spaces(data)) {
+                                if let Some(value) = payload.pointer("/usage/prompt_tokens").and_then(|v| v.as_u64()) {
+                                    input_tokens = Some(value);
+                                }
+                            }
+                        }
+                        parse_data_line(&line, &mut output_tokens, &mut reasoning_tokens, &mut cached_input_tokens, &mut tool_assembler)
+                    },
                     ChatProtocol::Responses => parse_response_data_line(&line, &mut input_tokens, &mut output_tokens, &mut reasoning_tokens, &mut cached_input_tokens, &mut response_tool_assembler, &mut saw_response_text_delta),
                 };
                 for outcome in parsed.events {
@@ -1461,6 +1473,9 @@ fn parse_response_data_line(
     }
     let data = trim_leading_spaces(&line[b"data:".len()..]);
     if data == b"[DONE]" {
+        // Responses requires a semantic terminal event; the transport marker
+        // alone does not prove that the response completed.
+        out.push(LineOutcome::Finish(crate::providers::traits::FinishReason::Incomplete));
         out.push(LineOutcome::Done);
         return out;
     }
@@ -1503,6 +1518,30 @@ fn parse_response_data_line(
                 out.push(LineOutcome::Delta(delta.to_string()));
             }
         }
+        // OpenAI Responses API also sends "response.content_part.delta" events
+        // for text streaming in some configurations.
+        "response.content_part.delta" => {
+            if let Some(delta) = event
+                .get("delta")
+                .and_then(|d| d.get("text"))
+                .and_then(|v| v.as_str())
+                .filter(|v| !v.is_empty())
+            {
+                *saw_text_delta = true;
+                out.push(LineOutcome::Delta(delta.to_string()));
+            }
+        }
+        // Handle content_part.done which may carry the final text
+        "response.content_part.done" => {
+            if let Some(part) = event.get("part") {
+                if let Some(text) = part.get("text").and_then(|v| v.as_str()) {
+                    if !text.is_empty() && !*saw_text_delta {
+                        out.push(LineOutcome::Delta(text.to_string()));
+                        *saw_text_delta = true;
+                    }
+                }
+            }
+        }
         "response.reasoning_summary_text.delta" => {
             if let Some(delta) = event
                 .get("delta")
@@ -1539,7 +1578,9 @@ fn parse_response_data_line(
                 tools.set_arguments(item_id, arguments);
             }
         }
-        "response.completed" | "response.incomplete" => {
+        "response.completed" | "response.incomplete" | "response.done" => {
+            let completed = event_type == "response.completed"
+                || (event_type == "response.done" && response.get("status").and_then(|v| v.as_str()) == Some("completed"));
             if !*saw_text_delta {
                 let text = response_text_from(response);
                 if !text.is_empty() {
@@ -1550,20 +1591,19 @@ fn parse_response_data_line(
             // partial JSON arguments after a length-limited response.
             if let Some(items) = response.get("output").and_then(|v| v.as_array()) {
                 for (index, item) in items.iter().enumerate() {
-                    if event_type == "response.completed"
-                        || item.get("status").and_then(|v| v.as_str()) == Some("completed")
+                    if completed || item.get("status").and_then(|v| v.as_str()) == Some("completed")
                     {
                         tools.absorb_item(item, index);
                     }
                 }
             }
-            if event_type == "response.completed" {
+            if completed {
                 let calls = tools.finish();
                 if !calls.is_empty() {
                     out.push(LineOutcome::ToolCalls(calls));
                 }
             }
-            out.push(LineOutcome::Finish(if event_type == "response.completed" {
+            out.push(LineOutcome::Finish(if completed {
                 crate::providers::traits::FinishReason::Stop
             } else {
                 response_finish_reason(response)

@@ -23,6 +23,12 @@ export interface PendingAttachment {
   dataUrl: string
 }
 
+/** Command execution result: immediate action or text prefill. */
+export type CommandAction =
+  | { kind: 'newChat' }
+  | { kind: 'compact' }
+  | { kind: 'mcp' }
+
 interface ComposerProps {
   models: ModelInfo[]
   model: string
@@ -44,6 +50,9 @@ interface ComposerProps {
   /** Transcribe a recorded audio Blob to text (mic button). When absent the mic
    *  button records and attaches the audio as a file instead. */
   onTranscribe?: (audio: Blob, mime: string) => Promise<string>
+  /** Handle a command action (new chat, compact, mcp). Called when a user selects
+   *  a command that requires an action beyond filling the composer. */
+  onCommand?: (action: CommandAction) => void
 }
 
 /** MIME types the backend accepts. Anything else is rejected before upload so the
@@ -137,55 +146,26 @@ function isAcceptedMime(mime: string): boolean {
   return mime.startsWith('text/')
 }
 
-/** The "/" command menu: quick prompts that pre-fill the composer. */
-const CMD_LIST: { id: string; label: string; hint: string; prompt: string }[] = [
-  {
-    id: '/help',
-    label: 'Help',
-    hint: 'What Sing AI can do, shortcuts, and tips',
-    prompt: 'What can you help me with? List your capabilities and the keyboard shortcuts.',
-  },
+/** The "/" command menu: quick prompts or actions. Commands with `action` trigger
+ *  immediate behavior via `onCommand`; others prefill the composer text. */
+const CMD_LIST: { id: string; label: string; hint: string; prompt?: string; action?: CommandAction['kind'] }[] = [
   {
     id: '/new',
     label: 'New chat',
     hint: 'Start a fresh conversation',
-    prompt: '',
+    action: 'newChat',
   },
   {
-    id: '/summarize',
-    label: 'Summarize',
-    hint: 'Summarize this conversation so far',
-    prompt: 'Summarize our conversation so far, concisely.',
+    id: '/compact',
+    label: 'Compact now',
+    hint: 'Summarize and compress this conversation',
+    action: 'compact',
   },
   {
-    id: '/continue',
-    label: 'Continue',
-    hint: 'Pick up where the last answer stopped',
-    prompt: 'Continue where you left off.',
-  },
-  {
-    id: '/think',
-    label: 'Think harder',
-    hint: 'Re-answer with more reasoning',
-    prompt: 'Re-answer the previous question with deeper reasoning.',
-  },
-  {
-    id: '/images',
-    label: 'Generate an image',
-    hint: 'Describe an image to create',
-    prompt: 'Generate an image of ',
-  },
-  {
-    id: '/code',
-    label: 'Write code',
-    hint: 'Ask for code with an explanation',
-    prompt: 'Write code that ',
-  },
-  {
-    id: '/explain',
-    label: 'Explain',
-    hint: 'Explain a concept simply',
-    prompt: 'Explain this simply, with examples: ',
+    id: '/mcp',
+    label: 'MCP Status',
+    hint: 'View connected MCP servers',
+    action: 'mcp',
   },
 ]
 
@@ -201,6 +181,7 @@ export function Composer({
   disabled,
   reusableImage,
   onTranscribe,
+  onCommand,
 }: ComposerProps) {
   const [text, setText] = useState('')
   // Default effort is LOW: fast, minimal tool use. The user can raise it per turn.
@@ -280,15 +261,7 @@ export function Composer({
 
   /** Attach a recorded audio Blob to the pending message. */
   const addAudioAttachment = async (blob: Blob, name: string, mime: string) => {
-    const dataUrl = await new Promise<string>((resolve) => {
-      const fr = new FileReader()
-      fr.onload = () => resolve(String(fr.result))
-      fr.readAsDataURL(blob)
-    })
-    setAttachments((prev) => [
-      ...prev,
-      { name, mime, size: blob.size, dataUrl },
-    ])
+    handleFile([new File([blob], name, { type: mime })])
   }
 
   const startRecording = async () => {
@@ -350,99 +323,142 @@ export function Composer({
     attachmentsRef.current = attachments
   }, [attachments])
 
-  const handleFile = (files: FileList | null) => {
-    if (!files || files.length === 0) return
-    setFileErr(null)
-    const incoming = Array.from(files)
-    const current = attachmentsRef.current
-    const errors: string[] = []
-    let skipped = 0
-    // Reserve the same starting slot for each accepted file so async compression
-    // completions still render in the order the user picked them.
-    const base = current.length
-    let count = current.length
-    let bytes = current.reduce((n, a) => n + a.size, 0)
-    const accepted: { file: File; mime: string; slot: number }[] = []
-    for (const f of incoming) {
-      if (count >= MAX_FILES_PER_MESSAGE) {
-        skipped += 1
-        continue
-      }
-      const mime = resolveMime(f)
-      if (!isAcceptedMime(mime)) {
-        errors.push(`"${f.name}" has an unsupported type (${mime || 'unknown'}).`)
-        continue
-      }
-      accepted.push({ file: f, mime, slot: base + accepted.length })
-      count += 1
-    }
-    if (skipped > 0) {
-      errors.push(
-        `Only ${MAX_FILES_PER_MESSAGE} files can be sent at a time — ${skipped} file${skipped === 1 ? ' was' : 's were'} not added.`,
-      )
-    }
+  // Serialize batches: rapid pastes/drops must share the same count/byte budget.
+  const fileQueue = useRef(Promise.resolve())
+  const pendingBatches = useRef(0)
+  const [preparingFiles, setPreparingFiles] = useState(false)
+  const [draggingFiles, setDraggingFiles] = useState(false)
+  const incomingFiles = useRef<(files: File[]) => void>(() => {})
 
-    // Compress images in parallel (native canvas encoder — fast), then enforce the
-    // size caps on the COMPRESSED size so a large photo that shrinks under the
-    // limit is accepted instead of rejected. Reading the final Blob as a data URL
-    // happens only once per file, after compression.
-    void Promise.all(
-      accepted.map(async ({ file, mime, slot }) => {
+  const handleFile = (files: FileList | File[] | null) => {
+    if (!available || !files?.length) return
+    const incoming = Array.from(files)
+    pendingBatches.current += 1
+    setPreparingFiles(true)
+    if (fileRef.current) fileRef.current.value = ''
+    fileQueue.current = fileQueue.current.then(async () => {
+      setFileErr(null)
+      const errors: string[] = []
+      for (const file of incoming) {
+        if (attachmentsRef.current.length >= MAX_FILES_PER_MESSAGE) {
+          errors.push(`Only ${MAX_FILES_PER_MESSAGE} files can be sent at a time. Remaining files were not added.`)
+          break
+        }
+        const mime = resolveMime(file)
+        if (!isAcceptedMime(mime)) {
+          errors.push(`"${file.name}" has an unsupported type (${mime || 'unknown'}).`)
+          continue
+        }
         let blob: Blob = file
         let finalMime = mime
         try {
-          const c = await compressImage(file, mime)
-          blob = c.blob
-          finalMime = c.mime
+          const compressed = await compressImage(file, mime)
+          blob = compressed.blob
+          finalMime = compressed.mime
         } catch {
-          /* keep the original on any compression failure */
+          // Keep the original if the native image encoder cannot decode it.
         }
-        return { blob, finalMime, name: file.name, slot }
-      }),
-    ).then((results) => {
-      const addErrors: string[] = []
-      for (const r of results) {
-        if (r.blob.size > MAX_FILE_BYTES) {
-          addErrors.push(`"${r.name}" is ${formatBytes(r.blob.size)} — the limit is ${formatBytes(MAX_FILE_BYTES)}.`)
+        if (blob.size > MAX_FILE_BYTES) {
+          errors.push(`"${file.name}" is ${formatBytes(blob.size)} - the limit is ${formatBytes(MAX_FILE_BYTES)}.`)
           continue
         }
-        if (bytes + r.blob.size > MAX_TOTAL_BYTES) {
-          addErrors.push(`Adding "${r.name}" would exceed the ${formatBytes(MAX_TOTAL_BYTES)} total limit.`)
+        const bytes = attachmentsRef.current.reduce((n, a) => n + (a.size || dataUrlByteSize(a.dataUrl)), 0)
+        if (bytes + blob.size > MAX_TOTAL_BYTES) {
+          errors.push(`Adding "${file.name}" would exceed the ${formatBytes(MAX_TOTAL_BYTES)} total limit.`)
           continue
         }
-        bytes += r.blob.size
-        const reader = new FileReader()
-        reader.onload = () => {
-          if (typeof reader.result !== 'string') return
-          const item: PendingAttachment = {
-            name: r.name,
-            mime: r.finalMime,
-            size: r.blob.size,
-            dataUrl: reader.result,
-          }
-          setAttachments((cur) => {
-            if (cur.length >= MAX_FILES_PER_MESSAGE) return cur
-            const next = [...cur, item]
-            const order = new Map<string, number>()
-            results.forEach((x) => order.set(`${x.name}\u0000${x.blob.size}`, x.slot))
-            return next.sort(
-              (a, b) =>
-                (order.get(`${a.name}\u0000${a.size}`) ?? Number.MAX_SAFE_INTEGER) -
-                (order.get(`${b.name}\u0000${b.size}`) ?? Number.MAX_SAFE_INTEGER),
-            )
+        try {
+          const dataUrl = await new Promise<string>((resolve, reject) => {
+            const reader = new FileReader()
+            reader.onload = () => typeof reader.result === 'string'
+              ? resolve(reader.result)
+              : reject(new Error('No file data'))
+            reader.onerror = reader.onabort = () => reject(new Error('File read failed'))
+            reader.readAsDataURL(blob)
           })
+          const next = [...attachmentsRef.current, { name: file.name, mime: finalMime, size: blob.size, dataUrl }]
+          attachmentsRef.current = next
+          setAttachments(next)
+        } catch {
+          errors.push(`Could not read "${file.name}". Try attaching it again.`)
         }
-        reader.readAsDataURL(r.blob)
       }
-      const all = [...errors, ...addErrors]
-      if (all.length > 0) setFileErr(all.join(' '))
+      if (errors.length) setFileErr(errors.join(' '))
+    }).catch(() => {
+      setFileErr('Could not prepare the attachments. Try again.')
+    }).finally(() => {
+      pendingBatches.current -= 1
+      setPreparingFiles(pendingBatches.current > 0)
     })
-    if (fileRef.current) fileRef.current.value = ''
   }
+
+  useEffect(() => {
+    incomingFiles.current = (files) => handleFile(files)
+  })
+
+  // Native File objects are captured synchronously before the clipboard/drag
+  // data store expires. Ordinary text pastes and internal text drags stay native.
+  useEffect(() => {
+    const hasFiles = (data: DataTransfer | null) => !!data && (
+      Array.from(data.types ?? []).includes('Files') ||
+      Array.from(data.items ?? []).some((item) => item.kind === 'file') ||
+      data.files?.length > 0
+    )
+    const paste = (event: ClipboardEvent) => {
+      if (event.target !== taRef.current || !hasFiles(event.clipboardData)) return
+      const data = event.clipboardData!
+      const files = data.files?.length ? Array.from(data.files) : Array.from(data.items ?? [])
+        .filter((item) => item.kind === 'file').map((item) => item.getAsFile()).filter((file): file is File => !!file)
+      if (!files.length) return
+      // A clipboard may contain both media and text. Let the browser insert the
+      // text at the selection while attaching each file just once.
+      if (!data.getData('text/plain')) event.preventDefault()
+      incomingFiles.current(files)
+    }
+    const drag = (event: DragEvent) => {
+      if (!hasFiles(event.dataTransfer)) return
+      event.preventDefault()
+      if (event.dataTransfer) event.dataTransfer.dropEffect = available ? 'copy' : 'none'
+      setDraggingFiles(available)
+    }
+    const clearDrag = () => setDraggingFiles(false)
+    const leave = (event: DragEvent) => {
+      if (!event.relatedTarget) clearDrag()
+    }
+    const drop = (event: DragEvent) => {
+      clearDrag()
+      if (!hasFiles(event.dataTransfer)) return
+      event.preventDefault() // Never navigate the app to a dropped file.
+      incomingFiles.current(Array.from(event.dataTransfer?.files ?? []))
+    }
+    document.addEventListener('paste', paste)
+    window.addEventListener('dragenter', drag)
+    window.addEventListener('dragover', drag)
+    window.addEventListener('dragleave', leave)
+    window.addEventListener('drop', drop)
+    window.addEventListener('dragend', clearDrag)
+    window.addEventListener('blur', clearDrag)
+    return () => {
+      document.removeEventListener('paste', paste)
+      window.removeEventListener('dragenter', drag)
+      window.removeEventListener('dragover', drag)
+      window.removeEventListener('dragleave', leave)
+      window.removeEventListener('drop', drop)
+      window.removeEventListener('dragend', clearDrag)
+      window.removeEventListener('blur', clearDrag)
+    }
+  }, [available])
 
   const submit = () => {
     const value = text.trim()
-    if ((!value && attachments.length === 0) || !canSend) return
+    const command = CMD_LIST.find((entry) => entry.id === value.toLowerCase())
+    if (command?.action && onCommand && attachments.length === 0) {
+      onCommand({ kind: command.action })
+      setText('')
+      setCmdOpen(false)
+      return
+    }
+    if ((!value && attachments.length === 0) || !canSend || pendingBatches.current > 0) return
     // A re-used image carries no measured size; derive it from the payload so the
     // server's "no usable payload" check never rejects a valid attachment.
     const normalized = attachments.map((a) => ({
@@ -451,6 +467,7 @@ export function Composer({
     }))
     onSend(value, thinkingLevel, autoVariant, normalized.length ? normalized : undefined)
     setText('')
+    attachmentsRef.current = []
     setAttachments([])
     setFileErr(null)
   }
@@ -485,6 +502,12 @@ export function Composer({
 
   return (
     <div className="bg-gradient-to-t from-surface-0 via-surface-0/95 to-surface-0/0 px-3 pb-3.5 pt-2 sm:px-6">
+      {draggingFiles && (
+        <div role="status" className="pointer-events-none fixed inset-4 z-50 flex items-center justify-center rounded-2xl border-2 border-dashed border-brand-400 bg-surface-0/95 p-6 text-center font-medium text-brand-600">
+          Drop files to attach to your message
+        </div>
+      )}
+      {preparingFiles && <p role="status" className="mb-1 text-center text-xs text-ink-500">Preparing attachments...</p>}
       <div className="mx-auto max-w-3xl">
         <div className="rounded-2xl border border-surface-3/90 bg-surface-1 shadow-[0_2px_12px_rgba(0,0,0,0.05)] transition-all duration-150 focus-within:border-brand-400/80 focus-within:ring-2 focus-within:ring-brand-500/15 dark:shadow-[0_4px_20px_rgba(0,0,0,0.32)]">
           {/* Attachments sit ABOVE the message text, exactly where they will appear
@@ -508,10 +531,14 @@ export function Composer({
                       ) : (
                         <FileText size={13} className="shrink-0 text-brand-500" />
                       )}
-                      <span className="max-w-44 truncate">{a.name}</span>
+                      <span className="min-w-0 max-w-44 truncate">{a.name}</span>
                       <span className="shrink-0 text-[10px] text-ink-400">{formatBytes(a.size)}</span>
                       <button
-                        onClick={() => setAttachments((prev) => prev.filter((_, j) => j !== i))}
+                        onClick={() => {
+                          const next = attachmentsRef.current.filter((_, j) => j !== i)
+                          attachmentsRef.current = next
+                          setAttachments(next)
+                        }}
                         className="shrink-0 rounded p-0.5 text-ink-400 hover:bg-surface-3 hover:text-ink-700"
                         title={`Remove ${a.name}`}
                         aria-label={`Remove ${a.name}`}
@@ -549,7 +576,7 @@ export function Composer({
             ref={taRef}
             rows={1}
             value={text}
-            onChange={(e) => setText(e.target.value)}
+            onChange={(e) => { const value = e.target.value; setText(value); setCmdOpen(/^\/[a-z]*$/i.test(value)) }}
             onKeyDown={onKeyDown}
             placeholder="Message Sing AI…"
             disabled={!available}
@@ -565,14 +592,21 @@ export function Composer({
                 <div className="px-3 pb-1 pt-2 text-[10px] font-semibold uppercase tracking-wide text-ink-400">
                   Commands
                 </div>
-                {CMD_LIST.map((c) => (
+                {CMD_LIST.filter((c) => c.id.startsWith(text.toLowerCase() || '/')).map((c) => (
                   <button
                     key={c.id}
                     role="menuitem"
                     type="button"
                     onClick={() => {
                       setCmdOpen(false)
-                      setText(c.prompt)
+                      setText('')
+                      if (c.action) {
+                        // Action commands: trigger the callback instead of prefilling
+                        onCommand?.({ kind: c.action } as CommandAction)
+                      } else if (c.prompt !== undefined) {
+                        // Prefill commands: set the text
+                        setText(c.prompt)
+                      }
                     }}
                     className="flex w-full items-start gap-2 rounded-lg px-3 py-2 text-left text-[12.5px] text-ink-800 transition-colors hover:bg-surface-2"
                     data-testid={`cmd-${c.id}`}
@@ -587,8 +621,8 @@ export function Composer({
               </div>
             </div>
           )}
-          <div className="flex items-center justify-between px-3 pb-2 pt-1">
-            <div className="flex min-w-0 items-center gap-2">
+          <div className="flex items-end justify-between gap-2 px-3 pb-2 pt-1">
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
               <ModelSelect
                   models={models}
                   value={model}
@@ -709,16 +743,16 @@ export function Composer({
               <button
                 onClick={onStop}
                 aria-keyshortcuts="Escape" title="Stop generating"
-                className="inline-flex h-9 w-9 items-center justify-center rounded-full bg-brand-600 text-white transition-opacity hover:bg-brand-500"
+                className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-brand-600 text-white transition-opacity hover:bg-brand-500"
               >
                 <Square size={15} fill="currentColor" />
               </button>
             ) : (
               <button
                 onClick={submit}
-                disabled={(!text.trim() && attachments.length === 0) || !canSend}
+                disabled={(!text.trim() && attachments.length === 0) || !canSend || preparingFiles}
                 aria-keyshortcuts="Control+Enter Meta+Enter" title={busyElsewhere ? 'Another chat is still generating' : 'Send'}
-                className="inline-flex h-9 w-9 items-center justify-center rounded-full bg-brand-600 text-white transition-colors hover:bg-brand-500 disabled:cursor-not-allowed disabled:bg-surface-3 disabled:text-ink-400"
+                className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-brand-600 text-white transition-colors hover:bg-brand-500 disabled:cursor-not-allowed disabled:bg-surface-3 disabled:text-ink-400"
               >
                 <ArrowUp size={18} />
               </button>
@@ -781,16 +815,7 @@ export function Composer({
             open={cameraOpen}
             onClose={() => setCameraOpen(false)}
             onCapture={(blob: Blob) => {
-              const name = `photo-${Date.now()}.png`
-              const fr = new FileReader()
-              fr.onload = () => {
-                const dataUrl = String(fr.result)
-                setAttachments((prev) => [
-                  ...prev,
-                  { name, mime: blob.type || 'image/png', size: blob.size, dataUrl },
-                ])
-              }
-              fr.readAsDataURL(blob)
+              handleFile([new File([blob], `photo-${Date.now()}.png`, { type: blob.type || 'image/png' })])
             }}
           />
         </div>

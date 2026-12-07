@@ -998,7 +998,7 @@ export function ChatPageLocal() {
         const total = (await msgStore.listMessages(accountId, convId)).length
         const toIndex = Math.max(build.coveredRange?.end ?? 0, total - 15)
         await compactConversation(accountId, convId, model, {
-          fromIndex: Math.max(0, build.coveredRange?.end ?? 0),
+          fromIndex: build.coveredRange ? build.coveredRange.end + 1 : 0,
           toIndex,
           thinkingLevel,
         }).then((r) => {
@@ -2509,6 +2509,19 @@ export function ChatPageLocal() {
           models={models}
           model={model}
           onModelChange={setModel}
+          onCommand={(action) => {
+            if (action.kind === 'newChat') { void newConversation(); return }
+            if (action.kind === 'mcp') { toast.error('MCP server settings are available in the desktop workspace.'); return }
+            if (!activeId || !model || streaming) { toast.error('Open a conversation and wait for generation to finish before compacting.'); return }
+            const conversationId = activeId
+            void (async () => {
+              const all = await msgStore.listMessages(accountId, conversationId)
+              if (all.length < 2) { toast.error('There are not enough messages to compact.'); return }
+              const result = await compactConversation(accountId, conversationId, model, { fromIndex: 0, toIndex: Math.max(0, all.length - 2) })
+              if (result.ok) { setContextInfo((prev) => prev ? { ...prev, summarized: true } : prev); toast.success('Conversation compacted. Original messages are preserved.') }
+              else toast.error(result.error ?? 'Could not compact the conversation.')
+            })().catch((e) => toast.error(errorMessage(e)))
+          }}
           onSend={(c, t, v, a) => {
             setDraftPrompt('')
             void sendMessage(c, t, v, a)

@@ -45,11 +45,11 @@ describe('compaction lifecycle', () => {
     const aid = 'acct-1'
     const cid = newId()
     // 30 substantial messages (enough to be summed).
-    for (let i = 0; i < 30; i++) await msg(aid, cid, big(2000) + ` msg ${i}`, i % 2 ? 'user' : 'assistant', i + 1)
+    for (let i = 0; i < 30; i++) await msg(aid, cid, big(3000) + ` msg ${i}`, i % 2 ? 'user' : 'assistant', i + 1)
     mockSummary('SUMMARY: the user likes the green design.')
 
     // Utilization before compaction is high (all messages).
-    const before = await buildContextForTurn(aid, cid, 'next', { context_window: 16000, max_output_tokens: 1024, full_id: 'auto' }, { keepRecentWindow: 8 })
+    const before = await buildContextForTurn(aid, cid, 'next', { context_window: 8000, max_output_tokens: 1024, full_id: 'auto' }, { keepRecentWindow: 8 })
     expect(before.needsCompaction).toBe(true)
 
     // Run compaction over the older range (messages 0..21), leaving 22+ recent.
@@ -63,7 +63,7 @@ describe('compaction lifecycle', () => {
     expect(summary?.content).toContain('green design')
 
     // Rebuild context: now summary + recent verbatim window (22..30), originals kept.
-    const after = await buildContextForTurn(aid, cid, 'next', { context_window: 16000, max_output_tokens: 1024, full_id: 'auto' }, { keepRecentWindow: 8 })
+    const after = await buildContextForTurn(aid, cid, 'next', { context_window: 8000, max_output_tokens: 1024, full_id: 'auto' }, { keepRecentWindow: 8 })
     expect(after.summary?.content).toContain('green design')
     // Recent verbatim messages strictly AFTER the summary range (no overlap/gap).
     const afterSummary = await summ.getSummary(aid, cid)
@@ -83,6 +83,26 @@ describe('compaction lifecycle', () => {
     const res2 = await compactConversation(aid, cid, 'auto', { fromIndex: 0, toIndex: 24 })
     expect(res2.ok).toBe(true)
     expect((await summ.getSummary(aid, cid))?.version).toBe(2)
+  })
+
+  it('preserves prior coverage during incremental compaction', async () => {
+    const cid = newId()
+    for (let i = 0; i < 8; i++) await msg('acct', cid, `message ${i}`, 'user', i + 1)
+    mockSummary('first summary')
+    expect((await compactConversation('acct', cid, 'auto', { fromIndex: 0, toIndex: 3 })).ok).toBe(true)
+    mockSummary('combined summary')
+    const result = await compactConversation('acct', cid, 'auto', { fromIndex: 4, toIndex: 6 })
+    expect(result.summary?.startIndex).toBe(0)
+    expect(result.summary?.endIndex).toBe(6)
+    expect(inferMock.mock.calls.at(-1)?.[3][0].content).toContain('first summary')
+  })
+
+  it('does not save an error as a summary', async () => {
+    const cid = newId()
+    await msg('acct', cid, 'hello', 'user', 1)
+    inferMock.mockImplementation((_c, _m, _p, _x, _o, onError) => { onError(new Error('network failed')); return () => {} })
+    expect((await compactConversation('acct', cid, 'auto', { fromIndex: 0, toIndex: 0 })).ok).toBe(false)
+    expect(await summ.getSummary('acct', cid)).toBeFalsy()
   })
 
   it('a failed summary (empty) does not overwrite a valid existing summary', async () => {

@@ -52,59 +52,32 @@ html,
 body,
 #root {
   height: 100%;
-  /* dvh tracks the dynamic viewport so the layout never exceeds the visible
-     area under the Android status bar / nav bar. */
-  height: var(--app-height, 100dvh);
 }
 
-/* Keep the app clear of the Android status bar and gesture/nav bar. Tauri's
-   Android webview is edge-to-edge, so without these insets the top of the UI
-   slides under the clock/battery. `viewport-fit=cover` (index.html) is required
-   for env(safe-area-inset-*) to report real values; on the web/desktop these
-   env() values are 0, so this is a no-op there.
-
-   The insets are applied via a CSS variable so inner fixed/absolute bars can
-   also offset themselves (e.g. a header that must sit below the clock). */
+/* Safe-area insets for edge-to-edge mobile browsers/webviews. Zero on desktop. */
 :root {
   --safe-top: env(safe-area-inset-top, 0px);
   --safe-bottom: env(safe-area-inset-bottom, 0px);
   --safe-left: env(safe-area-inset-left, 0px);
   --safe-right: env(safe-area-inset-right, 0px);
 }
-#root {
-  padding-top: var(--safe-top);
-  padding-bottom: var(--safe-bottom);
-  padding-left: var(--safe-left);
-  padding-right: var(--safe-right);
-  box-sizing: border-box;
-  /* Pages taller than the viewport (Home, Terms, Privacy, long settings) must be
-     able to scroll. The chat screen manages its own inner scroll and is exactly
-     100% tall, so it never overflows #root. Previously `overflow: hidden` here
-     clipped every tall page so they could not scroll at all. */
-  overflow-y: auto;
-  overflow-x: hidden;
-  -webkit-overflow-scrolling: touch;
-}
-
-body {
-  margin: 0;
-  background-color: var(--color-surface-0);
-  color: var(--color-ink-900);
-  font-family: var(--app-font, var(--font-sans));
-  -webkit-font-smoothing: antialiased;
-  text-rendering: optimizeLegibility;
-}
-
-/* Full-screen overlays are `position: fixed`, so they are positioned against the
-   raw viewport and do NOT inherit #root's safe-area padding. Apply these classes
-   to a fixed inset-0 overlay so its top bar clears the Android status bar
-   (clock/battery) and its bottom clears the gesture bar. */
+/* Full-screen fixed overlays are viewport-relative; this keeps their top bar
+   below the status bar and bottom above the gesture bar. */
 .safe-overlay {
   padding-top: var(--safe-top);
   padding-bottom: var(--safe-bottom);
   padding-left: var(--safe-left);
   padding-right: var(--safe-right);
   box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background-color: var(--color-surface-0);
+  color: var(--color-ink-900);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
 }
 
 /* Thin, unobtrusive scrollbars. */
@@ -123,6 +96,9 @@ body {
 
 /* Markdown content typography. */
 .md {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
   line-height: 1.7;
   font-size: 0.95rem;
 }
@@ -179,16 +155,72 @@ body {
   text-decoration: underline;
   text-underline-offset: 2px;
 }
-.md table {
-  border-collapse: collapse;
-  margin: 0.75rem 0;
+/* Preserve readable columns; wide tables scroll within the message. */
+.md-table-scroll {
   width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  -webkit-overflow-scrolling: touch;
+  margin: 0.75rem 0;
+  /* Fade hint that the table scrolls horizontally on mobile. */
+  position: relative;
 }
-.md th,
-.md td {
+.md-table-scroll:focus-visible {
+  outline: 2px solid var(--color-brand-400);
+  outline-offset: 2px;
+}
+.md-table-scroll table {
+  border-collapse: collapse;
+  width: max-content;
+  min-width: 100%;
+  margin: 0;
+  table-layout: auto;
+  overflow-wrap: normal;
+  word-break: normal;
+  font-size: 0.875rem;
+}
+/* Mobile: smaller cells, tighter padding. */
+@media (max-width: 640px) {
+  .md-table-scroll table {
+    font-size: 0.8125rem;
+  }
+  .md .md-table-scroll th,
+  .md .md-table-scroll td {
+    min-width: 5rem;
+    max-width: 14rem;
+    padding: 0.375rem 0.5rem;
+  }
+}
+.md-table-scroll th,
+.md-table-scroll td {
+  min-width: 6rem;
+  max-width: 24rem;
   border: 1px solid var(--color-surface-3);
-  padding: 0.4rem 0.6rem;
+  padding: 0.5rem 0.75rem;
   text-align: left;
+  vertical-align: top;
+  white-space: normal;
+  overflow-wrap: break-word;
+  word-break: break-word;
+  hyphens: auto;
+}
+.md-table-scroll th {
+  background: var(--color-surface-2);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.md img,
+.md video {
+  max-width: 100%;
+  height: auto;
+}
+.md pre,
+.md .katex-display {
+  max-width: 100%;
+  overflow-wrap: normal;
+  word-break: normal;
 }
 
 /* Fade-in for streamed content. */
@@ -231,7 +263,7 @@ body {
 }
 .md .katex-display > .katex {
   font-size: 1.1em;
-  white-space: normal;
+  white-space: nowrap;
 }
 
 /* Cursor while streaming: a soft, slow pulse rather than a hard blinking bar,

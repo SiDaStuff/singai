@@ -19,6 +19,8 @@
 // Monitor, Moon, Smartphone, Sun, Package).
 export { default as ArrowLeft } from 'lucide-react/dist/esm/icons/arrow-left.mjs'
 export { default as ArrowUp } from 'lucide-react/dist/esm/icons/arrow-up.mjs'
+export { default as ArrowUpRight } from 'lucide-react/dist/esm/icons/arrow-up-right.mjs'
+export { default as GitBranch } from 'lucide-react/dist/esm/icons/git-branch.mjs'
 export { default as AlertCircle } from 'lucide-react/dist/esm/icons/alert-circle.mjs'
 export { default as AlertTriangle } from 'lucide-react/dist/esm/icons/alert-triangle.mjs'
 export { default as Apple } from 'lucide-react/dist/esm/icons/apple.mjs'

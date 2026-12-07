@@ -24,6 +24,7 @@ const SUMMARY_PROMPT =
   'to continue the task. Reply with ONLY the summary text.'
 
 const MAX_ATTEMPTS = 2
+const activeCompactions = new Set<string>()
 
 /**
  * Generate + store a summary for the older messages in a conversation.
@@ -40,15 +41,22 @@ export async function compactConversation(
     thinkingLevel?: string
   },
 ): Promise<CompactionResult> {
+  const key = JSON.stringify([accountId, conversationId])
+  if (activeCompactions.has(key)) return { ok: false, error: 'compaction already in progress', attempts: 0 }
+  activeCompactions.add(key)
+  try {
   const all = await msgs.listMessages(accountId, conversationId)
-  const range = all.slice(opts.fromIndex, opts.toIndex + 1)
-  if (range.length === 0) {
-    return { ok: false, error: 'no messages in range', attempts: 0 }
+  const existing = await summ.getSummary(accountId, conversationId)
+  if (!Number.isInteger(opts.fromIndex) || !Number.isInteger(opts.toIndex) || opts.fromIndex < 0 || opts.toIndex >= all.length || opts.fromIndex > opts.toIndex) {
+    return { ok: false, error: 'invalid message range', attempts: 0 }
   }
-
-  const context: { role: 'user' | 'assistant'; content: string }[] = range
-    .filter((m) => m.content && m.role !== 'system')
-    .map((m) => ({ role: m.role === 'assistant' ? ('assistant' as const) : ('user' as const), content: m.content.slice(0, 32_000) }))
+  const incremental = !!existing && opts.fromIndex === existing.endIndex + 1 && all[existing.endIndex]?.id === existing.endMessageId
+  if (opts.fromIndex !== 0 && !incremental) return { ok: false, error: 'summary coverage must be contiguous from the start', attempts: 0 }
+  const range = all.slice(opts.fromIndex, opts.toIndex + 1)
+  const context: { role: 'user' | 'assistant'; content: string }[] = []
+  if (incremental) context.push({ role: 'user', content: `[Earlier conversation summary]\n${existing!.content}` })
+  context.push(...range.filter((m) => m.content && m.role !== 'system')
+    .map((m) => ({ role: m.role === 'assistant' ? ('assistant' as const) : ('user' as const), content: m.content })))
 
   let summaryText = ''
   let attempts = 0
@@ -61,7 +69,6 @@ export async function compactConversation(
     return { ok: false, error: 'summary generation produced no text', attempts }
   }
 
-  const existing = await summ.getSummary(accountId, conversationId)
   // Version: next after the existing one; never overwrite until the new text is
   // verified (non-empty) — which it is above.
   const version = (existing?.version ?? 0) + 1
@@ -72,9 +79,9 @@ export async function compactConversation(
     id: `${accountId}:${conversationId}`,
     accountId,
     conversationId,
-    startMessageId: first.id,
+    startMessageId: incremental ? existing!.startMessageId : first.id,
     endMessageId: last.id,
-    startIndex: opts.fromIndex,
+    startIndex: incremental ? existing!.startIndex : opts.fromIndex,
     endIndex: opts.toIndex,
     version,
     createdAt: Date.now(),
@@ -83,6 +90,9 @@ export async function compactConversation(
   }
   await summ.putSummary(summary)
   return { ok: true, summary, attempts: attempts + 1 }
+  } finally {
+    activeCompactions.delete(key)
+  }
 }
 
 async function generateSummary(
@@ -111,21 +121,22 @@ async function generateSummary(
         if (u.type === 'delta') content += u.text ?? ''
         else if (u.type === 'done') {
           // Terminal: resolve immediately (previously every summary was delayed 45s).
-          const final = (u.content !== undefined && u.content !== null ? u.content : null) || content
-          cancel()
+          const final = u.status === 'success' && (!u.finish_reason || u.finish_reason === 'stop')
+            ? (u.content || content) : ''
           finish(final)
+          cancel()
         }
       },
-      (e) => {
-        finish((e && String((e as Error).message)) || '')
+      () => {
+        finish('')
         cancel()
       },
       { thinking_level: thinkingLevel ?? 'low' },
     )
-    // Safety: if the model errors or is slow, resolve with whatever we have.
-    timer = setTimeout(() => {
+    // A timeout is not a successful summary, even if partial text arrived.
+    if (!finished) timer = setTimeout(() => {
+      finish('')
       cancel()
-      finish(content || '')
     }, 45_000)
   })
 }

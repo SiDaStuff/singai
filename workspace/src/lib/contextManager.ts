@@ -72,7 +72,6 @@ export async function buildContextForTurn(
   } = {},
 ): Promise<ContextTurnResult> {
   const thresholds = opts.thresholds ?? DEFAULT_THRESHOLDS
-  const keepRecent = opts.keepRecentWindow ?? 12 // messages retained verbatim
   const budget = inputBudget(model, { safetyTokens: opts.safetyTokens })
   const usable = usableInputTokens(budget)
 
@@ -84,8 +83,7 @@ export async function buildContextForTurn(
   const visible = opts.excludeMessageId ? messages.filter((m) => m.id !== opts.excludeMessageId) : messages
   const summary = await summ.getSummary(accountId, conversationId)
 
-  // Reserve room for tool framing + image refs + the current message.
-  const currentTokens = segmentTokens(currentMessage)
+  // Reserve approximate room for tool framing and image references.
   const reserve = 256 // tool defs / framing headroom (approximate)
 
   let context: { role: 'user' | 'assistant'; content: string }[] = []
@@ -103,14 +101,10 @@ export async function buildContextForTurn(
       role: 'user',
       content: `[Earlier conversation summary covering messages ${summary.startIndex + 1}–${summary.endIndex + 1} of this conversation]\n${summary.content}`,
     })
-    // Recent verbatim window: the last `keepRecentWindow` messages AFTER the
-    // summary's covered range. The window begins strictly after `endIndex`, so
-    // there is NO overlap with the summary and NO gap at the boundary — every
-    // message after the summary is either in the window or (if there are more
-    // than the window) deliberately compacted away by the budget.
-    const afterSummary = visible.slice(summary.endIndex + 1)
-    const recent = afterSummary.slice(-keepRecent)
-    for (const m of recent) {
+    // Summary indices refer to the unfiltered history. Never silently drop
+    // messages after its coverage, even if there are more than the recent window.
+    const afterSummary = messages.slice(summary.endIndex + 1).filter((m) => m.id !== opts.excludeMessageId)
+    for (const m of afterSummary) {
       context.push({ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.content })
     }
   } else {
@@ -126,7 +120,7 @@ export async function buildContextForTurn(
   }
 
   const messageTokens = context.reduce((acc, m) => acc + segmentTokens(m.content), 0)
-  const estimatedTokens = systemTokens + messageTokens + currentTokens + reserve
+  const estimatedTokens = systemTokens + messageTokens + reserve
   const utilization = inputUtilization(estimatedTokens, budget)
   const needsCompaction =
     usable > 0 && (utilization !== null ? utilization >= thresholds.compact : false)

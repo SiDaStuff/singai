@@ -260,7 +260,7 @@ function MessageBubbleInner({ message, mediaAccountId, streaming, activityGroups
     return (
       <div className={`animate-fade-in flex ${rowGap} px-2`} role="status" aria-live="polite" data-testid="assistant-loading">
         {assistantAvatarLive}
-        <div className="min-w-0 flex-1 max-w-[85%]">
+        <div className="min-w-0 max-w-full flex-1">
           {turnSegments && turnSegments.length > 0 ? (
             <TurnTimeline segments={turnSegments} streaming={streaming} lastEventAt={lastEventAt} onViewSubagent={onViewSubagent} autoOpenThinking={ui.autoOpenThinking} />
           ) : activityGroups && activityGroups.length > 0 ? (
@@ -349,7 +349,7 @@ function MessageBubbleInner({ message, mediaAccountId, streaming, activityGroups
   return (
     <div className={`group flex ${rowGap} px-2`}>
       {streaming ? assistantAvatarLive : assistantAvatar}
-      <div className="min-w-0 flex-1 max-w-[85%]">
+      <div className="min-w-0 max-w-full flex-1">
         {turnSegments && turnSegments.length > 0 ? (
           <TurnTimeline segments={turnSegments} streaming={streaming} lastEventAt={lastEventAt} onViewSubagent={onViewSubagent} autoOpenThinking={ui.autoOpenThinking} />
         ) : activityGroups && activityGroups.length > 0 ? (
