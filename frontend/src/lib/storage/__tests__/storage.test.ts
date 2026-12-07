@@ -56,6 +56,29 @@ async function seedMsg(accountId: string, convId: string, content: string, role:
 }
 
 describe('local-first storage', () => {
+  it('exports attachments only for the requested account in both clients', async () => {
+    const web = await import('../index')
+    const native = await import('../../../../../workspace/src/lib/storage/index')
+    const nativeDb = await import('../../../../../workspace/src/lib/storage/database')
+    const blob = new Blob(['private'], { type: 'text/plain' })
+    for (const accountId of ['1', '10']) {
+      await att.putAttachment(accountId, {
+        id: 'same-id', accountId, conversationId: 'chat', kind: 'upload',
+        name: `${accountId}.txt`, mime: 'text/plain', size: blob.size, blob, createdAt: 1,
+      })
+    }
+    try {
+      for (const client of [web, native]) {
+        const backup = await client.exportLocalData(1)
+        expect(backup._attachments).toHaveLength(1)
+        expect(backup._attachments?.[0]).toMatchObject({ accountId: '1', name: '1.txt' })
+        expect((await client.exportLocalData('missing'))._attachments).toEqual([])
+      }
+    } finally {
+      await nativeDb.closeDB()
+    }
+  })
+
   it('saves a new conversation and its messages locally', async () => {
     const aid = 'acct-1'
     const cid = newId()

@@ -110,7 +110,7 @@ export function createCoalescedPersist(write: PersistWrite, flushIntervalMs = 50
     if (settled.length === 0) return
     waiters = waiters.filter((w) => w.gen > lastPersistedGen)
     for (const w of settled) {
-      if (failedGeneration === w.gen) w.reject(lastPersistedError)
+      if (failedGeneration >= w.gen) w.reject(lastPersistedError)
       else w.resolve()
     }
   }

@@ -25,6 +25,30 @@ import {
 } from '../activity'
 
 describe('activity trace reducer', () => {
+  it('retains worker identity from the first event into persisted segments', () => {
+    const assignment = { id: 'agent-1', kind: 'subagent' as const, label: 'Audit storage', subagentCallId: 'call-1', status: 'queued' as const }
+    const trace = upsertActivity(emptyTrace(), assignment)
+    expect(trace.items[0].subagentCallId).toBe('call-1')
+    const segments = pushActivitySegment([], trace.items[0])
+    expect(segments[0]).toMatchObject({ subagentCallId: 'call-1', status: 'queued' })
+  })
+  it('does not invent worker success when the parent turn ends', () => {
+    const assignment = { id: 'agent-1', kind: 'subagent' as const, label: 'Audit storage', subagentCallId: 'a', status: 'active' as const }
+    const trace = settleAll(upsertActivity(emptyTrace(), assignment), 'completed')
+    expect(trace.items[0].status).toBe('cancelled')
+    const segments = settleAllSegments(pushActivitySegment([], assignment), 'completed')
+    expect(segments[0]).toMatchObject({ status: 'cancelled' })
+  })
+
+  it('retains worker failure and output when late updates arrive', () => {
+    let trace = upsertActivity(emptyTrace(), { id: 'agent-1', kind: 'subagent', label: 'Audit storage', subagentCallId: 'a', status: 'failed', output: 'Failure evidence' })
+    trace = upsertActivity(trace, { id: 'agent-1', kind: 'subagent', label: 'Audit storage', status: 'active', output: undefined })
+    expect(trace.items[0]).toMatchObject({ status: 'failed', output: 'Failure evidence', subagentCallId: 'a' })
+    let segments = pushActivitySegment([], { id: 'agent-1', label: 'Audit storage', subagentCallId: 'a', status: 'failed', output: 'Failure evidence' })
+    segments = pushActivitySegment(segments, { id: 'agent-1', label: 'Audit storage', status: 'active' })
+    expect(segments[0]).toMatchObject({ status: 'failed', output: 'Failure evidence' })
+  })
+
   it('appends new activities and updates existing ones by id', () => {
     let t = emptyTrace()
     t = upsertActivity(t, { id: 'req', kind: 'request', label: 'Sending request', status: 'active' })
@@ -185,10 +209,10 @@ describe('activity narrative labels', () => {
   })
 
   it('names a subagent delegation', () => {
-    expect(toolNarrative('delegate_to_agent', { role: 'researcher' })).toBe(
-      'Creating a subagent (researcher)',
+    expect(toolNarrative('delegate_to_agent', { task: 'Audit storage' })).toBe(
+      'Assigning agent: Audit storage',
     )
-    expect(toolNarrative('delegate_to_agent', {})).toBe('Creating a subagent')
+    expect(toolNarrative('delegate_to_agent', {})).toBe('Assigning agent task')
   })
 
   it('falls back to a humanized tool name', () => {

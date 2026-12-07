@@ -54,7 +54,7 @@ body,
   height: 100%;
   /* dvh tracks the dynamic viewport so the layout never exceeds the visible
      area under the Android status bar / nav bar. */
-  height: 100dvh;
+  height: var(--app-height, 100dvh);
 }
 
 /* Keep the app clear of the Android status bar and gesture/nav bar. Tauri's
@@ -90,7 +90,7 @@ body {
   margin: 0;
   background-color: var(--color-surface-0);
   color: var(--color-ink-900);
-  font-family: var(--font-sans);
+  font-family: var(--app-font, var(--font-sans));
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
 }

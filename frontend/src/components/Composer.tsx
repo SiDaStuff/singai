@@ -205,15 +205,8 @@ export function Composer({
   const [text, setText] = useState('')
   // Default effort is LOW: fast, minimal tool use. The user can raise it per turn.
   const [thinkingLevel, setThinkingLevel] = useState('low')
-  // Auto variant chosen in the model dropdown: auto (balanced) | strong | fast.
-  // Persisted per session so a revisit keeps the user's preference.
-  const [autoVariant, setAutoVariant] = useState<string>(() => {
-    try {
-      return localStorage.getItem('singai:autovariant') || 'auto'
-    } catch {
-      return 'auto'
-    }
-  })
+  // Routing is automatic; effort and model remain explicit choices.
+  const autoVariant = 'auto'
   const [attachments, setAttachments] = useState<PendingAttachment[]>([])
   const [fileErr, setFileErr] = useState<string | null>(null)
   const fileRef = useRef<HTMLInputElement>(null)
@@ -601,15 +594,7 @@ export function Composer({
                   value={model}
                   onChange={onModelChange}
                   disabled={!available}
-                  autoVariant={autoVariant}
-                  onAutoVariant={(v) => {
-                    setAutoVariant(v)
-                    try {
-                      localStorage.setItem('singai:autovariant', v)
-                    } catch {
-                      /* storage optional */
-                    }
-                  }}
+
                   thinkingLevel={thinkingLevel}
                   onThinkingLevel={setThinkingLevel}
                 />
@@ -829,8 +814,6 @@ function ModelSelect({
   value,
   onChange,
   disabled,
-  autoVariant,
-  onAutoVariant,
   thinkingLevel,
   onThinkingLevel,
 }: {
@@ -838,20 +821,12 @@ function ModelSelect({
   value: string
   onChange: (m: string) => void
   disabled?: boolean
-  autoVariant: string
-  onAutoVariant: (v: string) => void
   thinkingLevel: string
   onThinkingLevel: (v: string) => void
 }) {
   const [open, setOpen] = useState(false)
   const current = models.find((m) => m.full_id === value)
   const isAuto = value === 'auto' || value === ''
-  const variantMeta: Record<string, { label: string; hint: string }> = {
-    auto: { label: 'Auto', hint: 'Balances speed, strength and reliability.' },
-    strong: { label: 'Strong', hint: 'Prioritizes quality & capability (strength) over speed.' },
-    fast: { label: 'Fast', hint: 'Prioritizes speed and reliability over raw capability.' },
-  }
-  const variant = variantMeta[autoVariant] ?? variantMeta.auto
   const efforts: { v: string; label: string; hint: string; dot: string }[] = [
     { v: 'low', label: 'Low', hint: 'fast, minimal tools', dot: 'bg-ink-400' },
     { v: 'medium', label: 'Medium', hint: 'balanced', dot: 'bg-brand-400' },
@@ -868,7 +843,7 @@ function ModelSelect({
         data-testid="model-select-toggle"
       >
         <span className="truncate">
-          {isAuto ? `Auto · ${variant.label}` : (current?.display_name ?? value)}
+          {isAuto ? 'Auto' : (current?.display_name ?? value)}
         </span>
         <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
           <path d="m6 9 6 6 6-6" />
@@ -881,31 +856,6 @@ function ModelSelect({
             className="absolute bottom-full left-0 z-20 mb-1 w-72 overflow-hidden rounded-xl border border-surface-3 bg-surface-1 py-1 shadow-lg"
             data-testid="model-panel"
           >
-            {/* Auto variant selector with explainers */}
-            <div className="px-3 pb-1 pt-2 text-[10px] font-semibold uppercase tracking-wide text-ink-400">
-              Auto mode
-            </div>
-            <div className="px-1.5">
-              {Object.entries(variantMeta).map(([key, meta]) => {
-                const active = autoVariant === key
-                return (
-                  <button
-                    key={key}
-                    type="button"
-                    onClick={() => onAutoVariant(key)}
-                    className={`block w-full rounded-lg px-2.5 py-1.5 text-left transition-colors ${
-                      active ? 'bg-brand-500/10' : 'hover:bg-surface-2'
-                    }`}
-                    data-testid={`variant-${key}`}
-                  >
-                    <span className={`text-[13px] font-medium ${active ? 'text-brand-600' : 'text-ink-800'}`}>
-                      {meta.label}
-                    </span>
-                    <span className="block text-[11px] leading-snug text-ink-500">{meta.hint}</span>
-                  </button>
-                )
-              })}
-            </div>
 
             {/* Effort selector — moved from the inline pill into the model panel */}
             <div className="px-3 pb-1 pt-2 text-[10px] font-semibold uppercase tracking-wide text-ink-400">

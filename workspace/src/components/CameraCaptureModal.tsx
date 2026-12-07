@@ -15,6 +15,7 @@ export function CameraCaptureModal({ open, onClose, onCapture }: CameraCaptureMo
   const videoRef = useRef<HTMLVideoElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const streamRef = useRef<MediaStream | null>(null)
+  const sessionRef = useRef(0)
   const [error, setError] = useState<string | null>(null)
   const [facing, setFacing] = useState<'user' | 'environment'>('environment')
 
@@ -25,7 +26,7 @@ export function CameraCaptureModal({ open, onClose, onCapture }: CameraCaptureMo
 
   useEffect(() => {
     if (!open) return
-    let cancelled = false
+    const session = ++sessionRef.current
     const start = async () => {
       setError(null)
       try {
@@ -33,7 +34,7 @@ export function CameraCaptureModal({ open, onClose, onCapture }: CameraCaptureMo
           video: { facingMode: facing, width: { ideal: 1920 }, height: { ideal: 1080 } },
           audio: false,
         })
-        if (cancelled) {
+        if (session !== sessionRef.current) {
           stream.getTracks().forEach((t) => t.stop())
           return
         }
@@ -43,6 +44,7 @@ export function CameraCaptureModal({ open, onClose, onCapture }: CameraCaptureMo
           void videoRef.current.play().catch(() => undefined)
         }
       } catch (e) {
+        if (session !== sessionRef.current) return
         const name = (e as DOMException)?.name
         if (name === 'NotAllowedError') setError('Camera permission was denied. Allow camera access and try again.')
         else if (name === 'NotFoundError') setError('No camera was found on this device.')
@@ -51,7 +53,7 @@ export function CameraCaptureModal({ open, onClose, onCapture }: CameraCaptureMo
     }
     void start()
     return () => {
-      cancelled = true
+      ++sessionRef.current
       stopStream()
     }
   }, [open, facing])
@@ -65,8 +67,11 @@ export function CameraCaptureModal({ open, onClose, onCapture }: CameraCaptureMo
     const ctx = canvas.getContext('2d')
     if (!ctx) return
     ctx.drawImage(video, 0, 0)
+    const session = sessionRef.current
     canvas.toBlob(
       (blob) => {
+        if (session !== sessionRef.current) return
+        ++sessionRef.current
         if (blob) onCapture(blob)
         stopStream()
         onClose()
@@ -78,27 +83,33 @@ export function CameraCaptureModal({ open, onClose, onCapture }: CameraCaptureMo
 
   if (!open) return null
   return (
-    <div className="safe-overlay fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" data-testid="camera-modal">
-      <div className="w-full max-w-lg rounded-2xl border border-surface-3 bg-surface-0 p-3 shadow-2xl">
+    <div className="safe-overlay fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-black/70 p-4" data-testid="camera-modal">
+      <div className="my-auto max-h-full w-full max-w-lg overflow-y-auto rounded-2xl border border-surface-3 bg-surface-0 p-3 shadow-2xl">
         <div className="mb-2 flex items-center justify-between px-1">
           <span className="text-sm font-medium text-ink-800">Take a photo</span>
           <div className="flex items-center gap-1">
             <button
               type="button"
-              onClick={() => setFacing((f) => (f === 'user' ? 'environment' : 'user'))}
+              onClick={() => {
+                ++sessionRef.current
+                stopStream()
+                setFacing((f) => (f === 'user' ? 'environment' : 'user'))
+              }}
               title="Switch camera"
-              className="rounded-lg p-1.5 text-ink-500 hover:bg-surface-2 hover:text-ink-800"
+              aria-label="Switch camera"
+              className="inline-flex min-h-12 min-w-12 items-center justify-center rounded-lg p-1.5 text-ink-500 hover:bg-surface-2 hover:text-ink-800"
               data-testid="camera-switch"
             >
-              <RefreshCw size={15} />
+              <RefreshCw size={20} />
             </button>
             <button
               type="button"
               onClick={() => {
+                ++sessionRef.current
                 stopStream()
                 onClose()
               }}
-              className="rounded-lg p-1.5 text-ink-500 hover:bg-surface-2 hover:text-ink-800"
+              className="inline-flex min-h-12 min-w-12 items-center justify-center rounded-lg p-1.5 text-ink-500 hover:bg-surface-2 hover:text-ink-800"
               aria-label="Close camera"
             >
               <X size={16} />
@@ -114,7 +125,7 @@ export function CameraCaptureModal({ open, onClose, onCapture }: CameraCaptureMo
             ref={videoRef}
             playsInline
             muted
-            className="h-64 w-full rounded-xl bg-black object-cover"
+            className="h-[min(16rem,45dvh)] w-full rounded-xl bg-black object-contain"
             data-testid="camera-preview"
           />
         )}

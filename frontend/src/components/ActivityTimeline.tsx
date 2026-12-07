@@ -23,6 +23,7 @@
 import { useEffect, useState } from 'react'
 import { Check, AlertTriangle, Ban, ChevronRight, Sparkles } from 'lucide-react'
 import { thinkingTopic, type Activity, type ActivityGroup, type ActivityStatus, type TurnSegment } from '../lib/activity'
+import { SubagentTaskCard } from './SubagentDetailModal'
 import { Markdown } from './Markdown'
 
 /** A per-kind status mark (activity semantics only). Uses an understated
@@ -340,10 +341,7 @@ export function TurnTimeline({
             </div>
           )
         }
-        const effectiveStatus: ActivityStatus =
-          (s.status === 'active' || s.status === 'queued') && i !== latestActive
-            ? 'completed'
-            : s.status
+        const effectiveStatus: ActivityStatus = s.status
         if (s.kind === 'thinking') {
           return (
             <ul key={s.id} className="my-1 space-y-0.5">
@@ -362,6 +360,7 @@ export function TurnTimeline({
             </ul>
           )
         }
+        if (s.subagentCallId) return <ul key={s.id} className="my-1"><SubagentTaskCard title={s.label} detail={s.detail} output={s.output} status={s.status} startedAt={s.startedAt} endedAt={s.endedAt} onClick={onViewSubagent ? () => onViewSubagent(s.subagentCallId!) : undefined} /></ul>
         return (
           <ul key={s.id} className="my-1 space-y-0.5">
             <ActivityLine
@@ -429,11 +428,9 @@ export function ActivityTimeline({
     <>
       <ul className="mb-2 space-y-0.5" data-testid="activity-timeline">
         {work.map((e, i) => {
-          const effectiveStatus: ActivityStatus =
-            (e.status === 'active' || e.status === 'queued') && i !== lastActive
-              ? 'completed'
-              : e.status
+          const effectiveStatus: ActivityStatus = e.status
           const effectiveEnd = effectiveStatus === 'completed' ? (e.endedAt ?? e.startedAt) : e.endedAt
+          if (e.kind === 'subagent') return <SubagentTaskCard key={e.id} title={e.label} detail={e.detail} output={e.output} status={e.status} startedAt={e.startedAt} endedAt={e.endedAt} onClick={e.subagentCallId && onViewSubagent ? () => onViewSubagent(e.subagentCallId!) : undefined} />
           return e.kind === 'thinking' ? (
             <ThinkingLine
               key={e.id}

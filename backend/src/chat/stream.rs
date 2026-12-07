@@ -171,9 +171,9 @@ const BASE_SYSTEM_PROMPT: &str = concat!(
     "Skip planning for a single simple step.\n",
     "- Use subagents (delegate_to_agent) WELL for heavy or parallel work: split a ",
     "large coding task into small, self-contained subtasks and delegate each to the ",
-    "coder role in the same turn; do independent subtasks concurrently and fold the ",
-    "results back. Delegate research/synthesis to researcher, numeric analysis to ",
-    "analyst, and critical checking of finished work to reviewer. Do NOT delegate ",
+    "general-purpose workers with explicit scope and acceptance criteria in the same turn; do independent subtasks concurrently and fold the ",
+    "results back. Assign each worker a task, scope and acceptance criteria. Validate ",
+    "worker results and integrate them into your answer. Do NOT delegate ",
     "trivial steps you can do inline, and never fabricate a subagent's output — only ",
     "return what it actually produced. If a subagent fails, retry once smaller or ",
     "take the work over inline.\n",
@@ -210,7 +210,7 @@ const BASE_SYSTEM_PROMPT: &str = concat!(
     "view_artifact_section / edit_artifact_section to drill into one part. ",
     "Report a tool as broken only when it actually returns an error.\n",
     "- delegate_to_agent lets you hand independent, non-trivial subtasks (research/code/",
-    "analysis/review) to a specialist subagent. Use it to parallelize work that is ",
+    "analysis/review) to a general-purpose worker directed by the main agent. Use it to parallelize work that is ",
     "self-contained; do trivial steps yourself. Never fabricate what a subagent returned.\n",
     "\n",
     "Doing work vs. promising it:\n",
@@ -259,7 +259,7 @@ pub fn effort_mode_instruction(level: Option<&str>) -> &'static str {
     match level {
         Some("low") => {
             "Effort mode: LOW. Prioritize speed. Do NOT plan extensively, do NOT call \
-             unnecessary tools, and do NOT delegate. Answer directly with minimal tool \
+             unnecessary tools, and do NOT delegate for simple questions. Use workers for substantial independent work or whenever the user explicitly requests agents. Answer directly with minimal tool \
              use unless a tool is clearly required. If the question is simple, just answer. \
              Still use ask_user when a detail is genuinely missing, and the task tools when \
              the request truly has multiple steps — but keep both to the minimum."
@@ -2049,12 +2049,21 @@ fn run_tool_loop(
                             let result = match &runner {
                                 Some(r) => {
                                     let role_str = args["role"].as_str().unwrap_or("").to_string();
-                                    let role = crate::subagent::Role::from_label(&role_str);
+                                    let role = Some(crate::subagent::Role::Coder); // General-purpose worker; legacy role arguments are ignored.
                                     let task = args["task"].as_str().unwrap_or("").to_string();
                                     let context = args["context"].as_str().map(str::to_string);
                                     match role {
                                         Some(role) => {
-                                            r.run_delegate(&sub_ctx, &call.id, role, &task, context.as_deref(), &tx).await
+                                            if !r.permitted_tools.iter().any(|(id, _)| id == "delegate_to_agent") {
+                                            serde_json::json!({ "ok": false, "reason": "permission", "retryable": false, "message": "Agent delegation is not permitted for this turn" })
+                                        } else {
+                                            let mut validated_args = args.clone();
+                                            if let Some(object) = validated_args.as_object_mut() { object.remove("role"); }
+                                            match r.tools.validate("delegate_to_agent", &validated_args) {
+                                                Ok(_) => r.run_delegate(&sub_ctx, &call.id, role, &task, context.as_deref(), &tx).await,
+                                                Err(error) => serde_json::json!({ "ok": false, "reason": "validation", "retryable": false, "message": error.message }),
+                                            }
+                                        }
                                         }
                                         None => serde_json::json!({
                                             "ok": false, "reason": "validation",
@@ -2134,8 +2143,8 @@ fn run_tool_loop(
                                 .chars().take(400).collect::<String>();
                             let subagent = serde_json::json!({
                                 "call_id": call.id,
-                                "role": result["agent"].as_str().unwrap_or("Subagent"),
-                                "status": if ok { "completed" } else { "failed" },
+                                "role": parse_args(&call.arguments)["task"].as_str().unwrap_or("Agent task").trim().chars().take(160).collect::<String>(),
+                                "status": if ok { "completed" } else if result["reason"] == "cancelled" { "cancelled" } else if result["reason"] == "timeout" || result["reason"] == "queue_timeout" { "timed_out" } else { "failed" },
                                 "message": result["message"].as_str().map(str::to_string),
                                 "retryable": result["retryable"].as_bool(),
                                 "output": if ok { serde_json::Value::String(output) } else { serde_json::Value::Null },

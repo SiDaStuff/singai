@@ -353,7 +353,7 @@ function MessageBubbleInner({ message, mediaAccountId, streaming, activityGroups
         {turnSegments && turnSegments.length > 0 ? (
           <TurnTimeline segments={turnSegments} streaming={streaming} lastEventAt={lastEventAt} onViewSubagent={onViewSubagent} autoOpenThinking={ui.autoOpenThinking} />
         ) : activityGroups && activityGroups.length > 0 ? (
-          <ActivityTimeline groups={activityGroups} streaming={streaming} lastEventAt={lastEventAt} autoOpenThinking={ui.autoOpenThinking} />
+          <ActivityTimeline groups={activityGroups} streaming={streaming} lastEventAt={lastEventAt} onViewSubagent={onViewSubagent} autoOpenThinking={ui.autoOpenThinking} />
         ) : null}
         {/* Legacy (server-backed) path has no activity trace: show the same
             streamlined "Thinking" line the local path renders, never the raw

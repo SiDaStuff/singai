@@ -400,7 +400,7 @@ fn wanted_tool(content_lower: &str) -> Option<ProviderToolCall> {
             id: "call_mock_delegate_failure".into(),
             name: "delegate_to_agent".into(),
             arguments:
-                r#"{"role":"plumber","task":"This deliberately invalid role must fail honestly."}"#
+                r#"{"task":""}"#
                     .into(),
         })
     } else {

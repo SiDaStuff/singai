@@ -5,6 +5,7 @@ import { describe, it, expect } from 'vitest'
 import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { ThemeProvider } from '../../lib/theme'
+import { SubagentDetailModal } from '../SubagentDetailModal'
 import { ActivityTimeline, TurnTimeline } from '../ActivityTimeline'
 import type { ActivityGroup, TurnSegment } from '../../lib/activity'
 
@@ -130,6 +131,18 @@ describe('ActivityTimeline (inline narrative)', () => {
 })
 
 describe('ActivityTimeline thinking row', () => {
+  it('updates an open task inspector and closes with Escape', async () => {
+    const user = userEvent.setup()
+    let closed = false
+    const { rerender } = render(<ThemeProvider><SubagentDetailModal sub={{ callId: 'a', role: 'Audit storage', status: 'running' }} onClose={() => { closed = true }} /></ThemeProvider>)
+    expect(screen.getByRole('dialog', { name: 'Agent task' })).toBeInTheDocument()
+    expect(screen.getByRole('status')).toHaveTextContent('Working')
+    rerender(<ThemeProvider><SubagentDetailModal sub={{ callId: 'a', role: 'Audit storage', status: 'completed', output: 'Verified result' }} onClose={() => { closed = true }} /></ThemeProvider>)
+    expect(screen.getByRole('status')).toHaveTextContent('Completed')
+    expect(await screen.findByText('Verified result')).toBeInTheDocument()
+    await user.keyboard('{Escape}')
+    expect(closed).toBe(true)
+  })
   const thinkingGroups: ActivityGroup[] = [
     {
       label: 'Thinking',
@@ -194,6 +207,31 @@ describe('ActivityTimeline thinking row', () => {
 })
 
 describe('TurnTimeline (interleaved transcript)', () => {
+  it('keeps parallel worker statuses and separates detail navigation from result expansion', async () => {
+    const user = userEvent.setup()
+    const viewed: string[] = []
+    const workers: TurnSegment[] = [
+      { kind: 'activity', id: 'agent-a', subagentCallId: 'call-a', label: 'Audit storage', status: 'active', output: 'Storage findings' },
+      { kind: 'activity', id: 'agent-b', subagentCallId: 'call-b', label: 'Review Android', status: 'queued' },
+    ]
+    render(<ThemeProvider><TurnTimeline segments={workers} onViewSubagent={(id) => viewed.push(id)} /></ThemeProvider>)
+    const cards = screen.getAllByTestId('agent-task-card')
+    expect(cards[0]).toHaveAttribute('data-status', 'active')
+    expect(cards[1]).toHaveAttribute('data-status', 'queued')
+    await user.click(screen.getByRole('button', { name: /Audit storage/ }))
+    expect(viewed).toEqual(['call-a'])
+    expect(screen.queryByTestId('agent-task-result')).not.toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'View result preview' }))
+    expect(screen.getByTestId('agent-task-result')).toHaveTextContent('Storage findings')
+    expect(viewed).toEqual(['call-a'])
+  })
+
+  it('allows a historical worker result to expand without transient detail state', async () => {
+    const user = userEvent.setup()
+    render(<ThemeProvider><TurnTimeline segments={[{ kind: 'activity', id: 'agent-history', subagentCallId: 'history', label: 'Review storage', status: 'completed', output: 'Saved findings' }]} /></ThemeProvider>)
+    await user.click(screen.getByRole('button', { name: /Review storage/ }))
+    expect(screen.getByTestId('agent-task-result')).toHaveTextContent('Saved findings')
+  })
   const segments: TurnSegment[] = [
     { kind: 'text', text: 'Let me check that.' },
     {
@@ -312,7 +350,7 @@ describe('TurnTimeline (interleaved transcript)', () => {
     expect(screen.getByTestId('activity-output')).toHaveTextContent('test result: ok. 12 passed')
   })
 
-  it('places the animated active icon only on the latest active line and shows Working… after a settled trailing tool step while streaming', () => {
+  it('preserves concurrent active states and shows Working… after a settled trailing tool step while streaming', () => {
     const multiActive: TurnSegment[] = [
       {
         kind: 'thinking',
@@ -334,8 +372,8 @@ describe('TurnTimeline (interleaved transcript)', () => {
         <TurnTimeline segments={multiActive} streaming lastEventAt={() => Date.now()} />
       </ThemeProvider>,
     )
-    // Only the latest line should have the animated spinner.
-    expect(screen.getAllByTestId('activity-active')).toHaveLength(1)
+    // Starting a second activity must not fabricate completion of the first.
+    expect(screen.getAllByTestId('activity-active')).toHaveLength(2)
     unmount()
 
     // When the trailing segment is a settled tool call and the turn is still

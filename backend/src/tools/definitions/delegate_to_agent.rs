@@ -1,11 +1,5 @@
-//! `delegate_to_agent` — hand a bounded, isolated piece of work to a
-//! specialized subagent (Phase 4C). The main agent stays the coordinator: it
-//! splits a complex request into subtasks and delegates each to a suitable role
-//! (Researcher, Coder, Analyst, Reviewer). The subagent runs as a nested,
-//! bounded inference with its own system prompt, restricted tool set, and a
-//! small turn budget; its final answer is returned as this tool's result so the
-//! main agent can incorporate it. Never delegates recursively (a subagent's tool
-//! list excludes this tool), so depth is capped at 1.
+//! Main-agent delegation. Workers follow an explicit assignment and return evidence.
+//! Legacy role labels are accepted internally for existing conversations.
 
 use serde_json::Value;
 
@@ -17,57 +11,44 @@ use crate::tools::registry::{ToolContext, ToolExecution, ToolRegistry};
 pub fn register(reg: &mut ToolRegistry) {
     reg.register(ToolExecution {
         id: "delegate_to_agent",
-        display_name: "Delegate to subagent",
+        display_name: "Assign agent task",
         description:
-            "Delegate one bounded subtask to a specialized subagent and get its concise result \
-             back. Roles: researcher (gathers facts/sources), coder (writes/reasons about code), \
-             analyst (computes/analyzes numbers), reviewer (critically checks work). Use this to \
-             parallelize independent subtasks of a larger request. Keep each task SMALL and \
-             self-contained so the subagent can finish it; do not delegate trivial steps you can \
-             do inline. If a subagent comes back empty/failed, retry once with a smaller, sharper \
-             task, or take the work over inline — do not fabricate its findings. Only return what \
-             the subagent actually produced — never invent its output.",
+            "Assign a bounded task to a general-purpose worker under your direction. You are \
+             the coordinator: choose the task, supply relevant context, define file ownership \
+             and acceptance criteria, then inspect the returned evidence and integrate the result. \
+             Use concurrent calls for independent work on substantial requests and when the user \
+             asks for agents. Workers use the same permitted tools and project as you; avoid \
+             overlapping edits. There are no specialist variants to select. A worker cannot \
+             delegate, ask the user, or finish your turn. Its result returns to you in this call. \
+             Continue useful independent work in the same batch. On failure, narrow the assignment \
+             once or take it over yourself. Never claim findings or edits without evidence.",
         params: vec![
-            params::string("role", "the specialist role: researcher | coder | analyst | reviewer", true),
-            params::string("task", "the exact, self-contained task for that subagent", true),
-            params::string("context", "optional extra context to pass; the subagent never sees the whole conversation", false),
+            params::string("task", "the assignment: objective, scope or owned files, constraints, acceptance criteria, and evidence to return", true),
+            params::string("context", "relevant project facts, prior findings and decisions; the worker does not see the full conversation", false),
         ],
-        // Outer safety margin only; the subagent enforces a shorter shared
-        // execution budget internally (see EXECUTION_BUDGET_SECS).
         timeout: std::time::Duration::from_secs(crate::subagent::OUTER_TOOL_TIMEOUT_SECS),
         run: |ctx: &ToolContext, args: Value| {
             let subagents = ctx.subagents.clone();
-            let role_str = args["role"].as_str().unwrap_or("").to_string();
             let task = args["task"].as_str().unwrap_or("").to_string();
             let context = args["context"].as_str().map(str::to_string);
             Box::pin(async move {
                 let Some(subagents) = subagents else {
-                    return Err(ToolError::unavailable(
-                        "Subagents are not available on this path.",
-                    ));
+                    return Err(ToolError::unavailable("Agents are not available on this path."));
                 };
-                let Some(role) = Role::from_label(&role_str) else {
-                    return Err(ToolError::validation(format!(
-                        "unknown role '{role_str}' (expected researcher | coder | analyst | reviewer)"
-                    )));
-                };
-                // Live status is streamed by the main tool loop via the concurrent
-                // batch; this fallback path (a direct call) uses a no-op sink.
+                if task.trim().is_empty() {
+                    return Err(ToolError::validation("delegate_to_agent requires a non-empty task"));
+                }
                 struct Noop;
                 impl crate::subagent::SubagentSink for Noop {
                     fn emit(&self, _s: &crate::subagent::SubagentStatus) {}
                 }
-                let sink = Noop;
                 let result = subagents
-                    .run_delegate(ctx, "direct", role, &task, context.as_deref(), &sink)
+                    .run_delegate(ctx, &uuid::Uuid::new_v4().to_string(), Role::Coder, &task, context.as_deref(), &Noop)
                     .await;
-                if result["ok"].as_bool().unwrap_or(false) {
-                    Ok(result)
-                } else {
-                    let msg = result["message"].as_str().unwrap_or("delegate failed").to_string();
-                    Err(ToolError::failure(msg))
-                }
+                // Preserve the structured failure so the coordinator can decide what to do.
+                Ok(result)
             })
         },
     });
 }
+

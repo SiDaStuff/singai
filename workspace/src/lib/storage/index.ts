@@ -91,7 +91,8 @@ export async function exportLocalData(accountId: string | number): Promise<Local
     settings: settingsRecord,
   }
   // Attachments are Blobs and can't live in a JSON string; export them separately.
-  const attachments = await db.getAll('attachments')
+  const attachments = ((await db.getAll('attachments')) as LocalAttachment[])
+    .filter((attachment) => attachment.accountId === String(accountId))
   return { ...manifest, _attachments: attachments }
 }
 

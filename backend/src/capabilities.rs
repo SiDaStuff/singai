@@ -106,7 +106,7 @@ pub const GROUP_DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "subagents",
-        "delegate independent subtasks to specialist subagents (researcher/coder/analyst/reviewer)",
+        "assign independent tasks to general-purpose workers controlled by the main agent",
     ),
     (
         "media",
@@ -208,6 +208,7 @@ pub fn group_names() -> Vec<&'static str> {
 /// work, ask a clarifying question) without the user having to prompt for them.
 /// Gating them behind `activate_capabilities` meant the model rarely used them.
 pub const CORE_TOOLS: &[&str] = &[
+    "delegate_to_agent",
     "calculator",
     "date_time",
     "unit_converter",
@@ -321,6 +322,18 @@ pub fn activate_groups<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delegation_is_available_without_an_activation_hop() {
+        assert!(CORE_TOOLS.contains(&"delegate_to_agent"));
+        let registry = crate::tools::definitions::build_registry();
+        let schema = registry.schema("delegate_to_agent").unwrap();
+        assert_eq!(schema["required"], serde_json::json!(["task"]));
+        assert!(schema["properties"].get("role").is_none());
+        assert!(registry
+            .validate("delegate_to_agent", &serde_json::json!({"task": "Audit storage"}))
+            .is_ok());
+    }
 
     // A synthetic permitted set: only tools the mock "user" is allowed to use.
     // Values are 'static (test-only leak) so the ref-map lifetimes line up.

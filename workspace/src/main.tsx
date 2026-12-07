@@ -8,9 +8,8 @@ import { installSafeAreaInsets } from './lib/safeArea'
 // Open external links in the system browser (desktop/Android) rather than
 // navigating the webview.
 installExternalLinkHandler()
-// Android: env(safe-area-inset-*) returns 0 in the System WebView — measure the
-// real status-bar inset from the VisualViewport so the top menu never overlaps
-// the clock/battery.
+// Android: keep the composer inside the visible keyboard viewport. System-bar
+// insets come from native window layout and CSS env(), not viewport offsets.
 installSafeAreaInsets()
 
 createRoot(document.getElementById('root')!).render(

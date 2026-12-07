@@ -85,7 +85,7 @@ export function settleAll(t: ActivityTrace, status: ActivityStatus): ActivityTra
   const now = Date.now()
   return {
     items: t.items.map((a) =>
-      a.status === 'active' || a.status === 'queued' ? { ...a, status, endedAt: a.endedAt ?? now } : a,
+      a.status === 'active' || a.status === 'queued' ? { ...a, status: a.kind === 'subagent' && status === 'completed' ? 'cancelled' : status, endedAt: a.endedAt ?? now } : a,
     ),
     groups: t.groups,
   }
@@ -115,6 +115,10 @@ export function upsertActivity(
           ? {
               ...x,
               ...a,
+              output: a.output ?? x.output,
+              detail: a.detail ?? x.detail,
+              subagentCallId: a.subagentCallId ?? x.subagentCallId,
+              status: x.kind === 'subagent' && x.status !== 'active' && x.status !== 'queued' ? x.status : a.status ?? x.status,
               startedAt: a.startedAt ?? x.startedAt,
               // Never clear a recorded end time by omission.
               endedAt: a.endedAt ?? x.endedAt,
@@ -131,6 +135,7 @@ export function upsertActivity(
     detail: a.detail,
     output: a.output,
     changeId: a.changeId,
+    subagentCallId: a.subagentCallId,
     status: a.status ?? 'active',
     startedAt: a.startedAt,
     endedAt: a.endedAt,
@@ -195,7 +200,7 @@ export function humanizeTool(id: string): string {
     revise_task_plan: 'Revising task plan',
     cancel_task_plan: 'Cancelling plan',
     begin_task_execution: 'Starting task execution',
-    delegate_to_agent: 'Creating a subagent',
+    delegate_to_agent: 'Assigning agent task',
     generate_image: 'Generating image',
     image_edit: 'Editing image',
     generate_image_variation: 'Image variation',
@@ -298,8 +303,8 @@ export function toolNarrative(id: string, args?: Record<string, unknown>): strin
     case 'python_sandbox':
       return 'Running code'
     case 'delegate_to_agent': {
-      const role = str('role') ?? str('agent')
-      return role ? `Creating a subagent (${role})` : 'Creating a subagent'
+      const task = str('task')
+      return task ? `Assigning agent: ${truncate(task, 100)}` : 'Assigning agent task'
     }
     default:
       return humanizeTool(id)
@@ -420,7 +425,7 @@ export function pushActivitySegment(
     detail: a.detail ?? cur.detail,
     output: a.output ?? cur.output,
     changeId: a.changeId ?? cur.changeId,
-    status: a.status,
+    status: cur.subagentCallId && cur.status !== 'active' && cur.status !== 'queued' ? cur.status : a.status,
     endedAt: a.status === 'active' || a.status === 'queued' ? cur.endedAt : cur.endedAt ?? Date.now(),
     startedAt: cur.startedAt ?? a.startedAt,
     subagentCallId: a.subagentCallId ?? cur.subagentCallId,
@@ -448,7 +453,7 @@ export function settleAllSegments(segs: TurnSegment[], status: ActivityStatus): 
   return segs.map((s) => {
     if (s.kind === 'text') return s
     if (s.status !== 'active' && s.status !== 'queued') return s
-    return { ...s, status, endedAt: s.endedAt ?? now }
+    return { ...s, status: s.kind === 'activity' && s.subagentCallId && status === 'completed' ? 'cancelled' : status, endedAt: s.endedAt ?? now }
   })
 }
 

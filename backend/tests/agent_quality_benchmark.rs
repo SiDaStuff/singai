@@ -740,7 +740,7 @@ async fn agent_quality_benchmark() {
         &srv,
         &token,
         "benchmark-subagent-failure",
-        "subagentfailtest use an invalid role",
+        "subagentfailtest use an empty assignment",
         "high",
         if live { "auto" } else { "logfare/auto" },
     )
@@ -756,7 +756,7 @@ async fn agent_quality_benchmark() {
             "Live mode: subagent failure/result preservation requires manual/live verification"
                 .into()
         } else if subagent_failure.failed_subagents >= 1 {
-            "Invalid subagent role failed explicitly and was not counted as successful output"
+            "Empty agent assignment failed explicitly and was not counted as successful output"
                 .into()
         } else {
             "Subagent failure was missing or falsely reported as successful".into()

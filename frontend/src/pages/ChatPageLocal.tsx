@@ -44,7 +44,6 @@ import {
   settleAll,
   settleItem,
   collapseDuplicateFailures,
-  humanizeTool,
   toolNarrative,
   appendText,
   appendThinking,
@@ -54,6 +53,7 @@ import {
   settleAllSegments,
   resetTextSegments,
   reconcileTextSegments,
+  type ActivityKind,
   type ActivityGroup,
   type ActivityStatus,
   type ActivityTrace,
@@ -298,6 +298,7 @@ export function ChatPageLocal() {
           label: a.label,
           detail: a.detail,
           output: a.output,
+          subagentCallId: a.subagentCallId,
           status: a.status ?? 'active',
           startedAt: a.startedAt,
         }),
@@ -1307,10 +1308,11 @@ export function ChatPageLocal() {
             pushActivity({
               id: `subagent-${sub.call_id}`,
               kind: 'subagent',
-              label: `Delegating to ${humanizeTool(sub.role)}`,
+              label: sub.role || 'Agent task',
               detail: sub.message,
               subagentCallId: sub.call_id,
-              status: isTerminal ? (sub.status === 'completed' ? 'completed' : 'failed') : 'active',
+                output: sub.output,
+              status: sub.status === 'cancelled' ? 'cancelled' : sub.status === 'queued' ? 'queued' : isTerminal ? (sub.status === 'completed' ? 'completed' : 'failed') : 'active',
               startedAt: Date.now(),
             })
             setMessages((prev) =>
@@ -2405,6 +2407,10 @@ export function ChatPageLocal() {
                     onViewSubagent={(callId) => {
                       const sub = m.subagents?.[callId]
                       if (sub) setViewingSubagent({ callId, role: sub.role, status: sub.status, message: sub.message, retryable: sub.retryable, output: sub.output })
+                    else {
+                      const segment = (m.trace?.activities ?? []).find((s) => s.id === `subagent-${callId}`)
+                      if (segment) setViewingSubagent({ callId, role: segment.label, status: segment.status === 'active' ? 'running' : segment.status, message: segment.detail, output: typeof segment.output === 'string' ? segment.output : undefined })
+                    }
                     }}
                   />
                 ))}
@@ -2544,8 +2550,8 @@ export function ChatPageLocal() {
             onDelete={() => void deleteDoc(previewingDoc.name)}
           />
         )}
-        {viewingSubagent && (
-          <SubagentDetailModal sub={viewingSubagent} onClose={() => setViewingSubagent(null)} />
+        {viewingSubagent && messages.some((m) => Boolean(m.subagents?.[viewingSubagent.callId]) || m.trace?.activities?.some((a) => a.id === `subagent-${viewingSubagent.callId}`)) && (
+          <SubagentDetailModal sub={{ ...viewingSubagent, ...(messages.flatMap((m) => m.subagents?.[viewingSubagent.callId] ? [m.subagents[viewingSubagent.callId]] : [])[0] ?? {}) }} onClose={() => setViewingSubagent(null)} />
         )}
         {showMigration && (
           <MigrationModal
@@ -2692,6 +2698,7 @@ function restoredGroups(m: ViewMessage): import('../lib/activity').ActivityGroup
 }
 
 function _restoredGroupsCompute(m: ViewMessage): import('../lib/activity').ActivityGroup[] {
+  if (m.trace?.activities?.length) return groupTrace({ items: m.trace.activities.map((a) => ({ ...a, kind: a.kind as ActivityKind, status: a.status as ActivityStatus, output: typeof a.output === 'string' ? a.output : undefined, subagentCallId: a.kind === 'subagent' && a.id.startsWith('subagent-') ? a.id.slice(9) : undefined })), groups: [] })
   const items = (m.toolActivity ?? []).map((t) => ({
     id: String(t.id),
     kind: 'tool' as const,

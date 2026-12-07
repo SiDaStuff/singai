@@ -2,9 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, fireEvent } from '@testing-library/react'
 import { Composer } from '../Composer'
 
-// The model dropdown is now a combined panel: Auto variant (auto/strong/fast)
-// with explainers, effort (Low/Med/High/Ultra), and the model list. Selecting a
-// variant / effort persists it and passes it through on send.
+// The model panel offers model selection and effort. Routing stays automatic.
 const models = [
   { id: 1, display_name: 'auto', full_id: 'auto', input_modalities: ['text'] as string[] },
 ]
@@ -36,16 +34,15 @@ function openPanel() {
 describe('Composer model panel (variant + effort + model)', () => {
   beforeEach(() => vi.clearAllMocks())
 
-  it('exposes the three Auto variants with explainers', async () => {
+  it('offers one Auto choice without routing variants', () => {
+    localStorage.setItem('singai:autovariant', 'strong')
     renderComposer(() => {})
     openPanel()
-    expect(screen.getByTestId('variant-auto')).toBeInTheDocument()
-    expect(screen.getByTestId('variant-strong')).toBeInTheDocument()
-    expect(screen.getByTestId('variant-fast')).toBeInTheDocument()
-    // Explainers describe what each variant prioritises.
-    expect(screen.getByText(/balances speed, strength and reliability/i)).toBeInTheDocument()
-    expect(screen.getByText(/prioritizes quality & capability/i)).toBeInTheDocument()
-    expect(screen.getByText(/prioritizes speed and reliability/i)).toBeInTheDocument()
+    expect(screen.queryByTestId('variant-auto')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('variant-strong')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('variant-fast')).not.toBeInTheDocument()
+    expect(screen.getByTestId('model-select-toggle')).toHaveTextContent('Auto')
+    localStorage.removeItem('singai:autovariant')
   })
 
   it('exposes the four effort modes inside the panel', async () => {
@@ -69,22 +66,21 @@ describe('Composer model panel (variant + effort + model)', () => {
     const onSend = vi.fn()
     renderComposer(onSend)
 
-    // Pick Strong variant + High effort, then send.
+    // The coordinator routes automatically; effort remains a user choice.
     openPanel()
-    fireEvent.click(screen.getByTestId('variant-strong'))
     fireEvent.click(screen.getByTestId('effort-high'))
     // Close the panel before sending.
     fireEvent.click(screen.getByTestId('model-select-toggle'))
     await typeAndSubmit('analyse this deeply')
-    expect(onSend).toHaveBeenLastCalledWith('analyse this deeply', 'high', 'strong', undefined)
+    expect(onSend).toHaveBeenLastCalledWith('analyse this deeply', 'high', 'auto', undefined)
   })
 
-  it('shows the active variant + effort in the trigger label', async () => {
-    renderComposer(() => {})
-    openPanel()
-    fireEvent.click(screen.getByTestId('variant-fast'))
-    fireEvent.click(screen.getByTestId('model-select-toggle'))
-    // Trigger label reflects the Auto Fast variant.
-    expect(screen.getByTestId('model-select-toggle')).toHaveTextContent(/Auto · Fast/i)
+  it('ignores a saved legacy variant when sending', async () => {
+    localStorage.setItem('singai:autovariant', 'fast')
+    const onSend = vi.fn()
+    renderComposer(onSend)
+    await typeAndSubmit('hello')
+    expect(onSend).toHaveBeenCalledWith('hello', 'low', 'auto', undefined)
+    localStorage.removeItem('singai:autovariant')
   })
 })

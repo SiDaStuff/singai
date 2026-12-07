@@ -274,6 +274,32 @@ describe('createCoalescedPersist', () => {
     expect(p.lastPersisted).toBe('recovered')
   })
 
+  it('rejects every coalesced flush covered by a failed write', async () => {
+    let releaseFirst!: () => void
+    const failure = new Error('quota exceeded')
+    const written: string[] = []
+    const p = createCoalescedPersist((content) => {
+      written.push(content)
+      if (content === 'first') return new Promise<void>((resolve) => { releaseFirst = resolve })
+      return Promise.reject(failure)
+    })
+
+    const first = p.flush('first')
+    const skipped = p.flush('skipped')
+    const latest = p.flush('latest')
+    const settled = Promise.allSettled([first, skipped, latest])
+    releaseFirst()
+
+    expect(await settled).toEqual([
+      { status: 'fulfilled', value: undefined },
+      { status: 'rejected', reason: failure },
+      { status: 'rejected', reason: failure },
+    ])
+    expect(written).toEqual(['first', 'latest'])
+    expect(p.lastPersisted).toBe('first')
+    expect(p.dirty()).toBe(false)
+  })
+
   it('a rejected write does not permanently stick the queue', async () => {
     const p = createCoalescedPersist(async () => {
       throw new Error('db closed')

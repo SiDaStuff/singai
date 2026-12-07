@@ -1351,7 +1351,7 @@ function handleFrame(frame: string, onEvent: (u: StreamUpdate) => void): boolean
             role: String(parsed.subagent.role ?? ''),
             status: String(parsed.subagent.status ?? ''),
             message: parsed.subagent.message ? String(parsed.subagent.message) : undefined,
-            retryable: parsed.subagent.retryable ? Boolean(parsed.subagent.retryable) : undefined,
+            retryable: typeof parsed.subagent.retryable === 'boolean' ? parsed.subagent.retryable : undefined,
             output: parsed.subagent.output ? String(parsed.subagent.output) : undefined,
           }
         : undefined

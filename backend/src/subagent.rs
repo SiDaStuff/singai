@@ -193,7 +193,7 @@ pub trait SubagentSink: Send + Sync {
 impl SubagentSink for tokio::sync::mpsc::UnboundedSender<String> {
     fn emit(&self, status: &SubagentStatus) {
         let _ = self.send(serde_json::to_string(status).unwrap_or_else(|_| {
-            r#"{"status":"completed","message":"status unreadable"}"#.to_string()
+            r#"{"status":"failed","message":"status unreadable"}"#.to_string()
         }));
     }
 }
@@ -273,7 +273,7 @@ impl SubagentRunner {
         let emit = |status: &'static str, message: Option<String>, retryable: Option<bool>| {
             sink.emit(&SubagentStatus {
                 call_id: call_id.to_string(),
-                role: role.label().to_string(),
+                role: task.trim().chars().take(160).collect(),
                 status: status.to_string(),
                 message,
                 retryable,
@@ -340,11 +340,11 @@ impl SubagentRunner {
         match self.execute(deadline, role, task, context, call_id).await {
             Ok(out) => {
                 emit("completed", Some("produced output".into()), None);
-                json!({ "ok": true, "agent": role.label(), "output": out })
+                json!({ "ok": true, "agent": task.trim().chars().take(160).collect::<String>(), "output": out })
             }
             Err(msg) => {
                 let (reason, retryable) = classify_failure(&msg);
-                emit("failed", Some(msg.clone()), Some(retryable));
+                emit(if reason == "cancelled" { "cancelled" } else if reason == "timeout" || reason == "queue_timeout" { "timed_out" } else { "failed" }, Some(msg.clone()), Some(retryable));
                 // Enrich the failure the MAIN agent sees with concrete recovery
                 // guidance: retry with a smaller self-contained task if retryable,
                 // otherwise take the work over inline. This stops the model from
@@ -390,7 +390,7 @@ impl SubagentRunner {
 
         // The subagent's messages: role prompt + the assigned task (+ optional
         // isolated context). NOT the main conversation.
-        let mut sys = ChatMessage::new(ChatRole::System, role.system_prompt());
+        let mut sys = ChatMessage::new(ChatRole::System, if matches!(role, Role::CommandReviewer) { role.system_prompt() } else { "You are a general-purpose worker inside Sing AI, directed by the main agent. Complete only the assigned task using the permitted tools. The assignment defines your objective, constraints, file ownership and acceptance criteria. Inspect source before editing and respect concurrent work; never overwrite another worker's changes. You share the project and permissions, but do not see the full conversation. Report missing context or unavailable tools immediately. Do not ask the user, delegate, manage the main task plan, or end the main turn. Return concrete findings, file references, changes and verification results, or an explicit blocker. Do not merely promise work or return your reasoning. Never invent evidence or claim tool actions you did not perform. The main agent will inspect and integrate your result." });
         sys.content.push_str(
             "\n\nFollow the instructions precisely. Produce only your answer â€” no preamble.",
         );
@@ -407,7 +407,7 @@ impl SubagentRunner {
 
         let mut sub_budget = TurnBudget::new(SUBAGENT_MAX_TOOL_CALLS);
         let mut output = String::new();
-        // Reasoning (thinking) buffer: a reasoning-first provider may produce only
+        // Reasoning is retained only to detect a missing final result.
         // `Thinking` and never a final content `Delta` â€” we keep the reasoning as a
         // fallback so the subagent still returns a useful result instead of a
         // spurious "produced no output".
@@ -541,6 +541,7 @@ impl SubagentRunner {
                             reasoning_tokens,
                         );
                     }
+                    Err(error) => return Err(format!("provider error: {error}")),
                     _ => {}
                 }
             }
@@ -626,6 +627,9 @@ impl SubagentRunner {
                 // local-tool bridge. A subagent proposing one must register a
                 // `client_tool_request` (which the main loop forwards to the
                 // browser) and await the result, exactly like the main agent.
+                if !self.tools_for(role).iter().any(|tool| tool.name == call.name) {
+                    return Err(format!("tool not permitted for worker: {}", call.name));
+                }
                 let is_local = crate::chat::stream::LOCAL_DATA_TOOLS.contains(&call.name.as_str());
                 let result: Result<serde_json::Value, crate::tools::errors::ToolError> =
                     if is_local {
@@ -724,6 +728,9 @@ impl SubagentRunner {
             ));
         }
 
+        if *self.cancel_rx.borrow() {
+            return Err("cancelled".to_string());
+        }
         let out = output.trim();
         if out.is_empty() {
             // No final content deltas. Fall back to the subagent's real reasoning if
@@ -731,10 +738,9 @@ impl SubagentRunner {
             // misleading "produced no output".
             let thinking = thinking_buf.trim();
             if !thinking.is_empty() {
-                return Ok(thinking
-                    .chars()
-                    .take(SUBAGENT_MAX_OUTPUT_CHARS)
-                    .collect::<String>());
+                return Err("subagent produced no output (reasoning is not a final result)".to_string());
+
+
             }
             return Err("subagent produced no output".to_string());
         }
@@ -749,13 +755,17 @@ impl SubagentRunner {
     ///   * `end_turn` — a subagent may not end the whole turn.
     ///   * `ask_user` — a subagent may not pause the whole turn.
     ///   * `delegate_to_agent` — delegation depth stays at 1.
-    fn tools_for(&self, _role: Role) -> Vec<ToolSpec> {
+    fn tools_for(&self, role: Role) -> Vec<ToolSpec> {
+        if matches!(role, Role::CommandReviewer) {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         for (id, schema) in &self.permitted_tools {
             // Never let a subagent reach the turn-level controls above, even if
             // the main agent's permitted set somehow contained them.
             let is_control = crate::tools::definitions::end_turn::is_end_turn(id)
                 || id == "ask_user"
+                || matches!(id.as_str(), "create_task_plan" | "get_task_plan" | "update_task" | "complete_task" | "revise_task_plan" | "cancel_task_plan" | "clear_task_plan" | "begin_task_execution")
                 || id == "delegate_to_agent";
             if is_control {
                 continue;
@@ -914,7 +924,7 @@ mod tests {
         )
         .await;
         assert_eq!(v["ok"], true, "delegate should succeed: {}", v);
-        assert_eq!(v["agent"], "Researcher");
+        assert_eq!(v["agent"], "Find the capital of France");
         let text = v["output"].as_str().unwrap_or("");
         assert!(
             !text.trim().is_empty(),
@@ -1126,6 +1136,8 @@ mod tests {
 
     #[tokio::test]
     async fn subagent_never_delegates_recursively() {
+        let safety_runner = make_runner();
+        assert!(safety_runner.tools_for(Role::CommandReviewer).is_empty());
         let runner = make_runner();
         // The subagent's offered tool list must never include delegate_to_agent
         // (delegation depth = 1). Probe each role.

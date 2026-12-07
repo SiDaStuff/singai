@@ -122,7 +122,7 @@ export function Sidebar({
       )}
 
       <aside
-        className={`fixed inset-y-0 left-0 z-40 flex w-72 flex-col bg-surface-1 transition-transform duration-200 lg:static lg:translate-x-0 pt-[var(--safe-top)] lg:pt-0 ${
+        className={`fixed inset-y-0 left-0 z-40 flex w-[min(22rem,calc(100vw-3rem))] flex-col bg-surface-1 transition-transform duration-200 lg:static lg:w-72 lg:translate-x-0 pt-[var(--safe-top)] pb-[var(--safe-bottom)] lg:py-0 ${
           open ? 'translate-x-0' : '-translate-x-full'
         }`}
       >
@@ -181,7 +181,7 @@ export function Sidebar({
             filtered.map((c) => (
               <div
                 key={c.id}
-                className={`group flex cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-sm ${
+                className={`group flex cursor-pointer flex-wrap items-center gap-2 rounded-lg px-2.5 py-2 text-sm lg:flex-nowrap ${
                   c.pinned ? 'bg-brand-500/10 text-ink-900' : ''
                 } ${c.id === activeId ? 'bg-surface-2 text-ink-900' : 'text-ink-700 hover:bg-surface-2/60'}`}
                 onClick={() => {
@@ -212,7 +212,7 @@ export function Sidebar({
                     (opacity-0 group-hover:opacity-100) made them undiscoverable on
                     touch devices (Android has no hover). Icon-only + a slightly
                     muted tone keeps the row readable without hiding the controls. */}
-                <div className="flex shrink-0 items-center gap-0.5">
+                <div className="flex w-full shrink-0 items-center justify-end gap-1 [&>button]:flex [&>button]:h-12 [&>button]:w-12 [&>button]:items-center [&>button]:justify-center lg:w-auto lg:gap-0.5 lg:[&>button]:h-auto lg:[&>button]:w-auto">
                   {onPin && (
                     <button
                       onClick={(e) => {
