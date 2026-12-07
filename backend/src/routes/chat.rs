@@ -1121,9 +1121,22 @@ async fn stream_chat(
     Ok(response)
 }
 
-// ---------------------------------------------------------------------------
-// Stateless inference (local-first conversations)
-// ---------------------------------------------------------------------------
+/// Stateless inference (local-first conversations)
+/// ---------------------------------------------------------------------------
+/// Stable 64-bit key for a stateless (local-first) conversation, derived from
+/// the client's UUID. FNV-1a; used purely as a namespace for embedding chunks
+/// so indexing and `search_attachments` correlate within one (user, chat).
+/// It is never stored or exposed as the conversation id.
+fn stateless_conversation_key(conversation_id: &str) -> i64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in conversation_id.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    // Fold to i64 range deterministically (never return a derive-able 0/1 clash
+    // with a real row id is irrelevant here since stateless turns never persist).
+    (h ^ (h >> 32)) as i64
+}
 #[derive(Deserialize)]
 struct ContextMsg {
     role: String,
@@ -1262,16 +1275,37 @@ async fn infer_chat(
     )
     .map_err(ApiError::bad_request)?;
 
-    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
-
     // conversation_id is a client UUID; the stateless path treats it as opaque
     // correlation only (never persisted).
     if body.conversation_id.len() > 128 {
         return Err(ApiError::bad_request("conversation id too long"));
     }
 
+    // Stable per-conversation key derived from the client UUID (FNV-1a 64-bit),
+    // so the stateless path's indexing and the `search_attachments` tool share
+    // one namespace per (user, conversation) without storing the raw UUID.
+    let stateless_cid = stateless_conversation_key(&body.conversation_id);
+
+    // When the admin enabled the embedding pipeline, index the turn's attached
+    // documents (extract -> chunk -> embed -> store) so the `search_attachments`
+    // tool can answer questions about them. Bounded by the upload semaphore the
+    // turn already holds; failures are logged and never fail the chat turn.
+    if !attachments.is_empty() {
+        let _ = crate::embedding::index_attachments(
+            &state.db,
+            &state.config,
+            &crate::embedding::http_client(),
+            user.id,
+            stateless_cid,
+            &attachments,
+        )
+        .await;
+    }
+
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+
     let req = GenerateRequest {
-        conversation_id: 0, // unused for storage in stateless mode
+        conversation_id: stateless_cid,
         model: internal_model,
         requested_model: body.model.clone(),
         auto_routed,
