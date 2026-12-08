@@ -143,7 +143,7 @@ export function SettingsModal({
         <button onClick={onClose} aria-label="Close settings" className="flex h-10 w-10 items-center justify-center rounded-xl text-ink-400 hover:bg-surface-2" data-testid="settings-close"><X size={20} /></button>
       </header>
 
-      <div className="flex min-h-0 flex-1">
+      <div className="flex min-h-0 flex-1 flex-wrap">
         <nav className="hidden w-60 shrink-0 border-r border-surface-3 py-3 pr-2 pl-3 sm:block" aria-label="Settings sections">
           {SECTIONS.map((s) => {
             const Icon = s.icon
@@ -158,7 +158,7 @@ export function SettingsModal({
           })}
         </nav>
 
-        <div className="flex overflow-x-auto border-b border-surface-3 bg-surface-1 sm:hidden">
+        <div className="flex w-full shrink-0 overflow-x-auto border-b border-surface-3 bg-surface-1 sm:hidden">
           {SECTIONS.map((s) => (
             <button key={s.id} type="button" onClick={() => setSection(s.id)}
               className={`shrink-0 px-3 py-2 text-xs ${section === s.id ? 'border-b-2 border-brand-600 font-medium text-brand-700' : 'text-ink-500'}`}>{s.label}</button>

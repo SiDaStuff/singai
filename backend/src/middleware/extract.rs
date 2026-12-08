@@ -68,6 +68,35 @@ impl FromRequestParts<AppState> for AuthUser {
     }
 }
 
+/// Extractor mirroring [`AuthUser`] but additionally **enforces** that the
+/// authenticated account has verified its email address. Used on the paid/agent
+/// feature endpoints (chat, tool execution) so an unverified account cannot spend
+/// credits or drive agents — it must verify first. Account-management endpoints
+/// (auth, profile, `/me`, verify, reset) deliberately stay on plain [`AuthUser`]
+/// so a user can always reach the flows that let them verify.
+pub struct VerifiedUser(pub User);
+
+#[async_trait]
+impl FromRequestParts<AppState> for VerifiedUser {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let AuthUser(user) = AuthUser::from_request_parts(parts, state).await?;
+        if user.email_verified_at.is_none() {
+            return Err(ApiError::new(
+                axum::http::StatusCode::FORBIDDEN,
+                "email_not_verified",
+                "Verify your email address before using this feature. Check your inbox for the \
+                 verification link, or request a new one.",
+            ));
+        }
+        Ok(VerifiedUser(user))
+    }
+}
+
 /// Extractor that authenticates a request OR resolves to a guest (None).
 /// Used by endpoints that show different content for logged-in vs logged-out
 /// users (e.g. `/me` behavior) without hard-failing.

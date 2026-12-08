@@ -24,6 +24,10 @@ type AuthState = {
   completeOnboarding: (personality: string, personalizationEnabled: boolean) => Promise<User>
   logout: () => Promise<void>
   refresh: () => Promise<void>
+  /** Resend the email-verification link for the signed-in account. */
+  resendVerification: () => Promise<void>
+  /** Mark the signed-in account's email as verified (called after verify-email). */
+  markVerified: () => Promise<void>
 }
 
 const AuthContext = createContext<AuthState | null>(null)
@@ -143,6 +147,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, [commitUser])
 
+  const resendVerification = useCallback(async () => {
+    const email = readCachedUser()?.email
+    if (!email) return
+    await authApi.resendVerification(email)
+  }, [])
+
+  const markVerified = useCallback(async () => {
+    await refresh()
+  }, [refresh])
+
   const value = useMemo(
     () => ({
       user,
@@ -154,6 +168,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       completeOnboarding,
       logout,
       refresh,
+      resendVerification,
+      markVerified,
     }),
     [
       user,
@@ -165,6 +181,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       completeOnboarding,
       logout,
       refresh,
+      resendVerification,
+      markVerified,
     ],
   )
 

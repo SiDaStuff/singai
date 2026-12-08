@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::errors::ApiError;
-use crate::middleware::AuthUser;
+use crate::middleware::VerifiedUser;
 use crate::tools::executor::run_tool_call;
 use crate::tools::registry::{ToolContext, TurnBudget};
 use crate::AppState;
@@ -37,7 +37,7 @@ struct ExecuteToolReq {
 /// returns only permitted tools. Admins get everything for the dashboard.
 async fn list_tools_for_user_or_admin(
     State(state): State<AppState>,
-    AuthUser(user): AuthUser,
+    VerifiedUser(user): VerifiedUser,
 ) -> Result<Json<Value>, ApiError> {
     let ctx = ToolContext::new(state.db.clone(), state.config.clone(), user.id, 0);
     let schemas = crate::tools::executor::permitted_schemas(&state.tools, &ctx).await;
@@ -48,7 +48,7 @@ async fn list_tools_for_user_or_admin(
 
 async fn execute_tool(
     State(state): State<AppState>,
-    AuthUser(user): AuthUser,
+    VerifiedUser(user): VerifiedUser,
     Json(body): Json<ExecuteToolReq>,
 ) -> Result<Json<Value>, ApiError> {
     let conversation_id = body.conversation_id.unwrap_or(0);

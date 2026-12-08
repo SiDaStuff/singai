@@ -49,7 +49,7 @@ export const DEFAULT_CHAT_UI: ChatUiPreferences = {
   showTypingIndicator: true,
   darkCodeBlocks: false,
   messageSeparators: false,
-  alignUserRight: false,
+  alignUserRight: true,
   collapseLongResponses: false,
   enterToSend: true,
   openNewChatOnStart: false,

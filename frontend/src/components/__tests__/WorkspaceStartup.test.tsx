@@ -4,9 +4,15 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 const state = vi.hoisted(() => ({ chatLoads: 0, adminLoads: 0, loading: false }))
 vi.mock('../../../../workspace/src/lib/auth', () => ({
   AuthProvider: ({ children }: { children: React.ReactNode }) => children,
-  useAuth: () => ({ loading: state.loading, user: { id: 1, username: 'test', onboarding_completed: true } }),
+  useAuth: () => ({
+    loading: state.loading,
+    user: { id: 1, username: 'test', onboarding_completed: true, email_verified: true },
+  }),
 }))
-vi.mock('../../../../workspace/src/lib/theme', () => ({ ThemeProvider: ({ children }: { children: React.ReactNode }) => children }))
+vi.mock('../../../../workspace/src/lib/theme', () => ({
+  ThemeProvider: ({ children }: { children: React.ReactNode }) => children,
+  useTheme: () => ({ theme: 'light', toggle: () => {} }),
+}))
 vi.mock('../../../../workspace/src/lib/toast', () => ({ ToastProvider: ({ children }: { children: React.ReactNode }) => children }))
 vi.mock('../../../../workspace/src/lib/confirm', () => ({ ConfirmProvider: ({ children }: { children: React.ReactNode }) => children }))
 vi.mock('../../../../workspace/src/pages/ChatPageLocal', () => {

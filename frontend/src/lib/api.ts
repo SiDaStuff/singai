@@ -306,6 +306,36 @@ export const authApi = {
   async logout(): Promise<void> {
     await request('/auth/logout', { method: 'POST' })
   },
+  /** Verify an email address with a token from the emailed link. */
+  async verifyEmail(token: string): Promise<void> {
+    await request('/auth/verify-email', {
+      method: 'POST',
+      body: JSON.stringify({ token }),
+    })
+  },
+  /** (Re)send the verification link to an email address. Anti-enumeration: always
+   *  succeeds, whether or not the account exists. */
+  async resendVerification(email: string): Promise<void> {
+    await request('/auth/resend-verification', {
+      method: 'POST',
+      body: JSON.stringify({ email }),
+    })
+  },
+  /** Request a password-reset link for an email address. Anti-enumeration: always
+   *  succeeds, whether or not the account exists. */
+  async requestPasswordReset(email: string): Promise<void> {
+    await request('/auth/request-password-reset', {
+      method: 'POST',
+      body: JSON.stringify({ email }),
+    })
+  },
+  /** Set a new password using a token from the emailed reset link. */
+  async resetPassword(token: string, password: string): Promise<void> {
+    await request('/auth/reset-password', {
+      method: 'POST',
+      body: JSON.stringify({ token, password }),
+    })
+  },
 }
 
 // ----------------------------------------------------------------------

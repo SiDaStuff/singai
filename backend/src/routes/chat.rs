@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::chat::service::{ChatService, Conversation, Message};
 use crate::chat::stream::{GenerateRequest, Generator};
 use crate::errors::ApiError;
-use crate::middleware::AuthUser;
+use crate::middleware::{AuthUser, VerifiedUser};
 use crate::models;
 use crate::AppState;
 
@@ -949,7 +949,7 @@ fn priority_order<'a>(
 /// The streaming chat endpoint (SSE).
 async fn stream_chat(
     State(state): State<AppState>,
-    AuthUser(user): AuthUser,
+    VerifiedUser(user): VerifiedUser,
     Json(body): Json<StreamChatReq>,
 ) -> Result<Response, ApiError> {
     // The frontend sends a user-facing model name (e.g. `auto`); resolve it to
@@ -1169,7 +1169,7 @@ struct InferChatReq {
 /// conversation or message record, and never logs the content.
 async fn infer_chat(
     State(state): State<AppState>,
-    AuthUser(user): AuthUser,
+    VerifiedUser(user): VerifiedUser,
     Json(body): Json<InferChatReq>,
 ) -> Result<Response, ApiError> {
     // Validate context (roles + bounded size) BEFORE allocating.

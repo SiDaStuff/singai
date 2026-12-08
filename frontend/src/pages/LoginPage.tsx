@@ -52,6 +52,11 @@ export function LoginPage({ onDone }: { onDone: () => void }) {
             placeholder="••••••••"
           />
         </Field>
+        <div className="text-right">
+          <a href="#/forgot-password" className="text-xs text-brand-600 hover:underline">
+            Forgot password?
+          </a>
+        </div>
         <button
           type="submit"
           disabled={busy}

@@ -153,7 +153,42 @@ impl TestServer {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
+        // Email verification is now REQUIRED for chat/agent features. Registration
+        // no longer grants feature access, so the suite's shared helper marks the
+        // account verified here, exactly as clicking the emailed verification link
+        // would. (The unverified→403 path is covered explicitly by
+        // `unverified_user_blocked_from_chat`.)
+        sqlx::query("UPDATE users SET email_verified_at = ?, updated_at = ? WHERE email = ?")
+            .bind(now_unix())
+            .bind(now_unix())
+            .bind(&email)
+            .execute(&self.state.db)
+            .await
+            .unwrap();
+
         // Extract the session cookie value.
+        for (name, value) in resp.headers() {
+            if name == "set-cookie" {
+                let s = value.to_str().unwrap();
+                if let Some(rest) = s.strip_prefix("sing_session=") {
+                    return rest.split(';').next().unwrap().to_string();
+                }
+            }
+        }
+        panic!("no session cookie in login response");
+    }
+
+    /// Login an EXISTING account and return the raw session token (no side effects
+    /// beyond the session the login itself creates).
+    async fn login_token(&self, email: &str, pass: &str) -> String {
+        let resp = self
+            .client
+            .post(format!("{}/api/auth/login", self.base))
+            .json(&serde_json::json!({ "email": email, "password": pass }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
         for (name, value) in resp.headers() {
             if name == "set-cookie" {
                 let s = value.to_str().unwrap();
@@ -968,6 +1003,100 @@ async fn email_verification_flow() {
 
     let user = svc.user_for_session_by_id(user.id).await.unwrap();
     assert!(user.email_verified_at.is_some());
+}
+
+/// HARD REQUIRE: an account that has not verified its email must be blocked from
+/// chat + tool execution with a distinct 403 (`email_not_verified`), while still
+/// being able to call `/api/auth/me` and resend verification.
+#[tokio::test]
+async fn unverified_user_blocked_from_chat_and_tools() {
+    let srv = TestServer::new().await;
+    let svc = auth::service::AuthService::new(
+        srv.state.db.clone(),
+        srv.state.config.clone(),
+        srv.state.email.clone(),
+    );
+    let user = svc
+        .register("unverified", "unverified@test.dev", "correct-horse-battery9")
+        .await
+        .unwrap();
+    assert!(user.email_verified_at.is_none());
+
+    // Login to get a working session for the unverified account.
+    let token = srv
+        .login_token("unverified@test.dev", "correct-horse-battery9")
+        .await;
+
+    // Chat inference is blocked.
+    {
+        let (status, body) = srv
+            .json(
+                reqwest::Method::POST,
+                "/api/chat/infer",
+                Some(&token),
+                Some(serde_json::json!({
+                    "conversation_id": "test-conv",
+                    "model": "auto",
+                    "content": "hi",
+                    "context": []
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["error"]["code"], "email_not_verified");
+    }
+
+    // Streaming chat is blocked.
+    {
+        let resp = srv
+            .client
+            .post(format!("{}/api/chat/stream", srv.base))
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({
+                "model": "auto",
+                "content": "hi",
+                "attachments": []
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    // Tool execution is blocked.
+    {
+        let (status, body) = srv
+            .json(
+                reqwest::Method::POST,
+                "/api/tools/execute",
+                Some(&token),
+                Some(serde_json::json!({
+                    "tool_id": "example_tool",
+                    "arguments": {}
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["error"]["code"], "email_not_verified");
+    }
+
+    // Account-management flows remain reachable: /me works, and resend succeeds.
+    {
+        let (status, me) = srv
+            .json(reqwest::Method::GET, "/api/auth/me", Some(&token), None)
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(me["user"]["email_verified"], false);
+        let (status, _) = srv
+            .json(
+                reqwest::Method::POST,
+                "/api/auth/resend-verification",
+                None,
+                Some(serde_json::json!({ "email": "unverified@test.dev" })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+    }
 }
 
 // --------------------------------------------------------------------------

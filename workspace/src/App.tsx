@@ -4,6 +4,7 @@ import { ThemeProvider } from './lib/theme'
 import { ToastProvider } from './lib/toast'
 import { ConfirmProvider } from './lib/confirm'
 import { LOCAL_CHAT_ENABLED } from './lib/localFlags'
+import { VerifyPrompt } from './components/VerifyPrompt'
 
 // Load only the selected screen, not admin, onboarding, both chat engines and
 // their Markdown/math dependencies before auth can even start.
@@ -16,6 +17,9 @@ const AdminPage = lazy(() => import('./pages/AdminPage').then((m) => ({ default:
 const TermsPage = lazy(() => import('./pages/TermsPage').then((m) => ({ default: m.TermsPage })))
 const PrivacyPage = lazy(() => import('./pages/PrivacyPage').then((m) => ({ default: m.PrivacyPage })))
 const SupportPage = lazy(() => import('./pages/SupportPage').then((m) => ({ default: m.SupportPage })))
+const ForgotPasswordPage = lazy(() => import('./pages/ForgotPasswordPage').then((m) => ({ default: m.ForgotPasswordPage })))
+const ResetPasswordPage = lazy(() => import('./pages/ResetPasswordPage').then((m) => ({ default: m.ResetPasswordPage })))
+const VerifyEmailPage = lazy(() => import('./pages/VerifyEmailPage').then((m) => ({ default: m.VerifyEmailPage })))
 const UsernamePromptModal = lazy(() => import('./components/UsernamePromptModal').then((m) => ({ default: m.UsernamePromptModal })))
 const OnboardingFlow = lazy(() => import('./components/OnboardingFlow').then((m) => ({ default: m.OnboardingFlow })))
 
@@ -47,6 +51,11 @@ function Screens() {
   if (route === 'privacy') return <PrivacyPage />
   if (route === 'support') return <SupportPage />
   if (route === 'home') return <HomePage />
+  // Password-recovery and email-verification flows are public: the emailed token
+  // authenticates the action, so a signed-out user can complete them.
+  if (route === 'forgot-password') return <ForgotPasswordPage />
+  if (route === 'reset-password') return <ResetPasswordPage />
+  if (route === 'verify-email') return <VerifyEmailPage />
 
   // Unauthenticated visitors land on the public HomePage by default;
   // explicit #/login and #/register open the auth screens.
@@ -67,6 +76,18 @@ function Screens() {
       <>
         {needsUsername && <UsernamePromptModal />}
         <OnboardingFlow />
+      </>
+    )
+  }
+
+  // Email verification is REQUIRED before chat/agent features (the backend
+  // enforces this). Show a friendly verify prompt instead of the chat until the
+  // account's email is confirmed. Admins keep their dashboard.
+  if (!user.email_verified && route !== 'admin') {
+    return (
+      <>
+        {needsUsername && <UsernamePromptModal />}
+        <VerifyPrompt />
       </>
     )
   }

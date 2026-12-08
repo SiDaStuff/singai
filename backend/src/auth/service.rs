@@ -246,6 +246,15 @@ impl AuthService {
             tracing::warn!(error = %e, user_id, "could not apply default credit allowance");
         }
 
+        // Email verification is REQUIRED before an account can use chat/agent
+        // features (see VerifiedUser). Send the verification email immediately so
+        // the new account gets its prompt in the same flow. Best-effort: build the
+        // token + row, then hand it to the email sender; a send failure must not
+        // roll back the just-created account.
+        if let Err(e) = self.send_verification(user_id).await {
+            tracing::warn!(error = %e, user_id, "could not send initial verification email");
+        }
+
         let user = User {
             id: user_id,
             name: username.clone(),
