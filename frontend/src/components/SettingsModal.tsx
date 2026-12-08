@@ -148,8 +148,8 @@ export function SettingsModal({
         </button>
       </header>
 
-      <div className="flex min-h-0 flex-1 flex-wrap">
-        {/* Left nav */}
+      <div className="flex min-h-0 flex-1 flex-col sm:flex-row">
+        {/* Left nav — desktop only */}
         <nav className="hidden w-60 shrink-0 border-r border-surface-3 py-3 pr-2 pl-3 sm:block" aria-label="Settings sections">
           {SECTIONS.map((s) => {
             const Icon = s.icon
@@ -171,8 +171,8 @@ export function SettingsModal({
           })}
         </nav>
 
-        {/* Mobile section tabs */}
-        <div className="flex w-full shrink-0 overflow-x-auto border-b border-surface-3 bg-surface-1 sm:hidden">
+        {/* Mobile section tabs — full-width horizontal scroller above content */}
+        <div className="flex shrink-0 overflow-x-auto border-b border-surface-3 bg-surface-1 sm:hidden">
           {SECTIONS.map((s) => (
             <button
               key={s.id}

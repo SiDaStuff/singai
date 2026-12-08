@@ -516,8 +516,23 @@ impl AuthService {
             .send(super::email::OutgoingEmail {
                 to: user.email,
                 subject: "Verify your Sing AI account".into(),
-                text_body: format!("Click to verify your email: {link}"),
-                html_body: format!("<a href=\"{link}\">Verify email</a>"),
+                text_body: format!(
+                    "Welcome to Sing AI!\n\n\
+                     Verify your email address to start using chat and agent features:\n\n\
+                     {link}\n\n\
+                     This link expires in 24 hours. If you didn't create a Sing AI account, \
+                     you can safely ignore this email.\n\n\
+                     — Sing AI"
+                ),
+                html_body: email_html(
+                    "Verify your email",
+                    "You're almost in. Click the button below to confirm your email address \
+                     and unlock chat and agent features.",
+                    &link,
+                    "Verify email address",
+                    "This link expires in 24 hours. If you didn't create a Sing AI account, \
+                     you can safely ignore this email.",
+                ),
             })
             .await
             .map_err(|_| ApiError::internal())?;
@@ -604,8 +619,22 @@ impl AuthService {
             .send(super::email::OutgoingEmail {
                 to: user.email,
                 subject: "Reset your Sing AI password".into(),
-                text_body: format!("Click to reset your password (expires in 1 hour): {link}"),
-                html_body: format!("<a href=\"{link}\">Reset password</a>"),
+                text_body: format!(
+                    "We received a request to reset the password for your Sing AI account.\n\n\
+                     Reset your password:\n\n\
+                     {link}\n\n\
+                     This link expires in 1 hour. If you didn't request a password reset, \
+                     you can safely ignore this email — your password won't change.\n\n\
+                     — Sing AI"
+                ),
+                html_body: email_html(
+                    "Reset your password",
+                    "We received a request to reset the password for your Sing AI account.",
+                    &link,
+                    "Reset password",
+                    "This link expires in 1 hour. If you didn't request a password reset, \
+                     you can safely ignore this email — your password won't change.",
+                ),
             })
             .await
             .map_err(|_| ApiError::internal())?;
@@ -775,6 +804,82 @@ fn validate_username(username: &str) -> Result<String, ApiError> {
 
 fn password_valid(password: &str) -> bool {
     password::valid_password_length(password.chars().count())
+}
+
+/// Build a simple, well-structured HTML email body. All styling is inline so
+/// it renders correctly across email clients (Gmail, Outlook, Apple Mail, etc.).
+/// Accepts a title, a short body paragraph, a CTA link + label, and an optional
+/// footer note (expires notice / ignore note).
+fn email_html(title: &str, body: &str, cta_url: &str, cta_label: &str, footer_note: &str) -> String {
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>{title}</title>
+</head>
+<body style="margin:0;padding:0;background-color:#f4f4f5;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;">
+  <table width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:#f4f4f5;padding:40px 16px;">
+    <tr>
+      <td align="center">
+        <table width="100%" style="max-width:520px;background-color:#ffffff;border-radius:12px;overflow:hidden;box-shadow:0 1px 4px rgba(0,0,0,0.08);" cellpadding="0" cellspacing="0" border="0">
+          <!-- Header -->
+          <tr>
+            <td style="background-color:#6366f1;padding:28px 36px;">
+              <p style="margin:0;font-size:20px;font-weight:700;color:#ffffff;letter-spacing:-0.3px;">Sing AI</p>
+              <p style="margin:4px 0 0;font-size:12px;color:rgba(255,255,255,0.7);">by Sing Developments</p>
+            </td>
+          </tr>
+          <!-- Body -->
+          <tr>
+            <td style="padding:36px 36px 28px;">
+              <h1 style="margin:0 0 12px;font-size:22px;font-weight:700;color:#111827;letter-spacing:-0.3px;">{title}</h1>
+              <p style="margin:0 0 28px;font-size:15px;line-height:1.6;color:#4b5563;">{body}</p>
+              <!-- CTA button -->
+              <table cellpadding="0" cellspacing="0" border="0">
+                <tr>
+                  <td style="border-radius:8px;background-color:#6366f1;">
+                    <a href="{cta_url}" target="_blank" style="display:inline-block;padding:13px 28px;font-size:15px;font-weight:600;color:#ffffff;text-decoration:none;border-radius:8px;">{cta_label}</a>
+                  </td>
+                </tr>
+              </table>
+              <!-- Fallback link -->
+              <p style="margin:20px 0 0;font-size:12px;color:#9ca3af;">
+                Button not working? Copy and paste this link into your browser:<br />
+                <a href="{cta_url}" style="color:#6366f1;word-break:break-all;">{cta_url}</a>
+              </p>
+            </td>
+          </tr>
+          <!-- Footer -->
+          <tr>
+            <td style="padding:0 36px 32px;">
+              <hr style="border:none;border-top:1px solid #f3f4f6;margin:0 0 20px;" />
+              <p style="margin:0;font-size:12px;line-height:1.6;color:#9ca3af;">{footer_note}</p>
+            </td>
+          </tr>
+        </table>
+        <!-- Brand footer -->
+        <p style="margin:20px 0 0;font-size:11px;color:#9ca3af;">Sing AI &mdash; ai.singdevelopments.com</p>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>"#,
+        title = html_escape(title),
+        body = html_escape(body),
+        cta_url = html_escape(cta_url),
+        cta_label = html_escape(cta_label),
+        footer_note = html_escape(footer_note),
+    )
+}
+
+/// Escape HTML special characters to prevent injection in email bodies.
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
 }
 
 #[cfg(test)]

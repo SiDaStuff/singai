@@ -461,8 +461,8 @@ impl Config {
             .filter(|s| !s.is_empty())
             .collect();
 
-        let app_base_url =
-            env::var("SING_APP_BASE_URL").unwrap_or_else(|_| "http://localhost:5173".to_string());
+        let app_base_url = env::var("SING_APP_BASE_URL")
+            .unwrap_or_else(|_| "https://ai.singdevelopments.com".to_string());
 
         let credential_master_key = env::var("SING_CREDENTIAL_MASTER_KEY")
             .ok()
