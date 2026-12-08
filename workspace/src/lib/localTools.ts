@@ -828,6 +828,16 @@ export async function executeLocalTool(
         return { ok: true, name: doc.name, new_size: doc.content.length, artifact_check: artifactEdited.warning }
       }
       case 'run_python_browser': {
+        // Disabled on the desktop app: Python and PowerShell are available natively
+        // via run_command, so a sandboxed in-browser interpreter adds no value.
+        return {
+          error:
+            'run_python_browser is not available on the desktop app — ' +
+            'use run_command to call Python or PowerShell directly instead: ' +
+            'e.g. run_command(["python", "-c", "print(1+1)"]) or run_command(["powershell", "-Command", "1+1"]).',
+        }
+      }
+      case '__run_python_browser_dead': {
         const code = String(args['code'] ?? '')
         if (!code.trim()) return { error: 'code is required' }
         if (code.length > 20_000) return { error: 'code is too large' }

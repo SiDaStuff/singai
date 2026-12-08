@@ -508,7 +508,7 @@ impl AuthService {
             .map_err(|_| ApiError::internal())?;
 
         let link = format!(
-            "{}/verify-email?token={}",
+            "{}/#/verify-email?token={}",
             self.config.app_base_url.trim_end_matches('/'),
             raw
         );
@@ -611,7 +611,7 @@ impl AuthService {
             .map_err(|_| ApiError::internal())?;
 
         let link = format!(
-            "{}/reset-password?token={}",
+            "{}/#/reset-password?token={}",
             self.config.app_base_url.trim_end_matches('/'),
             raw
         );

@@ -1,9 +1,9 @@
 # Sing AI — Cloudflare Pages response headers.
 #
 # The Pages host serves the SPA only; the API lives on alpha.singdevelopments.com
-# (nginx). The API origin is therefore NOT in connect-src here — the Vite build
-# bakes VITE_API_BASE_URL into the bundle at build time, and only that origin
-# (plus the pages origin itself) is needed.
+# (nginx). The API origin is NOT in connect-src here — the Vite build bakes
+# VITE_API_BASE_URL into the bundle at build time, and only that origin
+# (plus the pages origin) is needed.
 #
 # Long-lived immutable caching for hashed build assets; index.html must never be
 # cached so deploys appear immediately.
@@ -20,12 +20,11 @@
   # `interest-cohort` was removed from Chrome (FLoC is dead) — including it just
   # logs an "Unrecognized feature" warning. Keep the features we actually use.
   Permissions-Policy: camera=(self), microphone=(self), geolocation=()
-  # script-src allows Cloudflare's auto-injected Web Analytics beacon
-  # (static.cloudflareinsights.com) and the Pyodide Python CDN
-  # (cdn.jsdelivr.net) used by the in-browser run_python tool. If you disable
-  # Cloudflare Web Analytics, drop that origin; if Pyodide is never used, drop
-  # jsdelivr.
-  Content-Security-Policy: default-src 'self'; script-src 'self' https://static.cloudflareinsights.com https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://alpha.singdevelopments.com; connect-src 'self' https://alpha.singdevelopments.com https://cdn.jsdelivr.net; font-src 'self' data:; frame-src 'self' blob: data:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'
+  # script-src: 'self' for the app bundle; Cloudflare's auto-injected Web
+  # Analytics beacon (drop if CF Analytics is off); cdn.jsdelivr.net for Pyodide
+  # (the in-browser Python runtime — loaded lazily, first call only).
+  # wasm-unsafe-eval is required by Pyodide's WebAssembly execution.
+  Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://static.cloudflareinsights.com https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://alpha.singdevelopments.com; connect-src 'self' https://alpha.singdevelopments.com https://cdn.jsdelivr.net; font-src 'self' data:; frame-src 'self' blob: data:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'
   Strict-Transport-Security: max-age=31536000; includeSubDomains
 
 /index.html
