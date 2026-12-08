@@ -1,16 +1,14 @@
-import { useRef, useState } from 'react'
-import { X } from 'lucide-react'
+import { useState } from 'react'
+import { Bug, Check, ChevronRight, Cpu, Database, Gauge, Palette, Shield, User, X } from 'lucide-react'
 import { useAuth } from '../lib/auth'
-import { useTheme } from '../lib/theme'
+import { useTheme, type ThemeMode } from '../lib/theme'
 import { setDevMode, notifyDevMode, useDevMode } from '../lib/devMode'
 import { useChatUi, setChatUi, type ChatUiPreferences } from '../lib/chatUi'
 import { LocalStoragePane } from './LocalStoragePane'
 import { UsageSection } from './UsageSection'
 import { PERSONALITY_OPTIONS } from '../lib/personalities'
 
-/** Common languages for the "assistant always replies in this language" setting.
- *  The value is a short BCP-47-ish tag the backend stores + injects into the
- *  prompt. */
+/** Common languages for the "assistant always replies in this language" setting. */
 const LANGUAGE_OPTIONS: { value: string; label: string }[] = [
   { value: 'en', label: 'English' },
   { value: 'es', label: 'Español (Spanish)' },
@@ -38,26 +36,55 @@ const LANGUAGE_OPTIONS: { value: string; label: string }[] = [
   { value: 'sw', label: 'Kiswahili (Swahili)' },
 ]
 
-// Chat appearance toggles offered in Settings (key of ChatUiPreferences).
-const CHAT_UI_OPTIONS: { key: keyof ChatUiPreferences; label: string; hint: string }[] = [
-  { key: 'showTimestamps', label: 'Message timestamps', hint: 'Show when each message was sent.' },
-  { key: 'compactMode', label: 'Compact messages', hint: 'Tighter spacing between messages.' },
-  { key: 'showAvatar', label: 'Assistant avatar', hint: 'Show the Sing AI mark next to responses.' },
-  { key: 'autoOpenThinking', label: 'Auto-open latest thinking', hint: 'Expand the newest thinking block automatically.' },
+const THEME_OPTIONS: { value: ThemeMode; label: string; hint: string }[] = [
+  { value: 'light', label: 'Light', hint: 'Always light' },
+  { value: 'dark', label: 'Dark', hint: 'Always dark' },
+  { value: 'system', label: 'Match system', hint: 'Follow your device' },
 ]
+
+/** Sections for the left nav (full-overlay settings, ChatGPT-style). */
+const SECTIONS = [
+  { id: 'account', label: 'Profile', icon: User },
+  { id: 'appearance', label: 'Appearance', icon: Palette },
+  { id: 'chat', label: 'Chat', icon: Gauge },
+  { id: 'assistant', label: 'Assistant', icon: Cpu },
+  { id: 'privacy', label: 'Privacy & data', icon: Shield },
+  { id: 'usage', label: 'Credits & usage', icon: Database },
+  { id: 'developer', label: 'Developer', icon: Bug },
+] as const
+
+type SectionId = (typeof SECTIONS)[number]['id']
+
+/** A reusable labeled toggle row for a boolean preference. */
+function ToggleRow({ label, hint, checked, disabled, onChange, testId }: {
+  label: string, hint?: string, checked: boolean, disabled?: boolean, onChange: (v: boolean) => void, testId?: string
+}) {
+  return (
+    <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl px-3 py-2.5 transition-colors hover:bg-surface-2" data-testid={testId}>
+      <span className="min-w-0">
+        <span className="block text-sm text-ink-800">{label}</span>
+        {hint && <span className="block text-xs text-ink-400">{hint}</span>}
+      </span>
+      <span className="relative shrink-0">
+        <input type="checkbox" className="peer sr-only" checked={checked} disabled={disabled} onChange={(e) => onChange(e.target.checked)} />
+        <span className="block h-6 w-11 rounded-full bg-surface-3 transition-colors peer-checked:bg-brand-600 peer-focus-visible:outline peer-focus-visible:outline-2 peer-focus-visible:outline-brand-400 peer-disabled:opacity-50" />
+        <span className="absolute left-1 top-1 block h-4 w-4 rounded-full bg-white shadow transition-transform peer-checked:translate-x-5" />
+      </span>
+    </label>
+  )
+}
 
 export function SettingsModal({
   onClose,
   onLocalDataCleared,
 }: {
   onClose: () => void
-  /** Called after the local storage pane finished clearing all local data, so
-   *  live views (chat list, open conversation) update immediately instead of
-   *  waiting for a reload. */
   onLocalDataCleared?: () => void | Promise<void>
 }) {
   const { user, updateUsername, updateProfile } = useAuth()
-  const { theme, toggle } = useTheme()
+  const { mode, setMode } = useTheme()
+  const [section, setSection] = useState<SectionId>('account')
+
   const [username, setUsername] = useState(user?.username ?? '')
   const [usernameError, setUsernameError] = useState<string | null>(null)
   const [usernameBusy, setUsernameBusy] = useState(false)
@@ -70,321 +97,276 @@ export function SettingsModal({
 
   const [prefsBusy, setPrefsBusy] = useState(false)
   const [prefsError, setPrefsError] = useState<string | null>(null)
-  // Reactive dev-mode + chat UI prefs: the toggle UI updates in place, so the
-  // settings no longer need a close/reopen to reflect a change.
+
   const devMode = useDevMode()
   const chatUi = useChatUi()
-  // True when the mousedown that started the current click began OUTSIDE the
-  // dialog. Only then does a click on the backdrop close it — pressing inside
-  // the dialog and dragging out (text selection, slider drag, …) must not.
-  const backdropPress = useRef(false)
 
   async function handleUsernameSubmit(e: React.FormEvent) {
     e.preventDefault()
     const value = username.trim()
-    if (!value) {
-      setUsernameError('Username is required')
-      return
-    }
-    if (value.length > 32) {
-      setUsernameError('Username must be 32 characters or fewer')
-      return
-    }
-    if (!/^[A-Za-z0-9_.-]+$/.test(value)) {
-      setUsernameError('Username may only contain letters, numbers, underscores, hyphens, and dots')
-      return
-    }
-    setUsernameBusy(true)
-    setUsernameError(null)
-    setUsernameSaved(false)
-    try {
-      await updateUsername(value)
-      setUsernameSaved(true)
-    } catch (err) {
-      setUsernameError(err instanceof Error ? err.message : 'Unable to change username')
-    } finally {
-      setUsernameBusy(false)
-    }
+    if (!value) { setUsernameError('Username is required'); return }
+    if (value.length > 32) { setUsernameError('Username must be 32 characters or fewer'); return }
+    if (!/^[A-Za-z0-9_.-]+$/.test(value)) { setUsernameError('Username may only contain letters, numbers, underscores, hyphens, and dots'); return }
+    setUsernameBusy(true); setUsernameError(null); setUsernameSaved(false)
+    try { await updateUsername(value); setUsernameSaved(true) }
+    catch (err) { setUsernameError(err instanceof Error ? err.message : 'Unable to change username') }
+    finally { setUsernameBusy(false) }
   }
 
   async function handleNameSubmit(e: React.FormEvent) {
     e.preventDefault()
     const value = name.trim()
-    if (!value) {
-      setNameError('Name is required')
-      return
-    }
-    if (value.length > 64) {
-      setNameError('Name must be 64 characters or fewer')
-      return
-    }
-    setNameBusy(true)
-    setNameError(null)
-    setNameSaved(false)
-    try {
-      await updateProfile({ name: value })
-      setNameSaved(true)
-    } catch (err) {
-      setNameError(err instanceof Error ? err.message : 'Unable to change name')
-    } finally {
-      setNameBusy(false)
-    }
+    if (!value) { setNameError('Name is required'); return }
+    if (value.length > 64) { setNameError('Name must be 64 characters or fewer'); return }
+    setNameBusy(true); setNameError(null); setNameSaved(false)
+    try { await updateProfile({ name: value }); setNameSaved(true) }
+    catch (err) { setNameError(err instanceof Error ? err.message : 'Unable to change name') }
+    finally { setNameBusy(false) }
   }
 
-  async function savePreference(patch: {
-    personality?: string
-    personalization_enabled?: boolean
-    preferred_language?: string
-  }) {
-    setPrefsBusy(true)
-    setPrefsError(null)
-    try {
-      await updateProfile(patch)
-    } catch (err) {
-      setPrefsError(err instanceof Error ? err.message : 'Unable to save preference')
-    } finally {
-      setPrefsBusy(false)
-    }
+  async function savePreference(patch: { personality?: string; personalization_enabled?: boolean; preferred_language?: string }) {
+    setPrefsBusy(true); setPrefsError(null)
+    try { await updateProfile(patch) }
+    catch (err) { setPrefsError(err instanceof Error ? err.message : 'Unable to save preference') }
+    finally { setPrefsBusy(false) }
   }
+
+  function setUi(patch: Partial<ChatUiPreferences>) { setChatUi(patch) }
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
-      onMouseDown={(e) => {
-        backdropPress.current = e.target === e.currentTarget
-      }}
-      onClick={(e) => {
-        if (backdropPress.current && e.target === e.currentTarget) onClose()
-      }}
+      className="fixed inset-0 z-50 flex flex-col bg-surface-0"
     >
-      <div
-        className="max-h-[90vh] w-full max-w-md overflow-y-auto rounded-2xl border border-surface-3 bg-surface-1 p-5 shadow-xl"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="flex items-center justify-between">
-          <h2 className="text-lg font-semibold text-ink-900">Settings</h2>
-          <button onClick={onClose} className="rounded-lg p-1.5 text-ink-400 hover:bg-surface-2">
-            <X size={18} />
-          </button>
+      {/* Top bar */}
+      <header className="flex shrink-0 items-center justify-between border-b border-surface-3 px-4 py-2">
+        <div className="flex items-center gap-2 text-base font-semibold text-ink-900">
+          <span className="rounded-lg bg-brand-600/10 p-1.5 text-brand-600"><Gauge size={18} /></span>
+          Settings
+        </div>
+        <button onClick={onClose} aria-label="Close settings" className="flex h-10 w-10 items-center justify-center rounded-xl text-ink-400 hover:bg-surface-2" data-testid="settings-close">
+          <X size={20} />
+        </button>
+      </header>
+
+      <div className="flex min-h-0 flex-1">
+        {/* Left nav */}
+        <nav className="hidden w-60 shrink-0 border-r border-surface-3 py-3 pr-2 pl-3 sm:block" aria-label="Settings sections">
+          {SECTIONS.map((s) => {
+            const Icon = s.icon
+            return (
+              <button
+                key={s.id}
+                type="button"
+                onClick={() => setSection(s.id)}
+                aria-current={section === s.id ? 'page' : undefined}
+                className={`mb-0.5 flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm transition-colors ${
+                  section === s.id ? 'bg-brand-600/10 font-medium text-brand-700' : 'text-ink-600 hover:bg-surface-2 hover:text-ink-900'
+                }`}
+              >
+                <Icon size={16} className="shrink-0" />
+                <span className="flex-1">{s.label}</span>
+                {section === s.id && <ChevronRight size={14} className="shrink-0 text-brand-500" />}
+              </button>
+            )
+          })}
+        </nav>
+
+        {/* Mobile section tabs */}
+        <div className="flex overflow-x-auto border-b border-surface-3 bg-surface-1 sm:hidden">
+          {SECTIONS.map((s) => (
+            <button
+              key={s.id}
+              type="button"
+              onClick={() => setSection(s.id)}
+              className={`shrink-0 px-3 py-2 text-xs ${section === s.id ? 'border-b-2 border-brand-600 font-medium text-brand-700' : 'text-ink-500'}`}
+            >
+              {s.label}
+            </button>
+          ))}
         </div>
 
-        <div className="mt-4 space-y-5 text-sm">
-          <div>
-            <div className="text-xs font-medium uppercase tracking-wide text-ink-400">Account</div>
-            <div className="mt-1 text-ink-900">{user?.email}</div>
-
-            <form onSubmit={handleNameSubmit} className="mt-3 space-y-2">
-              <label className="block text-xs text-ink-400" htmlFor="settings-name">
-                Name (how the assistant addresses you)
-              </label>
-              <div className="flex gap-2">
-                <input
-                  id="settings-name"
-                  type="text"
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  maxLength={64}
-                  placeholder="Your name"
-                  className="flex-1 rounded-lg border border-surface-3 bg-surface-0 px-3 py-1.5 text-sm text-ink-900 outline-none focus:border-brand-500"
-                />
-                <button
-                  type="submit"
-                  disabled={nameBusy}
-                  className="rounded-lg bg-brand-600 px-3 py-1.5 text-sm font-medium text-white transition-colors hover:bg-brand-500 disabled:opacity-60"
-                >
-                  {nameBusy ? 'Saving…' : 'Save'}
-                </button>
-              </div>
-              {nameSaved && (
-                <div className="text-xs text-emerald-600 dark:text-emerald-400">Name updated.</div>
-              )}
-              {nameError && <div className="text-xs text-red-600 dark:text-red-400">{nameError}</div>}
-            </form>
-
-            <form onSubmit={handleUsernameSubmit} className="mt-3 space-y-2">
-              <label className="block text-xs text-ink-400" htmlFor="settings-username">
-                Username (unique handle)
-              </label>
-              <div className="flex gap-2">
-                <input
-                  id="settings-username"
-                  type="text"
-                  value={username}
-                  onChange={(e) => setUsername(e.target.value)}
-                  maxLength={32}
-                  placeholder="Username"
-                  className="flex-1 rounded-lg border border-surface-3 bg-surface-0 px-3 py-1.5 text-sm text-ink-900 outline-none focus:border-brand-500"
-                />
-                <button
-                  type="submit"
-                  disabled={usernameBusy}
-                  className="rounded-lg bg-brand-600 px-3 py-1.5 text-sm font-medium text-white transition-colors hover:bg-brand-500 disabled:opacity-60"
-                >
-                  {usernameBusy ? 'Saving…' : 'Change'}
-                </button>
-              </div>
-              {usernameSaved && (
-                <div className="text-xs text-emerald-600 dark:text-emerald-400">
-                  Username updated.
+        {/* Content */}
+        <main className="min-w-0 flex-1 overflow-y-auto overscroll-contain">
+          <div className="mx-auto max-w-2xl px-4 py-6 sm:px-6">
+            {section === 'account' && (
+              <section className="space-y-6">
+                <SectionHeading title="Profile" hint="How your account appears to the assistant and other people." />
+                <div className="space-y-3">
+                  <Field label="Email">
+                    <div className="rounded-lg bg-surface-2 px-3 py-2 text-sm text-ink-700">{user?.email}</div>
+                  </Field>
+                  <form onSubmit={handleNameSubmit} className="space-y-2">
+                    <Field label="Name (how the assistant addresses you)">
+                      <div className="flex gap-2">
+                        <input id="settings-name" type="text" value={name} onChange={(e) => setName(e.target.value)} maxLength={64} placeholder="Your name"
+                          className="flex-1 rounded-lg border border-surface-3 bg-surface-0 px-3 py-2 text-sm text-ink-900 outline-none focus:border-brand-500" />
+                        <button type="submit" disabled={nameBusy}
+                          className="rounded-lg bg-brand-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-brand-500 disabled:opacity-60">
+                          {nameBusy ? 'Saving…' : 'Save'}
+                        </button>
+                      </div>
+                      {nameSaved && <span className="text-xs text-emerald-600 dark:text-emerald-400">Name updated.</span>}
+                      {nameError && <span className="text-xs text-red-600 dark:text-red-400">{nameError}</span>}
+                    </Field>
+                  </form>
+                  <form onSubmit={handleUsernameSubmit} className="space-y-2">
+                    <Field label="Username (unique handle)">
+                      <div className="flex gap-2">
+                        <input id="settings-username" type="text" value={username} onChange={(e) => setUsername(e.target.value)} maxLength={32} placeholder="Username" className="flex-1 rounded-lg border border-surface-3 bg-surface-0 px-3 py-2 text-sm text-ink-900 outline-none focus:border-brand-500" />
+                        <button type="submit" disabled={usernameBusy} className="rounded-lg bg-brand-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-brand-500 disabled:opacity-60">{usernameBusy ? 'Saving…' : 'Change'}</button>
+                      </div>
+                      {usernameSaved && <span className="text-xs text-emerald-600 dark:text-emerald-400">Username updated.</span>}
+                      {usernameError && <span className="text-xs text-red-600 dark:text-red-400">{usernameError}</span>}
+                    </Field>
+                  </form>
+                  <div className="rounded-lg bg-surface-2/60 px-3 py-2 text-xs text-ink-400">
+                    Role: <span className="capitalize text-ink-600">{user?.role}</span> · {user?.email_verified ? 'Email verified' : 'Email not verified'}
+                  </div>
                 </div>
-              )}
-              {usernameError && (
-                <div className="text-xs text-red-600 dark:text-red-400">{usernameError}</div>
-              )}
-            </form>
+              </section>
+            )}
 
-            <div className="mt-2 text-xs text-ink-400">
-              Role: <span className="capitalize">{user?.role}</span> ·{' '}
-              {user?.email_verified ? 'Email verified' : 'Email not verified'}
-            </div>
-          </div>
+            {section === 'appearance' && (
+              <section className="space-y-6">
+                <SectionHeading title="Appearance" hint="Theme and how your chat looks." />
 
-          <div>
-            <div className="text-xs font-medium uppercase tracking-wide text-ink-400">
-              Agent personality
-            </div>
-            <div className="mt-2 space-y-1">
-              {PERSONALITY_OPTIONS.map((o) => (
-                <label
-                  key={o.value}
-                  className="flex cursor-pointer items-start gap-2 rounded-lg px-2 py-1.5 hover:bg-surface-2"
-                >
-                  <input
-                    type="radio"
-                    name="personality"
-                    className="mt-1"
-                    checked={(user?.personality ?? 'balanced') === o.value}
-                    disabled={prefsBusy}
-                    onChange={() => void savePreference({ personality: o.value })}
-                  />
-                  <span>
-                    <span className="text-ink-900">{o.label}</span>
-                    <span className="block text-[11px] text-ink-400">{o.hint}</span>
-                  </span>
-                </label>
-              ))}
-            </div>
-          </div>
+                <div>
+                  <h4 className="mb-2 text-sm font-semibold text-ink-800">Theme</h4>
+                  <div className="grid gap-2 sm:grid-cols-3">
+                    {THEME_OPTIONS.map((t) => (
+                      <button key={t.value} type="button" onClick={() => setMode(t.value)}
+                        className={`flex items-center justify-between rounded-xl border px-3 py-3 text-left transition-colors ${mode === t.value ? 'border-brand-500 bg-brand-600/5' : 'border-surface-3 hover:bg-surface-2'}`}>
+                        <span>
+                          <span className="block text-sm font-medium text-ink-800">{t.label}</span>
+                          <span className="block text-[11px] text-ink-400">{t.hint}</span>
+                        </span>
+                        {mode === t.value && <Check size={16} className="text-brand-500" />}
+                      </button>
+                    ))}
+                  </div>
+                </div>
 
-          <div>
-            <div className="text-xs font-medium uppercase tracking-wide text-ink-400">
-              Language
-            </div>
-            <div className="mt-1 text-[11px] text-ink-400">
-              The assistant always replies in this language and never switches.
-            </div>
-            <select
-              value={user?.preferred_language ?? 'en'}
-              disabled={prefsBusy}
-              onChange={(e) => void savePreference({ preferred_language: e.target.value })}
-              className="mt-2 w-full rounded-lg border border-surface-3 bg-surface-0 px-3 py-1.5 text-sm text-ink-900 outline-none focus:border-brand-500"
-            >
-              {LANGUAGE_OPTIONS.map((l) => (
-                <option key={l.value} value={l.value}>
-                  {l.label}
-                </option>
-              ))}
-            </select>
-          </div>
+                <div>
+                  <h4 className="mb-1 text-sm font-semibold text-ink-800">Messages</h4>
+                  <div className="divide-y divide-surface-2">
+                    <ToggleRow testId="set-larger-text" label="Larger text" hint="Increase message and reply font size." checked={chatUi.largerText} onChange={(v) => setUi({ largerText: v })} />
+                    <ToggleRow testId="set-dark-code" label="Dark code blocks" hint="Always give code a dark background." checked={chatUi.darkCodeBlocks} onChange={(v) => setUi({ darkCodeBlocks: v })} />
+                    <ToggleRow testId="set-message-sep" label="Message separators" hint="Draw a subtle divider between responses." checked={chatUi.messageSeparators} onChange={(v) => setUi({ messageSeparators: v })} />
+                    <ToggleRow testId="set-align-user-right" label="Right-align my messages" hint="Place your messages on the right." checked={chatUi.alignUserRight} onChange={(v) => setUi({ alignUserRight: v })} />
+                  </div>
+                </div>
 
-          <div className="flex items-start justify-between gap-3">
-            <div>
-              <span className="text-ink-700">Personalization</span>
-              <div className="text-[11px] text-ink-400">
-                Let the assistant use your name and saved memory. Off means it never sees either.
-              </div>
-            </div>
-            <button
-              onClick={() =>
-                void savePreference({ personalization_enabled: !user?.personalization_enabled })
-              }
-              disabled={prefsBusy}
-              aria-pressed={!!user?.personalization_enabled}
-              className={`shrink-0 rounded-lg border px-3 py-1.5 text-ink-700 hover:bg-surface-2 disabled:opacity-60 ${
-                user?.personalization_enabled ? 'border-brand-500 text-brand-600' : 'border-surface-3'
-              }`}
-            >
-              {user?.personalization_enabled ? 'On' : 'Off'}
-            </button>
-          </div>
-          {prefsError && <div className="text-xs text-red-600 dark:text-red-400">{prefsError}</div>}
+                <div>
+                  <h4 className="mb-1 text-sm font-semibold text-ink-800">Comfort</h4>
+                  <div className="divide-y divide-surface-2">
+                    <ToggleRow testId="set-compact" label="Compact messages" hint="Tighter spacing between messages." checked={chatUi.compactMode} onChange={(v) => setUi({ compactMode: v })} />
+                    <ToggleRow testId="set-show-avatar" label="Assistant avatar" hint="Show the Sing AI mark next to responses." checked={chatUi.showAvatar} onChange={(v) => setUi({ showAvatar: v })} />
+                    <ToggleRow testId="set-reduce-motion" label="Reduce motion" hint="Turn off pulses and transitions." checked={chatUi.reduceMotion} onChange={(v) => setUi({ reduceMotion: v })} />
+                  </div>
+                </div>
+              </section>
+            )}
 
-          <div>
-            <div className="text-xs font-medium uppercase tracking-wide text-ink-400">
-              Credits &amp; usage
-            </div>
-            <div className="mt-2">
-              <UsageSection />
-            </div>
-          </div>
+            {section === 'chat' && (
+              <section className="space-y-6">
+                <SectionHeading title="Chat" hint="How typing, sending, and long conversations behave." />
+                <div className="divide-y divide-surface-2">
+                  <ToggleRow testId="set-timestamps" label="Message timestamps" hint="Show when each message was sent." checked={chatUi.showTimestamps} onChange={(v) => setUi({ showTimestamps: v })} />
+                  <ToggleRow testId="set-enter-send" label="Enter to send" hint="Enter sends; Shift+Enter inserts a newline." checked={chatUi.enterToSend} onChange={(v) => setUi({ enterToSend: v })} />
+                  <ToggleRow testId="set-typing-indicator" label="Show typing indicator" hint="Display a live indicator while generating." checked={chatUi.showTypingIndicator} onChange={(v) => setUi({ showTypingIndicator: v })} />
+                  <ToggleRow testId="set-auto-thinking" label="Auto-open latest thinking" hint="Expand the newest thinking block automatically." checked={chatUi.autoOpenThinking} onChange={(v) => setUi({ autoOpenThinking: v })} />
+                  <ToggleRow testId="set-collapse-long" label="Collapse long responses" hint="Shorten very long replies with a Show more control." checked={chatUi.collapseLongResponses} onChange={(v) => setUi({ collapseLongResponses: v })} />
+                  <ToggleRow testId="set-queue-busy" label="Queue messages while busy" hint="Save your next message to send when the current turn finishes." checked={chatUi.queueWhileBusy} onChange={(v) => setUi({ queueWhileBusy: v })} />
+                  <ToggleRow testId="set-open-new" label="Open a new chat on start" hint="Begin with a fresh conversation instead of the last one." checked={chatUi.openNewChatOnStart} onChange={(v) => setUi({ openNewChatOnStart: v })} />
+                </div>
+              </section>
+            )}
 
-          <div>
-            <div className="text-xs font-medium uppercase tracking-wide text-ink-400">
-              Chat appearance
-            </div>
-            <div className="mt-2 space-y-1">
-              {CHAT_UI_OPTIONS.map((o) => (
-                <label
-                  key={o.key}
-                  className="flex cursor-pointer items-start justify-between gap-3 rounded-lg px-2 py-1.5 hover:bg-surface-2"
-                >
-                  <span>
-                    <span className="text-ink-700">{o.label}</span>
-                    <span className="block text-[11px] text-ink-400">{o.hint}</span>
-                  </span>
-                  <input
-                    type="checkbox"
-                    className="mt-1 shrink-0"
-                    checked={chatUi[o.key]}
-                    onChange={(e) => setChatUi({ [o.key]: e.target.checked } as Partial<ChatUiPreferences>)}
-                  />
-                </label>
-              ))}
-            </div>
-          </div>
+            {section === 'assistant' && (
+              <section className="space-y-6">
+                <SectionHeading title="Assistant" hint="How Sing AI behaves and responds." />
 
-          <div className="flex items-center justify-between">
-            <span className="text-ink-700">Appearance</span>
-            <button
-              onClick={toggle}
-              className="rounded-lg border border-surface-3 px-3 py-1.5 text-ink-700 hover:bg-surface-2"
-            >
-              {theme === 'dark' ? 'Dark' : 'Light'}
-            </button>
-          </div>
+                <div>
+                  <h4 className="mb-2 text-sm font-semibold text-ink-800">Personality</h4>
+                  <div className="space-y-1">
+                    {PERSONALITY_OPTIONS.map((o) => (
+                      <label key={o.value} className="flex cursor-pointer items-start gap-2 rounded-lg px-2 py-1.5 hover:bg-surface-2">
+                        <input type="radio" name="personality" className="mt-1" checked={(user?.personality ?? 'balanced') === o.value} disabled={prefsBusy} onChange={() => void savePreference({ personality: o.value })} />
+                        <span>
+                          <span className="block text-sm text-ink-800">{o.label}</span>
+                          <span className="block text-xs text-ink-400">{o.hint}</span>
+                        </span>
+                      </label>
+                    ))}
+                  </div>
+                </div>
 
-          <div className="flex items-center justify-between">
-            <div>
-              <span className="text-ink-700">Developer mode</span>
-              <div className="text-[11px] text-ink-400">
-                Show per-response debug stats (latency, tokens/s, why it ended).
-              </div>
-            </div>
-            <button
-              onClick={() => {
-                setDevMode(!devMode)
-                notifyDevMode()
-              }}
-              aria-pressed={devMode}
-              className={`rounded-lg border px-3 py-1.5 text-ink-700 hover:bg-surface-2 ${devMode ? 'border-brand-500 text-brand-600' : 'border-surface-3'}`}
-            >
-              {devMode ? 'On' : 'Off'}
-            </button>
-          </div>
+                <div>
+                  <h4 className="mb-1 text-sm font-semibold text-ink-800">Language</h4>
+                  <p className="mb-2 text-xs text-ink-400">The assistant always replies in this language and never switches.</p>
+                  <select value={user?.preferred_language ?? 'en'} disabled={prefsBusy} onChange={(e) => void savePreference({ preferred_language: e.target.value })}
+                    className="w-full rounded-lg border border-surface-3 bg-surface-0 px-3 py-2 text-sm text-ink-900 outline-none focus:border-brand-500">
+                    {LANGUAGE_OPTIONS.map((l) => <option key={l.value} value={l.value}>{l.label}</option>)}
+                  </select>
+                </div>
 
-          <div>
-            <div className="text-xs font-medium uppercase tracking-wide text-ink-400">
-              Local storage
-            </div>
-            <div className="mt-2">
-              <LocalStoragePane
-                accountId={user?.id != null ? String(user.id) : ''}
-                onClearAll={onLocalDataCleared}
-              />
-            </div>
+                {prefsError && <div className="text-xs text-red-600 dark:text-red-400">{prefsError}</div>}
+              </section>
+            )}
+
+            {section === 'privacy' && (
+              <section className="space-y-6">
+                <SectionHeading title="Privacy & data" hint="What Sing AI can use, and what stays on this device." />
+
+                <div className="divide-y divide-surface-2">
+                  <ToggleRow testId="set-personalization" label="Personalization" hint="Let the assistant use your name and saved memory. Off means it never sees either."
+                    checked={!!user?.personalization_enabled} disabled={prefsBusy} onChange={(v) => void savePreference({ personalization_enabled: v })} />
+                </div>
+
+                <div>
+                  <h4 className="mb-2 text-sm font-semibold text-ink-800">Local storage</h4>
+                  <LocalStoragePane accountId={user?.id != null ? String(user.id) : ''} onClearAll={onLocalDataCleared} />
+                </div>
+              </section>
+            )}
+
+            {section === 'usage' && (
+              <section className="space-y-6">
+                <SectionHeading title="Credits & usage" hint="Your account balance and where it goes." />
+                <div className="rounded-xl border border-surface-3 p-4"><UsageSection /></div>
+              </section>
+            )}
+
+            {section === 'developer' && (
+              <section className="space-y-6">
+                <SectionHeading title="Developer" hint="Diagnostics used to tune streaming and behavior." />
+                <div className="divide-y divide-surface-2">
+                  <ToggleRow testId="set-devmode" label="Developer mode" hint="Show per-response debug stats (latency, tokens/s, why it ended)."
+                    checked={devMode} onChange={(v) => { setDevMode(v); notifyDevMode() }} />
+                </div>
+              </section>
+            )}
           </div>
-        </div>
+        </main>
       </div>
     </div>
+  )
+}
+
+function SectionHeading({ title, hint }: { title: string; hint: string }) {
+  return (
+    <div>
+      <h2 className="text-lg font-semibold text-ink-900">{title}</h2>
+      <p className="mt-0.5 text-xs text-ink-400">{hint}</p>
+    </div>
+  )
+}
+
+function Field({ label, children }: { label: string; children: React.ReactNode }) {
+  return (
+    <label className="block space-y-1.5">
+      <span className="text-xs font-medium text-ink-500">{label}</span>
+      {children}
+    </label>
   )
 }

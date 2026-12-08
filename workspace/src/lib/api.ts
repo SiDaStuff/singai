@@ -972,6 +972,19 @@ export interface ToolActivity {
     retryable?: boolean
     /** Bounded preview of the completed subagent's output (present on success). */
     output?: string
+    /** Incremental content delta (live answer text). */
+    delta?: string
+    /** Incremental thinking delta (live reasoning text). */
+    thinking?: string
+    /** Tool call start/update. */
+    tool_call?: {
+      id: string
+      name: string
+      /** start | success | error */
+      status: string
+      arguments?: string
+      result?: string
+    }
   }
 }
 
@@ -1349,6 +1362,15 @@ function handleFrame(frame: string, onEvent: (u: StreamUpdate) => void): boolean
             message: parsed.subagent.message ? String(parsed.subagent.message) : undefined,
             retryable: typeof parsed.subagent.retryable === 'boolean' ? parsed.subagent.retryable : undefined,
             output: parsed.subagent.output ? String(parsed.subagent.output) : undefined,
+            delta: parsed.subagent.delta ? String(parsed.subagent.delta) : undefined,
+            thinking: parsed.subagent.thinking ? String(parsed.subagent.thinking) : undefined,
+            tool_call: parsed.subagent.tool_call ? {
+              id: String(parsed.subagent.tool_call.id ?? ''),
+              name: String(parsed.subagent.tool_call.name ?? ''),
+              status: String(parsed.subagent.tool_call.status ?? ''),
+              arguments: parsed.subagent.tool_call.arguments ? String(parsed.subagent.tool_call.arguments) : undefined,
+              result: parsed.subagent.tool_call.result ? String(parsed.subagent.tool_call.result) : undefined,
+            } : undefined,
           }
         : undefined
       onEvent({

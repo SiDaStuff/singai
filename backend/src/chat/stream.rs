@@ -1267,7 +1267,11 @@ fn run_tool_loop(
         // user is not permitted to use (or one that is disabled).
         let build_model_tools = |active: &[&str]| -> Vec<ToolSpec> {
             let mut specs: Vec<ToolSpec> = Vec::new();
+            let mut seen = std::collections::HashSet::new();
             for id in active {
+                if !seen.insert(*id) {
+                    continue; // skip duplicates
+                }
                 if let Some(params) = permitted_map.get(id) {
                     specs.push(ToolSpec {
                         name: id.to_string(),

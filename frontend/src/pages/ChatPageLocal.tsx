@@ -10,7 +10,7 @@ import { ImageLightbox } from '../components/ImageLightbox'
 import { SingAIMark } from '../components/SingAILogo'
 import { MessageListSkeleton } from '../components/ChatSkeleton'
 import { useAuth } from '../lib/auth'
-import { useChatUi } from '../lib/chatUi'
+import { useChatUi, getChatUi } from '../lib/chatUi'
 import { useToast } from '../lib/toast'
 import { useConfirm } from '../lib/confirm'
 import { errorMessage } from '../lib/mutation'
@@ -29,7 +29,7 @@ import { buildStickyAttachments } from '../lib/attachmentContext'
 import { messageViewCache } from '../lib/chatViewCache'
 import { enableLocalToolBridge, disableLocalToolBridge, type ExecutionContract } from '../lib/localTools'
 import { HtmlPreviewModal } from '../components/HtmlPreviewModal'
-import { SubagentDetailModal } from '../components/SubagentDetailModal'
+import { SubagentDetailModal, type SubagentFeedEvent } from '../components/SubagentDetailModal'
 import { createLatestThrottle, createCoalescedPersist } from '../lib/streaming'
 import * as taskEngine from '../lib/taskEngine'
 import * as taskPlanStore from '../lib/storage/taskPlans'
@@ -91,7 +91,16 @@ interface ViewMessage extends LocalMessage {
   thinkingTitle?: string
   toolActivity?: ToolActivity[]
   /** Live per-subagent status keyed by delegate tool-call id (Phase 4D). */
-  subagents?: Record<string, { role: string; status: string; message?: string; retryable?: boolean; output?: string }>
+  subagents?: Record<string, {
+    role: string
+    status: string
+    message?: string
+    retryable?: boolean
+    output?: string
+    feed?: SubagentFeedEvent[]
+    thinking?: string
+    content?: string
+  }>
   /** Image data URLs the user attached (shown above their text). */
   images?: string[]
   /** Generated/edited image data URLs produced by image tools. */
@@ -127,6 +136,9 @@ export function ChatPageLocal() {
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [conversations, setConversations] = useState<LocalConversation[]>([])
   const [activeId, setActiveId] = useState<string | null>(() => {
+    let startNew = false
+    try { startNew = getChatUi().openNewChatOnStart } catch { startNew = false }
+    if (startNew) return null
     try {
       const q = typeof window !== 'undefined' && window.location.hash.includes('?')
         ? new URLSearchParams(window.location.hash.split('?')[1])
@@ -220,6 +232,9 @@ export function ChatPageLocal() {
     message?: string
     retryable?: boolean
     output?: string
+    feed?: SubagentFeedEvent[]
+    thinking?: string
+    content?: string
   } | null>(null)
   /** Document currently being edited inline (name + live content draft). */
   const [editingDoc, setEditingDoc] = useState<{ name: string; content: string } | null>(null)
@@ -1328,6 +1343,14 @@ export function ChatPageLocal() {
                           message: tool.subagent!.message ?? (m.subagents?.[tool.subagent!.call_id]?.message),
                           retryable: tool.subagent!.retryable,
                           output: tool.subagent!.output ?? m.subagents?.[tool.subagent!.call_id]?.output,
+                          feed: [
+                            ...(m.subagents?.[tool.subagent!.call_id]?.feed ?? []),
+                            ...(sub.delta ? [{ type: 'delta' as const, text: sub.delta }] : []),
+                            ...(sub.thinking ? [{ type: 'thinking' as const, text: sub.thinking }] : []),
+                            ...(sub.tool_call ? [{ type: 'tool' as const, tool: sub.tool_call }] : []),
+                          ],
+                          thinking: (m.subagents?.[tool.subagent!.call_id]?.thinking ?? '') + (sub.thinking ?? ''),
+                          content: (m.subagents?.[tool.subagent!.call_id]?.content ?? '') + (sub.delta ?? ''),
                         },
                       },
                       streaming: true,
@@ -2303,7 +2326,7 @@ export function ChatPageLocal() {
   }, [accountId, activeId])
 
   return (
-    <div className="flex h-full overflow-hidden">
+    <div className={`flex h-full overflow-hidden ${chatUi.darkCodeBlocks ? 'md-code-dark' : ''} ${chatUi.reduceMotion ? 'md-reduce-motion' : ''}`}>
       <Sidebar
         open={sidebarOpen}
         onClose={() => setSidebarOpen(false)}

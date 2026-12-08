@@ -182,6 +182,28 @@ pub struct SubagentStatus {
     /// Whether the failure, if any, is safe to retry (structured failure info).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retryable: Option<bool>,
+    /// Incremental content delta (live answer text).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delta: Option<String>,
+    /// Incremental thinking delta (live reasoning text).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
+    /// Tool call start/update (name, arguments, status).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call: Option<SubagentToolCall>,
+}
+
+/// A tool call event from a subagent.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SubagentToolCall {
+    pub id: String,
+    pub name: String,
+    /// start | success | error
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
 }
 
 /// Receives per-subagent status events. Implemented by an `mpsc::UnboundedSender`
@@ -270,13 +292,17 @@ impl SubagentRunner {
         context: Option<&str>,
         sink: &dyn SubagentSink,
     ) -> Value {
+        let role_label: String = task.trim().chars().take(160).collect();
         let emit = |status: &'static str, message: Option<String>, retryable: Option<bool>| {
             sink.emit(&SubagentStatus {
                 call_id: call_id.to_string(),
-                role: task.trim().chars().take(160).collect(),
+                role: role_label.clone(),
                 status: status.to_string(),
                 message,
                 retryable,
+                delta: None,
+                thinking: None,
+                tool_call: None,
             })
         };
         emit("queued", None, None);
@@ -337,7 +363,7 @@ impl SubagentRunner {
             .flatten()
             .unwrap_or(Duration::from_secs(EXECUTION_BUDGET_SECS));
         let deadline = std::time::Instant::now() + exec_budget;
-        match self.execute(deadline, role, task, context, call_id).await {
+        match self.execute(deadline, role, task, context, call_id, sink).await {
             Ok(out) => {
                 emit("completed", Some("produced output".into()), None);
                 json!({ "ok": true, "agent": task.trim().chars().take(160).collect::<String>(), "output": out })
@@ -383,6 +409,7 @@ impl SubagentRunner {
         task: &str,
         context: Option<&str>,
         call_id: &str,
+        sink: &dyn SubagentSink,
     ) -> Result<String, String> {
         if task.trim().is_empty() {
             return Err("delegate_to_agent requires a non-empty task".to_string());
@@ -412,6 +439,46 @@ impl SubagentRunner {
         // fallback so the subagent still returns a useful result instead of a
         // spurious "produced no output".
         let mut thinking_buf = String::new();
+
+        // Feed-emit closures bound to this delegation's call_id, used to stream
+        // thinking / deltas / tool calls live to the main UI loop.
+        let role_label: String = task.trim().chars().take(160).collect();
+        let emit_delta = |delta: &str| {
+            sink.emit(&SubagentStatus {
+                call_id: call_id.to_string(),
+                role: role_label.clone(),
+                status: "running".to_string(),
+                message: None,
+                retryable: None,
+                delta: Some(delta.to_string()),
+                thinking: None,
+                tool_call: None,
+            })
+        };
+        let emit_thinking = |text: &str| {
+            sink.emit(&SubagentStatus {
+                call_id: call_id.to_string(),
+                role: role_label.clone(),
+                status: "running".to_string(),
+                message: None,
+                retryable: None,
+                delta: None,
+                thinking: Some(text.to_string()),
+                tool_call: None,
+            })
+        };
+        let emit_tool = |tc: SubagentToolCall| {
+            sink.emit(&SubagentStatus {
+                call_id: call_id.to_string(),
+                role: role_label.clone(),
+                status: "running".to_string(),
+                message: None,
+                retryable: None,
+                delta: None,
+                thinking: None,
+                tool_call: Some(tc),
+            })
+        };
 
         // One recorder for this delegation: every pass it makes is billed to the
         // same turn request id, attributed to the model that actually served it.
@@ -519,13 +586,24 @@ impl SubagentRunner {
             while let Some(ev) = stream.next().await {
                 match ev {
                     Ok(StreamEvent::Delta(t)) => {
+                        emit_delta(&t);
                         pass_out.push_str(&t);
                         output.push_str(&t);
                     }
                     Ok(StreamEvent::Thinking(t)) => {
+                        emit_thinking(&t);
                         thinking_buf.push_str(&t);
                     }
-                    Ok(StreamEvent::ToolCall(c)) => calls.push(c),
+                    Ok(StreamEvent::ToolCall(c)) => {
+                        emit_tool(SubagentToolCall {
+                            id: c.id.clone(),
+                            name: c.name.clone(),
+                            status: "start".to_string(),
+                            arguments: Some(c.arguments.clone()),
+                            result: None,
+                        });
+                        calls.push(c);
+                    }
                     Ok(StreamEvent::Done {
                         input_tokens,
                         output_tokens,
@@ -704,10 +782,17 @@ impl SubagentRunner {
                         )
                         .await
                     };
-                let txt = match result {
-                    Ok(v) => v.to_string(),
-                    Err(e) => e.message,
+                let (txt, status) = match result {
+                    Ok(v) => (v.to_string(), "success"),
+                    Err(ref e) => (e.message.clone(), "error"),
                 };
+                emit_tool(SubagentToolCall {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    status: status.to_string(),
+                    arguments: None,
+                    result: Some(txt.chars().take(1000).collect()),
+                });
                 let node =
                     json!({ "tool": call.name, "out": txt.chars().take(4000).collect::<String>() });
                 tool_results.push(node.to_string());
@@ -759,7 +844,11 @@ impl SubagentRunner {
             return Vec::new();
         }
         let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for (id, schema) in &self.permitted_tools {
+            if !seen.insert(id.as_str()) {
+                continue; // skip duplicates
+            }
             // Never let a subagent reach the turn-level controls above, even if
             // the main agent's permitted set somehow contained them.
             let is_control = crate::tools::definitions::end_turn::is_end_turn(id)
@@ -929,14 +1018,16 @@ mod tests {
             !text.trim().is_empty(),
             "subagent produced non-empty output"
         );
-        // Statuses progressed queued â†’ running â†’ completed (in order).
+        // Statuses progressed in order (queued → running → completed), with live
+        // thinking/delta feed events interleaved between the running marker and
+        // the final completed status.
         assert_eq!(statuses[0].status, "queued");
         assert_eq!(statuses[1].status, "running");
-        assert!(
-            statuses[2].status == "completed",
-            "last status: {:?}",
-            statuses
-        );
+        assert!(statuses.len() >= 3, "expected feed events: {:?}", statuses);
+        assert_eq!(statuses.last().unwrap().status, "completed", "last status: {:?}", statuses);
+        // Live feed events: some thinking and some content deltas were emitted.
+        assert!(statuses.iter().any(|s| s.thinking.is_some()), "expected thinking feed events");
+        assert!(statuses.iter().any(|s| s.delta.is_some()), "expected content feed events");
     }
 
     #[tokio::test]

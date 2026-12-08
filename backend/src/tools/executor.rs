@@ -92,6 +92,10 @@ pub async fn permitted_schemas(registry: &ToolRegistry, ctx: &ToolContext) -> Ve
         if let Ok(true) =
             super::permissions::user_may_use(&ctx.db, exists, enabled, ctx.user_id, def.id).await
         {
+            // Skip if already added (e.g. end_turn).
+            if out.iter().any(|(id, _)| id == def.id) {
+                continue;
+            }
             if let Some(schema) = registry.schema(def.id) {
                 out.push((def.id.to_string(), schema));
             }

@@ -223,6 +223,24 @@ body {
   word-break: normal;
 }
 
+/* "Dark code blocks" app setting: give code a dark background even in light mode. */
+.md-code-dark .md pre,
+.md-code-dark .md code {
+  background-color: #1f2430;
+  color: #e6e6e6;
+}
+.md-code-dark .md pre {
+  border-color: #2b2f3a;
+}
+
+/* "Reduce motion" app setting: calm the pulsing/shimmer indicators. */
+.md-reduce-motion .thinking-shimmer-text,
+.md-reduce-motion .activity-ring-spin,
+.md-reduce-motion .animate-fade-in,
+.md-reduce-motion .animate-pulse {
+  animation: none !important;
+}
+
 /* Fade-in for streamed content. */
 @keyframes fade-in {
   from {

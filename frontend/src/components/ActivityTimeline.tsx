@@ -205,7 +205,11 @@ export function ThinkingLine({ activity, autoOpen }: { activity: Activity; autoO
           className="md-thinking mt-1.5 ml-5 rounded-xl border border-surface-3/70 bg-surface-1/80 px-3.5 py-2.5 [overflow-wrap:anywhere]"
           data-testid="thinking-text"
         >
-          <Markdown content={activity.text ?? ''} />
+          {/* Auto-opened thinking shows a bounded preview, never the full raw
+              chain-of-thought. A provider can stream many kilobytes of reasoning
+              summary (especially on the Responses endpoint); auto-opening it all
+              floods the turn. Manual expansion reveals everything. */}
+          <Markdown content={open && manual !== true && (activity.text ?? '').length > 320 ? (activity.text ?? '').slice(0, 320) + '…' : activity.text ?? ''} />
         </div>
       )}
     </li>

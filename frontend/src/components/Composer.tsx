@@ -1,6 +1,7 @@
 import { ArrowUp, Camera, FileText, Image, Mic, Paperclip, Plus, Square, X } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import type { LimitInfo, ModelInfo } from '../lib/api'
+import { useChatUi } from '../lib/chatUi'
 import { mimeForExtension } from '../lib/fileKinds'
 import { compressImage } from '../lib/imageCompression'
 import { CameraCaptureModal } from './CameraCaptureModal'
@@ -183,6 +184,7 @@ export function Composer({
   onTranscribe,
   onCommand,
 }: ComposerProps) {
+  const chatUi = useChatUi()
   const [text, setText] = useState('')
   // Default effort is LOW: fast, minimal tool use. The user can raise it per turn.
   const [thinkingLevel, setThinkingLevel] = useState('low')
@@ -293,8 +295,10 @@ export function Composer({
   }
 
   const available = !disabled && !streaming
-  // Sending is blocked while another chat generates, but typing stays enabled.
-  const canSend = available && !busyElsewhere
+  // With the "queue messages while busy" setting on (default), sending is blocked
+  // while another chat generates; typing always stays enabled. Off lets you send
+  // immediately even mid-generation elsewhere.
+  const canSend = available && (!chatUi.queueWhileBusy || !busyElsewhere)
 
   // Release the microphone if the composer unmounts mid-recording.
   useEffect(() => () => {
@@ -473,12 +477,12 @@ export function Composer({
   }
 
   const onKeyDown = (e: React.KeyboardEvent) => {
-    // Shortcuts: Enter send, Shift+Enter newline, Ctrl/Cmd+Enter send,
-    // Esc stop/cancel when streaming, Ctrl/Cmd+Shift+A attach a file.
-    if (e.key === 'Enter' && !e.shiftKey) {
-      e.preventDefault()
-      submit()
-      return
+    // Shortcuts: Enter send (or Shift+Enter when "Enter to send" is off),
+    // Shift+Enter newline, Ctrl/Cmd+Enter send, Esc stop/cancel when streaming,
+    // Ctrl/Cmd+Shift+A attach a file.
+    if (e.key === 'Enter' && !(e.ctrlKey || e.metaKey)) {
+      const sends = chatUi.enterToSend ? !e.shiftKey : e.shiftKey
+      if (sends) { e.preventDefault(); submit(); return }
     }
     if (e.key === 'Escape' && streaming) {
       e.preventDefault()

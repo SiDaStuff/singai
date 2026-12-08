@@ -104,6 +104,28 @@ interface MessageBubbleProps {
   feedback?: 'like' | 'dislike'
 }
 
+/** A long completed response, shown truncated until the user expands it. */
+function CollapsibleText({ text }: { text: string }) {
+  const [open, setOpen] = useState(false)
+  return (
+    <div>
+      {open ? (
+        <Markdown content={text} />
+      ) : (
+        <Markdown content={text.slice(0, 4000)} />
+      )}
+      <button
+        type="button"
+        onClick={() => setOpen((o) => !o)}
+        className="mt-1.5 inline-flex items-center gap-1 rounded-md border border-surface-3 bg-surface-1 px-2 py-1 text-[11px] font-medium text-ink-500 hover:bg-surface-2"
+        data-testid="collapse-toggle"
+      >
+        {open ? 'Show less' : `Show all (${text.length.toLocaleString()} chars)`}
+      </button>
+    </div>
+  )
+}
+
 function MessageBubbleInner({ message, mediaAccountId, streaming, activityGroups, turnSegments, lastEventAt, onViewSubagent, onRegenerate, canRegenerate, onThinkMore, onEditMessage, onContinue, onAskUserAnswer, onOpenLightbox, onFeedback, feedback }: MessageBubbleProps) {
   const [copied, setCopied] = useState(false)
   const [editing, setEditing] = useState(false)
@@ -128,6 +150,9 @@ function MessageBubbleInner({ message, mediaAccountId, streaming, activityGroups
   const rowGap = ui.compactMode ? 'gap-2' : 'gap-3'
   const assistantAvatar = ui.showAvatar ? <AssistantAvatar /> : null
   const assistantAvatarLive = ui.showAvatar ? <AssistantAvatar variant="generating" /> : null
+  const textSize = ui.largerText ? 'text-base' : 'text-[0.95rem]'
+  const userAlign = ui.alignUserRight ? 'ml-auto' : ''
+  const respBorder = ui.messageSeparators ? 'border-b border-surface-2 pb-4' : ''
   const timestamp = ui.showTimestamps && sentAt ? (
     <span className="text-[10px] text-ink-400" data-testid="message-timestamp">
       {formatRelativeTime(sentAt)}
@@ -141,7 +166,7 @@ function MessageBubbleInner({ message, mediaAccountId, streaming, activityGroups
     const imageCount = (message.images ?? []).length
     return (
       <div className={`group animate-fade-in flex ${rowGap} px-2`}>
-        <div className="ml-auto flex max-w-[85%] flex-col items-end gap-1">
+        <div className={`flex max-w-[85%] flex-col items-end gap-1 ${userAlign}`}>
           {(message.images ?? []).length > 0 && (
             <div className="flex flex-wrap justify-end gap-1.5">
               {(message.images ?? []).map((src, i) => (
@@ -209,7 +234,7 @@ function MessageBubbleInner({ message, mediaAccountId, streaming, activityGroups
               </div>
             </div>
           ) : message.content ? (
-            <div className="rounded-2xl rounded-br-md bg-brand-600 px-4 py-2.5 text-[0.95rem] leading-relaxed text-white shadow-sm">
+            <div className={`rounded-2xl rounded-br-md bg-brand-600 px-4 py-2.5 ${textSize} leading-relaxed text-white shadow-sm`}>
               {message.content}
             </div>
           ) : (
@@ -346,8 +371,11 @@ function MessageBubbleInner({ message, mediaAccountId, streaming, activityGroups
   // ----- Completed: normal, empty, or interrupted -----
   const isEmpty = !message.content.trim()
 
+  // While streaming, the generating mark aligns with the bottom of the growing
+  // content (the latest line), not the first line where the activity rows sit.
+  const avatarAlign = streaming ? 'items-end' : 'items-start'
   return (
-    <div className={`group flex ${rowGap} px-2`}>
+    <div className={`group flex ${avatarAlign} ${rowGap} px-2`}>
       {streaming ? assistantAvatarLive : assistantAvatar}
       <div className="min-w-0 max-w-full flex-1">
         {turnSegments && turnSegments.length > 0 ? (
@@ -423,16 +451,20 @@ function MessageBubbleInner({ message, mediaAccountId, streaming, activityGroups
           // "No response was generated" —
           // that only belongs to the real-error (failed) branch above.
           <div className="text-sm text-ink-400 [overflow-wrap:anywhere]">
-            {message.thinkingActive === true ? <span className="text-ink-400">Working…</span> : null}
+            {message.thinkingActive === true && ui.showTypingIndicator ? <span className="text-ink-400">Working…</span> : null}
           </div>
         ) : (
           // Render live Markdown while streaming too (bold, code, lists, math),
           // so the stream looks styled as it arrives. rehype-katex/remark are
           // tolerant of partial content; the completed render finalizes it.
           <div
-            className={`md text-ink-700 dark:text-ink-700 [overflow-wrap:anywhere] ${streaming ? 'streaming-cursor' : ''}`}
+            className={`md text-ink-700 dark:text-ink-700 [overflow-wrap:anywhere] ${textSize} ${streaming ? 'streaming-cursor' : ''} ${respBorder}`}
           >
-            <Markdown content={message.content} />
+            {ui.collapseLongResponses && !streaming && message.content.length > 8000 ? (
+              <CollapsibleText text={message.content} />
+            ) : (
+              <Markdown content={message.content} />
+            )}
           </div>
         )}
         {message.outputTruncated && !streaming && (

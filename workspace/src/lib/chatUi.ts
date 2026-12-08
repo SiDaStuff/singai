@@ -16,6 +16,26 @@ export interface ChatUiPreferences {
   showAvatar: boolean
   /** Automatically expand the newest thinking block in a turn. */
   autoOpenThinking: boolean
+  /** Larger base message text (a comfortable reading size). */
+  largerText: boolean
+  /** Show a "typing"/"generating" indicator when the model is producing output. */
+  showTypingIndicator: boolean
+  /** Render code blocks with a dark background even when the app theme is light. */
+  darkCodeBlocks: boolean
+  /** Show a subtle response border separating consecutive assistant messages. */
+  messageSeparators: boolean
+  /** Right-align the user's own messages (app-style instead of stacked). */
+  alignUserRight: boolean
+  /** Collapse long responses with a "Show more" affordance after a large size. */
+  collapseLongResponses: boolean
+  /** Enter to send (on) vs Shift+Enter to send (Enter inserts a newline). */
+  enterToSend: boolean
+  /** Open new chats automatically on startup instead of the last conversation. */
+  openNewChatOnStart: boolean
+  /** Reduce motion in UI (pulsing indicators, transitions). */
+  reduceMotion: boolean
+  /** Show followed-up replies queued while the previous turn is still running. */
+  queueWhileBusy: boolean
 }
 
 const KEY = 'singai:chatui'
@@ -25,6 +45,16 @@ export const DEFAULT_CHAT_UI: ChatUiPreferences = {
   compactMode: false,
   showAvatar: true,
   autoOpenThinking: false,
+  largerText: false,
+  showTypingIndicator: true,
+  darkCodeBlocks: false,
+  messageSeparators: false,
+  alignUserRight: false,
+  collapseLongResponses: false,
+  enterToSend: true,
+  openNewChatOnStart: false,
+  reduceMotion: false,
+  queueWhileBusy: true,
 }
 
 const EVENT = 'singai:chatui'
