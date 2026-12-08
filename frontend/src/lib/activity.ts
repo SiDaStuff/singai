@@ -119,7 +119,7 @@ export function upsertActivity(
               detail: a.detail ?? x.detail,
               subagentCallId: a.subagentCallId ?? x.subagentCallId,
               status: x.kind === 'subagent' && x.status !== 'active' && x.status !== 'queued' ? x.status : a.status ?? x.status,
-              startedAt: a.startedAt ?? x.startedAt,
+              startedAt: x.startedAt ?? a.startedAt,
               // Never clear a recorded end time by omission.
               endedAt: a.endedAt ?? x.endedAt,
             }
@@ -245,7 +245,18 @@ export function toolNarrative(id: string, args?: Record<string, unknown>): strin
     return typeof v === 'string' && v.trim() ? v.trim() : undefined
   }
   switch (id) {
-    case 'read_project_file': return str('path') ? `Reading ${str('path')}` : 'Reading file'
+    case 'read_project_file':
+    case 'read_project_file_page': return str('path') ? `Reading ${str('path')}` : 'Reading file'
+    case 'read_multiple_files': {
+      const paths = Array.isArray(a.paths) ? a.paths.filter((p): p is string => typeof p === 'string') : []
+      return paths.length ? `Reading ${paths.join(', ')}` : 'Reading files'
+    }
+    case 'list_project_files': return `Listing ${str('dir') ?? 'project root'}`
+    case 'search_project_files': return str('pattern') ? `Searching files for "${truncate(str('pattern')!, 70)}"` : 'Searching project files'
+    case 'project_find': return str('query') ? `Finding "${truncate(str('query')!, 70)}"${str('in_dir') ? ` in ${str('in_dir')}` : ''}` : 'Finding in project'
+    case 'get_project_structure': return 'Exploring project structure'
+    case 'get_project_info': return 'Inspecting project dependencies and entry points'
+    case 'make_dir': return str('path') ? `Creating directory ${str('path')}` : 'Creating directory'
     case 'edit_file': return str('path') ? `Editing ${str('path')}` : 'Editing file'
     case 'create_file': return str('path') ? `Creating ${str('path')}` : 'Creating file'
     case 'delete_file': return str('path') ? `Deleting ${str('path')}` : 'Deleting file'
@@ -506,7 +517,10 @@ export function segmentsText(segs: TurnSegment[]): string {
  */
 export function thinkingTopic(text?: string): string | undefined {
   if (!text) return undefined
-  const cleaned = text
+  // Responses streams multiple summary paragraphs during one reasoning phase.
+  // The current paragraph describes what is happening NOW, not the first topic.
+  const current = text.trim().split(/\n\s*\n/).filter((part) => part.trim()).at(-1) ?? text
+  const cleaned = current
     .replace(/```[\s\S]*?```/g, ' ')
     .replace(/[*_`#>]+/g, ' ')
     // List bullets / numbering are structure, not topic.

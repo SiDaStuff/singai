@@ -121,7 +121,7 @@ export function ActivityLine({ label, detail, output, changeId, status, startedA
         : 'text-ink-800'
       }`}>
         <span className="[overflow-wrap:anywhere]">{inspectable ? (open ? '▾ ' : '▸ ') : ''}{label}</span>
-        {detail && <span className="block truncate text-[11px] text-ink-500">{detail}</span>}
+        {detail && <span title={detail} className="block [overflow-wrap:anywhere] text-[11px] text-ink-500">{detail}</span>}
       </button>
       {elapsed && <span className="shrink-0 tabular-nums text-[10px] text-ink-400" data-testid="activity-elapsed">{elapsed}</span>}
     </div>
@@ -194,11 +194,9 @@ export function ThinkingLine({ activity, autoOpen }: { activity: Activity; autoO
           className="md-thinking mt-1.5 ml-5 rounded-xl border border-surface-3/70 bg-surface-1/80 px-3.5 py-2.5 [overflow-wrap:anywhere]"
           data-testid="thinking-text"
         >
-          {/* Auto-opened thinking shows a bounded preview, never the full raw
-              chain-of-thought. A provider can stream many kilobytes of reasoning
-              summary (especially on the Responses endpoint); auto-opening it all
-              floods the turn. Manual expansion reveals everything. */}
-          <Markdown content={open && manual !== true && (activity.text ?? '').length > 320 ? (activity.text ?? '').slice(0, 320) + '…' : activity.text ?? ''} />
+          {/* Follow the current summary while streaming. Keep the full history
+              available on explicit expansion, without pinning the first 320 chars. */}
+          <Markdown content={manual !== true ? (activity.text ?? '').trim().split(/\n\s*\n/).filter(Boolean).slice(-1).join('\n\n').slice(-640) : activity.text ?? ''} />
         </div>
       )}
     </li>

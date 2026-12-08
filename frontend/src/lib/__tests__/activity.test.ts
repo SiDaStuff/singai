@@ -321,12 +321,16 @@ describe('thinkingTopic', () => {
   })
 
   it('strips markdown noise and collapses whitespace', () => {
-    expect(thinkingTopic('**Plan**\n\n- step one')).toBe('Plan step one')
+    expect(thinkingTopic('**Plan**\n- step one')).toBe('Plan step one')
   })
 
   it('skips a mid-thought fragment and picks the first meaningful sentence', () => {
     // A reasoning phase can begin mid-sentence; a 2-word fragment is not a topic.
     expect(thinkingTopic('in prose. Simpler: ask directly.')).toBe('Simpler: ask directly')
+  })
+
+  it('switches to the latest Responses summary part instead of the first topic', () => {
+    expect(thinkingTopic('**Preparing frontend review**\n\n**Capturing command output**')).toBe('Capturing command output')
   })
 
   it('returns undefined for empty reasoning', () => {

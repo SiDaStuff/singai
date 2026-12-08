@@ -165,12 +165,15 @@ impl Provider for MockProvider {
             .any(|m| m.content.to_lowercase().contains("thinkrecover"));
         let finish_reason = if length_limited {
             crate::providers::traits::FinishReason::Length
+        } else if continue_test && !nudged && tool_calls.is_empty() {
+            // This sentinel models an interrupted sentence, not a clean stop.
+            crate::providers::traits::FinishReason::Incomplete
         } else {
             crate::providers::traits::FinishReason::Stop
         };
 
         // A nudged pass must not re-propose the tool (it would loop).
-        let mut tool_calls = if nudged { Vec::new() } else { tool_calls };
+        let tool_calls = if nudged { Vec::new() } else { tool_calls };
         // The mock emits a normal clean endpoint stop after this final answer,
         // not a synthetic model-supplied turn-ending tool.
         let stream = stream_reply(
@@ -225,7 +228,7 @@ impl Provider for MockProvider {
 
 /// Map a normalized user-message string to the single in-registry tool the mock
 /// "wants" to call for it, from its sentinels. This is the only place that maps
-/// sentinels â†’ tools.
+/// sentinels → tools.
 fn wanted_tool(content_lower: &str) -> Option<ProviderToolCall> {
     if content_lower.contains("stalktest") {
         // "stalktest": reproduce the reported stall â€” the model runs a REAL tool

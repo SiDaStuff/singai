@@ -44,7 +44,6 @@ import {
   settleAll,
   settleItem,
   collapseDuplicateFailures,
-  toolNarrative,
   appendText,
   appendThinking,
   settleThinking,
@@ -62,6 +61,7 @@ import {
 import { buildContextForTurn, indicatorEstimate } from '../lib/contextManager'
 import { compactConversation } from '../lib/compaction'
 import { ContextIndicator, type ContextIndicatorData } from '../components/ContextIndicator'
+import { toolPresentation } from '../lib/toolPresentation'
 
 /** Lifecycle kinds that are internal plumbing and never rendered in the transcript. */
 const HIDDEN_ACTIVITY_KINDS = new Set(['context', 'request', 'saving', 'capability'])
@@ -1251,6 +1251,12 @@ export function ChatPageLocal() {
             ),
           )
         } else if (u.type === 'activity' && u.activity) {
+          if (['Continuing the work', 'Verifying the answer', 'Reviewing the answer'].includes(u.activity) && thinkingPhaseRef.current) {
+            const phase = thinkingPhaseRef.current
+            settleActivity(phase, 'completed')
+            applySegments((s) => settleThinking(s, phase, 'completed'))
+            thinkingPhaseRef.current = null
+          }
           // A model-visible phase label. It updates the CURRENT reasoning line's
           // detail when one is live; it never creates a duplicate "Thinking" row.
           if (thinkingPhaseRef.current) {
@@ -1363,7 +1369,6 @@ export function ChatPageLocal() {
           }
           // General tool: represent it in the unified activity timeline (named). Local-data
           // tools run in the browser (via the local-tool bridge) → distinct "local" kind.
-          const toolLabel = toolNarrative(tool.name, tool.args)
           const docTools = ['create_document', 'read_document', 'edit_document', 'create_artifact', 'read_artifact', 'edit_artifact', 'list_artifact_sections', 'view_artifact_section', 'edit_artifact_section']
           const localDataTools = ['personal_memory', 'conversation_search', 'historical_message_retrieval', 'create_task_plan', 'get_task_plan', 'update_task', 'complete_task', 'revise_task_plan', 'cancel_task_plan', 'begin_task_execution', ...docTools]
           const kind = localDataTools.includes(tool.name) ? 'local' : 'tool'
@@ -1384,27 +1389,18 @@ export function ChatPageLocal() {
             executionContractRef.current = executionContractRef.current ?? { id: `exec-tool-${tool.id}`, planId: '' }
           }
           const rawOut = tool.display_result || tool.result
-          let parsedOutput: string | undefined
-          if (tool.status !== 'start' && rawOut) {
-            try {
-              const parsed = JSON.parse(rawOut) as Record<string, unknown>
-              parsedOutput = tool.name === 'run_command'
-                ? `$ ${String(tool.args?.command ?? '')}\nExit code: ${String(parsed.exit_code ?? 'not run')}\n\nSTDOUT\n${String(parsed.stdout ?? '')}\n\nSTDERR\n${String(parsed.stderr ?? parsed.error ?? '')}`
-                : JSON.stringify(parsed, null, 2)
-            } catch {
-              parsedOutput = rawOut
-            }
-          }
+          const previousTool = activityTrace.current.items.find((a) => a.id === `tool-${tool.id}`)
+          const presentation = toolPresentation(tool.name, tool.args, tool.status === 'start' ? undefined : rawOut)
           pushActivity({
             id: `tool-${tool.id}`,
             kind,
-            label: toolLabel,
-            // Surface failures/timeouts with their reason so an unlogged or stalled
-            // tool is visible rather than a silent active entry.
+            label: tool.args ? presentation.label : previousTool?.label ?? presentation.label,
+            // Keep the bridge's source-window detail and readable output; the
+            // terminal SSE must not replace it with a generic name/JSON dump.
             detail: tool.status === 'error'
               ? (rawOut ? toolErrorDetail(tool.name, rawOut) : 'failed')
-              : undefined,
-            output: parsedOutput,
+              : presentation.detail ?? previousTool?.detail,
+            output: previousTool?.output ?? presentation.output,
             status: tool.status === 'start' ? 'active' : tool.status === 'error' ? 'failed' : 'completed',
             startedAt: Date.now(),
           })

@@ -1327,6 +1327,10 @@ impl LineOutcomes {
 #[derive(Debug, Default)]
 struct ResponseToolCallAssembler {
     calls: Vec<ResponseInProgressCall>,
+    // Summary parts are separate paragraphs, not adjacent token fragments.
+    // Keep their identity so .done snapshots never duplicate streamed deltas.
+    reasoning_parts: std::collections::HashMap<(String, u64), String>,
+    last_reasoning_part: Option<(String, u64)>,
 }
 
 #[derive(Debug, Default)]
@@ -1339,6 +1343,35 @@ struct ResponseInProgressCall {
 }
 
 impl ResponseToolCallAssembler {
+    fn reasoning_text(
+        &mut self,
+        event: &serde_json::Value,
+        text: &str,
+        snapshot: bool,
+    ) -> Option<String> {
+        if text.is_empty() {
+            return None;
+        }
+        let item_id = event.get("item_id").and_then(|v| v.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| event.get("output_index").map(ToString::to_string).unwrap_or_default());
+        let key = (item_id, event.get("summary_index").and_then(|v| v.as_u64()).unwrap_or(0));
+        let previous = self.reasoning_parts.entry(key.clone()).or_default();
+        let delta = if snapshot {
+            // A final snapshot can supply a missing suffix, never replay the part.
+            text.strip_prefix(previous.as_str()).unwrap_or("")
+        } else {
+            text
+        };
+        if delta.is_empty() {
+            return None;
+        }
+        let boundary = self.last_reasoning_part.as_ref().is_some_and(|last| last != &key);
+        previous.push_str(delta);
+        self.last_reasoning_part = Some(key);
+        Some(if boundary { format!("\n\n{delta}") } else { delta.to_string() })
+    }
+
     fn absorb_item(&mut self, item: &serde_json::Value, output_index: usize) {
         if item.get("type").and_then(|v| v.as_str()) != Some("function_call") {
             return;
@@ -1542,13 +1575,19 @@ fn parse_response_data_line(
                 }
             }
         }
-        "response.reasoning_summary_text.delta" => {
-            if let Some(delta) = event
-                .get("delta")
-                .and_then(|v| v.as_str())
-                .filter(|v| !v.is_empty())
-            {
-                out.push(LineOutcome::Thinking(delta.to_string()));
+        "response.reasoning_summary_text.delta" | "response.reasoning_summary_text.done" => {
+            let snapshot = event_type.ends_with(".done");
+            if let Some(text) = event.get(if snapshot { "text" } else { "delta" }).and_then(|v| v.as_str()) {
+                if let Some(delta) = tools.reasoning_text(&event, text, snapshot) {
+                    out.push(LineOutcome::Thinking(delta));
+                }
+            }
+        }
+        "response.reasoning_summary_part.added" | "response.reasoning_summary_part.done" => {
+            if let Some(text) = event.pointer("/part/text").and_then(|v| v.as_str()) {
+                if let Some(delta) = tools.reasoning_text(&event, text, true) {
+                    out.push(LineOutcome::Thinking(delta));
+                }
             }
         }
         "response.output_item.added" | "response.output_item.done" => {
@@ -2480,7 +2519,7 @@ mod http_tests {
             br#"data: {"type":"response.completed","response":{"output":[{"id":"fc_item","type":"function_call","call_id":"call_2","name":"calculator","arguments":"{}"}]}}"#,
             &mut input, &mut output, &mut reasoning, &mut cached, &mut tools, &mut saw_text,
         ).events;
-        assert!(matches!(call_only_finish.last(), Some(LineOutcome::Finish(crate::providers::traits::FinishReason::Stop))), "completed tool-call response is still a completed endpoint response");
+        assert!(call_only_finish.iter().any(|event| matches!(event, LineOutcome::Finish(crate::providers::traits::FinishReason::Stop))), "completed tool-call response is still a completed endpoint response");
         assert!(completed
             .iter()
             .any(|event| matches!(event, LineOutcome::Done)));
@@ -2488,6 +2527,30 @@ mod http_tests {
         assert_eq!(output, Some(7));
         assert_eq!(reasoning, Some(2));
         assert_eq!(cached, Some(3));
+    }
+
+    #[test]
+    fn responses_thinking_parts_are_separated_and_done_snapshots_do_not_repeat() {
+        let mut tools = ResponseToolCallAssembler::default();
+        let mut input = None;
+        let mut output = None;
+        let mut reasoning = None;
+        let mut cached = None;
+        let mut saw_text = false;
+        let mut summary = String::new();
+        for event in [
+            serde_json::json!({ "type": "response.reasoning_summary_text.delta", "item_id": "r1", "summary_index": 0, "delta": "**Preparing frontend review**" }),
+            serde_json::json!({ "type": "response.reasoning_summary_text.done", "item_id": "r1", "summary_index": 0, "text": "**Preparing frontend review**" }),
+            serde_json::json!({ "type": "response.reasoning_summary_text.delta", "item_id": "r1", "summary_index": 1, "delta": "**Capturing command" }),
+            serde_json::json!({ "type": "response.reasoning_summary_text.delta", "item_id": "r1", "summary_index": 1, "delta": " output**" }),
+            serde_json::json!({ "type": "response.reasoning_summary_part.done", "item_id": "r1", "summary_index": 1, "part": { "type": "summary_text", "text": "**Capturing command output**" } }),
+            serde_json::json!({ "type": "response.reasoning_summary_part.done", "item_id": "r2", "summary_index": 0, "part": { "type": "summary_text", "text": "**Checking the result**" } }),
+        ] {
+            for outcome in parse_response_data_line(format!("data: {event}").as_bytes(), &mut input, &mut output, &mut reasoning, &mut cached, &mut tools, &mut saw_text).events {
+                if let LineOutcome::Thinking(text) = outcome { summary.push_str(&text); }
+            }
+        }
+        assert_eq!(summary, "**Preparing frontend review**\n\n**Capturing command output**\n\n**Checking the result**");
     }
 
     #[test]

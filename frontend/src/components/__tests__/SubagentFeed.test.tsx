@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, it } from 'vitest'
-import { render, screen, within } from '@testing-library/react'
+import { act, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { ThemeProvider } from '../../lib/theme'
 import { setChatUi } from '../../lib/chatUi'
+import { setChatUi as setDesktopChatUi } from '../../../../workspace/src/lib/chatUi'
 import { subagentFeedSegments, type SubagentFeedEvent } from '../../lib/subagentFeed'
 import { SubagentDetailModal } from '../SubagentDetailModal'
 import { TurnTimeline } from '../ActivityTimeline'
@@ -19,11 +20,14 @@ const feed: SubagentFeedEvent[] = [
   { type: 'delta', text: 'The source is correct.', at: 6000 },
 ]
 
-afterEach(() => setChatUi({ autoOpenThinking: false }))
+afterEach(() => act(() => {
+  setChatUi({ autoOpenThinking: false })
+  setDesktopChatUi({ autoOpenThinking: false })
+}))
 
-for (const [surface, convert, Modal, Timeline] of [
-  ['web', subagentFeedSegments, SubagentDetailModal, TurnTimeline],
-  ['desktop', desktopSegments, DesktopModal, DesktopTimeline],
+for (const [surface, convert, Modal, Timeline, setPreferences] of [
+  ['web', subagentFeedSegments, SubagentDetailModal, TurnTimeline, setChatUi],
+  ['desktop', desktopSegments, DesktopModal, DesktopTimeline, setDesktopChatUi],
 ] as const) {
   describe(`${surface} Live activity shares the main feed`, () => {
     it('renders identical markup and interactions with interleaved text, thinking and tool results', async () => {
@@ -45,15 +49,28 @@ for (const [surface, convert, Modal, Timeline] of [
     })
 
     it('updates one live tool row in place and respects thinking preferences', () => {
-      setChatUi({ autoOpenThinking: true })
+      setPreferences({ autoOpenThinking: true })
       const sub = { callId: 'assignment', role: 'Check source', status: 'running', feed: feed.slice(0, 3) }
       const { rerender } = render(<ThemeProvider><Modal sub={sub} onClose={() => {}} /></ThemeProvider>)
       expect(screen.getByTestId('thinking-text')).toHaveTextContent('I should read the file first.')
-      expect(screen.getAllByText('Reading src/main.rs')).toHaveLength(1)
+      expect(screen.getAllByRole('button', { name: /Reading src\/main.rs/ })).toHaveLength(1)
       expect(screen.getAllByTestId('activity-active')).toHaveLength(1)
       rerender(<ThemeProvider><Modal sub={{ ...sub, status: 'completed', feed }} onClose={() => {}} /></ThemeProvider>)
-      expect(screen.getAllByText('Reading src/main.rs')).toHaveLength(1)
+      expect(screen.getAllByRole('button', { name: /Reading src\/main.rs/ })).toHaveLength(1)
       expect(screen.queryByTestId('activity-active')).not.toBeInTheDocument()
+    })
+
+    it('switches the collapsed topic and auto-open preview to the latest Responses summary', () => {
+      const first = '**Preparing frontend review**'
+      const second = '**Capturing command output**'
+      const sub = { callId: 'thinking', role: 'Check source', status: 'running', thinking: first }
+      const { rerender } = render(<ThemeProvider><Modal sub={sub} onClose={() => {}} /></ThemeProvider>)
+      expect(screen.getByTestId('thinking-topic')).toHaveTextContent('Preparing frontend review')
+      rerender(<ThemeProvider><Modal sub={{ ...sub, thinking: `${first}\n\n${second}` }} onClose={() => {}} /></ThemeProvider>)
+      expect(screen.getByTestId('thinking-topic')).toHaveTextContent('Capturing command output')
+      act(() => setPreferences({ autoOpenThinking: true }))
+      expect(screen.getByTestId('thinking-text')).toHaveTextContent('Capturing command output')
+      expect(screen.getByTestId('thinking-text')).not.toHaveTextContent('Preparing frontend review')
     })
 
     it('uses the shared Working row for an assignment with no events yet', () => {

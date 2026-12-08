@@ -2,6 +2,30 @@ import { workspaceApi, type FileChange } from './workspaceBridge'
 
 const EVENT = 'singai:edit-review'
 let runId: string | undefined
+
+export interface CommandRunRecord {
+  id: string
+  command: string
+  startedAt: number
+  endedAt: number
+  ok: boolean
+  exit_code?: number | null
+  error?: string
+  outcome?: 'completed' | 'failed' | 'refused' | 'needsApproval' | 'background' | 'declined' | 'execution-error'
+  risk?: string
+  stdout?: string
+  stderr?: string
+  background_pid?: number
+}
+const commandRuns: CommandRunRecord[] = []
+export function recordCommandRun(record: CommandRunRecord): void {
+  commandRuns.push(record)
+  if (commandRuns.length > 100) commandRuns.splice(0, commandRuns.length - 100)
+  changesUpdated()
+}
+export function listCommandRuns(scope: string): CommandRunRecord[] {
+  return commandRuns.filter((r) => r.id.startsWith(scope))
+}
 export function editScope(accountId: string, conversationId: string): string {
   return JSON.stringify([accountId, conversationId]) + ':'
 }

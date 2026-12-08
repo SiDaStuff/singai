@@ -10,7 +10,7 @@
 
 import { workspaceApi, type AgentMode, type CommandGate } from './workspaceBridge'
 import { getAgentMode } from './agentMode'
-import { beginEditRun, changeSummary } from './editReview'
+import { beginEditRun, changeSummary, recordCommandRun, type CommandRunRecord } from './editReview'
 import { postToolResult, setLocalToolHandler, getLocalToolHandler } from './api'
 
 /** The write/exec tool ids this bridge handles. */
@@ -134,7 +134,7 @@ async function runAgentTool(
   toolId: AgentToolId,
   args: Record<string, unknown>,
 ): Promise<Record<string, unknown>> {
-  const label = toolLabel(toolId, args)
+    const label = toolLabel(toolId, args)
   const required = toolId === 'create_file' ? ['path', 'content'] : toolId === 'edit_file' ? ['path', 'search', 'replace'] : toolId === 'delete_file' ? ['path'] : toolId === 'make_dir' ? ['path'] : ['command']
   const invalid = required.filter((key) => typeof args[key] !== 'string' || (key !== 'content' && key !== 'replace' && !(args[key] as string).trim()))
   if (invalid.length) return { ok: false, error: `Invalid ${toolId} arguments: ${invalid.join(', ')} must be supplied as strings. Retry with the complete declared JSON arguments; no action was taken.` }
@@ -195,7 +195,14 @@ async function runAgentTool(
         // build isn't killed early but a hung command can't run forever.
         const timeoutSecs = typeof args['timeout_secs'] === 'number' ? args['timeout_secs'] as number : undefined
         const background = args['background'] === true
-        const mode = getAgentMode() as AgentMode
+        const startedAt = Date.now()
+        const recordRun = (record: Omit<CommandRunRecord, 'id' | 'command' | 'startedAt' | 'endedAt'>) => recordCommandRun({
+          id: `${currentRunId ?? ''}:${startedAt}`,
+          command,
+          startedAt,
+          endedAt: Date.now(),
+          ...record,
+        })
         let gate = await workspaceApi.runCommand(mode, command, false, timeoutSecs, background)
         if (gate.kind === 'needsApproval') {
           const approved = await requestApproval(
@@ -203,10 +210,29 @@ async function runAgentTool(
             gate.command,
             `risk: ${gate.risk}`,
           )
-          if (!approved) return { ok: false, error: 'the user declined this command', risk: gate.risk }
+          if (!approved) {
+            const declined = { ok: false, error: 'the user declined this command', risk: gate.risk, command }
+            recordRun({ ok: false, outcome: 'declined', risk: gate.risk, error: declined.error })
+            return declined
+          }
           gate = await workspaceApi.runCommand(mode, command, true, timeoutSecs, background)
         }
-        return gateToResult(gate)
+        const commandResult = gateToResult(gate)
+        const outcome = gate.kind === 'ran'
+          ? (gate.ok ? 'completed' : 'failed')
+          : gate.kind === 'background' ? 'background'
+            : gate.kind === 'needsApproval' ? 'needsApproval' : 'refused'
+        recordRun({
+          ok: commandResult.ok === true,
+          outcome,
+          exit_code: typeof commandResult.exit_code === 'number' ? commandResult.exit_code : null,
+          risk: typeof commandResult.risk === 'string' ? commandResult.risk : undefined,
+          error: typeof commandResult.error === 'string' ? commandResult.error : undefined,
+          stdout: typeof commandResult.stdout === 'string' ? commandResult.stdout : undefined,
+          stderr: typeof commandResult.stderr === 'string' ? commandResult.stderr : undefined,
+          background_pid: typeof commandResult.pid === 'number' ? commandResult.pid : undefined,
+        })
+        return { ...commandResult, command, mutating: true, change_tracking: 'shell-created file changes are not tracked or revertible in this review panel; inspect the project diff before keeping changes' }
       }
       default:
         return { ok: false, error: `unknown agent tool "${toolId}"` }

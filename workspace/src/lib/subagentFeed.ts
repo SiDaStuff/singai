@@ -1,4 +1,5 @@
-import { toolNarrative, type ActivityStatus, type TurnSegment } from './activity'
+import { type ActivityStatus, type TurnSegment } from './activity'
+import { toolPresentation } from './toolPresentation'
 
 export interface SubagentToolCallEvent {
   id: string
@@ -76,16 +77,18 @@ export function subagentFeedSegments(sub: FeedSource): TurnSegment[] {
         : tool.status === 'queued' ? 'queued' : 'active'
       const existing = segments.find((s): s is Extract<TurnSegment, { kind: 'activity' }> => s.kind === 'activity' && s.id === tool.id)
       const settled = status !== 'active' && status !== 'queued'
+      const presentation = toolPresentation(tool.name, toolArgs(argsById.get(tool.id)), tool.result)
       if (existing) {
-        existing.label = toolNarrative(tool.name, toolArgs(argsById.get(tool.id)))
-        existing.output = tool.result ?? existing.output
+        existing.label = presentation.label
+        existing.detail = presentation.detail ?? existing.detail
+        existing.output = presentation.output ?? existing.output
         // A late start event must not resurrect a settled tool.
         if (existing.status === 'active' || existing.status === 'queued') {
           existing.status = status
           if (settled) existing.endedAt = event.at
         }
       } else {
-        segments.push({ kind: 'activity', id: tool.id, label: toolNarrative(tool.name, toolArgs(argsById.get(tool.id))), output: tool.result, status, startedAt: event.at, endedAt: settled ? event.at : undefined })
+        segments.push({ kind: 'activity', id: tool.id, ...presentation, status, startedAt: event.at, endedAt: settled ? event.at : undefined })
       }
     }
     previous = event.type

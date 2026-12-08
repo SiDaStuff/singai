@@ -794,6 +794,7 @@ export function Composer({
                 )
               )}
               {!streaming && showAgentMode && <AgentModeSelect />}
+              {!streaming && showAgentMode && projectFolder && <span className="hidden max-w-32 truncate text-[10px] text-ink-400 md:inline" title={projectFolder.path}>in {projectFolder.name}</span>}
               {limits && !limits.unlimited && (
                 <span className="hidden shrink-0 text-[12px] text-ink-400 sm:inline">
                   {limits.max_concurrent_generations > 0
@@ -929,6 +930,8 @@ export function AgentModeSelect() {
                 : 'text-ink-500 hover:bg-surface-2'
         }`}
         data-testid="agent-mode-select"
+        aria-label={`Agent permission mode: ${current.label}. ${current.hint}`}
+        data-mode-hint={current.hint}
       >
         <Bot size={14} />
         <span className="hidden sm:inline">{current.label}</span>
