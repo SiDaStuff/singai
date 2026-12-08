@@ -33,8 +33,8 @@ use crate::usage::{self, Outcome};
 /// LOW/UNSET effort: a simple question should still answer fast, but a real
 /// agentic task (building an artifact, running a plan) legitimately needs far
 /// more than the historic 5, so even "low" gets a healthy runway. High but not
-/// infinite (anti-runaway). The agent now decides when it is finished via the
-/// exclusive `end_turn` tool; this cap exists only to stop a pathological loop,
+/// infinite (anti-runaway). A clean provider completion with no pending tool
+/// calls ends the turn; this cap exists only to stop a pathological tool loop,
 /// so it is deliberately generous.
 const MAX_TOOL_CALLS: usize = 1200;
 /// Status bookkeeping must not consume the tools needed to perform the work.
@@ -166,6 +166,7 @@ const BASE_SYSTEM_PROMPT: &str = concat!(
     "1. Pass REQUIRED arguments exactly as the schema names them.\n",
     "2. Know a file's path before reading/editing it (from list_project_files or user input).\n",
     "3. If a call fails, check the schema and retry ONCE with corrected arguments.\n",
+    "4. Tool calls request work, not completion. Continue until the request is handled, then provide your final answer and finish normally through the endpoint. Do not call end_turn or another stop tool.\n",
     "\n",
     "## Multi-step tasks\n",
     "For complex work, use task tools when planning helps coordination: create_task_plan → begin_task_execution → update_task → complete_task.\n",
@@ -1075,16 +1076,10 @@ fn run_tool_loop(
         // persistently broken endpoint still terminates with a clear message.
         let mut silent_retries = 0usize;
         const MAX_SILENT_RETRIES: usize = 3;
-        // Agentic completion: the turn ends ONLY when the model says so via the
-        // exclusive `end_turn` tool (or the user cancels / a budget cap trips).
-        // A no-tool pass that merely stops writing is treated as paused mid-task:
-        // the loop nudges the model to either continue with the next tool call or
-        // explicitly call `end_turn` when it is truly done. This removes the
-        // historical punctuation/length heuristic that ended turns early.
-        //
-        // The tool budget is the primary anti-runaway bound. `MAX_COMPLETION_PROMPTS`
-        // now only bounds *nudge repetitions*, not the turn itself. `end_turn` is
-        // the model's own finality signal.
+        // Only a clean endpoint completion without pending tool calls is final.
+        // Incomplete/length-limited passes may continue, but recovery is bounded
+        // independently of the tool budget (a silent endpoint could otherwise
+        // loop forever without spending a single tool call).
         let mut completion_prompts = 0usize;
         const MAX_COMPLETION_PROMPTS: usize = 40;
         let mut thinking_only_retries = 0usize;
@@ -1257,10 +1252,6 @@ fn run_tool_loop(
         // groups (never runs a real tool) cannot loop forever: once the activation
         // budget is exhausted, the turn terminates.
         let mut activation_hard_stop = false;
-        // Set when the model calls the exclusive end_turn signal. Ends the
-        // generation loop immediately (declared finality) regardless of where
-        // it appears in the pass's calls.
-        let mut turn_ended = false;
 
         // Build the per-pass tool list (active groups + the activation tool).
         // `permitted_map` is DB-gated, so activation can never expose a tool the
@@ -1484,6 +1475,9 @@ fn run_tool_loop(
             let mut pass_saw_thinking = false;
             let mut calls_this_pass: Vec<ProviderToolCall> = Vec::new();
             let mut done_tokens: Option<(Option<i64>, Option<i64>)> = None;
+            // Never inherit finality from an earlier tool pass when this stream
+            // closes without a terminal event of its own.
+            finish_reason = Some(crate::providers::traits::FinishReason::Incomplete);
             pass_accumulated.clear();
 
             while let Some(ev) = provider_stream.next().await {
@@ -1812,46 +1806,11 @@ fn run_tool_loop(
                 "provider pass complete"
             );
 
-            // No tool calls this pass.
-            //
-            // The exclusive end_turn signal is checked BEFORE this branch: a
-            // pass whose ONLY call is end_turn is a declared-finality pass, not
-            // an empty pass. The check below (inside the empty branch) is a
-            // defensive backstop for a provider that slipstreamed it with no
-            // other calls; the real termination happens here.
-            if crate::tools::definitions::end_turn::is_end_turn(
-                calls_this_pass.first().map(|c| c.name.as_str()).unwrap_or(""),
-            ) {
-                break;
-            }
+            // A completed response containing tool calls is NOT a finished
+            // turn: all calls get results and the model receives a follow-up.
+            // Only a no-tool pass may finish normally through the endpoint.
             if calls_this_pass.is_empty() {
-                // ------------------------------------------------------------------
-                // Model-declared finality (replaces the punctuation/length heuristic).
-                //
-                // The turn ends on its own ONLY when the model calls the exclusive
-                // `end_turn` tool. A pass that stops writing WITHOUT `end_turn` is
-                // treated as *paused mid-task*: the loop records any text it wrote,
-                // keeps the turn open, and nudges the model to either continue with
-                // the next tool call or explicitly call `end_turn` when it is truly
-                // done. This is what fixes "it wants to continue but just ends": the
-                // model's own declaration, not an ambivalent prose analysis, decides.
-                //
-                // Safety: bounded by the tool budget (primary), the no-progress cap
-                // below, and the user's credit balance (the turn ends on insufficient
-                // credits). A model that genuinely finishes calls `end_turn`; one that
-                // keeps working simply keeps calling tools.
-                // ------------------------------------------------------------------
-
                 let textual = pass_accumulated.trim();
-                // The turn ends IMMEDIATELY when the model calls `end_turn`: it is an
-                // explicit declaration of finality, no heuristics needed. `end_turn`
-                // can never appear with other tool calls (it is exclusive), but a
-                // defensive check here makes the loop robust to a provider that slips.
-                if crate::tools::definitions::end_turn::is_end_turn(
-                    calls_this_pass.first().map(|c| c.name.as_str()).unwrap_or(""),
-                ) {
-                    break;
-                }
                 // The DELIVERED answer (`accumulated`) is this pass's text when it
                 // wrote one, else the previous answer. Used only for debugging and
                 // the announce-without-action analysis below.
@@ -1912,15 +1871,10 @@ fn run_tool_loop(
                     accumulated = pass_accumulated.clone();
 
                 }
-                // A truncated pass or a no-tool pass that did not call `end_turn`
-                // keeps the loop alive: nudge the model to either continue working
-                // or declare itself done. Genuine finality is the model's own call.
-                // OpenAI-style finality: the model decides when the turn is over. The loop
-                // is kept open to continue ONLY when the provider reported the prior response
-                // was genuinely truncated (hit the output cap or cut off mid-stream). Heuristic
-                // nudges (announced-but-did-not-act, thinking-only, no end_turn) no longer
-                // force a continuation pass.
-                let should_continue = truncated_mid_work;
+                // A clean stop is final even for short text or a planning reply.
+                // Only an actual interruption/output cap triggers bounded recovery.
+                let should_continue = truncated_mid_work
+                    && completion_prompts < MAX_COMPLETION_PROMPTS;
                 if should_continue {
                     completion_prompts += 1;
                     if thinking_only_stall {
@@ -1933,15 +1887,16 @@ fn run_tool_loop(
                          would take a step (for example, check or look at something) but did not \
                          call any tool. Do that step NOW by calling the appropriate tool (e.g. \
                          list_project_files, get_project_structure, read_file, run_command) and \
-                         then continue the task. If it is done, call end_turn to end the turn."
+                         then continue the task. If it is done, provide the final answer and finish normally."
                     } else if thinking_only_stall {
                         "You finished reasoning without calling a tool or writing a response. \
                          Do not repeat your reasoning — immediately call the required tool, \
-                         write the complete final answer, or call end_turn if the task is truly done."
+                         write the complete final answer and finish normally if the task is truly done."
                     } else if truncated_mid_work {
-                        "Your previous response was cut off because it hit the output limit. \
-                         If you have more to say or more work to do, continue now; otherwise \
-                         deliver your COMPLETE final answer and then call end_turn."
+                        "Your previous response was interrupted or hit the output limit. \
+                         Continue from where it stopped, using tools if more work remains. \
+                         Deliver your COMPLETE final answer, then finish normally through \
+                         the endpoint without calling a stop tool."
                     } else if declared_execution_this_turn {
                         "You DECLARED a task execution but have not actually run it. \
                          Now call the task-execution tools (update_task / complete_task) \
@@ -1954,11 +1909,16 @@ fn run_tool_loop(
                     } else {
                         "The task you have been working on may still be incomplete. \
                          If it is done, now produce the user's COMPLETE final answer \
-                         and then call end_turn to end the turn. If more work is \
+                         and then finish normally through the endpoint without calling a stop tool. If more work is \
                          required, call the next tool to continue. Do not merely \
                          restate progress or say what you are going to do next — \
                          actually finish the task or make the needed tool call."
                     };
+                    if !pass_accumulated.trim().is_empty() {
+                        // Stateless recovery must carry the partial answer too;
+                        // otherwise the endpoint cannot know where to continue.
+                        messages.push(ChatMessage::new(ChatRole::Assistant, pass_accumulated.clone()));
+                    }
                     messages.push(ChatMessage::new(ChatRole::System, msg));
                     supersede_text = Some(pass_accumulated.clone());
                     yield Ok(Event::default().event("activity").data("Continuing the work"));
@@ -2151,15 +2111,6 @@ fn run_tool_loop(
                 // Stop mid-pass once the per-turn cap is reached, even if the
                 // model dumped many calls in one response.
                 let task_call = is_task_tool(&call.name);
-                // The exclusive end_turn signal: the model declared itself
-                // finished. It never runs as a tool; it immediately ends the
-                // turn. If the model slipstreamed it alongside real calls, only
-                // end_turn is honored — the others are dropped (the model
-                // explicitly said it is done).
-                if crate::tools::definitions::end_turn::is_end_turn(&call.name) {
-                    turn_ended = true;
-                    break;
-                }
                 if (task_call && !task_budget.available()) || (!task_call && !budget.available()) {
                     break;
                 }
@@ -2538,13 +2489,6 @@ fn run_tool_loop(
                 } else if !ok {
                     failed_work = true;
                 }
-            }
-
-            // The model called end_turn (possibly alongside other calls):
-            // declared finality - end the generation loop now. Any text this
-            // pass wrote was already adopted into ccumulated above.
-            if turn_ended {
-                break;
             }
 
             // Append the assistant tool-call message and each tool-result message
@@ -3931,6 +3875,125 @@ mod tests {
         effort_mode_instruction, format_reset_date, is_announcement, is_model_warming_up,
         sanitize_provider_error, tool_call_key, ultra_replacement_is_plausible,
     };
+
+    /// Exercise the real Responses adapter AND the turn loop against localhost.
+    /// No live endpoint, credentials, conversation rows, or developer DB is used.
+    async fn responses_turn(
+        replies: Vec<Vec<serde_json::Value>>,
+    ) -> (String, Vec<serde_json::Value>) {
+        use axum::response::IntoResponse;
+        use std::sync::{Arc, Mutex};
+
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let captured = requests.clone();
+        let replies = Arc::new(Mutex::new(std::collections::VecDeque::from(replies)));
+        let app = axum::Router::new().route(
+            "/responses",
+            axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                captured.lock().unwrap().push(body);
+                let reply = replies.lock().unwrap().pop_front().expect("unexpected extra inference pass");
+                async move {
+                    let text = reply.into_iter().map(|event| format!("data: {event}\n\n")).collect::<String>();
+                    ([("content-type", "text/event-stream")], text)
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let db = crate::database::init("sqlite::memory:").await.unwrap();
+        crate::database::run_migrations(&db).await.unwrap();
+        let user_id: i64 = sqlx::query_scalar(
+            "INSERT INTO users (email, password_hash) VALUES ('responses@test.invalid', 'x') RETURNING id",
+        ).fetch_one(&db).await.unwrap();
+        sqlx::query("INSERT INTO user_limits (user_id, unlimited, updated_at) VALUES (?, 1, 0)")
+            .bind(user_id).execute(&db).await.unwrap();
+        let model_id: i64 = sqlx::query_scalar("SELECT id FROM models LIMIT 1")
+            .fetch_one(&db).await.unwrap();
+        let mut config = crate::config::Config::load();
+        config.logfare.api_key = None;
+        config.tavily.api_key = None;
+        let provider = crate::providers::logfare::OpenAiCompatProvider::from_endpoint(
+            crate::providers::logfare::EndpointConfig {
+                chat_protocol: crate::providers::logfare::ChatProtocol::Responses,
+                ..crate::providers::logfare::EndpointConfig::new("wire", "test-key", format!("http://{address}"))
+            },
+        );
+        let (_cancel, cancel_rx) = tokio::sync::watch::channel(false);
+        let stream = super::run_tool_loop(
+            db.clone(), Arc::new(config), Arc::new(crate::tools::definitions::build_registry()),
+            Arc::new(crate::chat::local_tool::LocalToolState::default()), user_id, 0,
+            "wire/test".into(), Some("low".into()), "wire".into(), Arc::new(provider),
+            model_id, None, true, false, uuid::Uuid::new_v4().to_string(), 0, cancel_rx,
+            Vec::new(), Some(vec![crate::providers::traits::ChatMessage::new(
+                crate::providers::traits::ChatRole::User, "Perform the requested calculation.",
+            )]), false, "wire/test".into(), false, super::BASE_SYSTEM_PROMPT.into(),
+        );
+        let response = axum::response::Sse::new(stream).into_response();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10),
+            axum::body::to_bytes(response.into_body(), 1_000_000)).await;
+        server.abort();
+        let text = String::from_utf8(result.expect("turn must terminate").unwrap().to_vec()).unwrap();
+        let requests = requests.lock().unwrap().clone();
+        (text, requests)
+    }
+
+    fn response_complete(output: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({ "type": "response.completed", "response": { "status": "completed", "output": output } })
+    }
+
+    #[tokio::test]
+    async fn responses_tool_calls_cannot_end_turn_or_drop_sibling_work() {
+        let (text, requests) = responses_turn(vec![
+            vec![response_complete(serde_json::json!([
+                { "type": "message", "content": [{ "type": "output_text", "text": "Checking the result." }] },
+                { "id": "legacy", "type": "function_call", "call_id": "stop", "name": "end_turn", "arguments": "{}" },
+                { "id": "calc", "type": "function_call", "call_id": "calculate", "name": "calculator", "arguments": "{\"expression\":\"2+2\"}" }
+            ]))],
+            vec![response_complete(serde_json::json!([
+                { "type": "message", "content": [{ "type": "output_text", "text": "The result is 4." }] }
+            ]))],
+        ]).await;
+        assert_eq!(requests.len(), 2, "a tool response must be followed by inference: {text}");
+        for request in &requests {
+            assert!(!request["tools"].as_array().unwrap().iter().any(|tool| tool["name"] == "end_turn"));
+        }
+        let outputs = requests[1]["input"].as_array().unwrap();
+        let calc = outputs.iter().find(|item| item["type"] == "function_call_output" && item["call_id"] == "calculate").unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(calc["output"].as_str().unwrap()).unwrap()["result"], 4.0);
+        let stop = outputs.iter().find(|item| item["type"] == "function_call_output" && item["call_id"] == "stop").unwrap();
+        assert!(stop["output"].as_str().unwrap().contains("end_turn is not available"));
+        assert!(text.contains("The result is 4."), "endpoint's final answer must arrive: {text}");
+        assert_eq!(text.matches("event: done").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn responses_clean_stop_finishes_without_stop_tool_or_prose_heuristic() {
+        let (text, requests) = responses_turn(vec![vec![response_complete(serde_json::json!([
+            { "type": "message", "content": [{ "type": "output_text", "text": "A short final answer" }] }
+        ]))]]).await;
+        assert_eq!(requests.len(), 1);
+        assert!(text.contains("A short final answer"));
+        assert!(text.contains("\"finish_reason\":\"stop\""));
+        assert!(!text.contains("Continuing the work"));
+    }
+
+    #[tokio::test]
+    async fn responses_interrupted_followup_recovers_instead_of_inheriting_previous_stop() {
+        let (text, requests) = responses_turn(vec![
+            vec![response_complete(serde_json::json!([
+                { "id": "calc", "type": "function_call", "call_id": "calculate", "name": "calculator", "arguments": "{\"expression\":\"2+2\"}" }
+            ]))],
+            vec![serde_json::json!({ "type": "response.output_text.delta", "delta": "The result is" })],
+            vec![response_complete(serde_json::json!([
+                { "type": "message", "content": [{ "type": "output_text", "text": " 4." }] }
+            ]))],
+        ]).await;
+        assert_eq!(requests.len(), 3);
+        assert!(text.contains("\"content\":\"The result is 4.\""), "partial answer must survive recovery: {text}");
+        assert!(!requests[2]["input"].to_string().contains("then call end_turn"));
+    }
 
     #[test]
     fn warming_up_placeholder_is_detected() {

@@ -171,27 +171,8 @@ impl Provider for MockProvider {
 
         // A nudged pass must not re-propose the tool (it would loop).
         let mut tool_calls = if nudged { Vec::new() } else { tool_calls };
-        // Model-declared finality: a sentinel that delivers its COMPLETE final
-        // answer (a nudged pass that wrote the real answer, or a think_recover
-        // completion) ends the turn explicitly via the exclusive `end_turn` tool.
-        // Without this, the loop would keep nudging (the model never says it is
-        // done), spinning to the no-progress cap instead of terminating on the
-        // model's own signal.
-        let delivered_final = nudged
-            && (nudge_test
-                || continue_test
-                || think_recover
-                || request
-                    .messages
-                    .iter()
-                    .any(|m| m.content.to_lowercase().contains("stalktest")));
-        if delivered_final {
-            tool_calls.push(ProviderToolCall {
-                id: "call_mock_end_turn_delivered".into(),
-                name: crate::tools::definitions::end_turn::END_TURN_TOOL.to_string(),
-                arguments: "{}".to_string(),
-            });
-        }
+        // The mock emits a normal clean endpoint stop after this final answer,
+        // not a synthetic model-supplied turn-ending tool.
         let stream = stream_reply(
             if empty_turn || think_only || (think_recover && !nudged) {
                 String::new()
@@ -632,58 +613,19 @@ fn decide_tool_calls(request: &ChatRequest) -> Vec<ProviderToolCall> {
         }
     }
 
-    // Only the initial bare-user pass proposes a tool; once any tool-result
-    // exists the mock answers from the results instead (multi-pass termination).
+    // Nudge sentinels need a real endpoint interruption, not a synthetic
+    // end_turn call, to exercise partial-answer recovery.
     if last.role != ChatRole::User {
-        // The nudge-first sentinels (nudgetest / nudgecontinuetest / stalktest)
-        // must NOT end_turn right after their tool result: they write an
-        // unfinished intro / plan so the completion nudge fires, and only the
-        // NUDGED pass (delivered_final) ends the turn. Every other tool-result
-        // pass is a well-behaved finished model: declare done via end_turn.
-        let nudge_first = request.messages.iter().any(|m| {
-            let t = m.content.to_lowercase();
-            t.contains("nudgetest") || t.contains("nudgecontinuetest") || t.contains("stalktest")
-        });
-        if !nudge_first && is_offered(crate::tools::definitions::end_turn::END_TURN_TOOL, tools) {
-            return vec![ProviderToolCall {
-                id: "call_mock_end_turn_after_tool".into(),
-                name: crate::tools::definitions::end_turn::END_TURN_TOOL.to_string(),
-                arguments: "{}".to_string(),
-            }];
-        }
         return Vec::new();
     }
 
     let wanted = last.content.to_lowercase();
-    // 'endturntest': a tool-capable model that runs a real tool, then on the next
-    // pass (tool result in hand) calls the exclusive end_turn to declare itself
-    // finished. Exercises the model-declared-finality loop: the turn ends only
-    // when the model says so via end_turn.
-    if wanted.contains("endturntest") {
-        // After real tool work (a calculator call), the next pass ends the turn
-        // explicitly via end_turn â€” the well-behaved model contract.
-        let has_tool_result = request
-            .messages
-            .iter()
-            .any(|m| m.role == ChatRole::Tool);
-        if has_tool_result {
-            if is_offered(crate::tools::definitions::end_turn::END_TURN_TOOL, tools) {
-                return vec![ProviderToolCall {
-                    id: "call_mock_end_turn".into(),
-                    name: crate::tools::definitions::end_turn::END_TURN_TOOL.to_string(),
-                    arguments: "{}".to_string(),
-                }];
-            }
-        } else {
-            // First user pass: run the calculator (real work).
-            if is_offered("calculator", tools) {
-                return vec![ProviderToolCall {
-                    id: "call_mock_endturn_calc".into(),
-                    name: "calculator".into(),
-                    arguments: r#"{"expression": "2 + 2"}"#.into(),
-                }];
-            }
-        }
+    if wanted.contains("endturntest") && is_offered("calculator", tools) {
+        return vec![ProviderToolCall {
+            id: "call_mock_endturn_calc".into(),
+            name: "calculator".into(),
+            arguments: r#"{"expression": "2 + 2"}"#.into(),
+        }];
     }
 
     if wanted.contains("paralleltest") {
@@ -741,17 +683,8 @@ fn decide_tool_calls(request: &ChatRequest) -> Vec<ProviderToolCall> {
         if think_recover_first {
             return Vec::new();
         }
-        // A well-behaved model answers and then declares itself done via the
-        // exclusive `end_turn` tool. This is the ONLY way a tool-capable turn
-        // ends on its own (model-declared finality). Offer end_turn when the
-        // model supports tools; a tool-less path has no loop at all.
-        if is_offered(crate::tools::definitions::end_turn::END_TURN_TOOL, tools) {
-            return vec![ProviderToolCall {
-                id: "call_mock_end_turn_plain".into(),
-                name: crate::tools::definitions::end_turn::END_TURN_TOOL.to_string(),
-                arguments: "{}".to_string(),
-            }];
-        }
+        // A clean provider stop with no pending calls is final. The mock mirrors
+        // that endpoint contract instead of inventing a synthetic stop tool.
         return Vec::new();
     };
     if is_offered(&call.name, tools) {

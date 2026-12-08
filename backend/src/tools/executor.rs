@@ -33,6 +33,11 @@ pub async fn run_tool_call(
     // `registry.execute`) still count and the caller's loop always terminates.
     budget.used += 1;
 
+    // Finality belongs to the provider protocol, never a model-proposed tool.
+    // Reject a stale/hallucinated end_turn like any other invalid call so its
+    // result is fed back without dropping sibling calls or ending the turn.
+    super::definitions::end_turn::block_end_turn(tool_id)?;
+
     // Registration + validation.
     let validated = registry.validate(tool_id, args)?;
 
@@ -62,15 +67,12 @@ pub async fn run_tool_call(
 /// calling. Only tools the user is permitted to use are included.
 pub async fn permitted_schemas(registry: &ToolRegistry, ctx: &ToolContext) -> Vec<(String, Value)> {
     let mut out = Vec::new();
-    // The exclusive `end_turn` control signal is the model's own finality
-    // declaration. It is not a user-gated capability: a tool-capable model must
-    // always be able to call it to end its turn (the loop intercepts it and
-    // never executes it as a normal tool). It is always included when the
-    // registry has it.
-    if let Some(schema) = registry.schema(crate::tools::definitions::end_turn::END_TURN_TOOL) {
-        out.push((crate::tools::definitions::end_turn::END_TURN_TOOL.to_string(), schema));
-    }
     for def in registry.definitions() {
+        // Do not expose the legacy stop tool, even if a custom registry or old
+        // database still contains it. Only the endpoint can signal completion.
+        if super::definitions::end_turn::is_end_turn(def.id) {
+            continue;
+        }
         let exists = registry.exists(def.id);
         let enabled = registry
             .is_enabled(&ctx.db, def.id)
@@ -92,10 +94,6 @@ pub async fn permitted_schemas(registry: &ToolRegistry, ctx: &ToolContext) -> Ve
         if let Ok(true) =
             super::permissions::user_may_use(&ctx.db, exists, enabled, ctx.user_id, def.id).await
         {
-            // Skip if already added (e.g. end_turn).
-            if out.iter().any(|(id, _)| id == def.id) {
-                continue;
-            }
             if let Some(schema) = registry.schema(def.id) {
                 out.push((def.id.to_string(), schema));
             }

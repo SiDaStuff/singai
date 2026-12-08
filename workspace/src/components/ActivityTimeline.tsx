@@ -23,7 +23,7 @@
 import { useEffect, useState } from 'react'
 import { Check, AlertTriangle, Ban, ChevronRight, Sparkles } from 'lucide-react'
 import { thinkingTopic, type Activity, type ActivityGroup, type ActivityStatus, type TurnSegment } from '../lib/activity'
-import { SubagentTaskCard } from './SubagentDetailModal'
+import { SubagentTaskCard } from './SubagentTaskCard'
 import { Markdown } from './Markdown'
 import { ChangeDiff } from './EditReviewBar'
 import { workspaceApi, type FileChange } from '../lib/workspaceBridge'
@@ -66,7 +66,8 @@ function StatusMark({ status }: { status: ActivityStatus }) {
 
 /** Elapsed time for an activity: live while running, frozen once settled. */
 function fmtElapsed(startedAt?: number, endedAt?: number): string {
-  if (startedAt === undefined) return ''
+  // Older saved feeds have no clock; zero is their explicit unknown-time sentinel.
+  if (startedAt === undefined || startedAt === 0) return ''
   const ms = (endedAt ?? Date.now()) - startedAt
   if (ms < 0) return ''
   if (ms < 1000) return '<1s'

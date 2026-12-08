@@ -1345,9 +1345,9 @@ export function ChatPageLocal() {
                           output: tool.subagent!.output ?? m.subagents?.[tool.subagent!.call_id]?.output,
                           feed: [
                             ...(m.subagents?.[tool.subagent!.call_id]?.feed ?? []),
-                            ...(sub.delta ? [{ type: 'delta' as const, text: sub.delta }] : []),
-                            ...(sub.thinking ? [{ type: 'thinking' as const, text: sub.thinking }] : []),
-                            ...(sub.tool_call ? [{ type: 'tool' as const, tool: sub.tool_call }] : []),
+                            ...(sub.delta ? [{ type: 'delta' as const, text: sub.delta, at: Date.now() }] : []),
+                            ...(sub.thinking ? [{ type: 'thinking' as const, text: sub.thinking, at: Date.now() }] : []),
+                            ...(sub.tool_call ? [{ type: 'tool' as const, tool: sub.tool_call, at: Date.now() }] : []),
                           ],
                           thinking: (m.subagents?.[tool.subagent!.call_id]?.thinking ?? '') + (sub.thinking ?? ''),
                           content: (m.subagents?.[tool.subagent!.call_id]?.content ?? '') + (sub.delta ?? ''),

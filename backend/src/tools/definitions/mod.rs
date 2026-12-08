@@ -65,7 +65,6 @@ pub fn build_registry() -> ToolRegistry {
     advanced_project_tools::register(&mut reg);
     agent_tools::register(&mut reg);
     delegate_to_agent::register(&mut reg);
-    end_turn::register(&mut reg);
     command_review::register(&mut reg);
     run_python_browser::register(&mut reg);
     search_attachments::register(&mut reg);

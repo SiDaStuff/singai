@@ -434,6 +434,7 @@ impl SubagentRunner {
 
         let mut sub_budget = TurnBudget::new(SUBAGENT_MAX_TOOL_CALLS);
         let mut output = String::new();
+        let mut output_recovery_passes = 0usize;
         // Reasoning is retained only to detect a missing final result.
         // `Thinking` and never a final content `Delta` â€” we keep the reasoning as a
         // fallback so the subagent still returns a useful result instead of a
@@ -582,6 +583,7 @@ impl SubagentRunner {
             let mut pass_out = String::new();
             let mut calls: Vec<crate::providers::traits::ProviderToolCall> = Vec::new();
             let mut out_tok = 0u64;
+            let mut finish_reason = crate::providers::traits::FinishReason::Incomplete;
             let mut pass_reported: Option<crate::usage::accounting::TokenUsage> = None;
             while let Some(ev) = stream.next().await {
                 match ev {
@@ -609,8 +611,9 @@ impl SubagentRunner {
                         output_tokens,
                         reasoning_tokens,
                         cached_input_tokens,
-                        ..
+                        finish_reason: fr,
                     }) => {
+                        finish_reason = fr;
                         out_tok = output_tokens.unwrap_or(0);
                         pass_reported = crate::usage::accounting::normalize_provider_usage(
                             input_tokens,
@@ -668,6 +671,21 @@ impl SubagentRunner {
             }
 
             if calls.is_empty() {
+                // Only a clean endpoint stop finishes this inference. If the
+                // response was interrupted or output-limited, retry once with
+                // the buffered partial answer in context; no tool budget is
+                // consumed, so bound these recovery passes independently.
+                if !matches!(finish_reason, crate::providers::traits::FinishReason::Stop)
+                    && output_recovery_passes < 2
+                {
+                    output_recovery_passes += 1;
+                    messages.push(ChatMessage::new(ChatRole::Assistant, pass_out));
+                    messages.push(ChatMessage::new(
+                        ChatRole::User,
+                        "Your previous response was interrupted or reached its output limit. Continue from where it stopped and finish the assigned task; do not repeat the previous text.",
+                    ));
+                    continue;
+                }
                 break;
             }
             if !sub_budget.available() {

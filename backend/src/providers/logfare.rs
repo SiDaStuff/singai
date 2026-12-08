@@ -1581,6 +1581,11 @@ fn parse_response_data_line(
         "response.completed" | "response.incomplete" | "response.done" => {
             let completed = event_type == "response.completed"
                 || (event_type == "response.done" && response.get("status").and_then(|v| v.as_str()) == Some("completed"));
+            let terminal_reason = if completed {
+                crate::providers::traits::FinishReason::Stop
+            } else {
+                response_finish_reason(response)
+            };
             if !*saw_text_delta {
                 let text = response_text_from(response);
                 if !text.is_empty() {
@@ -1603,11 +1608,7 @@ fn parse_response_data_line(
                     out.push(LineOutcome::ToolCalls(calls));
                 }
             }
-            out.push(LineOutcome::Finish(if completed {
-                crate::providers::traits::FinishReason::Stop
-            } else {
-                response_finish_reason(response)
-            }));
+            out.push(LineOutcome::Finish(terminal_reason));
             out.push(LineOutcome::Done);
         }
         "response.failed" | "error" => out.push(LineOutcome::Error),
@@ -2475,6 +2476,11 @@ mod http_tests {
             event,
             LineOutcome::Finish(crate::providers::traits::FinishReason::Stop)
         )));
+        let call_only_finish = parse_response_data_line(
+            br#"data: {"type":"response.completed","response":{"output":[{"id":"fc_item","type":"function_call","call_id":"call_2","name":"calculator","arguments":"{}"}]}}"#,
+            &mut input, &mut output, &mut reasoning, &mut cached, &mut tools, &mut saw_text,
+        ).events;
+        assert!(matches!(call_only_finish.last(), Some(LineOutcome::Finish(crate::providers::traits::FinishReason::Stop))), "completed tool-call response is still a completed endpoint response");
         assert!(completed
             .iter()
             .any(|event| matches!(event, LineOutcome::Done)));
