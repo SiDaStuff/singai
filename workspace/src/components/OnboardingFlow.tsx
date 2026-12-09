@@ -89,11 +89,9 @@ export function OnboardingFlow() {
               <p className="font-medium text-ink-900">Before you start</p>
               <p>
                 Sing AI is a private assistant. To use it you need to accept our{' '}
-                {/* These are IN-APP hash routes: they must NOT carry target="_blank".
-                    The Tauri opener plugin's injected script intercepts target=_blank
-                    anchors and resolves the hash against the webview origin, opening
-                    `http://tauri.localhost/#/terms` in the system browser — a page
-                    that cannot load. Plain hash links route inside the app. */}
+                {/* In-app hash routes — must NOT carry target="_blank" (the Tauri
+                    shell resolves it against the webview origin and opens a broken
+                    tauri.localhost page in the system browser). */}
                 <a href="#/terms" className="text-brand-600 hover:underline">
                   Terms of Service
                 </a>{' '}

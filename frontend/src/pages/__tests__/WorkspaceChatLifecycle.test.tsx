@@ -64,6 +64,20 @@ describe('desktop chat startup and bridge ownership', () => {
     expect(await screen.findByText('Restored without API metadata')).toBeInTheDocument()
   })
 
+  it('shows a reconnect notice, allows dismissal, and clears it on completion', async () => {
+    mount()
+    fireEvent.click(screen.getByText('Send fixture'))
+    await waitFor(() => expect(inferChat).toHaveBeenCalledOnce())
+    const onEvent = vi.mocked(inferChat).mock.calls[0][4]
+    act(() => onEvent({ type: 'reconnecting', status: 'Reconnecting fixture' }))
+    expect(screen.getByText('Reconnecting fixture')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Dismiss connection notice' }))
+    expect(screen.queryByText('Reconnecting fixture')).not.toBeInTheDocument()
+    act(() => onEvent({ type: 'reconnecting', status: 'Reconnecting fixture' }))
+    act(() => onEvent({ type: 'done', status: 'success', content: 'Finished.' } as StreamUpdate))
+    expect(screen.queryByText('Reconnecting fixture')).not.toBeInTheDocument()
+  })
+
   it('keeps the complete per-turn tool handler after a new chat gets its id and after navigation', async () => {
     mount()
     fireEvent.click(screen.getByText('Send fixture'))

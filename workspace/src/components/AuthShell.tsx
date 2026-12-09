@@ -1,4 +1,5 @@
 import { useState, type FormEvent, type ReactNode } from 'react'
+import { useTheme } from '../lib/theme'
 import { useToast } from '../lib/toast'
 import { errorMessage } from '../lib/mutation'
 import { SingAIMark, Wordmark } from './SingAILogo'
@@ -12,11 +13,29 @@ function Brand() {
   )
 }
 
+export function ThemeToggle({ className = '' }: { className?: string }) {
+  const { theme, toggle } = useTheme()
+  return (
+    <button
+      onClick={toggle}
+      className={`rounded-lg p-2 text-ink-500 hover:bg-surface-2 ${className}`}
+      title="Toggle theme"
+    >
+      {theme === 'dark' ? (
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+      ) : (
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8Z"/></svg>
+      )}
+    </button>
+  )
+}
+
 export function AuthShell({ title, subtitle, children, footer }: { title: string; subtitle: string; children: ReactNode; footer: ReactNode }) {
   return (
     <div className="flex min-h-full flex-col bg-surface-0">
       <header className="flex items-center justify-between px-6 py-4">
         <Brand />
+        <ThemeToggle />
       </header>
       <main className="flex flex-1 items-center justify-center px-4 py-10">
         <div className="w-full max-w-sm">

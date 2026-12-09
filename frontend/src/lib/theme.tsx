@@ -26,9 +26,12 @@ function resolveMode(mode: ThemeMode): ResolvedTheme {
 }
 
 function initialMode(): ThemeMode {
-  if (typeof window === 'undefined') return 'system'
-  const stored = window.localStorage.getItem(STORAGE_KEY)
-  if (stored === 'light' || stored === 'dark' || stored === 'system') return stored
+  try {
+    const stored = window.localStorage.getItem(STORAGE_KEY)
+    if (stored === 'light' || stored === 'dark' || stored === 'system') return stored
+  } catch {
+    /* Storage can be unavailable in a private window or embedded browser. */
+  }
   return 'system'
 }
 
@@ -64,8 +67,13 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     if (!mq) return
     const handler = () => setResolved(mq.matches ? 'dark' : 'light')
     handler()
-    mq.addEventListener?.('change', handler)
-    return () => mq.removeEventListener?.('change', handler)
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', handler)
+      return () => mq.removeEventListener('change', handler)
+    }
+    // Older WebViews expose only the legacy listener API. Never subscribe twice.
+    mq.addListener?.(handler)
+    return () => mq.removeListener?.(handler)
   }, [mode])
 
   const setMode = useCallback((next: ThemeMode) => {

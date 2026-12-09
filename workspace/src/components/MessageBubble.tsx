@@ -457,9 +457,7 @@ function MessageBubbleInner({ message, mediaAccountId, streaming, activityGroups
           // Render live Markdown while streaming too (bold, code, lists, math),
           // so the stream looks styled as it arrives. rehype-katex/remark are
           // tolerant of partial content; the completed render finalizes it.
-          <div
-            className={`md text-ink-700 dark:text-ink-700 [overflow-wrap:anywhere] ${textSize} ${streaming ? 'streaming-cursor' : ''} ${respBorder}`}
-          >
+          <div className={`md text-ink-700 dark:text-ink-700 [overflow-wrap:anywhere] ${textSize} ${streaming ? 'streaming-cursor' : ''} ${respBorder}`}>
             {ui.collapseLongResponses && !streaming && message.content.length > 8000 ? (
               <CollapsibleText text={message.content} />
             ) : (

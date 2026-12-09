@@ -92,16 +92,15 @@ export function HtmlPreviewModal({
       + '</pre>'
   }, [kind, content])
 
-  /** Open the document in a real top-level tab (full fidelity). Uses a blob URL
-   *  so nothing is uploaded anywhere.
+  /** Open a local blob wrapper in a top-level tab without uploading anything.
    *
-   *  SECURITY: a blob: page opened from the app inherits the app's ORIGIN, so
-   *  agent HTML would otherwise run same-origin (reaching `window.opener`, the
-   *  auth cookie, IndexedDB). We open a static wrapper that renders the document
-   *  inside a sandboxed iframe (opaque origin, no `allow-same-origin`), so the
-   *  document can never reach the app origin even in the top-level tab. */
+   *  SECURITY: a blob opened by the app inherits its origin. Keep the document
+   *  inside an opaque-origin sandbox (never `allow-same-origin`) so agent HTML
+   *  cannot access the app's storage. `noopener` also severs the opener. */
   const openInTab = () => {
     const doc = kind === 'html' ? content : srcDoc
+    // Escape the document so it is inert as a `srcdoc` attribute value; the
+    // wrapper itself carries only static markup + this escaped string.
     const escaped = doc
       .replace(/&/g, '&amp;')
       .replace(/"/g, '&quot;')

@@ -17,8 +17,8 @@ export default defineConfig({
       // lucide-react's barrel re-exports ALL ~1400 icons as one eager module,
       // which became the app's single largest JS chunk (568 kB min / 168 kB
       // gzip before this change). Resolve it to src/lib/icons.ts, which
-      // re-exports only the ~62 icons this app uses via direct per-icon paths
-      // (lucide-react/dist/esm/icons/*.js). Identical component APIs; the
+      // re-exports the shared icon set via direct per-icon paths
+      // (lucide-react/dist/esm/icons/*.mjs). Identical component APIs; the
       // browser only downloads the icons that are actually referenced.
       //
       // A RegExp anchored to the EXACT package name is required: a string
@@ -57,7 +57,7 @@ export default defineConfig({
   envPrefix: ['VITE_', 'TAURI_ENV_*'],
   build: {
     target: 'chrome105',
-    minify: 'esbuild',
+    minify: true,
     sourcemap: false,
   },
 })

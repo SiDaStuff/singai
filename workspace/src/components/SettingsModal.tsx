@@ -44,6 +44,7 @@ const THEME_OPTIONS: { value: ThemeMode; label: string; hint: string }[] = [
   { value: 'system', label: 'Match system', hint: 'Follow your device' },
 ]
 
+/** Sections for the left nav (full-overlay settings, ChatGPT-style). */
 const SECTIONS = [
   { id: 'account', label: 'Profile', icon: User },
   { id: 'appearance', label: 'Appearance', icon: Palette },
@@ -56,6 +57,7 @@ const SECTIONS = [
 
 type SectionId = (typeof SECTIONS)[number]['id']
 
+/** A reusable labeled toggle row for a boolean preference. */
 function ToggleRow({ label, hint, checked, disabled, onChange, testId }: {
   label: string, hint?: string, checked: boolean, disabled?: boolean, onChange: (v: boolean) => void, testId?: string
 }) {
@@ -134,22 +136,35 @@ export function SettingsModal({
   function setUi(patch: Partial<ChatUiPreferences>) { setChatUi(patch) }
 
   return (
-    <div className="fixed inset-0 z-50 flex flex-col bg-surface-0">
+    <div
+      className="fixed inset-0 z-50 flex flex-col bg-surface-0"
+    >
+      {/* Top bar */}
       <header className="flex shrink-0 items-center justify-between border-b border-surface-3 px-4 py-2">
         <div className="flex items-center gap-2 text-base font-semibold text-ink-900">
           <span className="rounded-lg bg-brand-600/10 p-1.5 text-brand-600"><Gauge size={18} /></span>
           Settings
         </div>
-        <button onClick={onClose} aria-label="Close settings" className="flex h-10 w-10 items-center justify-center rounded-xl text-ink-400 hover:bg-surface-2" data-testid="settings-close"><X size={20} /></button>
+        <button onClick={onClose} aria-label="Close settings" className="flex h-10 w-10 items-center justify-center rounded-xl text-ink-400 hover:bg-surface-2" data-testid="settings-close">
+          <X size={20} />
+        </button>
       </header>
 
       <div className="flex min-h-0 flex-1 flex-col sm:flex-row">
+        {/* Left nav — desktop only */}
         <nav className="hidden w-60 shrink-0 border-r border-surface-3 py-3 pr-2 pl-3 sm:block" aria-label="Settings sections">
           {SECTIONS.map((s) => {
             const Icon = s.icon
             return (
-              <button key={s.id} type="button" onClick={() => setSection(s.id)} aria-current={section === s.id ? 'page' : undefined}
-                className={`mb-0.5 flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm transition-colors ${section === s.id ? 'bg-brand-600/10 font-medium text-brand-700' : 'text-ink-600 hover:bg-surface-2 hover:text-ink-900'}`}>
+              <button
+                key={s.id}
+                type="button"
+                onClick={() => setSection(s.id)}
+                aria-current={section === s.id ? 'page' : undefined}
+                className={`mb-0.5 flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm transition-colors ${
+                  section === s.id ? 'bg-brand-600/10 font-medium text-brand-700' : 'text-ink-600 hover:bg-surface-2 hover:text-ink-900'
+                }`}
+              >
                 <Icon size={16} className="shrink-0" />
                 <span className="flex-1">{s.label}</span>
                 {section === s.id && <ChevronRight size={14} className="shrink-0 text-brand-500" />}
@@ -158,25 +173,39 @@ export function SettingsModal({
           })}
         </nav>
 
+        {/* Mobile section tabs — full-width horizontal scroller above content */}
         <div className="flex shrink-0 overflow-x-auto border-b border-surface-3 bg-surface-1 sm:hidden">
           {SECTIONS.map((s) => (
-            <button key={s.id} type="button" onClick={() => setSection(s.id)}
-              className={`shrink-0 px-3 py-2 text-xs ${section === s.id ? 'border-b-2 border-brand-600 font-medium text-brand-700' : 'text-ink-500'}`}>{s.label}</button>
+            <button
+              key={s.id}
+              type="button"
+              onClick={() => setSection(s.id)}
+              className={`shrink-0 px-3 py-2 text-xs ${section === s.id ? 'border-b-2 border-brand-600 font-medium text-brand-700' : 'text-ink-500'}`}
+            >
+              {s.label}
+            </button>
           ))}
         </div>
 
+        {/* Content */}
         <main className="min-w-0 flex-1 overflow-y-auto overscroll-contain">
           <div className="mx-auto max-w-2xl px-4 py-6 sm:px-6">
             {section === 'account' && (
               <section className="space-y-6">
                 <SectionHeading title="Profile" hint="How your account appears to the assistant and other people." />
                 <div className="space-y-3">
-                  <Field label="Email"><div className="rounded-lg bg-surface-2 px-3 py-2 text-sm text-ink-700">{user?.email}</div></Field>
+                  <Field label="Email">
+                    <div className="rounded-lg bg-surface-2 px-3 py-2 text-sm text-ink-700">{user?.email}</div>
+                  </Field>
                   <form onSubmit={handleNameSubmit} className="space-y-2">
                     <Field label="Name (how the assistant addresses you)">
                       <div className="flex gap-2">
-                        <input id="settings-name" type="text" value={name} onChange={(e) => setName(e.target.value)} maxLength={64} placeholder="Your name" className="flex-1 rounded-lg border border-surface-3 bg-surface-0 px-3 py-2 text-sm text-ink-900 outline-none focus:border-brand-500" />
-                        <button type="submit" disabled={nameBusy} className="rounded-lg bg-brand-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-brand-500 disabled:opacity-60">{nameBusy ? 'Saving…' : 'Save'}</button>
+                        <input id="settings-name" type="text" value={name} onChange={(e) => setName(e.target.value)} maxLength={64} placeholder="Your name"
+                          className="flex-1 rounded-lg border border-surface-3 bg-surface-0 px-3 py-2 text-sm text-ink-900 outline-none focus:border-brand-500" />
+                        <button type="submit" disabled={nameBusy}
+                          className="rounded-lg bg-brand-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-brand-500 disabled:opacity-60">
+                          {nameBusy ? 'Saving…' : 'Save'}
+                        </button>
                       </div>
                       {nameSaved && <span className="text-xs text-emerald-600 dark:text-emerald-400">Name updated.</span>}
                       {nameError && <span className="text-xs text-red-600 dark:text-red-400">{nameError}</span>}
@@ -192,7 +221,9 @@ export function SettingsModal({
                       {usernameError && <span className="text-xs text-red-600 dark:text-red-400">{usernameError}</span>}
                     </Field>
                   </form>
-                  <div className="rounded-lg bg-surface-2/60 px-3 py-2 text-xs text-ink-400">Role: <span className="capitalize text-ink-600">{user?.role}</span> · {user?.email_verified ? 'Email verified' : 'Email not verified'}</div>
+                  <div className="rounded-lg bg-surface-2/60 px-3 py-2 text-xs text-ink-400">
+                    Role: <span className="capitalize text-ink-600">{user?.role}</span> · {user?.email_verified ? 'Email verified' : 'Email not verified'}
+                  </div>
                 </div>
               </section>
             )}
@@ -200,18 +231,23 @@ export function SettingsModal({
             {section === 'appearance' && (
               <section className="space-y-6">
                 <SectionHeading title="Appearance" hint="Theme and how your chat looks." />
+
                 <div>
                   <h4 className="mb-2 text-sm font-semibold text-ink-800">Theme</h4>
                   <div className="grid gap-2 sm:grid-cols-3">
                     {THEME_OPTIONS.map((t) => (
                       <button key={t.value} type="button" onClick={() => setMode(t.value)}
                         className={`flex items-center justify-between rounded-xl border px-3 py-3 text-left transition-colors ${mode === t.value ? 'border-brand-500 bg-brand-600/5' : 'border-surface-3 hover:bg-surface-2'}`}>
-                        <span><span className="block text-sm font-medium text-ink-800">{t.label}</span><span className="block text-[11px] text-ink-400">{t.hint}</span></span>
+                        <span>
+                          <span className="block text-sm font-medium text-ink-800">{t.label}</span>
+                          <span className="block text-[11px] text-ink-400">{t.hint}</span>
+                        </span>
                         {mode === t.value && <Check size={16} className="text-brand-500" />}
                       </button>
                     ))}
                   </div>
                 </div>
+
                 <div>
                   <h4 className="mb-1 text-sm font-semibold text-ink-800">Messages</h4>
                   <div className="divide-y divide-surface-2">
@@ -221,6 +257,7 @@ export function SettingsModal({
                     <ToggleRow testId="set-align-user-right" label="Right-align my messages" hint="Place your messages on the right." checked={chatUi.alignUserRight} onChange={(v) => setUi({ alignUserRight: v })} />
                   </div>
                 </div>
+
                 <div>
                   <h4 className="mb-1 text-sm font-semibold text-ink-800">Comfort</h4>
                   <div className="divide-y divide-surface-2">
@@ -250,24 +287,31 @@ export function SettingsModal({
             {section === 'assistant' && (
               <section className="space-y-6">
                 <SectionHeading title="Assistant" hint="How Sing AI behaves and responds." />
+
                 <div>
                   <h4 className="mb-2 text-sm font-semibold text-ink-800">Personality</h4>
                   <div className="space-y-1">
                     {PERSONALITY_OPTIONS.map((o) => (
                       <label key={o.value} className="flex cursor-pointer items-start gap-2 rounded-lg px-2 py-1.5 hover:bg-surface-2">
                         <input type="radio" name="personality" className="mt-1" checked={(user?.personality ?? 'balanced') === o.value} disabled={prefsBusy} onChange={() => void savePreference({ personality: o.value })} />
-                        <span><span className="block text-sm text-ink-800">{o.label}</span><span className="block text-xs text-ink-400">{o.hint}</span></span>
+                        <span>
+                          <span className="block text-sm text-ink-800">{o.label}</span>
+                          <span className="block text-xs text-ink-400">{o.hint}</span>
+                        </span>
                       </label>
                     ))}
                   </div>
                 </div>
+
                 <div>
                   <h4 className="mb-1 text-sm font-semibold text-ink-800">Language</h4>
                   <p className="mb-2 text-xs text-ink-400">The assistant always replies in this language and never switches.</p>
-                  <select value={user?.preferred_language ?? 'en'} disabled={prefsBusy} onChange={(e) => void savePreference({ preferred_language: e.target.value })} className="w-full rounded-lg border border-surface-3 bg-surface-0 px-3 py-2 text-sm text-ink-900 outline-none focus:border-brand-500">
+                  <select value={user?.preferred_language ?? 'en'} disabled={prefsBusy} onChange={(e) => void savePreference({ preferred_language: e.target.value })}
+                    className="w-full rounded-lg border border-surface-3 bg-surface-0 px-3 py-2 text-sm text-ink-900 outline-none focus:border-brand-500">
                     {LANGUAGE_OPTIONS.map((l) => <option key={l.value} value={l.value}>{l.label}</option>)}
                   </select>
                 </div>
+
                 {prefsError && <div className="text-xs text-red-600 dark:text-red-400">{prefsError}</div>}
               </section>
             )}
@@ -275,9 +319,12 @@ export function SettingsModal({
             {section === 'privacy' && (
               <section className="space-y-6">
                 <SectionHeading title="Privacy & data" hint="What Sing AI can use, and what stays on this device." />
+
                 <div className="divide-y divide-surface-2">
-                  <ToggleRow testId="set-personalization" label="Personalization" hint="Let the assistant use your name and saved memory. Off means it never sees either." checked={!!user?.personalization_enabled} disabled={prefsBusy} onChange={(v) => void savePreference({ personalization_enabled: v })} />
+                  <ToggleRow testId="set-personalization" label="Personalization" hint="Let the assistant use your name and saved memory. Off means it never sees either."
+                    checked={!!user?.personalization_enabled} disabled={prefsBusy} onChange={(v) => void savePreference({ personalization_enabled: v })} />
                 </div>
+
                 <div>
                   <h4 className="mb-2 text-sm font-semibold text-ink-800">Local storage</h4>
                   <LocalStoragePane accountId={user?.id != null ? String(user.id) : ''} onClearAll={onLocalDataCleared} />
@@ -296,7 +343,8 @@ export function SettingsModal({
               <section className="space-y-6">
                 <SectionHeading title="Developer" hint="Diagnostics and local server connections." />
                 <div className="divide-y divide-surface-2">
-                  <ToggleRow testId="set-devmode" label="Developer mode" hint="Show per-response debug stats (latency, tokens/s, why it ended)." checked={devMode} onChange={(v) => { setDevMode(v); notifyDevMode() }} />
+                  <ToggleRow testId="set-devmode" label="Developer mode" hint="Show per-response debug stats (latency, tokens/s, why it ended)."
+                    checked={devMode} onChange={(v) => { setDevMode(v); notifyDevMode() }} />
                 </div>
                 {isDesktop() && <div className="border-t border-surface-3 pt-4"><McpSettings /></div>}
               </section>

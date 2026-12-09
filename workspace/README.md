@@ -7,32 +7,42 @@ Rust + Tauri 2 · React + TypeScript · Vite.
 
 ## Architecture: the Sing AI UI, wrapped for desktop
 
-Workspace runs the actual Sing AI frontend source (copied verbatim into
-`src/`, structure preserved: `components/`, `pages/`, `lib/`, `lib/storage/`,
-`index.css`). The sidebar, chat layout, message bubbles, composer with
-attachments, model selector, effort selector, task panel, settings, branding,
-colors, typography and animations are the real Sing AI components — unchanged
-except for three focused adaptations:
+Workspace mirrors the shared Sing AI frontend in `src/` (`components/`,
+`pages/`, `lib/`, `lib/storage/`, and `index.css`). Shared UI, authentication,
+stream parsing, local-first storage, dependencies, and fixes must stay aligned
+with `../frontend/`.
 
-1. **API origin** (`src/lib/api.ts`) — the desktop WebView origin differs from
-   the Sing AI backend origin, so requests send cookies with
-   `credentials: 'include'`. Point `VITE_API_BASE_URL` at the backend
-   (dev: `http://127.0.0.1:8080`).
-2. **Composer** (`src/components/Composer.tsx`) — removed a duplicate
-   `initialPrompt` interface member that the web build's TypeScript version
-   tolerated but the pinned desktop TypeScript does not.
-3. **Sidebar** (`src/components/Sidebar.tsx`) — one optional prop
-   (`onOpenProject`) adds a "Project files" button; when the prop is absent (the
-   web app) the button never renders.
+Platform adaptations preserve project folders and filesystem tools, command
+execution and permission modes, edit review, native MCP connections, native
+save/clipboard dialogs, app updates, external-link handling, and Android
+Back/safe-area integration. The website alone has an app-download page and
+links. The Tauri shell uses the same API implementation, with a backend-issued
+Bearer token for trusted native origins; the browser remains cookie-authenticated.
+The native Rust side (`src-tauri/`) owns the project filesystem security boundary.
 
-Workspace extensions live in `src/components/WorkspaceExplorer.tsx` (project
-folder + file viewer) and `src/lib/workspaceBridge.ts` (the Tauri command
-bridge). They open as a modal styled with the existing Sing AI design tokens
-and reuse the app's own `SyntaxBlock` for code highlighting — the chat
-experience is not replaced by an IDE layout.
+### Keeping the shared UI synchronized
 
-The Rust side (`src-tauri/`) is unchanged from the foundation stage and remains
-the single filesystem security boundary.
+After changing shared code or dependency versions, mirror the change into the
+other app without copying native integrations into the web or deleting them
+from Workspace. Run from the repository root:
+
+```bash
+npm --prefix workspace run check:shared
+# The same check is available via npm --prefix frontend run check:shared.
+```
+
+`scripts/check-shared-ui.mjs` compares production source (normalizing line
+endings and trailing whitespace), shared dependency versions, Workspace lockfile
+consistency, and explicit web-only/native-only file boundaries. Its documented platform-adaptation list
+is not a blanket exemption from review: shared behavior inside those files must
+still be merged in both directions. Tests stay in `frontend/src/**/__tests__/`;
+cross-platform tests import Workspace modules directly, using the frontend
+Vite configuration's React deduplication.
+
+Update `package-lock.json` with `npm install` whenever Workspace's dependencies
+change; CI installs with `npm ci`. Keep Tauri's dev port, environment prefixes,
+and browser target in `vite.config.ts` rather than replacing the config with
+the web app's.
 
 ## Running it
 
@@ -56,8 +66,9 @@ All filesystem access is scoped to the selected project root
 that resolve outside the root are refused, and `.env` files / credential stores
 / key material are never listed or readable. `node_modules`, `target`, `dist`,
 `.git` and other build/VCS directories are never traversed; `.gitignore` is
-honored. No provider API keys live in the frontend — sign-in uses the same
-HttpOnly session cookie as the web app.
+honored. No provider API keys live in the frontend. Browser sign-in uses an
+HttpOnly session cookie; trusted native origins receive a session Bearer token
+because their cross-site requests cannot rely on that cookie.
 
 ## Project intelligence (Stage 2)
 

@@ -1,6 +1,3 @@
-// Workspace theme: follows an explicit choice of Light / Dark / System, defaulting
-// to following the device. A `matchMedia` listener re-applies the `.dark` class
-// immediately when the OS theme changes while in System mode.
 import {
   createContext,
   useCallback,
@@ -18,13 +15,14 @@ const ThemeContext = createContext<{ theme: ResolvedTheme; mode: ThemeMode; setM
 
 const STORAGE_KEY = 'sing-ai-theme'
 
-function systemTheme(): ResolvedTheme {
+function preferredSystem(): ResolvedTheme {
   if (typeof window === 'undefined') return 'light'
   return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
 }
 
+/** Resolve the stored mode to an actual theme, following the OS when "system". */
 function resolveMode(mode: ThemeMode): ResolvedTheme {
-  return mode === 'system' ? systemTheme() : mode
+  return mode === 'system' ? preferredSystem() : mode
 }
 
 function initialMode(): ThemeMode {
@@ -32,16 +30,21 @@ function initialMode(): ThemeMode {
     const stored = window.localStorage.getItem(STORAGE_KEY)
     if (stored === 'light' || stored === 'dark' || stored === 'system') return stored
   } catch {
-    /* private mode */
+    /* Storage can be unavailable in a private window or embedded browser. */
   }
   return 'system'
 }
 
 function apply(theme: ResolvedTheme) {
   if (typeof document === 'undefined') return
-  document.documentElement.classList.toggle('dark', theme === 'dark')
+  try {
+    document.documentElement.classList.toggle('dark', theme === 'dark')
+  } catch {
+    /* storage may be unavailable (private mode) */
+  }
 }
 
+/** Persist the mode choice; follow system changes live without storing a literal. */
 function persistMode(mode: ThemeMode) {
   try {
     window.localStorage.setItem(STORAGE_KEY, mode)
@@ -54,22 +57,23 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   const [mode, setModeState] = useState<ThemeMode>(initialMode)
   const [resolved, setResolved] = useState<ResolvedTheme>(() => resolveMode(initialMode()))
 
+  // Apply on every change.
   useEffect(() => apply(resolved), [resolved])
 
-  // Follow OS preference while in System mode.
+  // Follow the OS preference while in "system" mode.
   useEffect(() => {
     if (mode !== 'system') return
     const mq = window.matchMedia?.('(prefers-color-scheme: dark)')
     if (!mq) return
     const handler = () => setResolved(mq.matches ? 'dark' : 'light')
     handler()
-    const onChange = (e: MediaQueryListEvent) => setResolved(e.matches ? 'dark' : 'light')
-    mq.addEventListener?.('change', onChange)
-    mq.addListener?.(onChange as unknown as (e: MediaQueryListEvent) => void)
-    return () => {
-      mq.removeEventListener?.('change', onChange)
-      mq.removeListener?.(onChange as unknown as (e: MediaQueryListEvent) => void)
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', handler)
+      return () => mq.removeEventListener('change', handler)
     }
+    // Older WebViews expose only the legacy listener API. Never subscribe twice.
+    mq.addListener?.(handler)
+    return () => mq.removeListener?.(handler)
   }, [mode])
 
   const setMode = useCallback((next: ThemeMode) => {
@@ -79,7 +83,8 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const toggle = useCallback(() => setMode(resolved === 'dark' ? 'light' : 'dark'), [resolved, setMode])
-  const value = useMemo(() => ({ theme: resolved, mode, setMode, toggle }), [resolved, mode, setMode, toggle])
+  const theme = resolved
+  const value = useMemo(() => ({ theme, mode, setMode, toggle }), [theme, mode, setMode, toggle])
   return <ThemeContext.Provider value={value}>{children}</ThemeContext.Provider>
 }
 

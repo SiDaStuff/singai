@@ -601,6 +601,11 @@ export function ChatPage() {
           models={models}
           model={model}
           onModelChange={setModel}
+          onCommand={(action) => {
+            if (action.kind === 'newChat') void newConversation()
+            else if (action.kind === 'mcp') setShowSettings(true)
+            else toast.error('Compaction is unavailable in this legacy chat mode.')
+          }}
           onSend={(c, t, v, a) => void sendMessage(c, t, v, a)}
           onStop={stop}
           streaming={streaming}

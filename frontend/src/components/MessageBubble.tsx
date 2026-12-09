@@ -595,17 +595,8 @@ function MessageBubbleInner({ message, mediaAccountId, streaming, activityGroups
   )
 }
 
-/**
- * Memoized so a streaming turn's per-tick re-render of the message list does NOT
- * re-render (and re-parse Markdown for) every OTHER message. The callbacks are
- * recreated each parent render, so the comparator intentionally compares only the
- * data props — unchanged messages keep referential identity (patchAssistant leaves
- * them untouched), so this skips them entirely.
- *
- * NOTE: intentionally NOT memoized. The per-bubble work is cheap React
- * reconciliation; the EXPENSIVE part (markdown/katex parsing) is already skipped
- * by the memoized <Markdown content=…> child for unchanged messages. Memoizing
- * this component on data-only props would serve STALE callback closures (the
- * edit/regenerate handlers capture parent state), breaking message editing.
- */
+/** NOT memoized: the expensive markdown/katex parse is already skipped by the
+ *  memoized <Markdown> child for unchanged content, and memoizing this component
+ *  on data-only props would serve stale callback closures (breaking message
+ *  editing/regeneration). */
 export const MessageBubble = MessageBubbleInner

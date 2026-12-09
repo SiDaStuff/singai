@@ -114,7 +114,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [commitUser])
 
   const updateProfile = useCallback(
-    async (patch: { name?: string; personality?: string; personalization_enabled?: boolean }) => {
+    async (patch: {
+      name?: string
+      personality?: string
+      personalization_enabled?: boolean
+      preferred_language?: string
+    }) => {
       const u = await authApi.updateProfile(patch)
       commitUser(u)
       return u

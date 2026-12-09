@@ -1,22 +1,7 @@
-// Direct per-icon re-exports for lucide-react (Sing AI web app).
-//
-// `lucide-react`'s barrel index re-exports ALL ~1400 icons, which Rollup then
-// bundles wholesale because the barrel is a single module evaluated eagerly.
-// That made lucide the single largest JS chunk in the app (568 kB minified /
-// 168 kB gzip measured in Workspace before this change).
-//
-// Each icon in `lucide-react/dist/esm/icons/*.js` is a tiny self-contained
-// function component that re-exports the canonical `lucide` icon. Importing
-// from those paths directly means the browser only ever loads the icons the
-// app actually uses — a ~67-icon subset instead of all ~1400 — with identical
-// component names/types and no behavior change.
-//
-// Vite aliases `lucide-react` to this module (see vite.config.ts) so every
-// existing `import { X } from 'lucide-react'` resolves here and tree-shakes.
-//
-// NOTE: Keep the icon set in sync with the Workspace desktop app's
-// src/lib/icons.ts; this file adds the web-only icons (Apple, LifeBuoy,
-// Monitor, Moon, Smartphone, Sun, Package).
+// Shared per-icon re-exports for the web and Workspace apps.
+// Vite aliases the bare `lucide-react` import here; deep imports stay intact.
+// Export the union of both apps' icons so native-only components keep their
+// icons without adding native UI to the web. Unused exports are tree-shaken.
 export { default as ArrowLeft } from 'lucide-react/dist/esm/icons/arrow-left.mjs'
 export { default as ArrowUp } from 'lucide-react/dist/esm/icons/arrow-up.mjs'
 export { default as ArrowUpRight } from 'lucide-react/dist/esm/icons/arrow-up-right.mjs'
@@ -27,6 +12,7 @@ export { default as Apple } from 'lucide-react/dist/esm/icons/apple.mjs'
 export { default as Archive } from 'lucide-react/dist/esm/icons/archive.mjs'
 export { default as ArchiveRestore } from 'lucide-react/dist/esm/icons/archive-restore.mjs'
 export { default as Ban } from 'lucide-react/dist/esm/icons/ban.mjs'
+export { default as Bot } from 'lucide-react/dist/esm/icons/bot.mjs'
 export { default as Brain } from 'lucide-react/dist/esm/icons/brain.mjs'
 export { default as BrainCircuit } from 'lucide-react/dist/esm/icons/brain-circuit.mjs'
 export { default as Bug } from 'lucide-react/dist/esm/icons/bug.mjs'
@@ -50,6 +36,7 @@ export { default as FileCode2 } from 'lucide-react/dist/esm/icons/file-code-2.mj
 export { default as FileJson } from 'lucide-react/dist/esm/icons/file-json.mjs'
 export { default as FileText } from 'lucide-react/dist/esm/icons/file-text.mjs'
 export { default as FolderOpen } from 'lucide-react/dist/esm/icons/folder-open.mjs'
+export { default as FolderTree } from 'lucide-react/dist/esm/icons/folder-tree.mjs'
 export { default as Gauge } from 'lucide-react/dist/esm/icons/gauge.mjs'
 export { default as Image } from 'lucide-react/dist/esm/icons/image.mjs'
 export { default as LifeBuoy } from 'lucide-react/dist/esm/icons/life-buoy.mjs'

@@ -81,7 +81,10 @@ export class ApiError extends Error {
 
 // Base for API requests.
 //   * Dev: leave `VITE_API_BASE_URL` unset → same-origin `/api` (Vite proxies to :8080).
-//   * Prod: set `VITE_API_BASE_URL` to the API origin (e.g. https://alpha.singdevelopments.com).
+//   * Prod: `VITE_API_BASE_URL` overrides; if it is unset in a production build
+//     we fall back to the real API origin so the deployed site never calls
+//     same-origin `/api` (which 404s on Cloudflare Pages — there is no backend
+//     there). This mirrors the desktop app's fallback.
 //
 // Vite only injects `VITE_`-prefixed variables, so this can never leak a
 // non-prefixed secret into the client bundle.
@@ -91,51 +94,11 @@ const API_ORIGIN: string = (
 ).replace(/\/+$/, '')
 const BASE = `${API_ORIGIN}/api`
 
-// Session auth for the packaged app: the desktop WebView runs on a landing
-// origin (`http://tauri.localhost` / `tauri://localhost`), so its requests to
-// the Sing AI API are cross-site and must carry credentials explicitly. Real
-// browsers only send a credentialed cookie when the `SameSite=Lax` cookie and
-// the landing origin's `Origin:` are both allowances, so the backend must also
-// be production-secured and its `SING_ALLOWED_ORIGINS` must include both Tauri
-// hostnames. This mirrors the pre-existing frontend `credentials: 'include'`.
-function isDesktopShell(): boolean {
-  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
-}
-
-/** The client's operating system ("windows" | "macos" | "linux"), sent with each
- *  chat request so the model knows the real environment (never assumes Linux). */
-export function clientPlatform(): string {
-  try {
-    const p = typeof navigator !== 'undefined' ? (navigator.platform || '').toLowerCase() : ''
-    const ua = typeof navigator !== 'undefined' ? (navigator.userAgent || '').toLowerCase() : ''
-    if (p.includes('win') || ua.includes('windows')) return 'windows'
-    if (p.includes('mac') || ua.includes('mac os')) return 'macos'
-    if (p.includes('linux') || ua.includes('linux')) return 'linux'
-    if (p.includes('android') || ua.includes('android')) return 'android'
-  } catch {
-    /* fall through */
-  }
-  return 'windows'
-}
-
-// The production web app is served from a different origin than the API
-// (e.g. singai.singdevelopments.com -> alpha.singdevelopments.com). They are
-// same-SITE (shared registrable domain), so `credentials: 'include'` lets the
-// SameSite=Lax session cookie ride along on the cross-origin XHR; same-origin
-// requests behave identically. The backend's CORS must allow-credentials the
-// site origin (see SING_ALLOWED_ORIGINS). The desktop shell always includes
-// credentials (its token auth rides as a Bearer header regardless).
-const CREDENTIALS: RequestCredentials =
-  isDesktopShell() ||
-  (API_ORIGIN && typeof window !== 'undefined' && API_ORIGIN !== window.location.origin)
-    ? 'include'
-    : 'same-origin'
-
-// Desktop/webview session token. Because the packaged app's requests are
-// cross-site, the HTTP-only `SameSite=Lax` session cookie is NOT sent on a
-// cross-site fetch, so the backend returns an explicit `token` to trusted
-// desktop origins (only — the web app stays HttpOnly-cookie-only). We store and
-// resend it as a Bearer header so the desktop shell stays authenticated.
+// Desktop/webview shell session token. The backend returns an explicit `token`
+// ONLY to a trusted desktop origin (which cannot receive the HttpOnly cookie
+// across a cross-site fetch); the browser web app never sees it and stays
+// HttpOnly-cookie-only. When present, it is sent as `Authorization: Bearer` on
+// every request so the desktop shell stays authenticated across origins.
 let sessionToken: string | null =
   (typeof localStorage !== 'undefined' ? localStorage.getItem('singai:desktop:token') : null) ||
   null
@@ -155,6 +118,45 @@ export function clearSessionToken(): void {
   if (typeof localStorage !== 'undefined') localStorage.removeItem('singai:desktop:token')
 }
 
+function authHeaders(): Record<string, string> {
+  return sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}
+}
+
+/** JSON + Bearer headers for raw `fetch()` calls that bypass `request()`. */
+function jsonAuthHeaders(): Record<string, string> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+  if (sessionToken) headers.Authorization = `Bearer ${sessionToken}`
+  return headers
+}
+
+/** The client's operating system ("windows" | "macos" | "linux"), sent with each
+ *  chat request so the model knows the real environment (never assumes Linux). */
+export function clientPlatform(): string {
+  try {
+    const p = typeof navigator !== 'undefined' ? (navigator.platform || '').toLowerCase() : ''
+    const ua = typeof navigator !== 'undefined' ? (navigator.userAgent || '').toLowerCase() : ''
+    if (p.includes('win') || ua.includes('windows')) return 'windows'
+    if (p.includes('mac') || ua.includes('mac os')) return 'macos'
+    if (p.includes('linux') || ua.includes('linux')) return 'linux'
+    if (p.includes('android') || ua.includes('android')) return 'android'
+  } catch {
+    /* fall through */
+  }
+  return 'windows'
+}
+
+// The production web app is served from a different origin than the API
+// (e.g. singai.singdevelopments.com → alpha.singdevelopments.com). They are
+// same-SITE (shared registrable domain), so `credentials: 'include'` lets the
+// SameSite=Lax session cookie ride along on the cross-origin XHR; same-origin
+// requests behave identically. The backend's CORS must allow-credentials the
+// site origin (see SING_ALLOWED_ORIGINS).
+const CREDENTIALS: RequestCredentials =
+  (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) ||
+  (API_ORIGIN && typeof window !== 'undefined' && API_ORIGIN !== window.location.origin)
+    ? 'include'
+    : 'same-origin'
+
 /** Called when a request gets a definitive 401 (session expired/invalid). The
  *  AuthProvider registers a handler that logs the user out cleanly, so the UI
  *  returns to the login screen instead of erroring on every action. */
@@ -168,12 +170,9 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   if (options.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json')
   }
-  if (sessionToken) headers.set('Authorization', `Bearer ${sessionToken}`)
-  const res = await fetch(`${BASE}${path}`, {
-    ...options,
-    headers,
-    credentials: CREDENTIALS,
-  })
+  const tokenAuth = authHeaders()
+  if (tokenAuth.Authorization) headers.set('Authorization', tokenAuth.Authorization)
+  const res = await fetch(`${BASE}${path}`, { ...options, headers, credentials: CREDENTIALS })
   if (!res.ok) {
     let code = 'error'
     let message = `Request failed (${res.status})`
@@ -184,14 +183,12 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
     } catch {
       /* non-JSON error body */
     }
-    // A definitive 401 revokes a stale desktop token AND logs the user out
-    // cleanly, so the app returns to the login screen instead of showing an auth
-    // error on every subsequent action (the "logged in but everything 401s" bug).
+    // A definitive 401 revokes a stale token AND logs the user out cleanly, so the
+    // app returns to the login screen instead of 401ing on every action.
     if (res.status === 401) {
       if (sessionToken) clearSessionToken()
-      // Don't fire logout for the auth endpoints themselves: login/register
-      // legitimately 401 on bad credentials, and /auth/me 401 is the normal
-      // anonymous-startup case that AuthProvider.refresh() already handles.
+      // Don't fire logout for the auth endpoints themselves (bad credentials on
+      // login/register, or the normal anonymous-startup 401 on /auth/me).
       if (
         !path.startsWith('/auth/login') &&
         !path.startsWith('/auth/register') &&
@@ -208,21 +205,6 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const text = await res.text()
   if (!text) return undefined as T
   return JSON.parse(text) as T
-}
-
-/** Build request headers for the raw `fetch()` calls that bypass `request()`.
- *  The packaged app authenticates cross-site via a Bearer token (the HttpOnly
- *  cookie is not sent), so every direct fetch MUST include this or the backend
- *  replies "authentication required". */
-function jsonAuthHeaders(): Record<string, string> {
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' }
-  if (sessionToken) headers.Authorization = `Bearer ${sessionToken}`
-  return headers
-}
-
-/** Bearer-only headers (no Content-Type) for GET-style raw fetches. */
-function authHeaders(): Record<string, string> {
-  return sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}
 }
 
 // ----------------------------------------------------------------------
@@ -915,7 +897,6 @@ export const adminApi = {
   async setWebSearchConfig(config: WebSearchConfig): Promise<WebSearchConfig> {
     return request('/admin/web-search', { method: 'PATCH', body: JSON.stringify(config) })
   },
-
   // ---- Embedding model (document Q&A) ----
   async getEmbeddingConfig(): Promise<EmbeddingConfig> {
     return request('/admin/embedding')
@@ -1153,21 +1134,28 @@ function streamSse(
 
   ;(async () => {
     // Resilience: a network blip mid-generation must not silently orphan the
-    // turn. BEFORE any content has arrived, re-POSTing the same request is safe
-    // (idempotent at the content level), so we retry with backoff. AFTER content
-    // has started, a re-POST would duplicate; instead emit a non-terminal
-    // `reconnecting` status and then a terminal error, preserving partial text.
+    // turn. We distinguish two phases:
+    //   * BEFORE any content has arrived — the server has not produced anything,
+    //     so re-POSTing the same request is safe (idempotent at the content
+    //     level). We retry up to `RETRY_BEFORE_CONTENT` times with backoff.
+    //   * AFTER content has started — a re-POST would re-run the turn server-side
+    //     and duplicate/append text (the backend only emits answer_reset between
+    //     passes, not for a fresh run). So we do NOT re-POST; instead we emit a
+    //     non-terminal `reconnecting` status (UI shows a banner) and then a
+    //     terminal `error`, preserving the partial content the user already has.
     const RETRY_BEFORE_CONTENT = 2
     let attempt = 0
     let sawContent = false
 
     const runOnce = async (): Promise<boolean> => {
+      // True = terminal (a backend done/error event, or stream cleanly finished).
+      // False = the loop should retry (network-level failure before content).
       let terminal = false
       try {
-        // Attach the desktop session token as a Bearer header. The packaged app's
-        // requests are cross-site, so the HttpOnly session cookie is NOT sent;
-        // auth rides on this header. Without it the stream is unauthenticated and
-        // the backend rejects it with "authentication required".
+        // Attach the session token as a Bearer header when present (desktop/Tauri
+        // flows carry auth this way; the browser web app also works via the
+        // HttpOnly cookie through `credentials: include`). Without it, a
+        // cross-site stream request is unauthenticated.
         const headers: Record<string, string> = { 'Content-Type': 'application/json' }
         if (sessionToken) headers.Authorization = `Bearer ${sessionToken}`
         const res = await fetch(`${BASE}${path}`, {
@@ -1198,8 +1186,13 @@ function streamSse(
         let terminalSeen = false
         const startedAt = import.meta.env.DEV ? performance.now() : 0
         let firstDeltaAt = 0
+        // Dev-only, content-free diagnostics (Part 9): event counts + terminal state.
         const diag = { deltas: 0, thinking: 0, done: false, error: false, bytes: 0 }
 
+        // Wrap onEvent so that a backend terminal event (`done`/`error`) stops the
+        // reader loop �?" a proxy/upstream may otherwise keep the SSE open with
+        // heartbeats after the model has finished, which previously left the UI in
+        // a permanent loading state.
         const emit: typeof onEvent = (u) => {
           if (u.type === 'delta' || u.type === 'thinking' || u.type === 'tool' || u.type === 'image' || u.type === 'activity') {
             sawContent = true
@@ -1219,6 +1212,9 @@ function streamSse(
           if (streamDone || terminalSeen) break
           diag.bytes += value.byteLength
           buffer += decoder.decode(value, { stream: true })
+          // Parse either LF or CRLF frame boundaries in arrival order. A single
+          // scanner avoids leaving a complete CRLF frame buffered when a later LF
+          // boundary is also present in the same network chunk (or vice versa).
           while (!terminalSeen) {
             const lfEnd = buffer.indexOf('\n\n')
             const crlfEnd = buffer.indexOf('\r\n\r\n')
@@ -1232,20 +1228,31 @@ function streamSse(
             const emitted = handleFrame(frame, emit)
             if (emitted && firstDeltaAt === 0 && import.meta.env.DEV) {
               firstDeltaAt = performance.now()
-              console.log(`[sing-ai] first content event received at ${Math.round(performance.now() - startedAt)}ms after request sent`)
+              console.log(
+                `[sing-ai] first content event received at ${Math.round(performance.now() - startedAt)}ms after request sent`,
+              )
             }
           }
         }
+        // Final frame if the stream ended without a trailing blank line.
         if (!terminalSeen && buffer.trim()) handleFrame(buffer, emit)
         if (import.meta.env.DEV) {
           console.log(`[sing-ai] stream done: ${JSON.stringify({ ...diag, bytes: diag.bytes, firstDeltaMs: firstDeltaAt ? Math.round(firstDeltaAt - startedAt) : null, terminalSeen })}`)
         }
+        // If the backend already sent a terminal event (done/error), don't emit a
+        // competing success-done that could override a failure state.
         if (!terminalSeen) onEvent({ type: 'done', status: 'success' })
+        // Release the connection immediately at the terminal event. Without this,
+        // the SSE socket stays open on the backend's 30s keep-alive and the turn's
+        // resources are not released promptly (helped keep the generating
+        // indicator / in-flight generation alive after a finished answer). Silent:
+        // we already delivered the terminal to `onEvent`, so suppress the AbortError.
         if (terminalSeen) {
           controller.abort()
         }
         terminal = true
       } catch (e) {
+        // A deliberate terminal abort is not an error; surface only genuine failures.
         if (done || isTerminalAbort(e)) {
           return true
         }
@@ -1260,6 +1267,7 @@ function streamSse(
           const terminal = await runOnce()
           if (terminal || done) break
         } catch (e) {
+          // A network-level failure. If nothing was produced yet, retry safely.
           if (!sawContent && attempt < RETRY_BEFORE_CONTENT) {
             attempt += 1
             const backoffMs = 500 * 2 ** (attempt - 1)
@@ -1267,6 +1275,9 @@ function streamSse(
             await new Promise((r) => setTimeout(r, backoffMs))
             continue
           }
+          // Content already streamed: do NOT re-POST (it would duplicate). Tell
+          // the UI the connection dropped and surface a terminal error; the page
+          // keeps the partial content so the user can Continue.
           if (sawContent) {
             onEvent({ type: 'reconnecting', status: 'Connection lost — your partial answer is preserved.' })
           }
@@ -1445,12 +1456,11 @@ function handleFrame(frame: string, onEvent: (u: StreamUpdate) => void): boolean
       try {
         const parsed = JSON.parse(payload)
         const b64 = typeof parsed.b64 === 'string' ? parsed.b64 : ''
-        // A b64-less image event would render as a broken image; drop it.
         if (!b64) return false
         const mime = typeof parsed.mime === 'string' ? parsed.mime : 'image/png'
         src = `data:${mime};base64,${b64}`
       } catch {
-        /* ignore */
+        return false
       }
     }
     if (!src) return false

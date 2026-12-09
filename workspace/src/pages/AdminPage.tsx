@@ -18,6 +18,7 @@ import {
   type SupportMessage,
 } from '../lib/api'
 import { useAuth } from '../lib/auth'
+import { ThemeToggle } from '../components/AuthShell'
 import { SingAIMark } from '../components/SingAILogo'
 import { EndpointsTab } from '../components/AdminEndpoints'
 import { UsageTab } from '../components/AdminUsage'
@@ -61,6 +62,7 @@ export function AdminPage() {
               </div>
             </div>
           </div>
+          <ThemeToggle />
         </div>
         <nav className="mt-2 flex gap-1">
           {(

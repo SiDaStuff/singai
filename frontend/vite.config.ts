@@ -18,7 +18,7 @@ export default defineConfig({
       // lucide-react's barrel re-exports ALL ~1400 icons as one eager module,
       // which becomes the app's single largest JS chunk. Resolve it to
       // src/lib/icons.ts, which re-exports only the icons this app uses via
-      // direct per-icon paths (lucide-react/dist/esm/icons/*.js). Identical
+      // direct per-icon paths (lucide-react/dist/esm/icons/*.mjs). Identical
       // component APIs; the browser only downloads the icons that are used.
       //
       // A RegExp anchored to the EXACT package name is required: a string

@@ -148,12 +148,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [commitUser])
 
   const resendVerification = useCallback(async () => {
+    // The email lives in the user object; resend to it.
     const email = readCachedUser()?.email
     if (!email) return
     await authApi.resendVerification(email)
   }, [])
 
   const markVerified = useCallback(async () => {
+    // Re-pull the user so `email_verified` flips true in the UI.
     await refresh()
   }, [refresh])
 

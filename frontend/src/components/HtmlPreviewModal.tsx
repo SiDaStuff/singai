@@ -92,16 +92,11 @@ export function HtmlPreviewModal({
       + '</pre>'
   }, [kind, content])
 
-  /** Open the document in a real top-level tab (full fidelity, real origin
-   *  semantics). Uses a blob URL so nothing is uploaded anywhere.
+  /** Open a local blob wrapper in a top-level tab without uploading anything.
    *
-   *  SECURITY: `window.open` from the app page inherits the app's ORIGIN, so a
-   *  blob: page would otherwise run in the same origin as Sing AI — agent HTML
-   *  could reach `window.opener`, the auth cookie, and IndexedDB. We instead open
-   *  a hosted, server-ish data page that renders the document inside a sandboxed
-   *  iframe (opaque origin, no `allow-same-origin`), so the document can NEVER
-   *  reach the app origin even in the top-level tab. `noopener` also severs the
-   *  opener reference. */
+   *  SECURITY: a blob opened by the app inherits its origin. Keep the document
+   *  inside an opaque-origin sandbox (never `allow-same-origin`) so agent HTML
+   *  cannot access the app's storage. `noopener` also severs the opener. */
   const openInTab = () => {
     const doc = kind === 'html' ? content : srcDoc
     // Escape the document so it is inert as a `srcdoc` attribute value; the
@@ -128,7 +123,7 @@ export function HtmlPreviewModal({
 
   return (
     <div
-      className="fixed inset-0 z-[60] flex flex-col bg-black/60 p-0 sm:p-3"
+      className="safe-overlay fixed inset-0 z-[60] flex flex-col bg-black/60 p-0 sm:p-3"
       role="dialog"
       aria-modal="true"
       aria-label={`Preview ${name}`}

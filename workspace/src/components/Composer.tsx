@@ -722,7 +722,7 @@ export function Composer({
                   disabled={!available}
                   title={
                     recording
-                      ? 'Stop recording and attach the audio'
+                      ? (onTranscribe ? 'Stop recording and transcribe' : 'Stop recording and attach the audio')
                       : recordErr ?? 'Record audio with your microphone'
                   }
                   aria-pressed={recording}
@@ -745,7 +745,7 @@ export function Composer({
                 <span
                   className="shrink-0 text-[11px] tabular-nums text-red-600"
                   data-testid="mic-recording-time"
-                  title="Recording — press the stop button to attach the audio"
+                  title={onTranscribe ? 'Recording — press the stop button to transcribe' : 'Recording — press the stop button to attach the audio'}
                 >
                   {Math.floor(recordSeconds / 60)}:{String(recordSeconds % 60).padStart(2, '0')}
                 </span>

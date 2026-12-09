@@ -48,7 +48,7 @@ export function AdminPage() {
 
   return (
     <div className="min-h-full bg-surface-0">
-      <header className="sticky top-0 z-10 border-b border-surface-2 bg-surface-0/90 px-6 py-3 backdrop-blur">
+      <header className="sticky top-0 z-10 border-b border-surface-2 bg-surface-0/90 px-6 py-3 pt-[max(var(--safe-top),0.75rem)] backdrop-blur">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-3">
             <a href="#/" className="rounded-lg p-2 text-ink-500 hover:bg-surface-2">

@@ -152,7 +152,10 @@ export function clientPlatform(): string {
 // requests behave identically. The backend's CORS must allow-credentials the
 // site origin (see SING_ALLOWED_ORIGINS).
 const CREDENTIALS: RequestCredentials =
-  API_ORIGIN && API_ORIGIN !== window.location.origin ? 'include' : 'same-origin'
+  (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) ||
+  (API_ORIGIN && typeof window !== 'undefined' && API_ORIGIN !== window.location.origin)
+    ? 'include'
+    : 'same-origin'
 
 /** Called when a request gets a definitive 401 (session expired/invalid). The
  *  AuthProvider registers a handler that logs the user out cleanly, so the UI
@@ -304,7 +307,11 @@ export const authApi = {
     return r.user
   },
   async logout(): Promise<void> {
-    await request('/auth/logout', { method: 'POST' })
+    try {
+      await request('/auth/logout', { method: 'POST' })
+    } finally {
+      clearSessionToken()
+    }
   },
   /** Verify an email address with a token from the emailed link. */
   async verifyEmail(token: string): Promise<void> {
@@ -1448,12 +1455,15 @@ function handleFrame(frame: string, onEvent: (u: StreamUpdate) => void): boolean
     if (payload.startsWith('{')) {
       try {
         const parsed = JSON.parse(payload)
+        const b64 = typeof parsed.b64 === 'string' ? parsed.b64 : ''
+        if (!b64) return false
         const mime = typeof parsed.mime === 'string' ? parsed.mime : 'image/png'
-        src = `data:${mime};base64,${parsed.b64 ?? ''}`
+        src = `data:${mime};base64,${b64}`
       } catch {
-        /* ignore */
+        return false
       }
     }
+    if (!src) return false
     onEvent({ type: 'image', image: src })
     return false
   } else if (event === 'ask_user') {
