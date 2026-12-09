@@ -31,7 +31,7 @@ pub async fn run_tool_call(
     // Count EVERY attempted call here — this is the single authoritative budget
     // increment, so calls that fail validation or permission (before reaching
     // `registry.execute`) still count and the caller's loop always terminates.
-    budget.used += 1;
+    budget.record_call();
 
     // Finality belongs to the provider protocol, never a model-proposed tool.
     // Reject a stale/hallucinated end_turn like any other invalid call so its

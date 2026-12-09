@@ -69,18 +69,28 @@ pub struct ToolRunResult {
     pub rejected: Option<ToolError>,
 }
 
-/// Per-turn guard so a single assistant turn cannot loop tool calls forever.
+/// Tool-call accounting. Isolated callers can opt into a finite budget; the
+/// main chat turn is unbounded and finishes only at the provider's clean stop.
 pub struct TurnBudget {
-    pub max_calls: usize,
+    pub max_calls: Option<usize>,
     pub used: usize,
 }
 
 impl TurnBudget {
     pub fn new(max_calls: usize) -> Self {
-        TurnBudget { max_calls, used: 0 }
+        TurnBudget { max_calls: Some(max_calls), used: 0 }
     }
+
+    pub fn unlimited() -> Self {
+        TurnBudget { max_calls: None, used: 0 }
+    }
+
     pub fn available(&self) -> bool {
-        self.used < self.max_calls
+        self.max_calls.is_none_or(|max| self.used < max)
+    }
+
+    pub fn record_call(&mut self) {
+        self.used = self.used.saturating_add(1);
     }
 }
 

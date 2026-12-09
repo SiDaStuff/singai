@@ -14,6 +14,7 @@ import { ChatPageLocal } from '../ChatPageLocal'
 import { closeDB, openDB, DB_NAME } from '../../lib/storage/database'
 import * as msgs from '../../lib/storage/messages'
 import * as pq from '../../lib/storage/pendingQuestions'
+import { postToolResult } from '../../lib/api'
 
 vi.mock('../../lib/auth', () => ({
   useAuth: () => ({ user: { id: 9, email: 'ask@test.dev', role: 'user' }, logout: vi.fn() }),
@@ -27,6 +28,7 @@ vi.mock('../../lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../lib/api')>()
   return {
     ...actual,
+    postToolResult: vi.fn().mockResolvedValue(true),
     metaApi: {
       models: vi.fn().mockResolvedValue([{ id: 1, display_name: 'auto', full_id: 'auto', input_modalities: ['text'] }]),
       limits: vi.fn().mockResolvedValue({ unlimited: true }),
@@ -43,6 +45,7 @@ vi.mock('../../components/Markdown', () => ({ Markdown: ({ content }: { content:
 beforeEach(async () => {
   latest = null
   inferCalls.length = 0
+  vi.mocked(postToolResult).mockReset().mockResolvedValue(true)
   await closeDB()
   const req = indexedDB.deleteDatabase(DB_NAME)
   await new Promise<void>((r) => { req.onsuccess = () => r(); req.onerror = () => r() })
@@ -60,8 +63,7 @@ function renderPage() {
 let asked = false
 function emitAsk() {
   asked = true
-  latest!.onEvent({ type: 'ask_user', askUser: { pending_id: 'turn:ask:call', question: 'Which style?', options: ['Modern', 'Traditional'], allow_free_text: true, conversation_id: 0 } })
-  latest!.onEvent({ type: 'done', status: 'paused', paused: true, content: 'I need your answer to continue.' })
+  latest!.onEvent({ type: 'ask_user', askUser: { pending_id: 'turn:ask:call', request_id: 'live-question', question: 'Which style?', options: ['Modern', 'Traditional'], allow_free_text: true, conversation_id: 0 } })
 }
 function emitNormal(final: string) {
   latest!.onEvent({ type: 'done', status: 'success', content: final })
@@ -92,7 +94,9 @@ describe('ask_user pause/resume through ChatPageLocal', () => {
     await user.click(free)
     await user.type(free, 'modern & minimal')
     await user.keyboard('{Enter}')
-    await waitFor(() => expect(inferCalls.length).toBeGreaterThanOrEqual(2)) // resume call happened
+    await waitFor(() => expect(postToolResult).toHaveBeenCalledWith('live-question', { answer: 'modern & minimal' }))
+    await waitFor(() => expect(screen.queryByText('Which style?')).not.toBeInTheDocument())
+    expect(inferCalls).toHaveLength(1) // same stream, never a replacement request
 
     // The answer was appended to IndexedDB exactly once as a user message.
     const rows = await msgs.listMessages(aid, cid)

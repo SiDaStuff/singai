@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { lazy, Suspense } from 'react'
 import { Menu, AlertTriangle } from 'lucide-react'
-import { metaApi, inferChat, convApi, transcribeAudio, feedbackApi, type LimitInfo, type ModelInfo, type ToolActivity, type AttachmentInput } from '../lib/api'
+import { metaApi, inferChat, convApi, transcribeAudio, feedbackApi, postToolResult, type LimitInfo, type ModelInfo, type ToolActivity, type AttachmentInput } from '../lib/api'
 import { Composer, type PendingAttachment } from '../components/Composer'
 import { MessageBubble } from '../components/MessageBubble'
 import { Sidebar } from '../components/Sidebar'
@@ -1341,7 +1341,8 @@ export function ChatPageLocal() {
         lastEventAtRef.current = Date.now()
         if (u.type === 'answer_reset') {
           // A reset supersedes this request's output, never the saved answer
-          // that a continuation is extending.
+          // that a continuation is extending. Clear this separate progress banner too.
+          setReconnectNotice(null)
           assistantContent = priorContent
           applySegments((s) => continuePartial
             ? [...appendText([], priorContent), ...s.filter((segment) => segment.kind !== 'text')]
@@ -1622,10 +1623,9 @@ export function ChatPageLocal() {
           // The assistant asked the user a genuine question. Show it and persist a
           // PendingQuestion so it survives refresh; do NOT guess an answer.
           const q = u.askUser
-          // If a task plan is active and a task is in progress, pause it: set the
-          // current task (and plan) to `waiting_user` and remember which task to
-          // resume. Restored on refresh; returned to `in_progress` on answer.
-          void (async () => {
+          // Keep this turn live while the real user answers. Serialize question
+          // persistence with answer consumption so a fast answer cannot resurrect it.
+          const stored = (async () => {
             let planId: string | undefined
             let taskId: string | undefined
             try {
@@ -1658,7 +1658,8 @@ export function ChatPageLocal() {
               planId,
               taskId,
             })
-          })()
+          })().catch(() => { toast.error('Could not save the pending question locally.') })
+          liveQuestionsRef.current.set(q.pending_id, { requestId: q.request_id, stored })
           setMessages((prev) =>
             prev.map((m) =>
               m.id === assistantId
@@ -1671,8 +1672,8 @@ export function ChatPageLocal() {
                       allowFreeText: q.allow_free_text,
                       conversationId: convId,
                     },
-                    content: m.content || 'I need your answer to continue.',
-                    streaming: false,
+                    content: m.content,
+                    streaming: q.request_id != null,
                     pending: false,
                     thinkingActive: false,
                   }
@@ -1899,23 +1900,10 @@ export function ChatPageLocal() {
           // transcript may hold a superseded restatement. Reconcile it to the final
           // answer: drop restated text, keep distinct narration, end with the answer.
           applySegments((s) => reconcileTextSegments(s, finalContent))
-          // The exact text delivered/persisted. May be upgraded below to a
-          // synthesized terminal summary when a tool-work turn produced no text.
-          let deliveredText = finalContent
-          // Compatibility: a provider may stop writing mid-sentence while still
-          // reporting a clean `stop`. If the delivered answer looks CUT (trailing
-          // clause / no terminal punctuation), treat it as incomplete so the
-          // "answer was interrupted — incomplete" banner + Continue appear instead
-          // of silently ending. Computed here so both the final persisted generation
-          // flags AND the UI message can share it (avoids a write-ordering race).
-          const interruptedReason =
-            u.finish_reason === 'incomplete'
-              ? 'incomplete'
-              : u.finish_reason === 'length'
-                ? 'length'
-                : looksInterrupted(finalContent)
-                  ? 'incomplete'
-                  : undefined
+          // Only protocol metadata can mark output interrupted. Neither wording
+          // nor task state may veto the endpoint's clean stop or rewrite its text.
+          const deliveredText = finalContent
+          const interruptedReason = interruptionReason(u.finish_reason)
           if (trace) {
             trace.finalStatus = String(u.status ?? 'success')
             trace.finishReason = String(u.finish_reason ?? 'stop')
@@ -1933,38 +1921,6 @@ export function ChatPageLocal() {
           turnFlushRef.current = null
           void (async () => {
             const now = Date.now()
-            // NEVER SILENTLY END: if the turn did real tool/subagent work but produced
-            // no user-visible text, synthesize an honest terminal summary from the
-            // plan state so the user never gets an empty bubble with no explanation.
-            deliveredText = finalContent
-            const planNowForSummary = ranToolWork
-              ? (executionContractRef.current?.planId
-                  ? await taskPlanStore.getTaskPlan(accountId, executionContractRef.current!.planId)
-                  : undefined) ?? (await taskPlanStore.latestPlan(accountId, convId))
-              : undefined
-            if (deliveredText.trim().length === 0 && ranToolWork && planNowForSummary) {
-              const completed = planNowForSummary.tasks.filter((t) => t.status === 'completed').length
-              const total = planNowForSummary.tasks.length
-              const remaining = planNowForSummary.tasks.filter((t) =>
-                ['ready', 'in_progress', 'queued'].includes(t.status),
-              ).length
-              const blocked = planNowForSummary.tasks.filter((t) => t.status === 'blocked' || t.status === 'failed').length
-              const waiting = planNowForSummary.tasks.filter((t) => t.status === 'waiting_user').length
-              if (remaining === 0 && blocked === 0 && waiting === 0) {
-                deliveredText = total > 0 ? `All tasks complete — ${completed} of ${total} done.` : 'Done.'
-              } else {
-                deliveredText = `Work in progress — ${completed} of ${total} tasks done${remaining > 0 ? `, ${remaining} remaining` : ''}${blocked > 0 ? `, ${blocked} blocked` : ''}${waiting > 0 ? `, ${waiting} waiting on you` : ''}.`
-                setIncompleteExecution({
-                  remaining: planNowForSummary.tasks
-                    .filter((t) => ['ready', 'in_progress', 'queued'].includes(t.status))
-                    .map((t) => ({ id: t.id, title: t.title, status: t.status })),
-                })
-              }
-              assistantContent = deliveredText
-              // The synthesized terminal summary IS the answer now, so the
-              // transcript must end with it (the live text was empty).
-              applySegments((s) => reconcileTextSegments(s, deliveredText))
-            }
             // Flush the EXACT final content (coalesced, single in-flight). Skip a
             // redundant write when the newest snapshot already equals it.
             // flushAssistantNow records its own flush duration/call in the trace.
@@ -2063,12 +2019,7 @@ export function ChatPageLocal() {
               )
             }
           })()
-          // A provider may stop writing mid-sentence while reporting a clean `stop`.
-          // If the delivered answer looks CUT (trailing colon / no terminal
-          // punctuation), treat it as incomplete so the "answer was interrupted —
-          // incomplete" banner + Continue appear instead of silently ending.
-          // (`interruptedReason` was computed above so the final persisted row and
-          //  this UI message stay consistent.)
+          // Persisted flags and visible state use the same protocol metadata.
           if (devMode && trace) {
             // Content-free dev-stats for the Developer-mode panel (never contents).
             setDevStats({
@@ -2166,6 +2117,7 @@ export function ChatPageLocal() {
   }
 
   const answeringRef = useRef<string | null>(null)
+  const liveQuestionsRef = useRef(new Map<string, { requestId?: string; stored: Promise<void> }>())
 
   /** Resume a paused `ask_user` generation with the user's answer (exactly once). */
   const handleAskUserAnswer = async (
@@ -2180,8 +2132,11 @@ export function ChatPageLocal() {
     if (answeringRef.current === pendingId) return
     answeringRef.current = pendingId
     try {
-      // Read the pending question first (may carry the task/plan to resume).
+      const live = liveQuestionsRef.current.get(pendingId)
+      await live?.stored
+      // A stored question also survives refresh, when the old stream is gone.
       const pendingBefore = await pqStore.getPendingQuestion(accountId, pendingId)
+      if (!pendingBefore || pendingBefore.conversationId !== conversationId) return
       // Persist the answer as a normal user message (appears exactly once, and the
       // context manager includes it when we resume). Remove the pending question.
       await msgStore.putMessage(accountId, {
@@ -2192,7 +2147,6 @@ export function ChatPageLocal() {
         content: answer,
         createdAt: Date.now(),
       })
-      await pqStore.deletePendingQuestion(accountId, pendingId)
       // If the question had paused a task, resume it to `in_progress` (exactly
       // once, guarded by answeringRef). Never restart a cancelled plan or re-open
       // a completed task; only a waiting_user/hard-stopped task transitions back.
@@ -2208,8 +2162,24 @@ export function ChatPageLocal() {
           /* non-fatal: not a task paused on this question */
         }
       }
-      // Resume the original task with the existing context (now including the
-      // answer). Clear the pending flag on the assistant message.
+      let deliveredLive = false
+      if (live?.requestId && turnConvRef.current === conversationId && stopRef.current) {
+        deliveredLive = await postToolResult(live.requestId, { answer })
+        if (!deliveredLive) {
+          // An ambiguous delivery must not launch a duplicate inference turn.
+          toast.error('Could not deliver your answer. Please try again, or stop the request first.')
+          return
+        }
+      }
+      await pqStore.deletePendingQuestion(accountId, pendingId)
+      liveQuestionsRef.current.delete(pendingId)
+      if (deliveredLive) {
+        setMessages((prev) => prev.some((m) => m.id === `ans-${pendingId}`) ? prev : [...prev, {
+          id: `ans-${pendingId}`, accountId, conversationId, role: 'user', content: answer, createdAt: Date.now(),
+        }])
+      }
+      // Clear the question only after the live answer is accepted (or when
+      // recovering a disconnected turn from local storage).
       setMessages((prev) =>
         prev.map((m) =>
           m.id === `ask-${pendingId}` || String((m as { pendingQuestion?: { pendingId: string } }).pendingQuestion?.pendingId ?? '') === pendingId
@@ -2217,7 +2187,7 @@ export function ChatPageLocal() {
             : m,
         ),
       )
-      await sendIn(conversationId, 'Proceed with the original task using the user—„¢s answer above.', { appendUser: false })
+      if (!deliveredLive) await sendIn(conversationId, "Proceed with the original task using the user's answer above.", { appendUser: false })
     } finally {
       answeringRef.current = null
     }
@@ -2522,6 +2492,16 @@ export function ChatPageLocal() {
 
         <div className="relative flex-1">
           <div ref={scrollRef} onScroll={scroll.onScroll} className="absolute inset-0 overflow-y-auto [overflow-anchor:none]">
+            {reconnectNotice && (
+              <div className="sticky top-2 z-10 mx-auto mb-1 flex w-[calc(100%-2rem)] max-w-3xl items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[12px] text-amber-700">
+                <span>{reconnectNotice}</span>
+                <button
+                  onClick={() => setReconnectNotice(null)}
+                  className="shrink-0 rounded px-1.5 text-[12px] font-medium hover:bg-amber-500/20"
+                  aria-label="Dismiss connection notice"
+                >Dismiss</button>
+              </div>
+            )}
             {showEmpty ? (
               <LocalEmptyState
                 onNew={() => void newConversation()}
@@ -2538,16 +2518,6 @@ export function ChatPageLocal() {
               </div>
             ) : (
               <div ref={scroll.contentRef} className={`mx-auto flex max-w-3xl flex-col ${chatUi.compactMode ? 'gap-3' : 'gap-6'} px-4 py-6`}>
-                {reconnectNotice && (
-                  <div className="mb-1 flex items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[12px] text-amber-700">
-                    <span>{reconnectNotice}</span>
-                    <button
-                      onClick={() => setReconnectNotice(null)}
-                      className="shrink-0 rounded px-1.5 text-[12px] font-medium hover:bg-amber-500/20"
-                      aria-label="Dismiss connection notice"
-                    >Dismiss</button>
-                  </div>
-                )}
                 {messages.map((m) => (
                   <MessageBubble
                     key={m.id}
@@ -2812,31 +2782,9 @@ function downloadDocument(doc: LocalDocument): void {
   void saveTextFile(doc.content, doc.name, type)
 }
 
-/** Heuristic for an answer that was CUT OFF mid-stream: it ends mid-word (a trailing
- *  letter/digit) or on a trailing clause (`:`, `,`, `-`, `;`). Everything else —
- *  sentence punctuation (`. ! ? …`), quotes/parens, and emoji/symbols — is treated
- *  as COMPLETE, so a finished answer ending in an emoji is never flagged. */
-/** Heuristic for detecting a stream that was cut off mid-utterance (vs. a
- *  natural completion). Exported for regression testing. Only clause punctuation
- *  and a trailing letter/digit mark a cut; emoji, symbols, terminal punctuation,
- *  and closing quotes/parens are treated as deliberate endings. */
-export function looksInterrupted(text: string): boolean {
-  const t = text.trim()
-  if (!t) return false
-  const last = t[t.length - 1]
-  // Trailing clause punctuation → cut.
-  if (last === ':' || last === ',' || last === '-' || last === ';') return true
-  // A trailing connective/preposition is a strong cut signal ("...computed with").
-  // A trailing content word is NOT: short complete answers end on one
-  // ("Kimi K3.1 Pro", "Result is 42"), so flagging those is a false positive.
-  const lastWord = (t.match(/[A-Za-z]+$/) ?? [''])[0].toLowerCase()
-  const dangling = new Set([
-    'a', 'an', 'the', 'and', 'or', 'but', 'of', 'to', 'in', 'on', 'at', 'by',
-    'for', 'from', 'with', 'without', 'into', 'onto', 'about', 'as', 'than',
-    'that', 'which', 'who', 'whose', 'is', 'are', 'was', 'were', 'be', 'been',
-    'will', 'would', 'can', 'could', 'should', 'if', 'when', 'while', 'because',
-  ])
-  return dangling.has(lastWord)
+/** Finality comes from the endpoint, never a prose heuristic. */
+export function interruptionReason(reason?: string): 'length' | 'incomplete' | undefined {
+  return reason === 'length' || reason === 'incomplete' ? reason : undefined
 }
 
 function blankAssistant(id: string, convId: string): ViewMessage {

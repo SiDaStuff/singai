@@ -17,6 +17,7 @@ import * as convs from '../../lib/storage/conversations'
 import * as pq from '../../lib/storage/pendingQuestions'
 import * as taskEngine from '../../lib/taskEngine'
 import * as tp from '../../lib/storage/taskPlans'
+import { postToolResult } from '../../lib/api'
 
 vi.mock('../../lib/auth', () => ({
   useAuth: () => ({ user: { id: 9, email: 'ask@test.dev', role: 'user' }, logout: vi.fn() }),
@@ -25,6 +26,7 @@ vi.mock('../../lib/auth', () => ({
 type Handlers = { onEvent: (u: Record<string, unknown>) => void; onError: (e: Error) => void; cancel: () => void }
 let latest: Handlers | null = null
 let inferCalls = 0
+let askRequestSeq = 0
 
 vi.mock('../../lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../lib/api')>()
@@ -34,6 +36,7 @@ vi.mock('../../lib/api', async (importOriginal) => {
       models: vi.fn().mockResolvedValue([{ id: 1, display_name: 'auto', full_id: 'auto', input_modalities: ['text'] }]),
       limits: vi.fn().mockResolvedValue({ unlimited: true }),
     },
+    postToolResult: vi.fn().mockResolvedValue(true),
     inferChat: vi.fn((_cid: string, _m: string, _content: string, _ctx: unknown[], onEvent: Handlers['onEvent'], onError: Handlers['onError']): (() => void) => {
       inferCalls += 1
       latest = { onEvent, onError, cancel: () => onError(new Error('aborted')) }
@@ -48,6 +51,8 @@ const AID = '9'
 beforeEach(async () => {
   latest = null
   inferCalls = 0
+  askRequestSeq = 0
+  vi.mocked(postToolResult).mockReset().mockResolvedValue(true)
   await closeDB()
   const req = indexedDB.deleteDatabase(DB_NAME)
   await new Promise<void>((r) => { req.onsuccess = () => r(); req.onerror = () => r() })
@@ -63,11 +68,11 @@ function renderPage() {
 
 /** Run emitAsk after ChatPageLocal has started its turn. */
 function emitAsk(pendingId = 'turn:ask:call') {
+  askRequestSeq += 1
   latest!.onEvent({
     type: 'ask_user',
-    askUser: { pending_id: pendingId, question: 'Which color?', options: ['red', 'blue'], allow_free_text: true, conversation_id: 0 },
+    askUser: { pending_id: pendingId, request_id: `live-question-${askRequestSeq}`, question: 'Which color?', options: ['red', 'blue'], allow_free_text: true, conversation_id: 0 },
   })
-  latest!.onEvent({ type: 'done', status: 'paused', paused: true, content: 'I need your answer to continue.' })
 }
 
 describe('ask_user pauses an active task and resumes it', () => {
@@ -120,11 +125,14 @@ describe('ask_user pauses an active task and resumes it', () => {
       const plan = await tp.getTaskPlan(AID, planId)
       expect(plan!.tasks[0].status).toBe('in_progress')
     })
-    await waitFor(() => expect(inferCalls).toBeGreaterThanOrEqual(2))
+    await waitFor(() => expect(postToolResult).toHaveBeenCalledWith('live-question-1', { answer: 'red' }))
+    expect(inferCalls).toBe(1) // answer resumes the same in-flight request
     // Answer appeared exactly once, pending question consumed.
     const rows = await msgs.listMessages(AID, convId)
     expect(rows.filter((m) => m.role === 'user' && m.content === 'red').length).toBe(1)
     expect((await pq.listPendingQuestions(AID)).length).toBe(0)
+    // The real answer also resumes the task in the same turn.
+    expect((await tp.getTaskPlan(AID, planId))!.tasks[0].status).toBe('in_progress')
   })
 
   it('does not break a NORMAL ask_user when NO task plan exists', async () => {

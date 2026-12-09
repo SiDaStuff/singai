@@ -949,6 +949,7 @@ export interface StreamUpdate {
   /** ask_user pause: the assistant asked the user a question and is waiting. */
   askUser?: {
     pending_id: string
+    request_id?: string
     question: string
     options: string[]
     allow_free_text: boolean
@@ -1189,11 +1190,17 @@ function streamSse(
         // Dev-only, content-free diagnostics (Part 9): event counts + terminal state.
         const diag = { deltas: 0, thinking: 0, done: false, error: false, bytes: 0 }
 
+        // Once a response is accepted, tools may run even before text arrives.
+        // A lost body cannot safely be replayed as a new inference request.
+        sawContent = true
         // Wrap onEvent so that a backend terminal event (`done`/`error`) stops the
         // reader loop �?" a proxy/upstream may otherwise keep the SSE open with
         // heartbeats after the model has finished, which previously left the UI in
         // a permanent loading state.
         const emit: typeof onEvent = (u) => {
+          if (done || terminalSeen) return
+          // Any event may have started tool work; never replay it on disconnect.
+          if (u.type !== 'heartbeat') sawContent = true
           if (u.type === 'delta' || u.type === 'thinking' || u.type === 'tool' || u.type === 'image' || u.type === 'activity') {
             sawContent = true
           }
@@ -1207,9 +1214,9 @@ function streamSse(
           onEvent(u)
         }
 
-        while (!done) {
+        while (!done && !terminalSeen) {
           const { value, done: streamDone } = await reader.read()
-          if (streamDone || terminalSeen) break
+          if (done || streamDone || terminalSeen) break
           diag.bytes += value.byteLength
           buffer += decoder.decode(value, { stream: true })
           // Parse either LF or CRLF frame boundaries in arrival order. A single
@@ -1235,13 +1242,13 @@ function streamSse(
           }
         }
         // Final frame if the stream ended without a trailing blank line.
-        if (!terminalSeen && buffer.trim()) handleFrame(buffer, emit)
+        if (!done && !terminalSeen && buffer.trim()) handleFrame(buffer, emit)
         if (import.meta.env.DEV) {
           console.log(`[sing-ai] stream done: ${JSON.stringify({ ...diag, bytes: diag.bytes, firstDeltaMs: firstDeltaAt ? Math.round(firstDeltaAt - startedAt) : null, terminalSeen })}`)
         }
-        // If the backend already sent a terminal event (done/error), don't emit a
-        // competing success-done that could override a failure state.
-        if (!terminalSeen) onEvent({ type: 'done', status: 'success' })
+        // Transport loss is not the model choosing to finish.
+        if (done) return true
+        if (!terminalSeen) throw new Error('The response stream ended before completion. Your partial answer is preserved.')
         // Release the connection immediately at the terminal event. Without this,
         // the SSE socket stays open on the backend's 30s keep-alive and the turn's
         // resources are not released promptly (helped keep the generating
@@ -1253,7 +1260,7 @@ function streamSse(
         terminal = true
       } catch (e) {
         // A deliberate terminal abort is not an error; surface only genuine failures.
-        if (done || isTerminalAbort(e)) {
+        if (done || (controller.signal.aborted && isTerminalAbort(e))) {
           return true
         }
         throw e
@@ -1285,7 +1292,7 @@ function streamSse(
         }
       }
     } catch (e) {
-      if (!done && !isTerminalAbort(e)) {
+      if (!done && !(controller.signal.aborted && isTerminalAbort(e))) {
         onError(e instanceof Error ? e : new Error(String(e)))
       }
     }
@@ -1473,6 +1480,7 @@ function handleFrame(frame: string, onEvent: (u: StreamUpdate) => void): boolean
         type: 'ask_user',
         askUser: {
           pending_id: String(p.pending_id ?? ''),
+          request_id: typeof p.request_id === 'string' ? p.request_id : undefined,
           question: String(p.question ?? ''),
           options: Array.isArray(p.options) ? p.options.map(String) : [],
           allow_free_text: p.allow_free_text !== false,
@@ -1486,9 +1494,10 @@ function handleFrame(frame: string, onEvent: (u: StreamUpdate) => void): boolean
   } else if (event === 'done') {
     try {
       const parsed = JSON.parse(payload)
-      onEvent({ type: 'done', status: parsed.status ?? 'success', message_id: parsed.message_id, content: parsed.content, finish_reason: parsed.finish_reason, reasoning_tokens: parsed.reasoning_tokens ?? undefined, reason: parsed.reason ?? undefined })
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || typeof parsed.status !== 'string') throw new Error('Invalid completion event')
+      onEvent({ type: 'done', status: parsed.status, message_id: parsed.message_id, content: parsed.content, finish_reason: parsed.finish_reason, reasoning_tokens: parsed.reasoning_tokens ?? undefined, reason: parsed.reason ?? undefined })
     } catch {
-      onEvent({ type: 'done', status: 'success' })
+      onEvent({ type: 'error', status: 'stream_error', message: 'The completion event was invalid. Your partial answer is preserved.' })
     }
     return false
   } else if (event === 'error') {

@@ -81,6 +81,26 @@ function renderPage() {
 }
 
 describe('ChatPageLocal — local-first lifecycle', () => {
+  it.each(['The value is', 'Here is the plan:', 'Computed with', 'I will check the files.'])('accepts clean endpoint stop for %s without a prose override', async (answer) => {
+    const user = userEvent.setup()
+    renderPage()
+    await user.type(screen.getByPlaceholderText(/Message Sing AI/), 'fixture')
+    await user.keyboard('{Enter}')
+    await waitFor(() => expect(latest).not.toBeNull())
+    act(() => latest!.onEvent({ type: 'done', status: 'success', content: answer, finish_reason: 'stop' }))
+    await waitFor(async () => {
+      const conversations = await conv.listConversations('7')
+      const rows = await msgs.listMessages('7', conversations[0].id)
+      const assistant = rows.find((m) => m.role === 'assistant')!
+      expect(assistant.content).toBe(answer)
+      expect(assistant.generation?.pending).toBe(false)
+      expect(assistant.generation?.truncated).toBe(false)
+      expect(assistant.generation?.incompleteReason).toBeUndefined()
+    })
+    expect(inferCalls).toHaveLength(1)
+    expect(screen.queryByText(/answer was interrupted/i)).not.toBeInTheDocument()
+  })
+
   it('sends a message: saves the user message locally, streams, and persists the assistant reply', async () => {
     const user = userEvent.setup()
     renderPage()
@@ -757,7 +777,7 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
     expect(screen.queryByText(/finished without generating a response/i)).not.toBeInTheDocument()
   })
 
-  it('synthesizes a terminal summary when a tool-work turn ends with NO final text (never an empty bubble)', async () => {
+  it('does not synthesize a terminal summary when a tool-work turn ends with NO final text', async () => {
     const user = userEvent.setup()
     renderPage()
     const textarea = screen.getByPlaceholderText(/Message Sing AI/)
@@ -780,23 +800,24 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
     latest!.onEvent({ type: 'tool', tool: { id: 'p2', name: 'begin_task_execution', status: 'success' } })
     latest!.onEvent({ type: 'done', status: 'success', content: '', finish_reason: 'stop' })
     await waitFor(() => expect(screen.queryByTitle(/Stop generating/i)).toBeNull())
-    // The bubble is NOT empty: a synthesized terminal summary appears, plus the
-    // incomplete-execution banner (work was started but not finished).
-    expect(await screen.findByText(/tasks done.*remaining/i)).toBeInTheDocument()
-    expect(screen.getByTestId('incomplete-execution')).toBeInTheDocument()
-    // And it must NOT be the misleading empty banner.
+    // Endpoint completion is authoritative: no task-state-derived summary is
+    // fabricated. The outstanding work is surfaced from the real plan instead.
+    expect(screen.queryByText(/tasks done.*remaining/i)).not.toBeInTheDocument()
+    await waitFor(() => expect(screen.getByTestId('incomplete-execution')).toBeInTheDocument())
+    // Tool work happened, so this is never mislabeled as an empty response.
     expect(screen.queryByText(/finished without generating a response/i)).not.toBeInTheDocument()
   })
 
-  it('flags an answer that was cut off mid-sentence (trailing colon) as incomplete, not silently ended', async () => {
+  it('accepts a clean stop even when the answer ends with a trailing colon', async () => {
     const user = userEvent.setup()
     renderPage()
     const textarea = screen.getByPlaceholderText(/Message Sing AI/)
     await user.type(textarea, 'test subagents')
     await user.keyboard('{Enter}')
     await waitFor(() => expect(latest).not.toBeNull())
-    // A real answer streams, then the provider stops mid-sentence with a trailing
-    // colon and a clean `stop` (the "just ends there" case).
+    // A real answer streams, then the provider stops with a trailing colon but a
+    // clean `stop`. Finality comes from the endpoint, not from prose shape, so
+    // this must NOT be flagged as interrupted or offered Continue.
     latest!.onEvent({
       type: 'delta',
       text: 'Let me retry that one to see if it works on a second attempt:',
@@ -808,9 +829,8 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
       finish_reason: 'stop',
     })
     await waitFor(() => expect(screen.queryByTitle(/Stop generating/i)).toBeNull())
-    // The interrupted/cut answer is surfaced, not silently accepted.
-    expect(await screen.findByText(/answer was interrupted and is incomplete/i)).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /continue generating/i })).toBeInTheDocument()
+    expect(screen.queryByText(/answer was interrupted and is incomplete/i)).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /continue generating/i })).not.toBeInTheDocument()
   })
 
   it('does NOT flag a complete question-mark-ended answer as interrupted', async () => {

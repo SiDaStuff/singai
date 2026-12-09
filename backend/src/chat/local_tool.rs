@@ -13,26 +13,32 @@
 //! Security:
 //!   * Requests are bound to the authenticated `user_id` + turns.
 //!   * A request is consumed ONCE (responder removed on resolve → no replay).
-//!   * Request ids are short-lived (TTL pruned) and unguessable.
+//!   * Request ids live only while their turn is awaiting a result; no clock TTL.
 //!   * Results are size-limited by the caller.
 //!   * The full IndexedDB database is never transmitted — only the minimal result.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
-
 use tokio::sync::oneshot;
-
-/// How long a `client_tool_request` may go unresolved before it expires.
-/// Shell commands (e.g. Gradle/Cargo/npm builds) and user approval prompts can
-/// legitimately run for up to a few minutes.
-const REQUEST_TTL: Duration = Duration::from_secs(300);
 
 /// An outstanding client-tool request awaiting a result.
 struct PendingLocalTool {
     user_id: i64,
-    created_at: Instant,
     responder: oneshot::Sender<Result<serde_json::Value, String>>,
+}
+
+/// Removes just this request even when a disconnected SSE consumer drops its
+/// generator while it is suspended at a yield or awaiting an answer.
+pub struct PendingRequestGuard {
+    state: Arc<LocalToolState>,
+    user_id: i64,
+    request_id: String,
+}
+
+impl Drop for PendingRequestGuard {
+    fn drop(&mut self) {
+        self.state.discard(self.user_id, &self.request_id);
+    }
 }
 
 /// Shared, thread-safe registry of pending client-tool requests.
@@ -61,7 +67,6 @@ impl LocalToolState {
             request_id.clone(),
             PendingLocalTool {
                 user_id,
-                created_at: Instant::now(),
                 responder: tx,
             },
         );
@@ -69,9 +74,8 @@ impl LocalToolState {
         (request_id, rx)
     }
 
-    /// Resolve a pending request. Consumes it (no replay). Validates that the
-    /// requesting user matches and the request hasn't expired. Returns whether it
-    /// was consumed and delivered to the awaiting loop.
+    /// Resolve a pending request. Consumes it (no replay). Validates the owner
+    /// and delivers only while the turn still owns the receiver.
     pub fn resolve(
         self: &Arc<Self>,
         user_id: i64,
@@ -89,18 +93,30 @@ impl LocalToolState {
             return false; // unknown / not this user — don't reveal or consume.
         }
         if let Some(pending) = map.remove(request_id) {
-            if pending.created_at.elapsed() > REQUEST_TTL {
-                let _ = pending.responder.send(Err("request expired".to_string()));
-                return false;
-            }
-            let _ = pending.responder.send(result);
-            true
+            pending.responder.send(result).is_ok()
         } else {
             false
         }
     }
 
-    /// Cancel every pending request for a user (e.g. on a cancelled turn). Best-effort.
+    pub fn guard(self: &Arc<Self>, user_id: i64, request_id: &str) -> PendingRequestGuard {
+        PendingRequestGuard {
+            state: self.clone(),
+            user_id,
+            request_id: request_id.to_string(),
+        }
+    }
+
+    /// Remove one pending request when its owning wait ends or is cancelled.
+    /// Never cancels another concurrent turn belonging to the same account.
+    pub fn discard(&self, user_id: i64, request_id: &str) {
+        let mut map = self.pending.lock().unwrap();
+        if map.get(request_id).is_some_and(|p| p.user_id == user_id) {
+            map.remove(request_id);
+        }
+    }
+
+    /// Cancel every pending request for a user (e.g. on account logout). Best-effort.
     pub fn cancel_for_user(self: &Arc<Self>, user_id: i64) {
         let mut map = self.pending.lock().unwrap();
         let to_cancel: Vec<String> = map
@@ -117,11 +133,13 @@ impl LocalToolState {
 }
 
 fn prune_locked(map: &mut HashMap<String, PendingLocalTool>) {
-    map.retain(|_k, p| p.created_at.elapsed() <= REQUEST_TTL);
+    // A live receiver owns the request. Long commands and approval waits never
+    // expire by clock time; abandoned/cancelled turns drop their receiver.
+    map.retain(|_k, p| !p.responder.is_closed());
 }
 
-// Cheap unguessable nonce (not cryptographic-key grade, but fine for a 45s
-// turn-scoped request token; the account+turn binding is the real boundary).
+// A turn-scoped nonce; authorization and single-use receiver ownership are
+// enforced independently above.
 fn rand_id() -> u64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     let t = SystemTime::now()
@@ -170,13 +188,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn expired_request_times_out_and_cannot_be_replayed() {
+    async fn abandoned_request_cannot_resolve_and_is_pruned() {
         let state = Arc::new(LocalToolState::default());
         let (rid, rx) = state.register(7, "turn-1");
-        // Simulate expiry by force-advancing nothing; instead verify an unknown id
-        // (never registered) resolves false (treated as expired/unknown).
         assert!(!state.resolve(7, "turn-unknown:0:0", Ok(json!({}))));
-        assert!(!state.resolve(99, &rid, Ok(json!({})))); // also not the owner
         drop(rx);
+        assert!(!state.resolve(7, &rid, Ok(json!({}))));
+        let (abandoned, rx) = state.register(7, "turn-2");
+        drop(rx);
+        let (_next, _rx) = state.register(7, "turn-3");
+        assert!(!state.pending.lock().unwrap().contains_key(&abandoned));
+    }
+
+    #[tokio::test]
+    async fn dropping_one_turn_guard_never_cancels_another_turn_or_account() {
+        let state = Arc::new(LocalToolState::default());
+        let (first, rx) = state.register(7, "first");
+        let (second, second_rx) = state.register(7, "second");
+        let (other, other_rx) = state.register(9, "other");
+        state.discard(9, &first);
+        assert!(state.pending.lock().unwrap().contains_key(&first));
+        let guard = state.guard(7, &first);
+        drop(guard);
+        assert!(rx.await.is_err());
+        assert!(!state.resolve(7, &first, Ok(json!({}))));
+        assert!(state.resolve(7, &second, Ok(json!({"answer":"second"}))));
+        assert!(state.resolve(9, &other, Ok(json!({"answer":"other"}))));
+        assert_eq!(second_rx.await.unwrap().unwrap()["answer"], "second");
+        assert_eq!(other_rx.await.unwrap().unwrap()["answer"], "other");
     }
 }

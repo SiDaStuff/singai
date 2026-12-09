@@ -5,8 +5,8 @@
 //!   - Authorize the model + provider.
 //!   - Reserve a usage slot; refund if the upstream never accepted the request.
 //!   - Drive the **multi-step tool loop**: when the model proposes tool calls
-//!     (up to [`MAX_TOOL_CALLS`] per turn), execute them server-side through the
-//!     registered tool registry and feed the results back so the model can
+//!     execute them through the registered tool registry or local bridge and
+//!     feed every result back so the model can
 //!     continue — all while streaming every step to the client.
 //!   - Record usage events (initiated / success / failed / cancelled).
 
@@ -22,23 +22,13 @@ use crate::config::Config;
 use crate::errors::ApiError;
 use crate::models::authorize_and_resolve_provider;
 use crate::providers::traits::{
-    ChatMessage, ChatRequest, ChatRole, ProviderToolCall, StreamEvent, ToolSpec,
+    wait_for_cancellation, ChatMessage, ChatRequest, ChatRole, ProviderToolCall, StreamEvent, ToolSpec,
 };
 use crate::providers::ProviderRegistry;
 use crate::tools::executor::run_tool_call;
 use crate::tools::registry::{ToolContext, ToolRegistry, TurnBudget};
 use crate::usage::{self, Outcome};
 
-/// Maximum number of sequential tool calls a single user turn may trigger.
-/// LOW/UNSET effort: a simple question should still answer fast, but a real
-/// agentic task (building an artifact, running a plan) legitimately needs far
-/// more than the historic 5, so even "low" gets a healthy runway. High but not
-/// infinite (anti-runaway). A clean provider completion with no pending tool
-/// calls ends the turn; this cap exists only to stop a pathological tool loop,
-/// so it is deliberately generous.
-const MAX_TOOL_CALLS: usize = 1200;
-/// Status bookkeeping must not consume the tools needed to perform the work.
-const MAX_TASK_TOOL_CALLS: usize = 3000;
 /// Output-token ceiling used to size a credit reservation when the model catalog
 /// does not declare `max_output_tokens`. Deliberately generous: a reservation is
 /// an upper bound that is settled down to actual usage, so it must never be a
@@ -85,55 +75,6 @@ async fn reserve_pass_credit(
         .await
         .map(|_| ())
 }
-/// Very generous tool budget for HIGH/ULTRA effort turns — allows a long,
-/// self-directed agent loop (call tools, think, call more) to run "as long as it
-/// needs" without being cut off mid-work. High but not unbounded (anti-runaway).
-/// The real terminator is the user's credit balance: the turn ends on
-/// insufficient credits, so a working agent never silently stops mid-plan.
-const MAX_TOOL_CALLS_HIGH: usize = 4000;
-/// Tool budget for MEDIUM effort (still generous, bounded).
-const MAX_TOOL_CALLS_MEDIUM: usize = 2500;
-
-/// Maximum subagent delegations per turn, default (LOW/UNSET). Kept SEPARATE from
-/// the regular tool budget so a subagent-heavy workflow cannot exhaust it.
-const MAX_SUBAGENT_CALLS_PER_TURN: usize = 300;
-/// Subagent delegations for HIGH/ULTRA effort.
-const MAX_SUBAGENT_CALLS_PER_TURN_HIGH: usize = 1000;
-/// Subagent delegations for MEDIUM effort.
-const MAX_SUBAGENT_CALLS_PER_TURN_MEDIUM: usize = 600;
-
-/// Bound on the ULTRA self-check/refine loop. Generous so a high-effort (ULTRA)
-/// agent can review/refine its answer until satisfied, while still terminating.
-const ULTRA_MAX_PASSES: usize = 8;
-
-/// Extra provider passes the ULTRA verification stage may spend actually running
-/// the tools it asks for (recompute a number, re-check a fact) before it must
-/// produce its verified answer. Bounded so verification can never run away.
-const ULTRA_VERIFY_TOOL_PASSES: usize = 2;
-
-/// A stage's restated answer is only adopted when it is a plausible replacement
-/// for the current answer. A drastically shorter reply (e.g. "Everything checks
-/// out.") is a meta-comment, not an answer, and must never replace real content.
-const ULTRA_MIN_REPLACEMENT_RATIO: f64 = 0.25;
-/// A replacement at least this long is always accepted, so a genuinely concise
-/// corrected answer is never discarded just for being shorter than the original.
-const ULTRA_MIN_REPLACEMENT_CHARS: usize = 120;
-
-/// ULTRA verification prompt. The answer under review is already the last
-/// assistant turn, so the model inspects it rather than being asked to reprint it.
-const ULTRA_VERIFY_PROMPT: &str =
-    "ULTRA verification: carefully verify the key results in the answer \
-     above. Re-check any number, computation, fact, or quoted source with a tool \
-     (calculator/web_search/analyze) if useful. If you find an error, correct it. \
-     Reply with the verified final answer only (no preamble, no commentary).";
-
-/// ULTRA review prompt. Same contract: improve in place, never narrate.
-const ULTRA_REVIEW_PROMPT: &str =
-    "Carefully review the assistant answer above. Look for errors, gaps, \
-     unclear wording or missed requirements. Reply with an IMPROVED final answer \
-     only (no preamble). If it is already correct and complete, reply with it \
-     verbatim.";
-
 /// Base system prompt for every turn. This is the highest-leverage steering text
 /// in the system — it must prime the model to (a) use tools instead of guessing,
 /// (b) activate the right capability group before using a gated tool, and (c) NEVER
@@ -352,35 +293,6 @@ async fn build_system_prompt_for_user(
     }
 }
 
-/// How long the SSE stream waits for the browser to post a local-data tool result
-/// before treating the call as failed and continuing. A healthy same-origin
-/// IndexedDB round-trip resolves in well under a second; a generous-but-short cap
-/// prevents a dead/mis-fired local tool from freezing the whole turn (and the
-/// user's generating indicator) for many seconds. See the tool-loop wait below.
-const LOCAL_TOOL_AWAIT_SECS: u64 = 8;
-/// Desktop agent tools (`run_command`, `create_file`, `edit_file`, `delete_file`)
-/// may run compilers/tests (Gradle, Cargo, npm) or wait on user approval in Ask
-/// mode, so they get a 240s budget instead of the 8s IndexedDB round-trip cap.
-const DESKTOP_AGENT_TOOL_AWAIT_SECS: u64 = 240;
-
-fn local_tool_await_secs(tool_name: &str) -> u64 {
-    if crate::tools::definitions::agent_tools::DESKTOP_AGENT_TOOLS.contains(&tool_name)
-        || crate::tools::definitions::mcp::TOOLS.contains(&tool_name)
-    {
-        DESKTOP_AGENT_TOOL_AWAIT_SECS
-    } else if tool_name == "run_python_browser" {
-        // First call loads Pyodide in the browser (~10MB); give it room.
-        90
-    } else {
-        LOCAL_TOOL_AWAIT_SECS
-    }
-}
-
-/// When the tool budget runs out, only run an extra "answer directly" pass if the
-/// accumulated output is empty or a short intro (< this many chars). If the model
-/// already produced a real answer, skip the needless extra provider round-trip.
-const CONCLUDING_PASS_MIN_CHARS: usize = 60;
-
 /// Tools whose data lives in the browser's IndexedDB (personal memory,
 /// conversation search, historical message retrieval). On the STATELESS path these
 /// are executed client-side via the local-data tool bridge (`client_tool_request`
@@ -439,12 +351,6 @@ pub const LOCAL_DATA_TOOLS: &[&str] = &[
     "make_dir",
 ];
 
-fn is_task_tool(name: &str) -> bool {
-    crate::capabilities::GROUP_TOOLS
-        .iter()
-        .any(|(group, tools)| *group == "tasks" && tools.contains(&name))
-}
-
 pub fn local_tool_result(
     value: serde_json::Value,
 ) -> Result<serde_json::Value, crate::tools::errors::ToolError> {
@@ -468,45 +374,6 @@ pub fn local_tool_result(
         return Err(crate::tools::errors::ToolError::failure(message));
     }
     Ok(value)
-}
-
-fn pending_task_prompt(plan: &serde_json::Value, scope: &[String]) -> Option<String> {
-    let remaining: Vec<_> = plan
-        .get("tasks")?
-        .as_array()?
-        .iter()
-        .filter(|task| {
-            let in_scope = scope.is_empty()
-                || task["id"]
-                    .as_str()
-                    .is_some_and(|id| scope.iter().any(|scoped| scoped == id));
-            in_scope
-                && matches!(
-                    task["status"].as_str(),
-                    Some("ready" | "queued" | "in_progress" | "reviewing")
-                )
-        })
-        .map(|task| {
-            serde_json::json!({
-                "id": task["id"], "title": task["title"], "status": task["status"],
-            })
-        })
-        .collect();
-    if remaining.is_empty() {
-        return None;
-    }
-    Some(format!(
-        "Task execution is still incomplete. The actual task state has outstanding work: {}. \
-         Continue the work now: update_task to in_progress before starting each ready task, \
-         perform it, then complete_task with concrete evidence. If work was already \
-         performed, record its real status instead of doing it twice. Do not finish \
-         with a progress announcement or claim completion while these tasks remain. \
-        Do not repeat a tool call whose result marks it NON-RETRYABLE. If that failure \
-        blocks a task, record the concrete blocker and mark that task blocked; continue \
-        only independent ready tasks, then report any remaining blocker. Use ask_user \
-        only when a decision from the user is required.",
-        serde_json::Value::Array(remaining)
-    ))
 }
 
 /// Request payload from the frontend for a generation.
@@ -1017,13 +884,8 @@ fn run_tool_loop(
         // (the reported duplicate-response bug). Each pass's text is buffered in
         // `pass_accumulated` and adopted as the answer when the pass ends.
         let mut accumulated = String::new();
-        let mut pass_accumulated = String::new();
-        // Set when a pure-text pass was nudged to continue. The next pass either
-        // RESTATES that text (replace it) or CONTINUES it mid-sentence (append).
-        // Which one is decided from the superseded text itself: a finished
-        // sentence means the model is restating; an unfinished one means it was
-        // cut off and is continuing. Getting this wrong either printed the answer
-        // twice or truncated it mid-word ("You" + "r demo.html ...").
+        // Preserve partial text across protocol interruptions. Text, punctuation,
+        // task state and effort never decide whether a clean endpoint stop counts.
         let mut supersede_text: Option<String> = None;
         let mut input_tokens: Option<i64> = None;
         let mut output_tokens: Option<i64> = None;
@@ -1041,29 +903,13 @@ fn run_tool_loop(
         // mark an output-limit-truncated response so the UI can offer Continue.
         let mut finish_reason: Option<crate::providers::traits::FinishReason> = None;
         let mut conned = false;
-        let mut stage_failed = false;
         // The sanitized reason the provider stream failed (if it did), surfaced on
         // the terminal `error` event so the UI can explain what went wrong instead
         // of showing a generic failure.
         let mut provider_error_message: Option<String> = None;
-        // Effort-scaled limits: a high/ULTRA effort agent is expected to run a long,
-        // self-directed tool loop (call tools, think, call more tools) until IT is
-        // satisfied, so it gets a very generous budget. Default/medium/LOW keep the
-        // historic bounded behavior. These are high but NOT truly unbounded, so a
-        // pathological model that loops forever still terminates and the concluding
-        // pass produces a user-facing answer. Sizing is driven by the requested effort.
-        let (tool_limit, subagent_limit) = match reasoning_effort.as_deref() {
-            Some("high") | Some("ultra") => (MAX_TOOL_CALLS_HIGH, MAX_SUBAGENT_CALLS_PER_TURN_HIGH),
-            Some("medium") => (MAX_TOOL_CALLS_MEDIUM, MAX_SUBAGENT_CALLS_PER_TURN_MEDIUM),
-            _ => (MAX_TOOL_CALLS, MAX_SUBAGENT_CALLS_PER_TURN),
-        };
-        let mut budget = TurnBudget::new(tool_limit);
-        let mut task_budget = TurnBudget::new(MAX_TASK_TOOL_CALLS);
-        let mut budget_exhausted = false;
-        // Set when the model asked the user a genuine question: the generation is
-        // PAUSED (status "paused"), the question is surfaced to the user, and the
-        // assistant waits for an answer instead of guessing or continuing.
-        let mut paused_for_user = false;
+        // No application-level call or pass limit may end a chat turn. Keep
+        // accounting, permissions and billing, but let the endpoint choose finality.
+        let mut budget = TurnBudget::unlimited();
         // Set when this turn actually ran any non-pause tool work (delegates, local
         // data tools, or a general tool call) and produced user-visible output. Used
         // to distinguish a genuinely empty completion from a tool-only flow where the
@@ -1082,18 +928,6 @@ fn run_tool_loop(
         // no duplicate provider spend, no duplicate activity rows.
         let mut completed_calls: std::collections::HashMap<String, String> =
             std::collections::HashMap::new();
-        // Turn-scoped flags: a capability group was just activated, or a task-plan
-        // execution was just DECLARED (begin_task_execution) — but neither actually
-        // performed the work. When the very next pass is announce-only prose, treat
-        // it as transitional (NOT a final answer) even if it is long, so the model is
-        // pushed to run the unlocked tool / execute the tasks it promised. Both are
-        // bounded by the normal completion-prompt cap, so continuation stays finite.
-        let mut activated_capability_this_turn = false;
-        let mut declared_execution_this_turn = false;
-        let mut tasks_started_this_turn = false;
-        let mut execution_plan: Option<serde_json::Value> = None;
-        let mut execution_scope: Vec<String> = Vec::new();
-        let mut created_plan_needs_followup = false;
         // Content-free provider/tool-loop pass counter for debug timing.
         let mut pass_no = 0usize;
         // Bounded SILENT retry budget for provider passes that fail with no
@@ -1103,26 +937,10 @@ fn run_tool_loop(
         // persistently broken endpoint still terminates with a clear message.
         let mut silent_retries = 0usize;
         const MAX_SILENT_RETRIES: usize = 3;
-        // Only a clean endpoint completion without pending tool calls is final.
-        // Incomplete/length-limited passes may continue, but recovery is bounded
-        // independently of the tool budget (a silent endpoint could otherwise
-        // loop forever without spending a single tool call).
-        let mut completion_prompts = 0usize;
-        const MAX_COMPLETION_PROMPTS: usize = 40;
-        let mut thinking_only_retries = 0usize;
-        const MAX_THINKING_ONLY_RETRIES: usize = 2;
-        let mut incomplete_report_retries = 0usize;
-        const MAX_INCOMPLETE_REPORT_RETRIES: usize = 2;
-        // Bounds the total number of EXTRA ULTRA passes (verification + final
-        // self-review) so the multi-stage pipeline stays finite, never unbounded.
-        let mut ultra_extra_passes = 0usize;
         // Content-free latency instrumentation: total tool calls executed this turn
         // and provider time-to-first-delta in milliseconds (last pass). Correlated
         // with `request_id` in the turn-end log; never logs contents/credentials.
         let mut total_tool_calls = 0usize;
-        // Separate, bounded counter for subagent delegations (does not consume the
-        // regular tool budget, so it cannot starve follow-up tools).
-        let mut subagent_calls_turn = 0usize;
         let mut last_pass_ttf_ms: Option<u64> = None;
         // Content-free instrumentation of the last provider pass: number of tools
         // offered and the approximate serialized tool-schema bytes → estimated
@@ -1276,12 +1094,6 @@ fn run_tool_loop(
             permitted_tools: permitted.clone(),
         }));
 
-        let mut activations_used = 0usize;
-        // Hard-stop guard so a pathological model that ONLY requests capability
-        // groups (never runs a real tool) cannot loop forever: once the activation
-        // budget is exhausted, the turn terminates.
-        let mut activation_hard_stop = false;
-
         // Build the per-pass tool list (active groups + the activation tool).
         // `permitted_map` is DB-gated, so activation can never expose a tool the
         // user is not permitted to use (or one that is disabled).
@@ -1334,12 +1146,6 @@ fn run_tool_loop(
                 conned = true;
                 break;
             }
-            // Activation-budget exhaustion: a model that only requests capability
-            // groups (never real work) must not loop indefinitely.
-            if activation_hard_stop {
-                break;
-            }
-
             // Content-free stage diagnostics to spot latency without logging
             // prompts/responses. Gated by tracing::debug (off in prod).
             pass_no += 1;
@@ -1440,9 +1246,20 @@ fn run_tool_loop(
                 },
             };
 
-            let provider_stream = match provider.stream(provider_req, cancel_rx.clone()).await {
-                Ok(s) => s,
-                Err(e) => {
+            let provider_cancel = cancel_rx.clone();
+            let provider_result = tokio::select! {
+                biased;
+                _ = wait_for_cancellation(&mut cancel_rx) => None,
+                result = provider.stream(provider_req, provider_cancel) => Some(result),
+            };
+            let provider_stream = match provider_result {
+                None => {
+                    let _ = crate::usage::wallet::release(&db, user_id, &credit_reservation_id).await;
+                    conned = true;
+                    break;
+                }
+                Some(Ok(s)) => s,
+                Some(Err(e)) => {
                     // Before-streaming failures (rate limit, 5xx, connection
                     // refused) are retried SILENTLY while the budget lasts: the
                     // FailoverProvider (Auto) / RotatingProvider (multi-key)
@@ -1470,10 +1287,11 @@ fn run_tool_loop(
                             },
                         ).await;
                         yield Ok(Event::default().event("activity").data("Retrying"));
-                        tokio::time::sleep(std::time::Duration::from_millis(
-                            500u64 << (silent_retries.min(3) - 1),
-                        ))
-                        .await;
+                        tokio::select! {
+                            biased;
+                            _ = wait_for_cancellation(&mut cancel_rx) => { conned = true; break; },
+                            _ = tokio::time::sleep(std::time::Duration::from_millis(500u64 << (silent_retries.min(3) - 1))) => {},
+                        }
                         continue;
                     }
                     tracing::warn!(error = %e, provider = provider_name, "provider failed before streaming");
@@ -1501,15 +1319,28 @@ fn run_tool_loop(
 
             futures::pin_mut!(provider_stream);
             let mut provider_failed = false;
-            let mut pass_saw_thinking = false;
             let mut calls_this_pass: Vec<ProviderToolCall> = Vec::new();
             let mut done_tokens: Option<(Option<i64>, Option<i64>)> = None;
             // Never inherit finality from an earlier tool pass when this stream
             // closes without a terminal event of its own.
             finish_reason = Some(crate::providers::traits::FinishReason::Incomplete);
-            pass_accumulated.clear();
+            let mut pass_accumulated = supersede_text.take().unwrap_or_default();
+            let pass_text_start = pass_accumulated.len();
+            // Hold only a possible startup-banner prefix, not normal answer text.
+            // Decide from the WHOLE pass before exposing a provider placeholder.
+            let mut pending_warmup_text = String::new();
+            let mut holding_warmup_prefix = true;
 
-            while let Some(ev) = provider_stream.next().await {
+            loop {
+                let ev = tokio::select! {
+                    biased;
+                    _ = wait_for_cancellation(&mut cancel_rx) => {
+                        conned = true;
+                        None
+                    },
+                    event = provider_stream.next() => event,
+                };
+                let Some(ev) = ev else { break };
                 match ev {
                     Ok(StreamEvent::Thinking(text)) => {
                         // Thinking is streamed live to the client but is NOT part
@@ -1520,7 +1351,6 @@ fn run_tool_loop(
                         // a "thinking_only" terminal.
                         if !text.trim().is_empty() {
                             saw_thinking = true;
-                            pass_saw_thinking = true;
                         }
                         yield Ok(Event::default().event("thinking").data(sse_safe(&text)));
                     }
@@ -1528,30 +1358,26 @@ fn run_tool_loop(
                         if pass_first_delta.is_none() {
                             pass_first_delta = Some(std::time::Instant::now());
                         }
-                        // The answer is the LAST pass that wrote text, so when a
-                        // new pass starts writing after a previous one already did,
-                        // tell the client to REPLACE what it has. Without this the
-                        // client would append pass 2 to pass 1 and the user would
-                        // see the same plan/answer printed twice.
-                        if pass_accumulated.is_empty() {
-                            if let Some(prev) = supersede_text.take() {
-                                if ends_sentence(&prev) {
-                                    // The model finished a thought and is now
-                                    // restating it: replace, never append.
-                                    yield Ok(Event::default().event("answer_reset").data("{}"));
-                                } else {
-                                    // Cut off mid-sentence: this pass continues it,
-                                    // so keep what the user already saw.
-                                    pass_accumulated = prev;
-                                }
-                            }
-                        }
                         // Buffer this pass's text. It becomes the answer when the
                         // pass ends (see the reconciliation below), so a later pass
                         // REPLACES the answer instead of appending to it.
                         pass_accumulated.push_str(&text);
                         pass_output_chars += text.chars().count() as u64;
-                        yield Ok(Event::default().event("delta").data(sse_safe(&text)));
+                        if holding_warmup_prefix {
+                            pending_warmup_text.push_str(&text);
+                            // Startup banners are short and begin with a recognizable
+                            // model-status prefix. Hold only such prefixes so a banner
+                            // returned as a clean completion is never shown as an answer.
+                            if !could_be_model_warming_up(&pending_warmup_text)
+                                && !is_model_warming_up(&pending_warmup_text)
+                            {
+                                holding_warmup_prefix = false;
+                                yield Ok(Event::default().event("delta").data(sse_safe(&pending_warmup_text)));
+                                pending_warmup_text.clear();
+                            }
+                        } else {
+                            yield Ok(Event::default().event("delta").data(sse_safe(&text)));
+                        }
                     }
                     Ok(StreamEvent::ToolCall(call)) => {
                         calls_this_pass.push(call);
@@ -1568,6 +1394,7 @@ fn run_tool_loop(
                             it, ot, ct, rt,
                         );
                         finish_reason = Some(fr);
+                        break; // A provider terminal needs no subsequent stream read.
                     }
                     Err(e) => {
                         // Surface the REAL provider failure: log it at error level
@@ -1690,10 +1517,11 @@ fn run_tool_loop(
                     // loop (the next iteration re-runs the pass). The client sees
                     // a short live-progress event instead of an error.
                     yield Ok(Event::default().event("activity").data("Retrying"));
-                    tokio::time::sleep(std::time::Duration::from_millis(
-                        500u64 << (silent_retries.min(3) - 1),
-                    ))
-                    .await;
+                    tokio::select! {
+                        biased;
+                        _ = wait_for_cancellation(&mut cancel_rx) => { conned = true; break; },
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(500u64 << (silent_retries.min(3) - 1))) => {},
+                    }
                     continue;
                 }
                 if pass_had_output {
@@ -1716,9 +1544,11 @@ fn run_tool_loop(
                     output_tokens = Some(resolved.output_tokens as i64);
                     settled_flag
                         .store(true, std::sync::atomic::Ordering::SeqCst);
-                    let _ = chat
-                        .update_message_content(user_id, conversation_id, assistant_msg_id, &accumulated, input_tokens, output_tokens)
-                        .await;
+                    if persist_assistant {
+                        let _ = chat
+                            .update_message_content(user_id, conversation_id, assistant_msg_id, &accumulated, input_tokens, output_tokens)
+                            .await;
+                    }
                     let _ = usage::settle_generation(
                         &db, user_id, &request_id, Outcome::Failed,
                     )
@@ -1728,12 +1558,12 @@ fn run_tool_loop(
                         "incomplete", input_tokens, output_tokens, Some(&request_id),
                     )
                     .await;
-                    yield Ok(Event::default().event("done").data(
+                    yield Ok(Event::default().event("error").data(
                         serde_json::json!({
-                            "status": "success",
+                            "status": "provider_error",
+                            "message": provider_error_message.clone().unwrap_or_else(|| "The model provider failed. Your partial response is preserved.".to_string()),
                             "message_id": assistant_msg_id,
                             "content": accumulated,
-                            "paused": false,
                             "reason": "incomplete",
                             "finish_reason": "incomplete",
                             "reasoning_tokens": reasoning_tokens,
@@ -1750,9 +1580,11 @@ fn run_tool_loop(
                     return;
                 }
                 settled_flag.store(true, std::sync::atomic::Ordering::SeqCst);
-                let _ = chat
-                    .update_message_content(user_id, conversation_id, assistant_msg_id, &accumulated, input_tokens, output_tokens)
-                    .await;
+                if persist_assistant {
+                    let _ = chat
+                        .update_message_content(user_id, conversation_id, assistant_msg_id, &accumulated, input_tokens, output_tokens)
+                        .await;
+                }
                 let _ = usage::settle_generation(&db, user_id, &request_id, Outcome::Failed).await;
                 let _ = usage::record_usage(
                     &db, user_id, Some(model_id), Some(&provider_name),
@@ -1771,7 +1603,13 @@ fn run_tool_loop(
             }
 
             // If cancelled mid-pass, stop (do not run tools).
-            if *cancel_rx.borrow() {
+            if *cancel_rx.borrow() || conned {
+                if !pending_warmup_text.is_empty() {
+                    yield Ok(Event::default().event("delta").data(sse_safe(&pending_warmup_text)));
+                }
+                if !pass_accumulated.is_empty() {
+                    accumulated = pass_accumulated.clone();
+                }
                 conned = true;
                 break;
             }
@@ -1789,42 +1627,6 @@ fn run_tool_loop(
                 supersede_text = None;
             }
 
-            // A provider "warming up" placeholder ("⌛ The model is starting up -
-            // this takes about 120 seconds. Please wait...") returned AS the answer
-            // is NOT a real completion. Treat it as a retryable error: discard it
-            // and retry the model (bounded), so the user never sees the placeholder
-            // as a final answer. Only when the WHOLE pass text is the placeholder
-            // (no tool calls) — a real answer that happens to mention it is kept.
-            if calls_this_pass.is_empty()
-                && is_model_warming_up(&pass_accumulated)
-            {
-                if silent_retries < MAX_SILENT_RETRIES {
-                    silent_retries += 1;
-                    accumulated.clear();
-                    pass_accumulated.clear();
-                    tracing::warn!(
-                        retry = silent_retries,
-                        "provider returned a 'model is starting up' placeholder; retrying"
-                    );
-                    yield Ok(Event::default().event("activity").data("Model is warming up — retrying"));
-                    // Back off briefly, then retry the SAME pass (re-enter the loop).
-                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-                    continue;
-                }
-                // Retries exhausted: surface a clear error instead of the placeholder.
-                accumulated.clear();
-                pass_accumulated.clear();
-                let _ = usage::settle_generation(&db, user_id, &request_id, Outcome::Failed).await;
-                yield Ok(Event::default().event("error").data(
-                    serde_json::json!({
-                        "status": "provider_error",
-                        "message": "The model is still starting up and did not respond in time. Please try again in a moment.",
-                    })
-                    .to_string(),
-                ));
-                return;
-            }
-
             // Content-free: how long the provider pass took (identifies provider
             // latency vs. tool/bridge latency in slow turns).
             tracing::debug!(
@@ -1835,147 +1637,78 @@ fn run_tool_loop(
                 "provider pass complete"
             );
 
+            // Detect only complete, short provider startup placeholders. Buffer a
+            // possible status-line prefix while streaming, then treat the recognized
+            // placeholder as a provider failure (not a model-selected final answer).
+            let pass_reply = &pass_accumulated[pass_text_start..];
+            let clean_answer_pass = finish_reason == Some(crate::providers::traits::FinishReason::Stop)
+                && !provider_failed
+                && !conned;
+            let retryable_warmup = calls_this_pass.is_empty()
+                && clean_answer_pass
+                && is_model_warming_up(pass_reply);
+            if retryable_warmup {
+                if silent_retries < MAX_SILENT_RETRIES {
+                    silent_retries += 1;
+                    accumulated.clear();
+                    pass_accumulated.clear();
+                    tracing::warn!(
+                        retry = silent_retries,
+                        "provider returned a 'model is starting up' placeholder; retrying"
+                    );
+                    yield Ok(Event::default().event("activity").data("Model is warming up — retrying"));
+                    tokio::select! {
+                        biased;
+                        _ = wait_for_cancellation(&mut cancel_rx) => { conned = true; break; },
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(3)) => {},
+                    }
+                    yield Ok(Event::default().event("answer_reset").data(""));
+                    continue;
+                }
+                accumulated.clear();
+                pass_accumulated.clear();
+                settled_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = usage::settle_generation(&db, user_id, &request_id, Outcome::Failed).await;
+                yield Ok(Event::default().event("error").data(
+                    serde_json::json!({
+                        "status": "provider_error",
+                        "message": "The model is still starting up and did not respond in time. Please try again in a moment.",
+                    })
+                    .to_string(),
+                ));
+                return;
+            }
+            if retryable_warmup {
+                pending_warmup_text.clear();
+            } else if !pending_warmup_text.is_empty() {
+                yield Ok(Event::default().event("delta").data(sse_safe(&pending_warmup_text)));
+                pending_warmup_text.clear();
+            }
+
             // A completed response containing tool calls is NOT a finished
             // turn: all calls get results and the model receives a follow-up.
             // Only a no-tool pass may finish normally through the endpoint.
             if calls_this_pass.is_empty() {
-                let textual = pass_accumulated.trim();
-                // The DELIVERED answer (`accumulated`) is this pass's text when it
-                // wrote one, else the previous answer. Used only for debugging and
-                // the announce-without-action analysis below.
-                let delivered = accumulated.trim();
-                // A provider that ended the pass because it hit its output cap
-                // (`length`) or was cut off (`incomplete`) is a STRONG continuation
-                // signal: the model was NOT finished, it was truncated mid-work. The
-                // loop MUST continue (with a nudge to finish), never treat the
-                // truncated text as a final answer.
-                let truncated_mid_work = matches!(
-                    finish_reason,
-                    Some(crate::providers::traits::FinishReason::Length)
-                        | Some(crate::providers::traits::FinishReason::Incomplete)
-                );
-                let produced_any_text = !textual.is_empty();
-                tracing::debug!(
-                    textual_chars = textual.chars().count(),
-                    delivered_chars = delivered.chars().count(),
-                    produced_work,
-                    completion_prompts,
-                    pass_saw_thinking,
-                    truncated_mid_work,
-                    "completion decision (model-declared finality)"
-                );
-                // ROOT-CAUSE GUARD: a no-tool pass that merely ANNOUNCES the next
-                // action ("let me check what's in this folder", "I'll look at the
-                // files") is not a final answer — the model promised a step and
-                // must actually call the tool. This fires even on the FIRST pass.
-                let announced_without_action =
-                    completion_prompts < MAX_COMPLETION_PROMPTS
-                    && !textual.is_empty()
-                    && is_announcement(textual);
-                let unfinished_work_report = (produced_work || failed_work)
-                    && incomplete_report_retries < MAX_INCOMPLETE_REPORT_RETRIES
-                    && incomplete_work_report(textual);
-                // A thinking-only pass (model reasoned but produced no text/tools)
-                // is a known reasoning-model stall. Nudge it automatically (bounded).
-                let thinking_only_stall = pass_saw_thinking
-                    && textual.is_empty()
-                    && thinking_only_retries < MAX_THINKING_ONLY_RETRIES
-                    && completion_prompts < MAX_COMPLETION_PROMPTS;
-                let task_prompt = if declared_execution_this_turn || tasks_started_this_turn {
-                    execution_plan.as_ref().and_then(|plan| pending_task_prompt(plan, &execution_scope))
-                } else if created_plan_needs_followup {
-                    created_plan_needs_followup = false;
-                    Some("Task execution decision required. You created a plan but have not started or updated any task. \
-                        If the user asked you to perform the work, continue now with begin_task_execution, \
-                        update_task to in_progress, the actual work, then complete_task with evidence. \
-                        If you already did the work, reconcile its task statuses instead of repeating it. \
-                        Only stop at the plan when the user explicitly requested planning without execution; \
-                        in that case present the plan and state that execution has not started.".to_string())
-                } else {
-                    None
-                };
-                // Adopt this pass's text as the answer. The answer is therefore the
-                // LAST pass that wrote text, never a concatenation of every pass.
-                // (A model that writes a plan, runs a tool, then restates the plan
-                // would otherwise print the plan twice.)
-                if produced_any_text {
-                    accumulated = pass_accumulated.clone();
-
+                if finish_reason == Some(crate::providers::traits::FinishReason::Stop) {
+                    // The endpoint is authoritative, regardless of answer length,
+                    // wording, thinking, task status or effort mode.
+                    break;
                 }
-                // Endpoint completion ends an inference pass, not unfinished
-                // execution. Never gate finality on a stop tool or answer length:
-                // continue only for interrupted output, actual pending tasks,
-                // an unfulfilled action announcement, or a reasoning-only stall.
-                let should_continue = completion_prompts < MAX_COMPLETION_PROMPTS
-                    && (truncated_mid_work
-                        || task_prompt.is_some()
-                        || announced_without_action
-                        || unfinished_work_report
-                        || thinking_only_stall);
-                if should_continue {
-                    completion_prompts += 1;
-                    if thinking_only_stall {
-                        thinking_only_retries += 1;
-                    }
-                    if unfinished_work_report {
-                        incomplete_report_retries += 1;
-                    }
-                    let msg = if let Some(ref prompt) = task_prompt {
-                        prompt.as_str()
-                    } else if announced_without_action {
-                        "The task you have been working on may still be incomplete. You said you \
-                         would take a step (for example, check or look at something) but did not \
-                         call any tool. Do that step NOW by calling the appropriate tool (e.g. \
-                         list_project_files, get_project_structure, read_file, run_command) and \
-                         then continue the task. If it is done, provide the final answer and finish normally."
-                    } else if unfinished_work_report {
-                        "The coding task may still be incomplete. Your last response reports partial \
-                         implementation or missing verification, not a concrete external blocker. \
-                         Reconcile it with the user's full request and continue the remaining feasible \
-                         work now using tools. Inspect the manifest and use the correct directory; \
-                         diagnose recoverable command/test failures and rerun relevant checks. Do not \
-                         repeat completed edits. If continuing truly requires user input, authorization, \
-                         or an unavailable capability, state that specific blocker; do not repeat denied \
-                         or NON-RETRYABLE operations. Then provide the COMPLETE final answer."
-                    } else if thinking_only_stall {
-                        "You finished reasoning without calling a tool or writing a response. \
-                         Do not repeat your reasoning — immediately call the required tool, \
-                         write the complete final answer and finish normally if the task is truly done."
-                    } else if truncated_mid_work {
-                        "Your previous response was interrupted or hit the output limit. \
-                         Continue from where it stopped, using tools if more work remains. \
-                         Deliver your COMPLETE final answer, then finish normally through \
-                         the endpoint without calling a stop tool."
-                    } else if declared_execution_this_turn {
-                        "You DECLARED a task execution but have not actually run it. \
-                         Now call the task-execution tools (update_task / complete_task) \
-                         to do the work, or report a concrete blocker. A declaration \
-                         alone is NOT completion."
-                    } else if activated_capability_this_turn {
-                        "You just activated a capability group but have not used its \
-                         tool. Now call the unlocked tool actually to do the work it \
-                         enables. Activation without use is NOT a result."
-                    } else {
-                        "The task you have been working on may still be incomplete. \
-                         If it is done, now produce the user's COMPLETE final answer \
-                         and then finish normally through the endpoint without calling a stop tool. If more work is \
-                         required, call the next tool to continue. Do not merely \
-                         restate progress or say what you are going to do next — \
-                         actually finish the task or make the needed tool call."
-                    };
-                    if !pass_accumulated.trim().is_empty() {
-                        // Stateless recovery must carry the partial answer too;
-                        // otherwise the endpoint cannot know where to continue.
-                        messages.push(ChatMessage::new(ChatRole::Assistant, pass_accumulated.clone()));
-                    }
-                    messages.push(ChatMessage::new(ChatRole::System, msg));
-                    supersede_text = Some(pass_accumulated.clone());
-                    yield Ok(Event::default().event("activity").data("Continuing the work"));
-                    continue;
+                // A token cap or raw EOF is not the model choosing to finish.
+                // Continue without a pass limit, preserving the exact partial text.
+                if !pass_accumulated.trim().is_empty() {
+                    messages.push(ChatMessage::new(ChatRole::Assistant, pass_accumulated.clone()));
                 }
-                // A clean endpoint stop with no outstanding execution is final.
-                // Short answers need neither a stop tool nor a prose-length nudge.
-                break;
+                messages.push(ChatMessage::new(
+                    ChatRole::System,
+                    "Your previous response was interrupted or hit the output limit. \
+                     Continue from where it stopped without repeating the existing text, \
+                     using tools if more work remains. When you are finished, answer \
+                     normally and complete through the endpoint without a stop tool.",
+                ));
+                supersede_text = Some(pass_accumulated.clone());
+                yield Ok(Event::default().event("activity").data("Continuing the work"));
+                continue;
             }
 
             // The model proposed one or more tool calls. Run them.
@@ -2001,30 +1734,14 @@ fn run_tool_loop(
                     if let Some(runner) = tool_ctx.subagents.as_ref() {
                         *runner.local_tool_requests.lock().unwrap() = Some(sub_tool_tx.clone());
                     }
-                    // Bound the batch by the separate, effort-scaled subagent cap (NOT
-                    // the regular tool budget), so delegations never consume the budget
-                    // the main agent needs for follow-up tools. Excess delegates beyond
-                    // the cap are dropped from this pass (bounded anti-runaway) but
-                    // still marked handled so they do not fall through to a second path.
-                    let remaining_cap = subagent_limit.saturating_sub(subagent_calls_turn);
-                    let runnable_count = delegates.len().min(remaining_cap);
-                    for (i, call) in delegates.iter().enumerate() {
+                    for call in &delegates {
                         handled_delegate_ids.push(call.id.clone());
-                        if i >= runnable_count {
-                            // Above the cap: emit a clear "not run" state for the UI.
-                            let json = serde_json::json!({ "id": call.id, "name": call.name, "status": "error", "result": format!("subagent limit reached (max {subagent_limit})") });
-                            yield Ok(Event::default().event("tool").data(json.to_string()));
-                            continue;
-                        }
                         let json = serde_json::json!({ "id": call.id, "name": call.name, "status": "start" });
                         yield Ok(Event::default().event("tool").data(json.to_string()));
-                        subagent_calls_turn += 1;
                     }
                     let subagent_runner = tool_ctx.subagents.clone();
                     let mut futs = futures::stream::FuturesUnordered::new();
-                    // Only spawn the delegates within the bounded cap; the rest were
-                    // intentionally not started.
-                    for call in delegates.iter().take(runnable_count) {
+                    for call in &delegates {
                         let runner = subagent_runner.clone();
                         let sub_ctx = tool_ctx.clone();
                         let tx = status_tx.clone();
@@ -2069,6 +1786,7 @@ fn run_tool_loop(
                     loop {
                         tokio::select! {
                             biased;
+                            _ = wait_for_cancellation(&mut cancel_rx) => { conned = true; break; },
                             maybe_status = status_rx.recv() => {
                                 match maybe_status {
                                     Some(raw) => {
@@ -2152,13 +1870,10 @@ fn run_tool_loop(
                 }
             }
             for call in calls_this_pass {
-                // `run_tool_call` counts EVERY attempted call against the budget
-                // (including ones that fail validation/permission), so a model
-                // that keeps proposing failing calls cannot loop unboundedly.
-                // Stop mid-pass once the per-turn cap is reached, even if the
-                // model dumped many calls in one response.
-                let task_call = is_task_tool(&call.name);
-                if (task_call && !task_budget.available()) || (!task_call && !budget.available()) {
+                // Every proposed call receives a result; no count limit may
+                // discard sibling work or force the model to wrap up.
+                if *cancel_rx.borrow() {
+                    conned = true;
                     break;
                 }
                 // Already handled concurrently above (Phase 4C delegates).
@@ -2194,7 +1909,7 @@ fn run_tool_loop(
                 // stops the model from searching the web twice for the same query
                 // (duplicate spend + duplicate "Searching the web" rows).
                 let call_key = tool_call_key(&call.name, &call.arguments);
-                if let Some(prior) = completed_calls.get(&call_key).filter(|_| !LOCAL_DATA_TOOLS.contains(&call.name.as_str())) {
+                if let Some(prior) = completed_calls.get(&call_key).filter(|_| call.name != "ask_user" && !LOCAL_DATA_TOOLS.contains(&call.name.as_str())) {
                     let tool_json = serde_json::json!({
                         "id": call.id,
                         "name": call.name,
@@ -2223,70 +1938,50 @@ fn run_tool_loop(
 
                 let result: Result<serde_json::Value, crate::tools::errors::ToolError> =
                     if call.name == crate::capabilities::ACTIVATE_TOOL {
-                        // Lazy capability activation: extend the offered tool set
-                        // for the rest of the turn. Runs independently of the
-                        // normal tool-call budget (`activations_used` replaces it)
-                        // and does NOT count as produced work.
-                        activations_used += 1;
-                        if activations_used > crate::capabilities::MAX_ACTIVATIONS {
-                            // Bounded: too many activation requests → fail this call
-                            // and request the turn terminate (no infinite loop).
-                            activation_hard_stop = true;
-                            Err(crate::tools::errors::ToolError::validation(format!(
-                                "too many capability activations this turn (max {})",
-                                crate::capabilities::MAX_ACTIVATIONS
-                            )))
-                        } else {
-                            match crate::capabilities::activate_groups(&call.arguments, &permitted_map, &mut active_tools) {
-                                Ok(activated) => Ok(serde_json::json!({
-                                    "activated": activated,
-                                    "available_now": &active_tools,
-                                })),
-                                Err(e) => Err(crate::tools::errors::ToolError::validation(e)),
+                        // Compatibility only: all permitted tools are already
+                        // available. A stale activation cannot end the turn.
+                        Err(crate::tools::errors::ToolError::validation(
+                            "All permitted tools are already available directly; call the tool you need without activation.",
+                        ))
+                    } else if call.name == "ask_user" && !permitted_map.contains_key("ask_user") {
+                        Err(crate::tools::errors::ToolError::unavailable("ask_user is not permitted on this turn"))
+                    } else if call.name == "ask_user" {
+                    // A question is an ordinary pending tool, not a terminal.
+                    // Wait for the real user's answer or Stop, then continue this
+                    // same turn and deliver every sibling call's result.
+                    budget.record_call();
+                    match validate_local_tool_args(&tools, &call.name, &call.arguments) {
+                        Err(error) => Err(error),
+                        Ok(args) => {
+                            let (pending_id, rx) = local_tools.register(user_id, &request_id);
+                            let _pending = local_tools.guard(user_id, &pending_id);
+                            let ask = serde_json::json!({
+                                "pending_id": pending_id,
+                                "request_id": pending_id,
+                                "question": args["question"],
+                                "options": args["options"],
+                                "allow_free_text": args["allow_free_text"],
+                                "conversation_id": conversation_id,
+                            });
+                            yield Ok(Event::default().event("ask_user").data(ask.to_string()));
+                            tokio::select! {
+                                biased;
+                                _ = wait_for_cancellation(&mut cancel_rx) => {
+                                    conned = true;
+                                    Err(crate::tools::errors::ToolError::failure("cancelled"))
+                                },
+                                result = rx => result
+                                    .unwrap_or_else(|_| Err("answer channel closed".to_string()))
+                                    .map_err(crate::tools::errors::ToolError::failure)
+                                    .and_then(local_tool_result),
                             }
                         }
-                    } else if call.name == "ask_user" {
-                    // Genuine INTERACTION, not a tool-completion: ask the user a
-                    // question, then PAUSE the generation (application-level
-                    // suspended state). We do NOT block on a live request and we do
-                    // NOT fabricate an answer. The frontend stores the pending
-                    // question, and when the user answers it issues a NEW inference
-                    // with the answer placed exactly once in the existing context.
-                    budget.used += 1;
-                    let args = parse_args(&call.arguments);
-                    let question = args["question"].as_str().unwrap_or_default().to_string();
-                    let options: Vec<String> = args["options"]
-                        .as_array()
-                        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
-                        .unwrap_or_default();
-                    let allow_free_text = args["allow_free_text"].as_bool().unwrap_or(true);
-                    // A stable, turn-scoped pending id (bounds the answer to this
-                    // account + conversation + generation).
-                    let call_id = &call.id;
-                    let pending_id = format!("{request_id}:ask:{call_id}");
-                    let ask = serde_json::json!({
-                        "pending_id": pending_id,
-                        "question": question,
-                        "options": options,
-                        "allow_free_text": allow_free_text,
-                        "conversation_id": conversation_id,
-                    });
-                    yield Ok(Event::default().event("ask_user").data(ask.to_string()));
-                    paused_for_user = true;
-                    // Signal to the caller (this branch) that no continuation
-                    // should feed a result back; we pause instead.
-                    Err(crate::tools::errors::ToolError::validation("__paused__"))
+                    }
                 } else if crate::tools::definitions::mcp::TOOLS.contains(&call.name.as_str()) && !permitted_map.contains_key(call.name.as_str()) {
                     Err(crate::tools::errors::ToolError::unavailable("MCP is not permitted on this turn"))
                 } else if LOCAL_DATA_TOOLS.contains(&call.name.as_str()) {
-                    // Client-side execution (Part 1 bridge): register a short-lived
-                    // pending request, tell the browser, and await its result. Count
-                    // against the turn budget (like any tool call) to bound loops.
-                    if task_call {
-                        task_budget.used += 1;
-                    } else {
-                        budget.used += 1;
-                    }
+                    // Client-side execution keeps call accounting, not a turn cap.
+                    budget.record_call();
                     let request_id = match validate_local_tool_args(&tools, &call.name, &call.arguments) {
                         Err(error) => Err(error),
                         Ok(args) => {
@@ -2333,6 +2028,7 @@ fn run_tool_loop(
                             }
                         }
                         let (rid, rx) = local_tools.register(user_id, &request_id);
+                        let _pending = local_tools.guard(user_id, &rid);
                         // Emit the client_tool_request event with validated args.
                         let treq = serde_json::json!({
                             "request_id": rid,
@@ -2341,26 +2037,15 @@ fn run_tool_loop(
                             "args": args,
                         });
                         yield Ok(Event::default().event("client_tool_request").data(treq.to_string()));
-                        // Await the browser's result (bounded), honouring cancel.
-                        let outcome = if *cancel_rx.borrow() {
-                            Err("cancelled".to_string())
-                        } else {
-                            tokio::select! {
-                                _ = cancel_rx.changed() => Err("cancelled".to_string()),
-                                res = rx => match res {
-                                    Ok(Ok(v)) => Ok(v),
-                                    Ok(Err(e)) => Err(e),
-                                    Err(_) => Err("no response".to_string()),
-                                },
-                                // Bounded, not 45s: a healthy same-origin IndexedDB
-                                // round-trip resolves in well under a second. This
-                                // short cap means a dead/mis-fired local tool fails
-                                // FAST and the turn still reaches its terminal
-                                // `done` promptly, instead of freezing the whole
-                                // SSE stream (and the user's generating indicator)
-                                // for 45s while waiting.
-                                _ = tokio::time::sleep(std::time::Duration::from_secs(local_tool_await_secs(&call.name))) => Err("timed out".to_string()),
-                            }
+                        // Approval, commands and local operations own their wait;
+                        // no competing application deadline invalidates the result.
+                        let outcome = tokio::select! {
+                            biased;
+                            _ = wait_for_cancellation(&mut cancel_rx) => {
+                                conned = true;
+                                Err("cancelled".to_string())
+                            },
+                            res = rx => res.unwrap_or_else(|_| Err("no response".to_string())),
                         };
                         // The result endpoint already enforces a 128 KiB byte
                         // cap. Cutting serialized JSON here discarded valid
@@ -2372,14 +2057,15 @@ fn run_tool_loop(
                     };
                     request_id
                 } else {
-                    run_tool_call(
-                        &tools,
-                        &tool_ctx,
-                        &call.name,
-                        &parse_args(&call.arguments),
-                        &mut budget,
-                    )
-                    .await
+                    let args = parse_args(&call.arguments);
+                    tokio::select! {
+                        biased;
+                        _ = wait_for_cancellation(&mut cancel_rx) => {
+                            conned = true;
+                            Err(crate::tools::errors::ToolError::failure("cancelled"))
+                        },
+                        result = run_tool_call(&tools, &tool_ctx, &call.name, &args, &mut budget) => result,
+                    }
                 };
 
                 // Content-free: time a single tool call (server-side, ask_user, or
@@ -2391,36 +2077,10 @@ fn run_tool_loop(
                     "tool call finished"
                 );
 
-                // If this was an `ask_user` pause, stop the whole tool pass — do
-                // not feed a fabricated result back, and break out of the outer
-                // generation loop so the finalizer emits a "paused" terminal.
-                if paused_for_user {
+                if conned {
                     break;
                 }
 
-                if task_call {
-                    if let Ok(value) = &result {
-                        if let Some(plan) = value.get("plan").or_else(|| value.get("tasks").map(|_| value)) {
-                            execution_plan = Some(plan.clone());
-                        }
-                        if call.name == "begin_task_execution" {
-                            created_plan_needs_followup = false;
-                            execution_scope = parse_args(&call.arguments)["task_ids"].as_array()
-                                .map(|ids| ids.iter().filter_map(|id| id.as_str().map(str::to_string)).collect())
-                                .unwrap_or_default();
-                        }
-                        if call.name == "update_task" || call.name == "complete_task" {
-                            tasks_started_this_turn = true;
-                        }
-                        if call.name == "create_task_plan" {
-                            created_plan_needs_followup = true;
-                        } else if call.name == "cancel_task_plan"
-                            || call.name == "clear_task_plan"
-                        {
-                            created_plan_needs_followup = false;
-                        }
-                    }
-                }
                 let ok = result.is_ok();
                 // Capture the non-retryable flag BEFORE the error is consumed below.
                 let non_retryable_message = match &result {
@@ -2497,15 +2157,9 @@ fn run_tool_loop(
                 // begin_task_execution call would dodge the no-real-work gate and
                 // finalize as success with nothing actually done.
                 let is_declarative_task = call.name == "begin_task_execution";
-                if is_activation {
-                    activated_capability_this_turn = true;
-                }
-                if is_declarative_task && ok {
-                    declared_execution_this_turn = true;
-                }
                 // Remember a successful result so an identical repeat call this
                 // turn is answered from it instead of re-running (dedupe).
-                if ok && !is_activation && !is_declarative_task && !LOCAL_DATA_TOOLS.contains(&call.name.as_str()) {
+                if ok && !is_activation && !is_declarative_task && call.name != "ask_user" && !LOCAL_DATA_TOOLS.contains(&call.name.as_str()) {
                     completed_calls.insert(call_key, result_text.clone());
                 }
                 let tool_json = serde_json::json!({
@@ -2574,458 +2228,8 @@ fn run_tool_loop(
                 });
             }
 
-            // Enforce the per-turn budget: stop looping once exhausted.
-            if paused_for_user {
-                // We asked the user a question; stop the generation loop (do not
-                // run further tool passes or the concluding/ULTRA passes).
+            if conned {
                 break;
-            }
-            if !budget.available() || !task_budget.available() {
-                budget_exhausted = true;
-                break;
-            }
-        }
-
-        // ------------------------------------------------------------------
-        // Graceful concluding pass when the tool budget is exhausted.
-        //
-        // A model often streams an intro ("I'll research X...") BEFORE proposing
-        // tool calls, then burns the whole budget on calls that fail or return
-        // nothing. If we stop there, the user is left with just the intro and an
-        // abrupt end. So whenever the budget runs out (and the user hasn't
-        // already cancelled), do ONE final provider pass with tools disabled,
-        // telling the model to answer directly from what it has.
-        // ------------------------------------------------------------------
-        if budget_exhausted && !*cancel_rx.borrow() {
-            // Skip a needless extra pass if the model already produced a real
-            // answer (budget ran out but the request is satisfied) — avoids an
-            // unnecessary provider round-trip on every tool-heavy turn. Only run
-            // the concluding pass when the accumulated output is empty or just a
-            // short intro (the "I'll research X… then stalled" case it fixes).
-            if accumulated.trim().chars().count() < CONCLUDING_PASS_MIN_CHARS {
-            messages.push(ChatMessage::new(
-                ChatRole::System,
-                "You have run out of tool calls for this turn and cannot call any \
-                 more tools. Answer the user's question directly using only the \
-                 information you already have. Do not call tools.",
-            ));
-            let provider_req = ChatRequest {
-                model: model.clone(),
-                messages: messages.clone(),
-                max_output_tokens: None,
-                think_more: matches!(reasoning_effort.as_deref(), Some("high" | "ultra")),
-                reasoning_effort: reasoning_effort.clone(),
-                tools: None, // tools disabled for this closing pass
-            };
-            // Reserve credit for the concluding pass; skip it if unaffordable.
-            let concluding_reservation = format!("{request_id}:concluding");
-            let concluding_prompt_chars: u64 =
-                messages.iter().map(|m| m.content.chars().count() as u64).sum();
-            let concluding_ok = unlimited_quota
-                || reserve_pass_credit(
-                    &db,
-                    user_id,
-                    &request_id,
-                    &concluding_reservation,
-                    concluding_prompt_chars,
-                    model_max_output_tokens,
-                    usage_recorder.rate(),
-                )
-                .await
-                .is_ok();
-            if concluding_ok {
-            if let Ok(stream) = provider.stream(provider_req, cancel_rx.clone()).await {
-                futures::pin_mut!(stream);
-                let mut concluding_reported: Option<crate::usage::accounting::TokenUsage> = None;
-                let mut concluding_out_chars: u64 = 0;
-                while let Some(ev) = stream.next().await {
-                    // Respect the Stop button / client disconnect promptly.
-                    if *cancel_rx.borrow() {
-                        conned = true;
-                        break;
-                    }
-                    match ev {
-                        Ok(StreamEvent::Thinking(t)) => {
-                            yield Ok(Event::default().event("thinking").data(sse_safe(&t)));
-                        }
-                        Ok(StreamEvent::Delta(t)) => {
-                            accumulated.push_str(&t);
-                            concluding_out_chars += t.chars().count() as u64;
-                            yield Ok(Event::default().event("delta").data(sse_safe(&t)));
-                        }
-                        Ok(StreamEvent::Done { input_tokens: it, output_tokens: ot, reasoning_tokens: rt, cached_input_tokens: ct, finish_reason: fr }) => {
-                            input_tokens = it.map(|v| v as i64);
-                            output_tokens = ot.map(|v| v as i64);
-                            if let Some(r) = rt {
-                                reasoning_tokens = Some(r as i64);
-                            }
-                            concluding_reported =
-                                crate::usage::accounting::normalize_provider_usage(it, ot, ct, rt);
-                            finish_reason = Some(fr);
-                        }
-                        Err(_) => stage_failed = true,
-                        Ok(StreamEvent::ToolCall(_)) => {}
-                    }
-                }
-                // Bill the concluding pass like any other inference.
-                let prompt_chars = messages
-                    .iter()
-                    .map(|m| m.content.chars().count() as u64)
-                    .sum();
-                let resolved = crate::usage::accounting::resolve_usage(
-                    concluding_reported,
-                    prompt_chars,
-                    concluding_out_chars,
-                );
-                let credits = usage_recorder
-                    .record(crate::usage::accounting::PassKind::Concluding, resolved)
-                    .await;
-                turn_micro_credits += credits;
-                if !unlimited_quota {
-                    let _ = crate::usage::wallet::settle(
-                        &db,
-                        user_id,
-                        &concluding_reservation,
-                        credits,
-                    )
-                    .await;
-                }
-            }
-            } // end: concluding pass reserved
-            } // end: only run concluding pass when output is short
-        }
-
-        // ------------------------------------------------------------------
-        // ULTRA: VERIFICATION stage (genuinely multi-stage, not just higher
-        // reasoning). The answer produced by the tool loop is already the last
-        // assistant turn, so verification INSPECTS it instead of being asked to
-        // reprint it. It may run tools to re-check a number/fact; whatever it
-        // concludes is folded into ONE final answer rather than appended to the
-        // user-visible text (appending printed the whole answer again on every
-        // pass — the duplicate-response bug).
-        // ------------------------------------------------------------------
-        if matches!(reasoning_effort.as_deref(), Some("ultra"))
-            && !*cancel_rx.borrow()
-            && !accumulated.trim().is_empty()
-            && ultra_extra_passes < ULTRA_MAX_PASSES
-        {
-            ultra_extra_passes += 1;
-            // Surface the stage in the live activity timeline (a static label, not
-            // a provider round-trip) so ULTRA's extra work is visible without
-            // printing the answer again.
-            yield Ok(Event::default().event("activity").data("Verifying the answer"));
-            // Give the verifier the answer it must inspect; the verification prompt
-            // alone does not make the prior answer part of the provider context.
-            messages.push(ChatMessage::new(ChatRole::Assistant, accumulated.clone()));
-            messages.push(ChatMessage::new(ChatRole::System, ULTRA_VERIFY_PROMPT));
-            let mut verify_tool_passes = 0usize;
-            loop {
-                let provider_req = ChatRequest {
-                    model: model.clone(),
-                    messages: messages.clone(),
-                    max_output_tokens: None,
-                    think_more: true,
-                    reasoning_effort: Some("high".to_string()),
-                    // Verification may call tools, so re-offer the current tool set.
-                    tools: Some(
-                        build_model_tools(&active_tools)
-                            .into_iter()
-                            .filter(|tool| tool.name != "delegate_to_agent")
-                            .collect(),
-                    ),
-                };
-                let mut stage_text = String::new();
-                let mut stage_calls: Vec<ProviderToolCall> = Vec::new();
-                let mut stage_reported: Option<crate::usage::accounting::TokenUsage> = None;
-                // Reserve credit for this verification pass; skip it if unaffordable.
-                let verify_reservation = format!("{request_id}:verify{ultra_extra_passes}");
-                let verify_prompt_chars: u64 =
-                    messages.iter().map(|m| m.content.chars().count() as u64).sum();
-                if !unlimited_quota
-                    && reserve_pass_credit(
-                        &db,
-                        user_id,
-                        &request_id,
-                        &verify_reservation,
-                        verify_prompt_chars,
-                        model_max_output_tokens,
-                        usage_recorder.rate(),
-                    )
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-                if let Ok(stream) = provider.stream(provider_req, cancel_rx.clone()).await {
-                    futures::pin_mut!(stream);
-                    while let Some(ev) = stream.next().await {
-                        if *cancel_rx.borrow() {
-                            conned = true;
-                            break;
-                        }
-                        match ev {
-                            // Stage text is BUFFERED, never streamed: it is a
-                            // candidate replacement, not an addition to the answer.
-                            Ok(StreamEvent::Delta(text)) => stage_text.push_str(&text),
-                            Ok(StreamEvent::Thinking(t)) => {
-                                yield Ok(Event::default().event("thinking").data(sse_safe(&t)));
-                            }
-                            Ok(StreamEvent::ToolCall(call)) => stage_calls.push(call),
-                            Ok(StreamEvent::Done { input_tokens: it, output_tokens: ot, reasoning_tokens: rt, cached_input_tokens: ct, finish_reason: fr }) => {
-                                input_tokens = it.map(|v| v as i64);
-                                output_tokens = ot.map(|v| v as i64);
-                                if let Some(r) = rt {
-                                    reasoning_tokens = Some(r as i64);
-                                }
-                                stage_reported =
-                                    crate::usage::accounting::normalize_provider_usage(it, ot, ct, rt);
-                                finish_reason = Some(fr);
-                            }
-                            Err(_) => stage_failed = true,
-                        }
-                    }
-                }
-                // Bill the verification pass (it is a real provider inference).
-                {
-                    let prompt_chars = messages
-                        .iter()
-                        .map(|m| m.content.chars().count() as u64)
-                        .sum();
-                    let resolved = crate::usage::accounting::resolve_usage(
-                        stage_reported,
-                        prompt_chars,
-                        stage_text.chars().count() as u64,
-                    );
-                    let credits = usage_recorder
-                        .record(crate::usage::accounting::PassKind::UltraVerify, resolved)
-                        .await;
-                    turn_micro_credits += credits;
-                    if !unlimited_quota {
-                        let _ = crate::usage::wallet::settle(
-                            &db,
-                            user_id,
-                            &verify_reservation,
-                            credits,
-                        )
-                        .await;
-                    }
-                }
-                if conned {
-                    break;
-                }
-                if stage_failed {
-                    break;
-                }
-                // Run the verification tools it asked for (bounded), then let it
-                // conclude. Results are fed back so the check is a real one.
-                if !stage_calls.is_empty() && verify_tool_passes < ULTRA_VERIFY_TOOL_PASSES {
-                    verify_tool_passes += 1;
-                    messages.push(ChatMessage {
-                        role: ChatRole::Assistant,
-                        content: stage_text,
-                        tool_calls: Some(stage_calls.clone()),
-                        tool_call_id: None,
-                        name: None,
-                        images: Vec::new(),
-                    });
-                    for call in &stage_calls {
-                        let task_call = is_task_tool(&call.name);
-                        let result = if (task_call && !task_budget.available()) || (!task_call && !budget.available()) {
-                            Err(crate::tools::errors::ToolError::failure("Tool call limit reached; report the remaining work honestly."))
-                        } else if crate::tools::definitions::mcp::TOOLS.contains(&call.name.as_str()) && !permitted_map.contains_key(call.name.as_str()) {
-                            Err(crate::tools::errors::ToolError::unavailable("MCP is not permitted on this turn"))
-                        } else if LOCAL_DATA_TOOLS.contains(&call.name.as_str()) {
-                            if task_call {
-                                task_budget.used += 1;
-                            } else {
-                                budget.used += 1;
-                            }
-                            match validate_local_tool_args(&tools, &call.name, &call.arguments) {
-                            Err(error) => Err(error),
-                            Ok(args) => {
-                            let (rid, rx) = local_tools.register(user_id, &request_id);
-                            yield Ok(Event::default().event("client_tool_request").data(
-                                serde_json::json!({
-                                    "request_id": rid,
-                                    "tool_call_id": call.id,
-                                    "tool_id": call.name,
-                                    "args": args,
-                                }).to_string()
-                            ));
-                            let outcome = if *cancel_rx.borrow() {
-                                Err("cancelled".to_string())
-                            } else {
-                                tokio::select! {
-                                    _ = cancel_rx.changed() => Err("cancelled".to_string()),
-                                    res = rx => match res {
-                                        Ok(Ok(v)) => Ok(v),
-                                        Ok(Err(e)) => Err(e),
-                                        Err(_) => Err("no response".to_string()),
-                                    },
-                                    _ = tokio::time::sleep(std::time::Duration::from_secs(local_tool_await_secs(&call.name))) => Err("timed out".to_string()),
-                                }
-                            };
-                            outcome
-                                .map_err(|e| crate::tools::errors::ToolError::failure(format!("local tool unavailable ({e})")))
-                                .and_then(local_tool_result)
-                            }
-                            }
-                        } else {
-                            run_tool_call(
-                                &tools,
-                                &tool_ctx,
-                                &call.name,
-                                &parse_args(&call.arguments),
-                                &mut budget,
-                            )
-                            .await
-                        };
-                        let ok = result.is_ok();
-                        let result_text = match result {
-                            Ok(v) => serde_json::to_string(&v).unwrap_or_default(),
-                            Err(e) => e.message,
-                        };
-                        total_tool_calls += 1;
-                        let tool_json = serde_json::json!({
-                            "id": call.id,
-                            "name": call.name,
-                            "status": if ok { "success" } else { "error" },
-                            "result": result_text,
-                        });
-                        yield Ok(Event::default().event("tool").data(tool_json.to_string()));
-                        messages.push(ChatMessage {
-                            role: ChatRole::Tool,
-                            content: result_text,
-                            tool_calls: None,
-                            tool_call_id: Some(call.id.clone()),
-                            name: Some(call.name.clone()),
-                            images: Vec::new(),
-                        });
-                    }
-                    continue;
-                }
-                // No (more) tools: adopt a plausible restatement as the answer.
-                if ultra_replacement_is_plausible(&accumulated, &stage_text) {
-                    accumulated = stage_text;
-                }
-                break;
-            }
-        }
-
-        // ------------------------------------------------------------------
-        // ULTRA: self-check / refine loop. Reviews the answer and folds any
-        // improvement into the SAME final answer — it never appends a second
-        // copy. Bounded by `ultra_extra_passes` (shared with the verification
-        // stage) so the whole multi-stage pipeline can't run forever.
-        // ------------------------------------------------------------------
-        if matches!(reasoning_effort.as_deref(), Some("ultra"))
-            && !*cancel_rx.borrow()
-            && !accumulated.trim().is_empty()
-        {
-            for _pass in 0..ULTRA_MAX_PASSES.saturating_sub(ultra_extra_passes) {
-                if *cancel_rx.borrow() {
-                    break;
-                }
-                messages.push(ChatMessage::new(ChatRole::System, ULTRA_REVIEW_PROMPT));
-                yield Ok(Event::default().event("activity").data("Reviewing the answer"));
-                let provider_req = ChatRequest {
-                    model: model.clone(),
-                    messages: messages.clone(),
-                    max_output_tokens: None,
-                    think_more: true,
-                    reasoning_effort: Some("high".to_string()),
-                    tools: None, // no tools during refinement
-                };
-                let mut stage_text = String::new();
-                let mut stage_reported: Option<crate::usage::accounting::TokenUsage> = None;
-                // Reserve credit for this review pass; skip it if unaffordable.
-                let review_reservation = format!("{request_id}:review{ultra_extra_passes}");
-                let review_prompt_chars: u64 =
-                    messages.iter().map(|m| m.content.chars().count() as u64).sum();
-                if !unlimited_quota
-                    && reserve_pass_credit(
-                        &db,
-                        user_id,
-                        &request_id,
-                        &review_reservation,
-                        review_prompt_chars,
-                        model_max_output_tokens,
-                        usage_recorder.rate(),
-                    )
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-                if let Ok(stream) = provider.stream(provider_req, cancel_rx.clone()).await {
-                    futures::pin_mut!(stream);
-                    while let Some(ev) = stream.next().await {
-                        if *cancel_rx.borrow() {
-                            conned = true;
-                            break;
-                        }
-                        match ev {
-                            // Buffered, not streamed — a replacement, not an append.
-                            Ok(StreamEvent::Delta(text)) => stage_text.push_str(&text),
-                            Ok(StreamEvent::Thinking(t)) => {
-                                yield Ok(Event::default().event("thinking").data(sse_safe(&t)));
-                            }
-                            Ok(StreamEvent::Done { input_tokens: it, output_tokens: ot, reasoning_tokens: rt, cached_input_tokens: ct, finish_reason: fr }) => {
-                                input_tokens = it.map(|v| v as i64);
-                                output_tokens = ot.map(|v| v as i64);
-                                if let Some(r) = rt {
-                                    reasoning_tokens = Some(r as i64);
-                                }
-                                stage_reported =
-                                    crate::usage::accounting::normalize_provider_usage(it, ot, ct, rt);
-                                finish_reason = Some(fr);
-                            }
-                            Err(_) => stage_failed = true,
-                            _ => {}
-                        }
-                    }
-                }
-                // Bill the review pass (a real provider inference).
-                {
-                    let prompt_chars = messages
-                        .iter()
-                        .map(|m| m.content.chars().count() as u64)
-                        .sum();
-                    let resolved = crate::usage::accounting::resolve_usage(
-                        stage_reported,
-                        prompt_chars,
-                        stage_text.chars().count() as u64,
-                    );
-                    let credits = usage_recorder
-                        .record(crate::usage::accounting::PassKind::UltraReview, resolved)
-                        .await;
-                    turn_micro_credits += credits;
-                    if !unlimited_quota {
-                        let _ = crate::usage::wallet::settle(
-                            &db,
-                            user_id,
-                            &review_reservation,
-                            credits,
-                        )
-                        .await;
-                    }
-                }
-                if conned {
-                    break;
-                }
-                if stage_failed {
-                    break;
-                }
-                // Fold the improvement in. Stop as soon as a pass yields nothing
-                // new (the answer is already final) so review never burns the whole
-                // budget re-deriving an unchanged answer.
-                let improved = ultra_replacement_is_plausible(&accumulated, &stage_text)
-                    && stage_text.trim() != accumulated.trim();
-                if improved {
-                    accumulated = stage_text;
-                } else {
-                    break;
-                }
             }
         }
 
@@ -3033,13 +2237,9 @@ fn run_tool_loop(
         // Finalize: persist, settle, emit done.
         // ------------------------------------------------------------------
         let cancelled = *cancel_rx.borrow() || conned;
-        // A paused-for-user generation is a distinct terminal: "paused" (waiting
-        // for an answer), not success, not cancelled, not failed.
-        let status = if paused_for_user {
-            "paused"
-        } else if cancelled {
+        let status = if cancelled {
             "cancelled"
-        } else if stage_failed || (failed_work && accumulated.trim().is_empty()) {
+        } else if failed_work && accumulated.trim().is_empty() {
             "error"
         } else if accumulated.trim().is_empty() && !produced_work {
             // A turn that finished normally but produced no user-facing text AND no
@@ -3073,9 +2273,6 @@ fn run_tool_loop(
         let outcome = match status {
             "cancelled" => Outcome::Cancelled,
             "error" => Outcome::Failed,
-            // A paused generation releases the slot and is tracked distinctly
-            // (not counted as a normal completion or a user cancel).
-            "paused" => Outcome::Paused,
             _ => Outcome::Completed,
         };
         let _ = usage::settle_generation(&db, user_id, &request_id, outcome).await;
@@ -3125,7 +2322,6 @@ fn run_tool_loop(
                 b
             },
             activated_tools = active_tools.len(),
-            activations = activations_used,
             ttf_ms = last_pass_ttf_ms,
             output_len = accumulated.chars().count() as u64,
             provider_input_tokens = input_tokens, // actual provider usage when reported
@@ -3147,7 +2343,7 @@ fn run_tool_loop(
             "status": status,
             "message_id": assistant_msg_id,
             "content": accumulated,
-            "paused": paused_for_user,
+            "paused": false,
             // A short, user-facing explanation for a non-success terminal so the UI
             // never shows a bare "finished without generating a response".
             "reason": match status {
@@ -3191,35 +2387,6 @@ fn run_tool_loop(
 /// is also buffered into the answer), preserving line structure while removing
 /// every carriage return. Newlines are then split into separate `data:` lines by
 /// axum, which is correct SSE.
-/// Detect a provider "warming up" placeholder returned AS the answer text (e.g.
-/// "⌛ The model is starting up - this takes about 120 seconds. Please wait...").
-/// Some providers return this as a normal completion instead of blocking; it is
-/// NOT a real answer and must be treated as a retryable error, not shown to the
-/// user. Matches only when the WHOLE response is such a placeholder (short and
-/// containing a warming-up phrase) so a real answer that mentions "starting up"
-/// is never misclassified.
-fn is_model_warming_up(text: &str) -> bool {
-    let t = text.trim().to_ascii_lowercase();
-    if t.is_empty() || t.chars().count() > 300 {
-        return false;
-    }
-    // A warming-up placeholder is a SHORT standalone status line: it names the
-    // model starting/warming up AND asks the user to wait (or gives a duration).
-    // Requiring BOTH markers avoids flagging a real answer that merely mentions
-    // "the model is starting up during boot, step by step" (no wait/duration).
-    let has_start = t.contains("starting up")
-        || t.contains("warming up")
-        || t.contains("is starting")
-        || t.contains("model is loading");
-    let has_wait = t.contains("please wait")
-        || t.contains("wait...")
-        || t.contains("wait…")
-        || t.contains("takes about")
-        || t.contains("seconds")
-        || t.contains("try again");
-    has_start && has_wait
-}
-
 /// Replace long inline `data:<mime>;base64,<...>` payloads (and long `"b64_json"`
 /// strings) in a tool result with a short placeholder before the result is fed
 /// back to the model. The model needs the id/url reference, not the raw bytes;
@@ -3267,130 +2434,6 @@ fn sse_safe(text: &str) -> String {
         return text.to_string();
     }
     text.replace("\r\n", "\n").replace('\r', "\n")
-}
-
-/// True when `text` reads as a FINISHED thought (ends on terminal punctuation or a
-/// closing delimiter). Used to tell a restatement (replace the previous pass) from
-/// a continuation (append to it) after a completion nudge.
-fn ends_sentence(text: &str) -> bool {
-    text.chars()
-        .rev()
-        .find(|c| !c.is_whitespace())
-        .map(|c| {
-            matches!(
-                c,
-                '.' | '!' | '?' | '\u{2026}' | ')' | ']' | '}' | '"' | '*' | '`' | ':' | ';'
-            )
-        })
-        .unwrap_or(false)
-}
-
-/// A narrow recovery signal for the reported "partial changes, did not verify"
-/// sign-off. This never pretends work succeeded or overrides a concrete blocker;
-/// it gives the model a bounded chance to correct a premature final report.
-fn incomplete_work_report(text: &str) -> bool {
-    let text = text.to_lowercase().replace('’', "'");
-    let blocked = [
-        "need your approval",
-        "requires your approval",
-        "permission denied",
-        "permission was denied",
-        "you denied",
-        "not authorized",
-        "missing credentials",
-        "credentials are missing",
-        "not installed",
-        "unavailable",
-        "cannot access",
-        "can't access",
-        "blocked by",
-        "need your input",
-        "requires user input",
-    ]
-    .iter()
-    .any(|marker| text.contains(marker));
-    !blocked
-        && [
-            "i didn't complete",
-            "i did not complete",
-            "i did not finish",
-            "i haven't completed",
-            "i have not completed",
-            "partial set of changes",
-            "i did not verify",
-            "i also did not verify",
-            "i haven't verified",
-            "i have not verified",
-        ]
-        .iter()
-        .any(|marker| text.contains(marker))
-}
-
-/// Detect prose that ANNOUNCES an action the model intends to take next ("let me
-/// check what's in this folder", "I'll look at the files", "let me see…") rather
-/// than answering. Such a pass has no tool call, yet it must NOT end the turn —
-/// the model promised a step and has to actually do it. This is the root-cause
-/// guard for "says 'let me check' then stops": the first-pass announcement was
-/// previously accepted as a final answer because no tool had run yet.
-fn is_announcement(text: &str) -> bool {
-    let t = text.trim().to_ascii_lowercase();
-    if t.is_empty() {
-        return false;
-    }
-    // A marker only counts when it opens a sentence (start, or after terminal
-    // punctuation / newline / em-dash / colon). Scanning anywhere made innocent
-    // mid-sentence phrasing ("i should note that", "now i think") false-positive
-    // into "Continuing the work".
-    const MARKERS: &[&str] = &[
-        "let me ",
-        "let's ",
-        "i'll ",
-        "i will ",
-        "i'm going to ",
-        "i am going to ",
-        "i need to ",
-        "i should ",
-        "i can ",
-        "next, i",
-        "now i",
-        "first, i",
-        "first i",
-        "let me take a look",
-        "let me check",
-        "let me look",
-        "let me see",
-        "let me inspect",
-        "let me read",
-        "let me examine",
-        "let me find",
-        "i'll check",
-        "i'll look",
-        "i'll take a look",
-        "i'll inspect",
-        "i'll read",
-        "i'll examine",
-        "i'll find",
-        "i'll run",
-        "i'll list",
-        "i'll open",
-    ];
-    // Check the marker appears right after a sentence boundary. Iterate over CHAR
-    // boundaries (byte slicing would panic inside a multi-byte char like '—').
-    // Ignore intervening whitespace: "— let me" and "—\nlet me" both count.
-    let chars: Vec<(usize, char)> = t.char_indices().collect();
-    for (i, (start, _c)) in chars.iter().enumerate() {
-        // Find the last non-whitespace char before this position.
-        let before_ok = chars[..i]
-            .iter()
-            .rev()
-            .find(|(_, c)| !c.is_whitespace())
-            .map(|(_, p)| matches!(p, '.' | '!' | '?' | '\n' | ':' | '—' | '–'))
-            .unwrap_or(true); // start of string
-        if before_ok && MARKERS.iter().any(|m| t[*start..].starts_with(m)) {
-            return true;
-        }
-    }
-    false
 }
 
 /// Build a user-facing explanation for an insufficient-credit stop.
@@ -3720,6 +2763,68 @@ fn canonical_json(value: &serde_json::Value) -> String {
     }
 }
 
+/// Detect a provider "warming up" placeholder returned AS the answer text (e.g.
+/// "⌛ The model is starting up - this takes about 120 seconds. Please wait...").
+/// Some providers return this as a normal completion instead of blocking; it is
+/// NOT a real answer and must be treated as a retryable error, not shown to the
+/// user. Matches only when the WHOLE response is such a placeholder (short and
+/// containing a warming-up phrase) so a real answer that mentions "starting up"
+/// is never misclassified.
+fn is_model_warming_up(text: &str) -> bool {
+    let t = text.trim().to_ascii_lowercase();
+    if t.is_empty() || t.chars().count() > 300 {
+        return false;
+    }
+    // A warming-up placeholder is a SHORT standalone status line: it names the
+    // model starting/warming up AND asks the user to wait (or gives a duration).
+    // Requiring BOTH markers avoids flagging a real answer that merely mentions
+    // "the model is starting up during boot, step by step" (no wait/duration).
+    let has_start = t.contains("starting up")
+        || t.contains("warming up")
+        || t.contains("is starting")
+        || t.contains("model is loading");
+    let has_wait = t.contains("please wait")
+        || t.contains("wait...")
+        || t.contains("wait…")
+        || t.contains("takes about")
+        || t.contains("seconds")
+        || t.contains("try again");
+    has_start && has_wait
+}
+
+/// True while streamed text is still a possible short startup-status prefix.
+/// This lets the turn loop avoid exposing the placeholder before it can classify
+/// the complete response; unrelated prose is flushed immediately.
+fn could_be_model_warming_up(text: &str) -> bool {
+    let t = text.trim_start().to_ascii_lowercase();
+    if t.chars().count() > 300 || t.is_empty() {
+        return false;
+    }
+    let t = t.trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
+    if t.len() < 4 {
+        return true;
+    }
+    let starts = [
+        "the model is starting up",
+        "the model is starting",
+        "model is starting up",
+        "model is starting",
+        "the model is warming up",
+        "the model is warming",
+        "model is warming up",
+        "model is warming",
+        "the model is loading",
+        "model is loading",
+        "starting up",
+        "warming up",
+        "is starting",
+    ];
+    starts
+        .iter()
+        .any(|phrase| phrase.starts_with(t) || t.starts_with(phrase))
+        || is_model_warming_up(text)
+}
+
 /// Make a provider error safe and useful to show the user: strip anything that
 /// could look like a credential, collapse whitespace, and bound the length. The
 /// message is a provider/transport description (never a prompt or response body).
@@ -3800,24 +2905,6 @@ fn bounded_args(raw: &str) -> serde_json::Value {
         return serde_json::Value::Null;
     }
     serde_json::Value::Object(out)
-}
-
-/// Whether an ULTRA stage's restated answer may REPLACE the current answer.
-///
-/// The stages are asked to reply with the final answer only, but a model may
-/// instead reply with a short meta-comment ("Everything checks out."). Adopting
-/// that would silently destroy a good answer, so a replacement must be
-/// non-empty and not drastically shorter than what it replaces.
-fn ultra_replacement_is_plausible(current: &str, candidate: &str) -> bool {
-    let candidate_len = candidate.trim().chars().count();
-    if candidate_len == 0 {
-        return false;
-    }
-    if candidate_len >= ULTRA_MIN_REPLACEMENT_CHARS {
-        return true;
-    }
-    let current_len = current.trim().chars().count();
-    (candidate_len as f64) >= (current_len as f64) * ULTRA_MIN_REPLACEMENT_RATIO
 }
 
 /// Maximum characters of ONE attachment folded into the model context. A large
@@ -3972,8 +3059,8 @@ impl Drop for ReservationGuard {
 #[cfg(test)]
 mod tests {
     use super::{
-        effort_mode_instruction, format_reset_date, is_announcement, is_model_warming_up,
-        sanitize_provider_error, tool_call_key, ultra_replacement_is_plausible,
+        could_be_model_warming_up, effort_mode_instruction, format_reset_date,
+        is_model_warming_up, sanitize_provider_error, tool_call_key,
     };
 
     /// Exercise the real Responses adapter AND the turn loop against localhost.
@@ -4164,7 +3251,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn responses_partial_report_continues_work_and_carries_the_report_back() {
+    async fn responses_clean_partial_report_is_still_the_models_decision_to_stop() {
         let (text, requests) = responses_turn(vec![
             vec![response_complete(serde_json::json!([
                 { "id": "calc", "type": "function_call", "call_id": "calculate", "name": "calculator", "arguments": "{\"expression\":\"2+2\"}" }
@@ -4176,47 +3263,63 @@ mod tests {
                 { "type": "message", "content": [{ "type": "output_text", "text": "The requested changes and relevant checks are complete." }] }
             ]))],
         ]).await;
-        assert_eq!(
-            requests.len(),
-            3,
-            "partial sign-off must not end the turn: {text}"
-        );
-        assert!(requests[2]["input"]
-            .to_string()
-            .contains("partial set of changes"));
-        assert!(requests[2]["input"]
-            .to_string()
-            .contains("correct directory"));
-        assert!(text.contains("The requested changes and relevant checks are complete."));
+        assert_eq!(requests.len(), 2, "clean endpoint stop must be authoritative: {text}");
+        assert!(text.contains("partial set of changes"));
+        assert!(!text.contains("The requested changes and relevant checks are complete."));
+        assert!(!text.contains("Continuing the work"));
         assert_eq!(text.matches("event: done").count(), 1);
     }
 
     #[test]
-    fn incomplete_reports_are_not_completion_but_real_blockers_are_respected() {
-        assert!(super::incomplete_work_report(
-            "I didn’t complete the work. I also did not verify it."
-        ));
-        assert!(super::incomplete_work_report(
-            "I did not finish the requested checks."
-        ));
-        assert!(!super::incomplete_work_report(
-            "I did not finish: permission denied. I need your approval."
-        ));
-        assert!(!super::incomplete_work_report(
-            "I haven't verified this: the compiler is not installed."
-        ));
-        assert!(!super::incomplete_work_report(
-            "Implemented all changes and verified the build."
-        ));
+    fn instructions_request_complete_verified_work_without_a_stop_tool() {
         let prompt = super::build_system_prompt("balanced", None, None, None);
         assert!(prompt.contains("partial implementation"));
         assert!(prompt.contains("actual manifest"));
         assert!(prompt.contains("Never write 'End turn'"));
     }
 
+    #[tokio::test]
+    async fn clean_endpoint_stop_is_authoritative_for_every_effort_and_text_shape() {
+        for answer in ["I'll inspect the project now.", "The value is", "Here is the plan:"] {
+            let (text, requests) = responses_turn(vec![vec![response_complete(serde_json::json!([
+                { "type": "message", "content": [{ "type": "output_text", "text": answer }] }
+            ]))]]).await;
+            assert_eq!(requests.len(), 1);
+            assert!(text.contains("\"finish_reason\":\"stop\""));
+            assert!(!text.contains("Continuing the work"));
+        }
+    }
+
+    #[tokio::test]
+    async fn warming_up_placeholder_is_hidden_and_retried_before_accepting_answer() {
+        let placeholder = response_complete(serde_json::json!([
+            { "type": "message", "content": [{ "type": "output_text", "text": "⌛ The model is starting up - this takes about 120 seconds. Please wait..." }] }
+        ]));
+        let answer = response_complete(serde_json::json!([
+            { "type": "message", "content": [{ "type": "output_text", "text": "The requested answer." }] }
+        ]));
+        let (text, requests) = responses_turn(vec![vec![placeholder], vec![answer]]).await;
+        assert_eq!(requests.len(), 2, "startup placeholder should trigger a retry: {text}");
+        assert!(!text.contains("The model is starting up"), "placeholder leaked to user: {text}");
+        assert!(text.contains("The requested answer."));
+        assert!(text.contains("event: answer_reset"));
+        assert_eq!(text.matches("event: done").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn interruptions_can_continue_beyond_the_old_forty_pass_limit() {
+        let mut replies = vec![vec![serde_json::json!({ "type": "response.output_text.delta", "delta": "part." })]; 42];
+        replies.push(vec![response_complete(serde_json::json!([
+            { "type": "message", "content": [{ "type": "output_text", "text": "finished" }] }
+        ]))]);
+        let (text, requests) = responses_turn(replies).await;
+        assert_eq!(requests.len(), 43);
+        assert!(text.contains(&format!("\"content\":\"{}finished\"", "part.".repeat(42))));
+        assert_eq!(text.matches("event: done").count(), 1);
+    }
+
     #[test]
-    fn warming_up_placeholder_is_detected() {
-        // The exact reported text.
+    fn warming_up_placeholder_is_detected_only_as_a_short_whole_answer() {
         assert!(is_model_warming_up(
             "⌛ The model is starting up - this takes about 120 seconds. Please wait..."
         ));
@@ -4224,7 +3327,6 @@ mod tests {
             "The model is starting up - this takes about 120 seconds. Please wait."
         ));
         assert!(is_model_warming_up("Model is warming up, please wait."));
-        // A real answer that merely mentions starting up is NOT the placeholder.
         assert!(!is_model_warming_up(
             "I'll explain how the model is starting up during boot, step by step."
         ));
@@ -4232,36 +3334,17 @@ mod tests {
             "Here is the answer to your question about dogs."
         ));
         assert!(!is_model_warming_up(""));
-    }
+        assert!(!is_model_warming_up(&format!("{} warming up, please wait", "x".repeat(301))));
 
-    #[test]
-    fn announcement_without_action_is_detected() {
-        // The reported bug: "let me check what's actually in this folder" then stop.
-        assert!(is_announcement(
-            "You're right — let me check what's actually in this folder."
-        ));
-        assert!(is_announcement("Let me take a look at the files."));
-        assert!(is_announcement("I'll inspect the project structure now."));
-        assert!(is_announcement("Let me see what's in there."));
-        assert!(is_announcement("Now I need to read the config."));
-        // A real answer is NOT an announcement.
-        assert!(!is_announcement(
-            "There is a single file: Workspace-0.1.0-setup.exe."
-        ));
-        assert!(!is_announcement(
-            "The folder contains three source files and a README."
-        ));
-        // Mid-sentence mentions are NOT announcements — this is what caused the
-        // spurious "Continuing the work" loop on short casual replies. (A marker
-        // must open a sentence; "would you like me to" mid-sentence is not one.)
-        assert!(!is_announcement(
-            "You typed just 'w'. What would you like me to help with?"
-        ));
-        assert!(!is_announcement("Sure, now I can help you with that."));
-        assert!(!is_announcement(
-            "The folder contains a README that I'll describe below in detail."
-        ));
-        assert!(!is_announcement(""));
+        for prefix in [
+            "⌛ The model is starting up",
+            "The model is warming up",
+            "Model is loading",
+            "Starting up",
+        ] {
+            assert!(could_be_model_warming_up(prefix), "prefix: {prefix}");
+        }
+        assert!(!could_be_model_warming_up("The answer to your question"));
     }
 
     #[test]
@@ -4330,28 +3413,16 @@ mod tests {
     }
 
     #[test]
-    fn pending_tasks_require_reconciliation_until_the_execution_scope_is_terminal() {
-        let plan = serde_json::json!({ "tasks": [
-            { "id": "done", "title": "Finished", "status": "completed" },
-            { "id": "next", "title": "Next", "status": "ready" },
-            { "id": "working", "title": "Working", "status": "in_progress" },
-            { "id": "blocked", "title": "Blocked", "status": "blocked" },
-            { "id": "waiting", "title": "Waiting", "status": "waiting_user" },
-        ] });
-        let prompt = super::pending_task_prompt(&plan, &[]).unwrap();
-        assert!(prompt.contains("Next") && prompt.contains("Working"));
-        assert!(prompt.contains("NON-RETRYABLE"));
-        assert!(prompt.contains("mark that task blocked"));
-        assert!(
-            !prompt.contains("Finished")
-                && !prompt.contains("Blocked")
-                && !prompt.contains("Waiting")
-        );
-        assert!(super::pending_task_prompt(
-            &plan,
-            &["done".into(), "blocked".into(), "waiting".into()]
-        )
-        .is_none());
+    fn main_turn_accounting_never_exhausts() {
+        let mut budget = crate::tools::registry::TurnBudget::unlimited();
+        for _ in 0..10_000 {
+            assert!(budget.available());
+            budget.record_call();
+        }
+        budget.used = usize::MAX;
+        budget.record_call();
+        assert!(budget.available());
+        assert_eq!(budget.used, usize::MAX);
     }
 
     #[test]
@@ -4451,26 +3522,6 @@ mod tests {
     }
 
     #[test]
-    fn ultra_stage_output_only_replaces_the_answer_when_plausible() {
-        let answer = "A".repeat(400);
-        // A restated/improved answer of comparable size replaces the current one.
-        assert!(ultra_replacement_is_plausible(&answer, &"B".repeat(400)));
-        assert!(ultra_replacement_is_plausible(&answer, &"B".repeat(150)));
-        // A short meta-comment ("Everything checks out.") must never replace it.
-        assert!(!ultra_replacement_is_plausible(
-            &answer,
-            "Everything checks out."
-        ));
-        // An empty stage reply is not a replacement.
-        assert!(!ultra_replacement_is_plausible(&answer, "   "));
-        // A genuinely concise corrected answer is still accepted.
-        assert!(ultra_replacement_is_plausible(
-            &"x".repeat(40),
-            &"y".repeat(130)
-        ));
-    }
-
-    #[test]
     fn bounded_args_keeps_short_scalars_and_drops_payloads() {
         // A query/filename survives; a large content blob and base64 image do not.
         let raw = serde_json::json!({
@@ -4539,9 +3590,5 @@ mod tests {
         let v4 = super::validate_local_tool_args(&registry, "read_project_file", xml_args).unwrap();
         assert_eq!(v4["path"], "src/holdings.ts");
 
-        // Desktop agent tools get the 240s await window while IndexedDB tools keep 8s.
-        assert_eq!(super::local_tool_await_secs("run_command"), 240);
-        assert_eq!(super::local_tool_await_secs("edit_file"), 240);
-        assert_eq!(super::local_tool_await_secs("personal_memory"), 8);
     }
 }

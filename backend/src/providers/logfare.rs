@@ -82,6 +82,7 @@ pub struct OpenAiCompatProvider {
     operation_paths: std::collections::HashMap<String, String>,
     chat_protocol: ChatProtocol,
     client: reqwest::Client,
+    request_timeout: std::time::Duration,
     /// Number of transient-failure retries performed by the most recent
     /// `post_chat` call. Read by the accounting layer so retried attempts are
     /// recorded as `retry` passes instead of vanishing inside the provider.
@@ -166,11 +167,8 @@ impl OpenAiCompatProvider {
         let label = cfg.label.clone().unwrap_or_else(|| title_case(&cfg.name));
         let client = reqwest::Client::builder()
             .connect_timeout(cfg.timeout)
-            // Idle-read cap, NOT a total-request cap: a long streaming turn must
-            // not be killed after `timeout` just because it is still producing.
-            // Any single read that stays silent this long means the connection
-            // is effectively dead (or the provider wedged), so abort it.
-            .read_timeout(cfg.timeout)
+            // Reasoning can remain silent for arbitrarily long. Stream lifetime
+            // is controlled by the endpoint or cancellation, never an idle timer.
             .tcp_keepalive(std::time::Duration::from_secs(30))
             .pool_idle_timeout(std::time::Duration::from_secs(60))
             .build()
@@ -189,6 +187,7 @@ impl OpenAiCompatProvider {
             operation_paths: cfg.operation_paths,
             chat_protocol: cfg.chat_protocol,
             client,
+            request_timeout: cfg.timeout,
             retries_last_call: std::sync::atomic::AtomicUsize::new(0),
             last_failure_rejected: std::sync::atomic::AtomicBool::new(false),
         }
@@ -497,12 +496,18 @@ impl OpenAiCompatProvider {
                 self.retries_last_call
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
-            let resp = match self
+            let mut request = self
                 .with_headers(self.client.post(url).bearer_auth(&self.api_key))
-                .json(body)
-                .send()
-                .await
-            {
+                .json(body);
+            if body.get("stream").and_then(|v| v.as_bool()) != Some(true) {
+                request = request.timeout(self.request_timeout);
+            }
+            let sent = tokio::select! {
+                biased;
+                _ = wait_for_cancellation(cancellation) => anyhow::bail!("request cancelled"),
+                result = request.send() => result,
+            };
+            let resp = match sent {
                 Ok(resp) => resp,
                 Err(e) => {
                     // The request never reached a processing provider. That is
@@ -529,10 +534,11 @@ impl OpenAiCompatProvider {
                         ));
                     }
                     tracing::warn!(provider = %self.meta.name, attempt, "{detail}");
-                    tokio::time::sleep(std::time::Duration::from_millis(
-                        backoff_base_ms << attempt,
-                    ))
-                    .await;
+                    tokio::select! {
+                        biased;
+                        _ = wait_for_cancellation(cancellation) => anyhow::bail!("request cancelled"),
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(backoff_base_ms << attempt)) => {},
+                    }
                     continue;
                 }
             };
@@ -565,7 +571,11 @@ impl OpenAiCompatProvider {
             if *cancellation.borrow() {
                 break;
             }
-            tokio::time::sleep(wait).await;
+            tokio::select! {
+                biased;
+                _ = wait_for_cancellation(cancellation) => anyhow::bail!("request cancelled"),
+                _ = tokio::time::sleep(wait) => {},
+            }
         }
         last_resp.ok_or_else(|| anyhow::anyhow!("{} request failed", self.meta.label))
     }
@@ -611,7 +621,7 @@ impl Provider for OpenAiCompatProvider {
         let body = self.body(&request, false);
         let url = self.operation_url("chat");
 
-        let mut cancel_complete = watch::channel(false).1;
+        let (_cancel_tx, mut cancel_complete) = watch::channel(false);
         let resp = self
             .post_chat(&url, &body, &mut cancel_complete, 1000)
             .await?;
@@ -778,10 +788,8 @@ fn stream_openai_events(
                 break;
             }
             let next = tokio::select! {
-                _ = cancellation.changed() => {
-                    if *cancellation.borrow() { break; }
-                    continue;
-                }
+                biased;
+                _ = wait_for_cancellation(&mut cancellation) => break,
                 c = byte_stream.next() => c,
             };
 
@@ -902,13 +910,16 @@ fn stream_openai_events(
                         return;
                     }
                     LineOutcome::Error => {
-                        Err(anyhow::anyhow!("{provider} Responses stream failed"))?;
+                        Err(anyhow::anyhow!("{provider} stream reported a provider or policy failure"))?;
                     }
                 }
                 }
             }
 
-            if eof {
+            // A semantic endpoint terminal is enough. Preserve all complete
+            // events (including usage) in this chunk, but never await another
+            // read/heartbeat after finish_reason or response.completed.
+            if eof || terminal_completed {
                 break;
             }
         }
@@ -1690,6 +1701,10 @@ fn parse_data_line(
     let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(data) else {
         return out;
     };
+    if parsed.get("error").is_some_and(|error| !error.is_null()) {
+        out.push(LineOutcome::Error);
+        return out;
+    }
     if let Some(u) = parsed
         .pointer("/usage/completion_tokens")
         .and_then(|v| v.as_u64())
@@ -1754,6 +1769,12 @@ fn parse_data_line(
     let finish_reason = choice
         .and_then(|c| c.get("finish_reason"))
         .and_then(|v| v.as_str());
+    if finish_reason.is_some_and(|reason| !matches!(reason, "stop" | "length" | "tool_calls" | "function_call")) {
+        // Policy/provider failures are errors, not successful stops or endlessly
+        // recoverable token truncations (e.g. content_filter).
+        out.push(LineOutcome::Error);
+        return out;
+    }
     if matches!(finish_reason, Some("tool_calls" | "function_call")) {
         let calls = tools.finish_calls();
         if !calls.is_empty() {
@@ -2942,6 +2963,70 @@ mod http_tests {
     }
 
     #[tokio::test]
+    async fn silent_reasoning_outlives_endpoint_timeout_and_finishes_without_eof() {
+        use axum::body::Body;
+        let app = Router::new().route("/chat/completions", post(|| async {
+            let chunks = async_stream::stream! {
+                yield Ok::<_, std::convert::Infallible>(": connected\n\n".to_string());
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                yield Ok("data: {\"choices\":[{\"delta\":{\"content\":\"finished with\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\n".to_string());
+                std::future::pending::<()>().await; // Socket remains open forever.
+            };
+            ([("content-type", "text/event-stream")], Body::from_stream(chunks))
+        }));
+        let base = start_server(app).await;
+        let p = OpenAiCompatProvider::from_endpoint(EndpointConfig {
+            timeout: Duration::from_millis(20),
+            retry_count: 1,
+            ..EndpointConfig::new("test", "test-key", base)
+        });
+        let stream = p.stream(sample_request(), watch::channel(false).1).await.unwrap();
+        let events = tokio::time::timeout(Duration::from_secs(2), stream.collect::<Vec<_>>()).await.unwrap();
+        assert!(events.iter().any(|e| matches!(e, Ok(StreamEvent::Delta(s)) if s == "finished with")));
+        assert!(events.iter().any(|e| matches!(e, Ok(StreamEvent::Done { input_tokens: Some(3), output_tokens: Some(2), finish_reason: FinishReason::Stop, .. }))));
+        assert!(events.iter().all(|e| e.is_ok()));
+    }
+
+    #[tokio::test]
+    async fn cancellation_releases_a_request_waiting_for_headers() {
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new().route("/chat/completions", post(move || {
+            let started_tx = started_tx.clone();
+            async move {
+                let _ = started_tx.send(());
+                std::future::pending::<String>().await
+            }
+        }));
+        let base = start_server(app).await;
+        let p = provider(&base);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let request = tokio::spawn(async move { p.stream(sample_request(), cancel_rx).await });
+        tokio::time::timeout(Duration::from_secs(2), started_rx.recv()).await.unwrap().unwrap();
+        cancel_tx.send(true).unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(2), request).await.unwrap().unwrap();
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn cancellation_releases_a_silent_body_without_claiming_clean_completion() {
+        use axum::body::Body;
+        let app = Router::new().route("/chat/completions", post(|| async {
+            let chunks = async_stream::stream! {
+                yield Ok::<_, std::convert::Infallible>(": connected\n\n".to_string());
+                std::future::pending::<()>().await;
+            };
+            ([("content-type", "text/event-stream")], Body::from_stream(chunks))
+        }));
+        let base = start_server(app).await;
+        let p = provider(&base);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let stream = p.stream(sample_request(), cancel_rx).await.unwrap();
+        cancel_tx.send(true).unwrap();
+        let events = tokio::time::timeout(Duration::from_secs(2), stream.collect::<Vec<_>>()).await.unwrap();
+        assert!(!events.iter().any(|e| matches!(e, Ok(StreamEvent::Done { finish_reason: FinishReason::Stop, .. }))));
+    }
+
+    #[tokio::test]
     async fn initial_delay_does_not_hold_incremental_delivery() {
         use axum::body::Body;
         let app = Router::new().route(
@@ -3018,31 +3103,12 @@ mod http_tests {
         let base = start_server(app).await;
         let p = provider(&base);
 
-        // Cancel BEFORE starting to stream: the provider must not read the
-        // upstream body and must emit a final Done promptly.
+        // Stop BEFORE the request: no upstream work or synthetic clean Done.
         let (tx, rx) = tokio::sync::watch::channel(false);
         tx.send(true).unwrap();
 
-        let stream = p.stream(sample_request(), rx).await.unwrap();
-        futures::pin_mut!(stream);
-
-        let deadline = tokio::time::sleep(Duration::from_secs(2));
-        tokio::pin!(deadline);
-        let mut got_done = false;
-        loop {
-            tokio::select! {
-                _ = &mut deadline => { assert!(got_done, "stream did not stop after cancellation"); break; }
-                ev = stream.next() => {
-                    match ev {
-                        Some(Ok(StreamEvent::Delta(_))) | Some(Ok(StreamEvent::Thinking(_))) | Some(Ok(StreamEvent::ToolCall(_))) => { /* unexpected: cancelled before reading */ }
-                        Some(Ok(StreamEvent::Done { .. })) => { got_done = true; break; }
-                        Some(Err(_)) => break,
-                        None => break,
-                    }
-                }
-            }
-        }
-        assert!(got_done, "expected a Done event after cancellation");
+        let result = tokio::time::timeout(Duration::from_secs(2), p.stream(sample_request(), rx)).await.unwrap();
+        assert!(result.is_err(), "cancelled request must not start inference");
     }
 
     #[tokio::test]

@@ -617,16 +617,8 @@ async fn agent_quality_benchmark() {
         .await;
         let passed = m.saw_done
             && m.integrity_ok
-            && (effort != "ultra"
-                || live
-                || (m.verification_stages >= 2 && m.output.matches("ULTRA answer:").count() == 1));
-        let reason = if effort == "ultra" && !live && m.verification_stages >= 2 {
-            "Ultra verification and review stages ran; exactly one final answer was preserved"
-                .into()
-        } else if effort == "ultra" && live {
-            "Live mode: additional Ultra verification passes require manual/live verification"
-                .into()
-        } else if passed {
+            && (live || (m.verification_stages == 0 && m.output.matches("ULTRA answer:").count() == 1));
+        let reason = if passed {
             "Effort turn completed with one intact output stream".into()
         } else {
             "Effort turn missing done or output integrity".into()

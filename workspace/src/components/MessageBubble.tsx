@@ -489,7 +489,7 @@ function MessageBubbleInner({ message, mediaAccountId, streaming, activityGroups
             )}
           </div>
         )}
-        {message.pendingQuestion && !streaming && (
+        {message.pendingQuestion && (
           <div className="mt-2 max-w-sm rounded-xl border border-brand-500/25 bg-surface-1 p-3">
             <div className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-brand-600">Question</div>
             <p className="text-sm text-ink-800">{message.pendingQuestion.question}</p>

@@ -1801,11 +1801,16 @@ async fn local_tool_bridge_executes_all_tasks_at_low_effort() {
         }
         assert!(saw_done, "task execution must terminate");
         let stalled = prompt.contains("taskstalltest") || prompt.contains("taskcreatestalltest");
+        assert!(!saw_recovery, "task status must never veto an endpoint stop");
         if stalled {
-            assert!(
-                saw_recovery,
-                "a clean pass stop must not abandon outstanding task work"
-            );
+            let expected = if prompt.contains("taskcreatestalltest") {
+                vec!["create_task_plan"]
+            } else {
+                vec!["create_task_plan", "begin_task_execution"]
+            };
+            assert_eq!(calls, expected);
+            assert!(plan["tasks"].as_array().unwrap().iter().any(|t| t["status"] != "completed"));
+            continue;
         }
         assert_eq!(
             calls,
@@ -2009,7 +2014,7 @@ async fn memory_runs_without_activation() {
 /// tool) must terminate: the activation budget is bounded, and the loop stops
 /// instead of looping forever.
 #[tokio::test]
-async fn activation_loop_is_bounded_and_terminates() {
+async fn stale_activation_calls_do_not_hard_stop_before_the_models_final_response() {
     let srv = TestServer::new().await;
     let token = srv.register_and_login("actloop").await;
     let resp = srv
@@ -2361,7 +2366,7 @@ async fn local_tool_bridge_task_tool_then_answer_completes_to_done() {
 /// "paused" (NOT blocking on a live request, NOT guessing an answer), and the
 /// question carries a stable pending id.
 #[tokio::test]
-async fn stateless_infer_ask_user_pauses_with_prompt_release() {
+async fn stateless_infer_ask_user_awaits_real_answer_without_ending_the_turn() {
     let srv = TestServer::new().await;
     let token = srv.register_and_login("ask").await;
     let resp = srv
@@ -2379,53 +2384,45 @@ async fn stateless_infer_ask_user_pauses_with_prompt_release() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let bytes = resp.bytes().await.unwrap();
-    let text = String::from_utf8_lossy(&bytes);
-    let s = &text;
-    assert!(
-        s.contains("event:ask_user") || s.contains("event: ask_user"),
-        "expected an ask_user event; got: {s}"
-    );
-    assert!(
-        s.contains(r#"pending_id"#),
-        "ask_user event should carry a pending_id; got: {s}"
-    );
-    assert!(
-        s.contains(r#""status":"paused""#)
-            || s.contains(r#""paused":true"#)
-            || s.contains(r#""status": "paused""#),
-        "generation should end in a paused status; got: {s}"
-    );
-
-    // Paused-generation accounting (Phase 4 Part A #2): the paused turn MUST
-    // release the concurrency slot (no active reservation) and be tracked
-    // distinctly as "paused" — NOT completed, cancelled, or failed.
-    let uid: i64 = sqlx::query_scalar("SELECT id FROM users WHERE email = 'userask@test.dev'")
-        .fetch_one(&srv.state.db)
-        .await
-        .unwrap();
-    let active: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM usage_reservations WHERE user_id = ? AND status = 'active'",
-    )
-    .bind(uid)
-    .fetch_one(&srv.state.db)
-    .await
-    .unwrap();
-    assert_eq!(
-        active, 0,
-        "a paused generation must release its concurrency slot"
-    );
-    let paused: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM usage_reservations WHERE user_id = ? AND status = 'paused'",
-    )
-    .bind(uid)
-    .fetch_one(&srv.state.db)
-    .await
-    .unwrap();
-    assert_eq!(
-        paused, 1,
-        "paused generation should be accounted as 'paused', not cancelled/failed"
-    );
+    let mut stream = resp.bytes_stream();
+    let mut buffer = String::new();
+    let mut answered = false;
+    let mut done = false;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    while let Ok(Some(chunk)) = tokio::time::timeout_at(deadline, stream.next()).await {
+        buffer.push_str(&String::from_utf8_lossy(&chunk.unwrap()));
+        while let Some(end) = buffer.find("\n\n") {
+            let frame = buffer[..end].to_string();
+            buffer.drain(..end + 2);
+            let event = frame.lines().find_map(|l| l.strip_prefix("event:")).unwrap_or("").trim();
+            let data = frame.lines().filter_map(|l| l.strip_prefix("data:")).map(str::trim_start).collect::<Vec<_>>().join("\n");
+            if event == "ask_user" {
+                assert!(!answered);
+                let question: serde_json::Value = serde_json::from_str(&data).unwrap();
+                assert_eq!(question["pending_id"], question["request_id"]);
+                let active: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM usage_reservations WHERE status = 'active'").fetch_one(&srv.state.db).await.unwrap();
+                assert_eq!(active, 1, "a question must keep the original turn alive");
+                let (status, _) = srv.json(reqwest::Method::POST, "/api/chat/tool-result", Some(&token), Some(serde_json::json!({
+                    "request_id": question["request_id"], "result": {"answer": "Modern"}
+                }))).await;
+                assert_eq!(status, StatusCode::NO_CONTENT);
+                answered = true;
+            }
+            if event == "done" {
+                assert!(answered, "no terminal may precede the real answer");
+                let terminal: serde_json::Value = serde_json::from_str(&data).unwrap();
+                assert_eq!(terminal["status"], "success");
+                assert_eq!(terminal["finish_reason"], "stop");
+                assert_eq!(terminal["usage"]["passes"], 2);
+                done = true;
+                break;
+            }
+        }
+        if done { break; }
+    }
+    assert!(answered && done, "question must resume within the same stream");
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages").fetch_one(&srv.state.db).await.unwrap();
+    assert_eq!(rows, 0, "stateless answers must never persist on the backend");
 }
 
 /// Recover an output-limit pass instead of leaving a partial answer as the final turn.
@@ -2561,7 +2558,7 @@ async fn ultra_turn_produces_one_final_answer_without_repeated_copies() {
 /// The mock's `nudgetest` sentinel emits a short, unfinished intro on the first
 /// pass (which triggers the completion nudge) and a complete answer afterwards.
 #[tokio::test]
-async fn completion_nudge_replaces_instead_of_appending() {
+async fn clean_short_answer_after_tool_work_is_not_replaced_by_a_forced_nudge() {
     let srv = TestServer::new().await;
     let token = srv.register_and_login("nudge").await;
 
@@ -2585,40 +2582,11 @@ async fn completion_nudge_replaces_instead_of_appending() {
     let done_json: serde_json::Value = serde_json::from_str(&done.1).unwrap();
     let content = done_json["content"].as_str().unwrap_or("");
 
-    // The final answer appears exactly once: the transitional intro was replaced.
-    let copies = content.matches("NUDGE FINAL ANSWER").count();
-    assert_eq!(
-        copies, 1,
-        "the final answer must appear exactly once, got {copies}:\n{content}"
-    );
-    assert!(
-        !content.contains("NUDGE INTRO"),
-        "the transitional intro must be replaced, not kept:\n{content}"
-    );
-
-    // The client must be TOLD to replace, not append: without this event the UI
-    // concatenates the nudged pass onto the intro and prints both.
-    // (The mock's replacement is short, so it is nudged more than once; every
-    // superseding pass emits its own reset. What matters is that a reset exists
-    // and that the LAST one precedes the text it supersedes.)
-    let resets = frames.iter().filter(|(e, _)| e == "answer_reset").count();
-    assert!(
-        resets >= 1,
-        "a superseding pass must emit an answer_reset, got {resets}"
-    );
-    // The reset must arrive BEFORE the replacement text, never after.
-    let reset_at = frames
-        .iter()
-        .position(|(e, _)| e == "answer_reset")
-        .unwrap();
-    let final_at = frames
-        .iter()
-        .position(|(e, d)| e == "delta" && d.contains("NUDGE FINAL ANSWER"))
-        .expect("the replacement text must stream");
-    assert!(
-        reset_at < final_at,
-        "answer_reset must precede the replacement delta"
-    );
+    assert_eq!(content, "NUDGE INTRO: let me look that up.");
+    assert_eq!(done_json["finish_reason"], "stop");
+    assert_eq!(done_json["usage"]["passes"], 2, "tool pass plus model-owned final pass");
+    assert!(!frames.iter().any(|(e, d)| e == "activity" && d == "Continuing the work"));
+    assert!(!frames.iter().any(|(e, _)| e == "answer_reset"));
 }
 
 /// Regression: a completion nudge must not TRUNCATE a reply that was cut off
@@ -2703,7 +2671,7 @@ async fn thinking_without_answer_is_not_reported_as_empty() {
 }
 
 #[tokio::test]
-async fn thinking_only_pass_automatically_nudges_and_recovers() {
+async fn thinking_only_clean_stop_does_not_force_another_pass() {
     let srv = TestServer::new().await;
     let token = srv.register_and_login("thinkrecover").await;
 
@@ -2726,22 +2694,18 @@ async fn thinking_only_pass_automatically_nudges_and_recovers() {
         .expect("turn must reach done");
     let done_json: serde_json::Value = serde_json::from_str(&done.1).unwrap();
     assert_eq!(
-        done_json["status"], "success",
-        "thinking-only stall must auto-nudge into a real answer: {done_json}"
+        done_json["status"], "thinking_only",
+        "a clean stop is authoritative even without answer text: {done_json}"
     );
-    assert!(
-        done_json["content"]
-            .as_str()
-            .unwrap_or("")
-            .contains("Recovered after thinking-only pass"),
-        "expected recovered answer content: {done_json}"
-    );
+    assert_eq!(done_json["finish_reason"], "stop");
+    assert_eq!(done_json["usage"]["passes"], 1);
+    assert!(!frames.iter().any(|(event, data)| event == "activity" && data == "Continuing the work"));
 }
 
 /// ULTRA must still do MORE work than HIGH: the multi-stage pipeline runs extra
 /// provider passes (verification + review) beyond the single execute pass.
 #[tokio::test]
-async fn ultra_runs_more_stages_than_high() {
+async fn ultra_and_high_both_honor_the_endpoint_stop_without_extra_stages() {
     let srv = TestServer::new().await;
     let token = srv.register_and_login("ultravshigh").await;
 
@@ -2782,12 +2746,12 @@ async fn ultra_runs_more_stages_than_high() {
             .matches("Let me think about your request.")
             .count()
     };
-    assert!(
-        thinking_passes(&ultra) > thinking_passes(&high),
-        "ULTRA must run more stages than HIGH (ultra={}, high={})",
-        thinking_passes(&ultra),
-        thinking_passes(&high)
-    );
+    assert_eq!(thinking_passes(&ultra), thinking_passes(&high));
+    for frames in [&high, &ultra] {
+        let done: serde_json::Value = serde_json::from_str(&frames.iter().find(|(e, _)| e == "done").unwrap().1).unwrap();
+        assert_eq!(done["usage"]["passes"], 1, "no forced post-completion verification pass");
+        assert!(!frames.iter().any(|(e, d)| e == "activity" && (d.contains("Verifying") || d.contains("Reviewing"))));
+    }
 
     // Both still terminate cleanly with a single copy of the answer.
     for frames in [&high, &ultra] {
@@ -2811,7 +2775,7 @@ async fn ultra_runs_more_stages_than_high() {
 /// would otherwise finalize as success. The completion nudge must fire so the model
 /// actually delivers its result.
 #[tokio::test]
-async fn announce_only_after_tool_work_does_not_finalize_as_success() {
+async fn clean_stop_after_tool_work_is_not_vetoed_by_announcement_text() {
     let srv = TestServer::new().await;
     let token = srv.register_and_login("stall").await;
 
@@ -2835,19 +2799,10 @@ async fn announce_only_after_tool_work_does_not_finalize_as_success() {
     let done_json: serde_json::Value = serde_json::from_str(&done.1).unwrap();
     assert_eq!(done_json["status"], "success", "turn must succeed");
 
-    // The delivered answer is the ACTUAL result, not just the bare unfinished plan.
-    // A regression that finalized on the plan would leave this marker missing.
     let content = done_json["content"].as_str().unwrap_or("");
-    assert!(
-        content.contains("finished single-file website"),
-        "the final answer must be the delivered result, not only the plan:\n{content}"
-    );
-    // The turn must NOT have ended with the plan as its only/terminal content: the
-    // deliverable (not just the announcement) is what the user sees.
-    assert!(
-        !content.trim_end().ends_with("Generate custom imagery"),
-        "the final answer must not be truncated at the plan announcement:\n{content}"
-    );
+    assert!(content.trim_end().ends_with("Generate custom imagery"));
+    assert_eq!(done_json["finish_reason"], "stop");
+    assert!(!frames.iter().any(|(e, d)| e == "activity" && d == "Continuing the work"));
 }
 
 /// LOW / MEDIUM / HIGH are unchanged by the ULTRA fix: each still produces one
@@ -4992,11 +4947,11 @@ async fn complete_answer_does_not_trigger_continuing_the_work() {
     )
     .await;
 
-    // Find the position where the complete final answer starts streaming.
+    // Even a short intro is final when the endpoint explicitly stops.
     let final_at = frames
         .iter()
-        .position(|(e, d)| e == "delta" && d.contains("NUDGE FINAL ANSWER"))
-        .expect("the complete final answer must stream");
+        .position(|(e, d)| e == "delta" && d.contains("NUDGE INTRO"))
+        .expect("the endpoint's answer must stream");
 
     // No "Continuing the work" may appear AFTER the complete answer began.
     let continues_after = frames

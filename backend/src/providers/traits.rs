@@ -33,8 +33,8 @@ pub struct ChatRequest {
     /// prefer `reasoning_effort`.
     pub think_more: bool,
     /// Provider reasoning effort. Supported: "low" | "medium" | "high" | "ultra".
-    /// "ultra" drives an extra self-check/refine loop in addition to "high"
-    /// reasoning. `None` lets the provider default (off).
+    /// "ultra" requests high reasoning plus model-owned verification in the
+    /// turn instructions. `None` leaves reasoning at the provider default.
     pub reasoning_effort: Option<String>,
     /// The tools the model may call (JSON-schema descriptors). `None`/empty
     /// disables tool calling for this request.
@@ -127,13 +127,30 @@ impl ChatRole {
 /// an output-limit truncation (so the UI can offer Continue) and from errors/EOF.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FinishReason {
-    /// Normal completion (finish_reason=stop or [DONE]/EOF without a limit signal).
+    /// Explicit endpoint completion (finish_reason=stop, response.completed, or
+    /// the Chat Completions [DONE] marker). Raw EOF is never a clean stop.
     Stop,
     /// Hit the maximum output tokens (finish_reason=length) — the answer is
     /// truncated and the user should be offered Continue.
     Length,
     /// The upstream ended unusually (EOF without a clean signal). Incomplete.
     Incomplete,
+}
+
+/// Wait for explicit cancellation. Some non-cancellable callers use a closed
+/// false watch channel; do not spin on it or mistake it for a user stop.
+pub async fn wait_for_cancellation(cancellation: &mut tokio::sync::watch::Receiver<bool>) {
+    loop {
+        if *cancellation.borrow_and_update() {
+            return;
+        }
+        if cancellation.changed().await.is_err() {
+            if *cancellation.borrow() {
+                return;
+            }
+            std::future::pending::<()>().await;
+        }
+    }
 }
 
 /// A single chunk of a streamed completion.
