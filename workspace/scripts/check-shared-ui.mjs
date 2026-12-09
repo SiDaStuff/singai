@@ -85,6 +85,17 @@ for (const group of ['dependencies', 'devDependencies']) {
     if (declared[name] !== locked[name]) failures.push(`${name}: workspace lockfile is out of date; run npm install in workspace`)
   }
 }
+// Tauri's JS API and Rust runtime must share a major/minor release. Checking
+// the resolved lockfile versions catches cross-ecosystem drift before bundling.
+const tauriApiVersion = workspaceLock.packages?.['node_modules/@tauri-apps/api']?.version
+const cargoLock = text(join(root, 'workspace/src-tauri/Cargo.lock'))
+const tauriRustVersion = cargoLock.match(/^\[\[package\]\]\nname = "tauri"\nversion = "([^"]+)"/m)?.[1]
+const releaseLine = (version) => typeof version === 'string' ? version.match(/^(\d+\.\d+)\./)?.[1] : undefined
+if (!releaseLine(tauriApiVersion) || !releaseLine(tauriRustVersion)) {
+  failures.push('Tauri: cannot read the locked JS API and Rust runtime versions')
+} else if (releaseLine(tauriApiVersion) !== releaseLine(tauriRustVersion)) {
+  failures.push(`Tauri: @tauri-apps/api ${tauriApiVersion} and Rust tauri ${tauriRustVersion} must use the same major/minor release`)
+}
 if (failures.length) {
   console.error(`Shared UI drift (${failures.length}):\n${failures.map((failure) => `  ${failure}`).join('\n')}`)
   process.exitCode = 1

@@ -33,14 +33,19 @@ npm --prefix workspace run check:shared
 
 `scripts/check-shared-ui.mjs` compares production source (normalizing line
 endings and trailing whitespace), shared dependency versions, Workspace lockfile
-consistency, and explicit web-only/native-only file boundaries. Its documented platform-adaptation list
+consistency, Tauri JS/Rust major/minor compatibility, and explicit
+web-only/native-only file boundaries. Its documented platform-adaptation list
 is not a blanket exemption from review: shared behavior inside those files must
 still be merged in both directions. Tests stay in `frontend/src/**/__tests__/`;
 cross-platform tests import Workspace modules directly, using the frontend
 Vite configuration's React deduplication.
 
 Update `package-lock.json` with `npm install` whenever Workspace's dependencies
-change; CI installs with `npm ci`. Keep Tauri's dev port, environment prefixes,
+change; CI installs with `npm ci`. Keep `@tauri-apps/api` in both apps and the Rust
+`tauri` runtime on the same major/minor release. Their tilde requirements allow
+patch updates only; upgrade the minor line and both lockfiles together. Tauri's
+CLI, build helpers, and plugins have independent version numbers and should not
+be forced to the runtime's version. Keep Tauri's dev port, environment prefixes,
 and browser target in `vite.config.ts` rather than replacing the config with
 the web app's.
 

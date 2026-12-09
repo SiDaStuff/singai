@@ -13,7 +13,7 @@
     "tauri": "tauri"
   },
   "dependencies": {
-    "@tauri-apps/api": "^2.13.0",
+    "@tauri-apps/api": "~2.12.5",
     "idb": "^8.0.4",
     "katex": "^0.19.1",
     "lucide-react": "^1.72.0",
