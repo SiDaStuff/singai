@@ -364,7 +364,9 @@ const LOCAL_TOOL_AWAIT_SECS: u64 = 8;
 const DESKTOP_AGENT_TOOL_AWAIT_SECS: u64 = 240;
 
 fn local_tool_await_secs(tool_name: &str) -> u64 {
-    if crate::tools::definitions::agent_tools::DESKTOP_AGENT_TOOLS.contains(&tool_name) || crate::tools::definitions::mcp::TOOLS.contains(&tool_name) {
+    if crate::tools::definitions::agent_tools::DESKTOP_AGENT_TOOLS.contains(&tool_name)
+        || crate::tools::definitions::mcp::TOOLS.contains(&tool_name)
+    {
         DESKTOP_AGENT_TOOL_AWAIT_SECS
     } else if tool_name == "run_python_browser" {
         // First call loads Pyodide in the browser (~10MB); give it room.
@@ -447,13 +449,18 @@ pub fn local_tool_result(
     value: serde_json::Value,
 ) -> Result<serde_json::Value, crate::tools::errors::ToolError> {
     if value.get("ok").and_then(serde_json::Value::as_bool) == Some(false)
-        || value.get("error").and_then(serde_json::Value::as_str).is_some()
+        || value
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .is_some()
     {
         // Command failures often have no `error` field: exit_code/stdout/stderr
         // are the evidence. Keep those fields for diagnosis and never mark an
         // ok=false result as successful tool work.
         let message = if value.as_object().is_some_and(|object| object.len() == 1) {
-            value["error"].as_str().map(str::to_string)
+            value["error"]
+                .as_str()
+                .map(str::to_string)
                 .unwrap_or_else(|| value.to_string())
         } else {
             value.to_string()
@@ -3284,17 +3291,39 @@ fn ends_sentence(text: &str) -> bool {
 fn incomplete_work_report(text: &str) -> bool {
     let text = text.to_lowercase().replace('’', "'");
     let blocked = [
-        "need your approval", "requires your approval", "permission denied",
-        "permission was denied", "you denied", "not authorized", "missing credentials",
-        "credentials are missing", "not installed", "unavailable", "cannot access",
-        "can't access", "blocked by", "need your input", "requires user input",
-    ].iter().any(|marker| text.contains(marker));
-    !blocked && [
-        "i didn't complete", "i did not complete", "i did not finish",
-        "i haven't completed", "i have not completed", "partial set of changes",
-        "i did not verify", "i also did not verify", "i haven't verified",
-        "i have not verified",
-    ].iter().any(|marker| text.contains(marker))
+        "need your approval",
+        "requires your approval",
+        "permission denied",
+        "permission was denied",
+        "you denied",
+        "not authorized",
+        "missing credentials",
+        "credentials are missing",
+        "not installed",
+        "unavailable",
+        "cannot access",
+        "can't access",
+        "blocked by",
+        "need your input",
+        "requires user input",
+    ]
+    .iter()
+    .any(|marker| text.contains(marker));
+    !blocked
+        && [
+            "i didn't complete",
+            "i did not complete",
+            "i did not finish",
+            "i haven't completed",
+            "i have not completed",
+            "partial set of changes",
+            "i did not verify",
+            "i also did not verify",
+            "i haven't verified",
+            "i have not verified",
+        ]
+        .iter()
+        .any(|marker| text.contains(marker))
 }
 
 /// Detect prose that ANNOUNCES an action the model intends to take next ("let me
@@ -3749,9 +3778,13 @@ fn bounded_args(raw: &str) -> serde_json::Value {
             serde_json::Value::Array(paths) if key == "paths" => {
                 // A small filename list is useful context, unlike arbitrary
                 // arrays of content. Bound both the entries and each path.
-                let paths = paths.iter().filter_map(|path| path.as_str())
+                let paths = paths
+                    .iter()
+                    .filter_map(|path| path.as_str())
                     .filter(|path| path.len() <= 200 && !path.starts_with("data:"))
-                    .take(5).map(|path| serde_json::Value::String(path.to_string())).collect();
+                    .take(5)
+                    .map(|path| serde_json::Value::String(path.to_string()))
+                    .collect();
                 out.insert(key.to_string(), serde_json::Value::Array(paths));
             }
             serde_json::Value::Number(n) => {
@@ -3958,9 +3991,16 @@ mod tests {
             "/responses",
             axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
                 captured.lock().unwrap().push(body);
-                let reply = replies.lock().unwrap().pop_front().expect("unexpected extra inference pass");
+                let reply = replies
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("unexpected extra inference pass");
                 async move {
-                    let text = reply.into_iter().map(|event| format!("data: {event}\n\n")).collect::<String>();
+                    let text = reply
+                        .into_iter()
+                        .map(|event| format!("data: {event}\n\n"))
+                        .collect::<String>();
                     ([("content-type", "text/event-stream")], text)
                 }
             }),
@@ -3975,33 +4015,65 @@ mod tests {
             "INSERT INTO users (email, password_hash) VALUES ('responses@test.invalid', 'x') RETURNING id",
         ).fetch_one(&db).await.unwrap();
         sqlx::query("INSERT INTO user_limits (user_id, unlimited, updated_at) VALUES (?, 1, 0)")
-            .bind(user_id).execute(&db).await.unwrap();
+            .bind(user_id)
+            .execute(&db)
+            .await
+            .unwrap();
         let model_id: i64 = sqlx::query_scalar("SELECT id FROM models LIMIT 1")
-            .fetch_one(&db).await.unwrap();
+            .fetch_one(&db)
+            .await
+            .unwrap();
         let mut config = crate::config::Config::load();
         config.logfare.api_key = None;
         config.tavily.api_key = None;
         let provider = crate::providers::logfare::OpenAiCompatProvider::from_endpoint(
             crate::providers::logfare::EndpointConfig {
                 chat_protocol: crate::providers::logfare::ChatProtocol::Responses,
-                ..crate::providers::logfare::EndpointConfig::new("wire", "test-key", format!("http://{address}"))
+                ..crate::providers::logfare::EndpointConfig::new(
+                    "wire",
+                    "test-key",
+                    format!("http://{address}"),
+                )
             },
         );
         let (_cancel, cancel_rx) = tokio::sync::watch::channel(false);
         let stream = super::run_tool_loop(
-            db.clone(), Arc::new(config), Arc::new(crate::tools::definitions::build_registry()),
-            Arc::new(crate::chat::local_tool::LocalToolState::default()), user_id, 0,
-            "wire/test".into(), Some("low".into()), "wire".into(), Arc::new(provider),
-            model_id, None, true, false, uuid::Uuid::new_v4().to_string(), 0, cancel_rx,
-            Vec::new(), Some(vec![crate::providers::traits::ChatMessage::new(
-                crate::providers::traits::ChatRole::User, "Perform the requested calculation.",
-            )]), false, "wire/test".into(), false, super::BASE_SYSTEM_PROMPT.into(),
+            db.clone(),
+            Arc::new(config),
+            Arc::new(crate::tools::definitions::build_registry()),
+            Arc::new(crate::chat::local_tool::LocalToolState::default()),
+            user_id,
+            0,
+            "wire/test".into(),
+            Some("low".into()),
+            "wire".into(),
+            Arc::new(provider),
+            model_id,
+            None,
+            true,
+            false,
+            uuid::Uuid::new_v4().to_string(),
+            0,
+            cancel_rx,
+            Vec::new(),
+            Some(vec![crate::providers::traits::ChatMessage::new(
+                crate::providers::traits::ChatRole::User,
+                "Perform the requested calculation.",
+            )]),
+            false,
+            "wire/test".into(),
+            false,
+            super::BASE_SYSTEM_PROMPT.into(),
         );
         let response = axum::response::Sse::new(stream).into_response();
-        let result = tokio::time::timeout(std::time::Duration::from_secs(10),
-            axum::body::to_bytes(response.into_body(), 1_000_000)).await;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            axum::body::to_bytes(response.into_body(), 1_000_000),
+        )
+        .await;
         server.abort();
-        let text = String::from_utf8(result.expect("turn must terminate").unwrap().to_vec()).unwrap();
+        let text =
+            String::from_utf8(result.expect("turn must terminate").unwrap().to_vec()).unwrap();
         let requests = requests.lock().unwrap().clone();
         (text, requests)
     }
@@ -4022,16 +4094,40 @@ mod tests {
                 { "type": "message", "content": [{ "type": "output_text", "text": "The result is 4." }] }
             ]))],
         ]).await;
-        assert_eq!(requests.len(), 2, "a tool response must be followed by inference: {text}");
+        assert_eq!(
+            requests.len(),
+            2,
+            "a tool response must be followed by inference: {text}"
+        );
         for request in &requests {
-            assert!(!request["tools"].as_array().unwrap().iter().any(|tool| tool["name"] == "end_turn"));
+            assert!(!request["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["name"] == "end_turn"));
         }
         let outputs = requests[1]["input"].as_array().unwrap();
-        let calc = outputs.iter().find(|item| item["type"] == "function_call_output" && item["call_id"] == "calculate").unwrap();
-        assert_eq!(serde_json::from_str::<serde_json::Value>(calc["output"].as_str().unwrap()).unwrap()["result"], 4.0);
-        let stop = outputs.iter().find(|item| item["type"] == "function_call_output" && item["call_id"] == "stop").unwrap();
-        assert!(stop["output"].as_str().unwrap().contains("end_turn is not available"));
-        assert!(text.contains("The result is 4."), "endpoint's final answer must arrive: {text}");
+        let calc = outputs
+            .iter()
+            .find(|item| item["type"] == "function_call_output" && item["call_id"] == "calculate")
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(calc["output"].as_str().unwrap()).unwrap()
+                ["result"],
+            4.0
+        );
+        let stop = outputs
+            .iter()
+            .find(|item| item["type"] == "function_call_output" && item["call_id"] == "stop")
+            .unwrap();
+        assert!(stop["output"]
+            .as_str()
+            .unwrap()
+            .contains("end_turn is not available"));
+        assert!(
+            text.contains("The result is 4."),
+            "endpoint's final answer must arrive: {text}"
+        );
         assert_eq!(text.matches("event: done").count(), 1);
     }
 
@@ -4058,8 +4154,13 @@ mod tests {
             ]))],
         ]).await;
         assert_eq!(requests.len(), 3);
-        assert!(text.contains("\"content\":\"The result is 4.\""), "partial answer must survive recovery: {text}");
-        assert!(!requests[2]["input"].to_string().contains("then call end_turn"));
+        assert!(
+            text.contains("\"content\":\"The result is 4.\""),
+            "partial answer must survive recovery: {text}"
+        );
+        assert!(!requests[2]["input"]
+            .to_string()
+            .contains("then call end_turn"));
     }
 
     #[tokio::test]
@@ -4075,20 +4176,38 @@ mod tests {
                 { "type": "message", "content": [{ "type": "output_text", "text": "The requested changes and relevant checks are complete." }] }
             ]))],
         ]).await;
-        assert_eq!(requests.len(), 3, "partial sign-off must not end the turn: {text}");
-        assert!(requests[2]["input"].to_string().contains("partial set of changes"));
-        assert!(requests[2]["input"].to_string().contains("correct directory"));
+        assert_eq!(
+            requests.len(),
+            3,
+            "partial sign-off must not end the turn: {text}"
+        );
+        assert!(requests[2]["input"]
+            .to_string()
+            .contains("partial set of changes"));
+        assert!(requests[2]["input"]
+            .to_string()
+            .contains("correct directory"));
         assert!(text.contains("The requested changes and relevant checks are complete."));
         assert_eq!(text.matches("event: done").count(), 1);
     }
 
     #[test]
     fn incomplete_reports_are_not_completion_but_real_blockers_are_respected() {
-        assert!(super::incomplete_work_report("I didn’t complete the work. I also did not verify it."));
-        assert!(super::incomplete_work_report("I did not finish the requested checks."));
-        assert!(!super::incomplete_work_report("I did not finish: permission denied. I need your approval."));
-        assert!(!super::incomplete_work_report("I haven't verified this: the compiler is not installed."));
-        assert!(!super::incomplete_work_report("Implemented all changes and verified the build."));
+        assert!(super::incomplete_work_report(
+            "I didn’t complete the work. I also did not verify it."
+        ));
+        assert!(super::incomplete_work_report(
+            "I did not finish the requested checks."
+        ));
+        assert!(!super::incomplete_work_report(
+            "I did not finish: permission denied. I need your approval."
+        ));
+        assert!(!super::incomplete_work_report(
+            "I haven't verified this: the compiler is not installed."
+        ));
+        assert!(!super::incomplete_work_report(
+            "Implemented all changes and verified the build."
+        ));
         let prompt = super::build_system_prompt("balanced", None, None, None);
         assert!(prompt.contains("partial implementation"));
         assert!(prompt.contains("actual manifest"));
@@ -4205,7 +4324,7 @@ mod tests {
         assert!(prompt.contains("personal_memory"));
         assert!(prompt.contains("conversation_search"));
         assert!(prompt.contains("Never fabricate subagent outputs"));
-        assert!(prompt.contains("make the smallest complete change"));
+        assert!(prompt.contains("implement every requested part"));
         assert!(prompt.contains("Never claim a build, test, edit, or file state was verified"));
         assert!(!prompt.contains("are in the gated 'personal' group"));
     }
@@ -4244,7 +4363,10 @@ mod tests {
         assert_eq!(failure.message, "invalid transition ready -> completed");
         let failed_command = serde_json::json!({ "ok": false, "exit_code": 1, "stdout": "one test failed", "stderr": "missing package.json" });
         let failure = super::local_tool_result(failed_command.clone()).unwrap_err();
-        assert_eq!(serde_json::from_str::<serde_json::Value>(&failure.message).unwrap(), failed_command);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&failure.message).unwrap(),
+            failed_command
+        );
         let large = serde_json::json!({ "ok": true, "content": "x".repeat(90_000) });
         assert_eq!(super::local_tool_result(large.clone()).unwrap(), large);
     }
@@ -4365,7 +4487,10 @@ mod tests {
         let out = super::bounded_args(&raw);
         assert_eq!(out["query"], "weather in Reading PA");
         assert_eq!(out["name"], "index.html");
-        assert_eq!(out["paths"], serde_json::json!(["src/main.rs", "src/lib.rs"]));
+        assert_eq!(
+            out["paths"],
+            serde_json::json!(["src/main.rs", "src/lib.rs"])
+        );
         assert_eq!(out["max_results"], 5);
         assert_eq!(out["include_answer"], true);
         // Large strings and non-scalars are dropped so the SSE frame stays small.

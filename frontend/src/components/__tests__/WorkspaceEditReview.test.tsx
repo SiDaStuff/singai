@@ -134,10 +134,22 @@ describe('workspace edit review, command response viewer, and thinking defaults'
     await waitFor(() => expect(screen.getByRole('region', { name: 'Agent edit review' })).toBeInTheDocument())
     expect(screen.getByText('+8')).toBeInTheDocument()
     expect(screen.getByText('−3')).toBeInTheDocument()
-    expect(screen.getByText(/2 files/i)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /2 changed files/i })).toBeInTheDocument()
 
     await user.click(screen.getByRole('button', { name: 'Keep all' }))
     expect(reviewSpy).toHaveBeenCalledWith(sampleChange.run_id, 'keep')
+  })
+
+  it('runs commands with the selected permission mode and preserves failure diagnostics', async () => {
+    const run = vi.spyOn(workspaceApi, 'runCommand').mockResolvedValue({
+      kind: 'ran', ok: false, exit_code: 1, stdout: 'one test failed', stderr: 'missing package.json', risk: 'safe', required_approval: false,
+    })
+    const result = await handleAgentToolRequest({
+      request_id: 'command-result', tool_id: 'run_command',
+      args: { command: 'npm test', timeout_secs: 30 },
+    })
+    expect(run).toHaveBeenCalledWith('auto', 'npm test', false, 30, false)
+    expect(result).toMatchObject({ ok: false, exit_code: 1, stdout: 'one test failed', stderr: 'missing package.json' })
   })
 
   it('emits tool_call_id and line-change metadata from handleAgentToolRequest', async () => {

@@ -134,7 +134,8 @@ async function runAgentTool(
   toolId: AgentToolId,
   args: Record<string, unknown>,
 ): Promise<Record<string, unknown>> {
-    const label = toolLabel(toolId, args)
+  const mode: AgentMode = getAgentMode()
+  const label = toolLabel(toolId, args)
   const required = toolId === 'create_file' ? ['path', 'content'] : toolId === 'edit_file' ? ['path', 'search', 'replace'] : toolId === 'delete_file' ? ['path'] : toolId === 'make_dir' ? ['path'] : ['command']
   const invalid = required.filter((key) => typeof args[key] !== 'string' || (key !== 'content' && key !== 'replace' && !(args[key] as string).trim()))
   if (invalid.length) return { ok: false, error: `Invalid ${toolId} arguments: ${invalid.join(', ')} must be supplied as strings. Retry with the complete declared JSON arguments; no action was taken.` }

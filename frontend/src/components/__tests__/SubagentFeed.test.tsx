@@ -53,7 +53,8 @@ for (const [surface, convert, Modal, Timeline, setPreferences] of [
       const sub = { callId: 'assignment', role: 'Check source', status: 'running', feed: feed.slice(0, 3) }
       const { rerender } = render(<ThemeProvider><Modal sub={sub} onClose={() => {}} /></ThemeProvider>)
       expect(screen.getByTestId('thinking-text')).toHaveTextContent('I should read the file first.')
-      expect(screen.getAllByRole('button', { name: /Reading src\/main.rs/ })).toHaveLength(1)
+      // Before the result arrives, web renders this non-inspectable row as text.
+      expect(screen.getAllByText('Reading src/main.rs')).toHaveLength(1)
       expect(screen.getAllByTestId('activity-active')).toHaveLength(1)
       rerender(<ThemeProvider><Modal sub={{ ...sub, status: 'completed', feed }} onClose={() => {}} /></ThemeProvider>)
       expect(screen.getAllByRole('button', { name: /Reading src\/main.rs/ })).toHaveLength(1)

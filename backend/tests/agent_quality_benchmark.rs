@@ -102,6 +102,13 @@ impl Server {
                 .fetch_one(&self.db)
                 .await
                 .unwrap();
+        // Mirror the API fixture: only this isolated in-memory account is
+        // verified; never weaken the production email-verification gate.
+        sqlx::query("UPDATE users SET email_verified_at = 1, updated_at = 1 WHERE id = ?")
+            .bind(uid)
+            .execute(&self.db)
+            .await
+            .unwrap();
         sing_ai_backend::usage::wallet::add_credit(
             &self.db,
             uid,
@@ -175,7 +182,8 @@ struct Metrics {
     subagents: usize,
     delta_chars: usize,
     saw_done: bool,
-    saw_length: bool,
+    saw_stop: bool,
+    recovery_passes: usize,
     integrity_ok: bool,
     output: String,
     verification_stages: usize,
@@ -280,7 +288,12 @@ async fn run_infer(
             }
             if event == "delta" {
                 deltas.push(data);
+            } else if event == "answer_reset" {
+                deltas.clear();
             } else if event == "activity" {
+                if data == "Continuing the work" {
+                    metrics.recovery_passes += 1;
+                }
                 if data.contains("Verifying") || data.contains("Reviewing") {
                     metrics.verification_stages += 1;
                 }
@@ -420,10 +433,8 @@ async fn run_infer(
             } else if event == "done" {
                 metrics.saw_done = true;
                 if let Ok(done) = serde_json::from_str::<serde_json::Value>(&data) {
-                    metrics.saw_length = done["finish_reason"]
-                        .as_str()
-                        .map(|v| v == "length")
-                        .unwrap_or(false);
+                    metrics.saw_stop = done["finish_reason"] == "stop";
+                    metrics.provider_passes = done["usage"]["passes"].as_u64().unwrap_or(0) as usize;
                 }
             }
         }
@@ -439,7 +450,8 @@ async fn run_infer(
     metrics.response_ms = started.elapsed().as_millis();
     metrics.tool_calls = tool_ids.len();
     metrics.subagents = subagent_ids.len();
-    metrics.provider_passes = 1 + metrics.tool_calls + metrics.verification_stages;
+    // Only the backend's recorded usage proves the inference-pass count.
+    // Tool calls and phase labels are not additional provider requests.
     metrics
 }
 
@@ -670,18 +682,22 @@ async fn agent_quality_benchmark() {
     let combined_chars = long.delta_chars.saturating_add(continuation.delta_chars);
     let mut continuation_metrics = continuation.clone();
     continuation_metrics.delta_chars = combined_chars;
+    continuation_metrics.response_ms += long.response_ms;
+    continuation_metrics.provider_passes += long.provider_passes;
+    continuation_metrics.tool_calls += long.tool_calls;
+    continuation_metrics.recovery_passes += long.recovery_passes;
     results.push(Result {
         name: "7. Long response/continuation".into(),
         passed: long.saw_done
             && continuation.saw_done
-            && (live || (long.saw_length && combined_chars >= 8_000))
+            && (live || (long.saw_stop && long.recovery_passes == 1 && combined_chars >= 8_000))
             && long.integrity_ok
             && continuation.integrity_ok,
         reason: if live {
             "Live mode: thousands-of-character streaming and continuation require manual/live verification".into()
         } else if long.saw_done && continuation.saw_done && combined_chars >= 8_000 {
             format!(
-                "Preserved {} streamed characters across truncation and continuation",
+                "Preserved {} streamed characters across automatic output-limit recovery and follow-up continuation",
                 combined_chars
             )
         } else {

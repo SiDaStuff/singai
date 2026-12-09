@@ -1017,7 +1017,11 @@ async fn unverified_user_blocked_from_chat_and_tools() {
         srv.state.email.clone(),
     );
     let user = svc
-        .register("unverified", "unverified@test.dev", "correct-horse-battery9")
+        .register(
+            "unverified",
+            "unverified@test.dev",
+            "correct-horse-battery9",
+        )
         .await
         .unwrap();
     assert!(user.email_verified_at.is_none());
@@ -1798,13 +1802,26 @@ async fn local_tool_bridge_executes_all_tasks_at_low_effort() {
         assert!(saw_done, "task execution must terminate");
         let stalled = prompt.contains("taskstalltest") || prompt.contains("taskcreatestalltest");
         if stalled {
-            assert!(saw_recovery, "a clean pass stop must not abandon outstanding task work");
+            assert!(
+                saw_recovery,
+                "a clean pass stop must not abandon outstanding task work"
+            );
         }
-        assert_eq!(calls, [
-            "create_task_plan", "begin_task_execution", "update_task",
-            "complete_task", "update_task", "complete_task",
-        ]);
-        assert!(plan["tasks"].as_array().unwrap().iter()
+        assert_eq!(
+            calls,
+            [
+                "create_task_plan",
+                "begin_task_execution",
+                "update_task",
+                "complete_task",
+                "update_task",
+                "complete_task",
+            ]
+        );
+        assert!(plan["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
             .all(|task| task["status"] == "completed"));
     }
 }
@@ -2411,9 +2428,9 @@ async fn stateless_infer_ask_user_pauses_with_prompt_release() {
     );
 }
 
-/// Offer Continue instead of showing a partial answer as complete.
+/// Recover an output-limit pass instead of leaving a partial answer as the final turn.
 #[tokio::test]
-async fn stateless_infer_surfaces_length_finish_reason() {
+async fn stateless_infer_recovers_length_limited_pass() {
     let srv = TestServer::new().await;
     let token = srv.register_and_login("len").await;
     let resp = srv
@@ -2434,8 +2451,13 @@ async fn stateless_infer_surfaces_length_finish_reason() {
     let bytes = resp.bytes().await.unwrap();
     let text = String::from_utf8_lossy(&bytes);
     assert!(
-        text.contains(r#""finish_reason":"length""#) || text.contains(r#"finish_reason":"length"#),
-        "expected finish_reason=length in done event; got: {text}"
+        text.contains("event: activity\ndata: Continuing the work")
+            || text.contains("event:activity\ndata: Continuing the work"),
+        "an output-limit pass should trigger bounded recovery; got: {text}"
+    );
+    assert!(
+        text.contains(r#""finish_reason":"stop""#) || text.contains(r#"finish_reason":"stop"#),
+        "the recovered turn should finish cleanly; got: {text}"
     );
 }
 

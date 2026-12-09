@@ -539,6 +539,49 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
   })
 
 
+  it('shows a project file name, exact returned line window, and source when the result arrives', async () => {
+    const user = userEvent.setup()
+    renderPage()
+    const textarea = screen.getByPlaceholderText(/Message Sing AI/)
+    await user.type(textarea, 'read the project file')
+    await user.keyboard('{Enter}')
+    await waitFor(() => expect(latest).not.toBeNull())
+
+    act(() => latest!.onEvent({ type: 'tool', tool: {
+      id: 'read-1', name: 'read_project_file_page', status: 'start',
+      args: { path: 'src/page.ts', start_line: 240, end_line: 300 },
+    } }))
+    expect(screen.getByText('Reading src/page.ts')).toBeInTheDocument()
+    act(() => latest!.onEvent({ type: 'tool', tool: {
+      id: 'read-1', name: 'read_project_file_page', status: 'success',
+      args: { path: 'src/page.ts', start_line: 240, end_line: 300 },
+      result: JSON.stringify({ ok: true, result: { file: 'src/page.ts', start_line: 240, end_line: 241, total_lines: 980, truncated: true, lines: ['const first = 1', 'const second = 2'] } }),
+    } }))
+    expect(screen.getByText('Lines 240–241 of 980 (truncated)')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: /Reading src\/page\.ts/ }))
+    expect(screen.getByLabelText('Tool response')).toHaveTextContent('240: const first = 1')
+    expect(screen.getByLabelText('Tool response')).toHaveTextContent('241: const second = 2')
+    expect(screen.queryByText(/\+0 −0/)).not.toBeInTheDocument()
+
+    act(() => latest!.onEvent({ type: 'done', status: 'success', content: 'Done.' }))
+  })
+
+  it('switches the live thinking topic to the latest Responses summary paragraph', async () => {
+    const user = userEvent.setup()
+    renderPage()
+    const textarea = screen.getByPlaceholderText(/Message Sing AI/)
+    await user.type(textarea, 'review the output')
+    await user.keyboard('{Enter}')
+    await waitFor(() => expect(latest).not.toBeNull())
+
+    act(() => latest!.onEvent({ type: 'thinking', text: '**Preparing frontend review**' }))
+    expect(screen.getByTestId('thinking-topic')).toHaveTextContent('Preparing frontend review')
+    act(() => latest!.onEvent({ type: 'thinking', text: '\n\n**Capturing command output**' }))
+    expect(screen.getByTestId('thinking-topic')).toHaveTextContent('Capturing command output')
+    expect(screen.getByTestId('thinking-topic')).not.toHaveTextContent('Preparing frontend review')
+    act(() => latest!.onEvent({ type: 'done', status: 'success', content: 'Done.' }))
+  })
+
   it('ULTRA verification/review stages surface as one review stage and never duplicate the answer', async () => {
     const user = userEvent.setup()
     renderPage()

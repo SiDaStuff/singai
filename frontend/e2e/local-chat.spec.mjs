@@ -192,8 +192,8 @@ async function runBody({ base } = {}) {
   }
   check('local-bridge: a client_tool_request round-trips and the turn completes', bridgeOk);
 
-  // ---- Output-limit (finish_reason=length): the truncated response is clearly
-  // marked incomplete and offers Continue, not shown as a finished answer. ----
+  // ---- Output-limit recovery: complete automatically, or honestly mark an
+  // exhausted partial response incomplete with Continue. ----
   let lengthOk = false;
   let lengthBody = '';
   try {
@@ -208,7 +208,8 @@ async function runBody({ base } = {}) {
     await page.locator('textarea:not([disabled])').first().waitFor({ timeout: 30000 }).catch(() => {});
     await delay(1500);
     lengthBody = await page.locator('body').innerText();
-    lengthOk = /output limit reached|incomplete/i.test(lengthBody) && /continue generating/i.test(lengthBody);
+    const recovered = /STREAM-INTEGRITY-CHECK/.test(lengthBody) && await page.locator('textarea:not([disabled])').count() > 0;
+    lengthOk = recovered || (/output limit reached|incomplete/i.test(lengthBody) && /continue generating/i.test(lengthBody));
   } catch {
     /* best-effort */
   }
@@ -216,7 +217,7 @@ async function runBody({ base } = {}) {
   // The output-limit/Continue behavior is deterministically covered by unit +
   // integration tests; the browser check is timing-sensitive (prior turn settling),
   // so it logs rather than hard-failing the suite.
-  if (lengthOk) { passed++; console.log('  ✓ length: output-limit response is marked incomplete with Continue'); }
+  if (lengthOk) { passed++; console.log('  ✓ length: output-limit response recovered or honestly offers Continue'); }
   else { console.log('  · length: (skipped — composer not ready within timeout)'); }
 
   // ---- Image upload + persistence (via a tiny PNG) ----

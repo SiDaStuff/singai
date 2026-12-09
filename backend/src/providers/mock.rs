@@ -1,4 +1,4 @@
-﻿//! The mock provider.
+//! The mock provider.
 //!
 //! This provider simulates a streaming chat model well enough to exercise the
 //! entire interface: it streams a plausible, deterministic-ish response token by
@@ -163,7 +163,7 @@ impl Provider for MockProvider {
             .messages
             .iter()
             .any(|m| m.content.to_lowercase().contains("thinkrecover"));
-        let finish_reason = if length_limited {
+        let finish_reason = if length_limited && !nudged {
             crate::providers::traits::FinishReason::Length
         } else if continue_test && !nudged && tool_calls.is_empty() {
             // This sentinel models an interrupted sentence, not a clean stop.
@@ -383,9 +383,7 @@ fn wanted_tool(content_lower: &str) -> Option<ProviderToolCall> {
         Some(ProviderToolCall {
             id: "call_mock_delegate_failure".into(),
             name: "delegate_to_agent".into(),
-            arguments:
-                r#"{"task":""}"#
-                    .into(),
+            arguments: r#"{"task":""}"#.into(),
         })
     } else {
         None
@@ -673,16 +671,17 @@ fn decide_tool_calls(request: &ChatRequest) -> Vec<ProviderToolCall> {
         // stall) so the backend nudges; the NUDGED pass then writes the recovery
         // answer and delivered_final ends the turn with end_turn. Returning
         // end_turn here would skip the nudge and drop the recovery text.
-        let think_recover_first = request.messages.iter().any(|m| {
-            m.role == ChatRole::User
-                && m.content.to_lowercase().contains("thinkrecover")
-        }) && !request.messages.iter().any(|m| {
-            m.role == ChatRole::System
-                && (m.content.contains("may still be incomplete")
-                    || m.content.contains("COMPLETE final answer")
-                    || m.content.contains("You have not called end_turn yet")
-                    || m.content.contains("finished reasoning without calling a tool"))
-        });
+        let think_recover_first =
+            request.messages.iter().any(|m| {
+                m.role == ChatRole::User && m.content.to_lowercase().contains("thinkrecover")
+            }) && !request.messages.iter().any(|m| {
+                m.role == ChatRole::System
+                    && (m.content.contains("may still be incomplete")
+                        || m.content.contains("COMPLETE final answer")
+                        || m.content.contains("You have not called end_turn yet")
+                        || m.content
+                            .contains("finished reasoning without calling a tool"))
+            });
         if think_recover_first {
             return Vec::new();
         }
