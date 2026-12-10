@@ -51,4 +51,3 @@ pub fn register(reg: &mut ToolRegistry) {
         },
     });
 }
-

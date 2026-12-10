@@ -145,7 +145,9 @@ impl Provider for MockProvider {
             .any(|m| m.content.to_lowercase().contains("nudgecontinuetest"));
         let nudged = request.messages.iter().any(|m| {
             m.role == ChatRole::System
-                && (m.content.contains("Your previous response was interrupted or hit the output limit.")
+                && (m
+                    .content
+                    .contains("Your previous response was interrupted or hit the output limit.")
                     || m.content.contains("may still be incomplete")
                     || m.content.contains("COMPLETE final answer")
                     || m.content.contains("You have not called end_turn yet")
@@ -681,8 +683,9 @@ fn decide_tool_calls(request: &ChatRequest) -> Vec<ProviderToolCall> {
                 m.role == ChatRole::User && m.content.to_lowercase().contains("thinkrecover")
             }) && !request.messages.iter().any(|m| {
                 m.role == ChatRole::System
-                    && (m.content.contains("Your previous response was interrupted or hit the output limit.")
-                    || m.content.contains("may still be incomplete")
+                    && (m.content.contains(
+                        "Your previous response was interrupted or hit the output limit.",
+                    ) || m.content.contains("may still be incomplete")
                         || m.content.contains("COMPLETE final answer")
                         || m.content.contains("You have not called end_turn yet")
                         || m.content
@@ -749,7 +752,9 @@ fn build_reply(request: &ChatRequest) -> String {
     {
         let nudged = request.messages.iter().any(|m| {
             m.role == ChatRole::System
-                && (m.content.contains("Your previous response was interrupted or hit the output limit.")
+                && (m
+                    .content
+                    .contains("Your previous response was interrupted or hit the output limit.")
                     || m.content.contains("may still be incomplete")
                     || m.content.contains("finish the task")
                     || m.content.contains("COMPLETE final answer")

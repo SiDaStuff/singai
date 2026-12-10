@@ -1,4 +1,4 @@
-﻿//! Subagent orchestration (Phase 4C).
+//! Subagent orchestration (Phase 4C).
 //!
 //! Lets the main agent delegate a bounded, isolated piece of work to a
 //! specialized-role subagent. A "subagent" is a NESTED provider call running on
@@ -66,7 +66,6 @@ pub const PASS_CALL_TIMEOUT_SECS: u64 = 300;
 /// cap). Queue (15s) + execution (30s) can sum to 45s, so the outer margin is at
 /// least 50s to avoid cutting into the combined budget.
 pub const OUTER_TOOL_TIMEOUT_SECS: u64 = 750;
-
 
 /// The supported specialist roles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -363,14 +362,27 @@ impl SubagentRunner {
             .flatten()
             .unwrap_or(Duration::from_secs(EXECUTION_BUDGET_SECS));
         let deadline = std::time::Instant::now() + exec_budget;
-        match self.execute(deadline, role, task, context, call_id, sink).await {
+        match self
+            .execute(deadline, role, task, context, call_id, sink)
+            .await
+        {
             Ok(out) => {
                 emit("completed", Some("produced output".into()), None);
                 json!({ "ok": true, "agent": task.trim().chars().take(160).collect::<String>(), "output": out })
             }
             Err(msg) => {
                 let (reason, retryable) = classify_failure(&msg);
-                emit(if reason == "cancelled" { "cancelled" } else if reason == "timeout" || reason == "queue_timeout" { "timed_out" } else { "failed" }, Some(msg.clone()), Some(retryable));
+                emit(
+                    if reason == "cancelled" {
+                        "cancelled"
+                    } else if reason == "timeout" || reason == "queue_timeout" {
+                        "timed_out"
+                    } else {
+                        "failed"
+                    },
+                    Some(msg.clone()),
+                    Some(retryable),
+                );
                 // Enrich the failure the MAIN agent sees with concrete recovery
                 // guidance: retry with a smaller self-contained task if retryable,
                 // otherwise take the work over inline. This stops the model from
@@ -417,7 +429,14 @@ impl SubagentRunner {
 
         // The subagent's messages: role prompt + the assigned task (+ optional
         // isolated context). NOT the main conversation.
-        let mut sys = ChatMessage::new(ChatRole::System, if matches!(role, Role::CommandReviewer) { role.system_prompt() } else { "You are a general-purpose worker inside Sing AI, directed by the main agent. Complete only the assigned task using the permitted tools. The assignment defines your objective, constraints, file ownership and acceptance criteria. Inspect source before editing and respect concurrent work; never overwrite another worker's changes. You share the project and permissions, but do not see the full conversation. Report missing context or unavailable tools immediately. Do not ask the user, delegate, manage the main task plan, or end the main turn. Return concrete findings, file references, changes and verification results, or an explicit blocker. Do not merely promise work or return your reasoning. Never invent evidence or claim tool actions you did not perform. The main agent will inspect and integrate your result." });
+        let mut sys = ChatMessage::new(
+            ChatRole::System,
+            if matches!(role, Role::CommandReviewer) {
+                role.system_prompt()
+            } else {
+                "You are a general-purpose worker inside Sing AI, directed by the main agent. Complete only the assigned task using the permitted tools. The assignment defines your objective, constraints, file ownership and acceptance criteria. Inspect source before editing and respect concurrent work; never overwrite another worker's changes. You share the project and permissions, but do not see the full conversation. Report missing context or unavailable tools immediately. Do not ask the user, delegate, manage the main task plan, or end the main turn. Return concrete findings, file references, changes and verification results, or an explicit blocker. Do not merely promise work or return your reasoning. Never invent evidence or claim tool actions you did not perform. The main agent will inspect and integrate your result."
+            },
+        );
         sys.content.push_str(
             "\n\nFollow the instructions precisely. Produce only your answer â€” no preamble.",
         );
@@ -722,84 +741,93 @@ impl SubagentRunner {
                 // local-tool bridge. A subagent proposing one must register a
                 // `client_tool_request` (which the main loop forwards to the
                 // browser) and await the result, exactly like the main agent.
-                if !self.tools_for(role).iter().any(|tool| tool.name == call.name) {
+                if !self
+                    .tools_for(role)
+                    .iter()
+                    .any(|tool| tool.name == call.name)
+                {
                     return Err(format!("tool not permitted for worker: {}", call.name));
                 }
                 let is_local = crate::chat::stream::LOCAL_DATA_TOOLS.contains(&call.name.as_str());
-                let result: Result<serde_json::Value, crate::tools::errors::ToolError> =
-                    if is_local {
-                        let local_tools = match self.local_tools.clone() {
-                            Some(lt) => lt,
-                            None => {
-                                let txt = "This browser-side tool is unavailable on this path.";
-                                let node = json!({ "tool": call.name, "out": txt });
-                                tool_results.push(node.to_string());
-                                continue;
-                            }
-                        };
-                        // Validate args like the main loop (alias mapping + schema);
-                        // a malformed call is rejected before any IPC.
-                        let args = match crate::chat::stream::validate_local_tool_args(
-                            &self.tools,
-                            &call.name,
-                            &call.arguments,
-                        ) {
-                            Ok(a) => a,
-                            Err(e) => {
-                                let txt = format!("{}", e.message);
-                                let node = json!({ "tool": call.name, "out": txt.chars().take(4000).collect::<String>() });
-                                tool_results.push(node.to_string());
-                                continue;
-                            }
-                        };
-                        sub_budget.used += 1;
-                        let (rid, rx) = local_tools.register(self.user_id, &self.request_id);
-                        // A subagent's client-tool request goes back through the
-                        // turn's SSE stream so the browser can run it. The main
-                        // loop's delegate block forwards these via a status sink
-                        // channel; `local_tool_requests` is that channel.
-                        {
-                            let tx = self.local_tool_requests.lock().unwrap().clone();
-                            if let Some(tx) = tx {
-                                let _ = tx.send(serde_json::json!({
+                let result: Result<serde_json::Value, crate::tools::errors::ToolError> = if is_local
+                {
+                    let local_tools = match self.local_tools.clone() {
+                        Some(lt) => lt,
+                        None => {
+                            let txt = "This browser-side tool is unavailable on this path.";
+                            let node = json!({ "tool": call.name, "out": txt });
+                            tool_results.push(node.to_string());
+                            continue;
+                        }
+                    };
+                    // Validate args like the main loop (alias mapping + schema);
+                    // a malformed call is rejected before any IPC.
+                    let args = match crate::chat::stream::validate_local_tool_args(
+                        &self.tools,
+                        &call.name,
+                        &call.arguments,
+                    ) {
+                        Ok(a) => a,
+                        Err(e) => {
+                            let txt = format!("{}", e.message);
+                            let node = json!({ "tool": call.name, "out": txt.chars().take(4000).collect::<String>() });
+                            tool_results.push(node.to_string());
+                            continue;
+                        }
+                    };
+                    sub_budget.used += 1;
+                    let (rid, rx) = local_tools.register(self.user_id, &self.request_id);
+                    // A subagent's client-tool request goes back through the
+                    // turn's SSE stream so the browser can run it. The main
+                    // loop's delegate block forwards these via a status sink
+                    // channel; `local_tool_requests` is that channel.
+                    {
+                        let tx = self.local_tool_requests.lock().unwrap().clone();
+                        if let Some(tx) = tx {
+                            let _ = tx.send(
+                                serde_json::json!({
                                     "request_id": rid,
                                     "tool_call_id": call.id,
                                     "tool_id": call.name,
                                     "args": args,
-                                }).to_string());
-                            }
+                                })
+                                .to_string(),
+                            );
                         }
-                        // Await the browser's result (bounded by remaining budget),
-                        // honouring cancellation.
-                        let outcome = if *self.cancel_rx.borrow() {
-                            Err("cancelled".to_string())
-                        } else {
-                            let mut cancel = self.cancel_rx.clone();
-                            tokio::select! {
-                                _ = cancel.changed() => Err("cancelled".to_string()),
-                                res = rx => match res {
-                                    Ok(Ok(v)) => Ok(v),
-                                    Ok(Err(e)) => Err(e),
-                                    Err(_) => Err("no response".to_string()),
-                                },
-                                _ = tokio::time::sleep(remaining) => Err("timed out".to_string()),
-                            }
-                        };
-                        outcome
-                            .map_err(|e| crate::tools::errors::ToolError::failure(
-                                format!("local tool unavailable ({e})")
-                            ))
-                            .and_then(crate::chat::stream::local_tool_result)
+                    }
+                    // Await the browser's result (bounded by remaining budget),
+                    // honouring cancellation.
+                    let outcome = if *self.cancel_rx.borrow() {
+                        Err("cancelled".to_string())
                     } else {
-                        run_tool_call(
-                            &self.tools,
-                            &sub_ctx,
-                            &call.name,
-                            &parse_args(&call.arguments),
-                            &mut sub_budget,
-                        )
-                        .await
+                        let mut cancel = self.cancel_rx.clone();
+                        tokio::select! {
+                            _ = cancel.changed() => Err("cancelled".to_string()),
+                            res = rx => match res {
+                                Ok(Ok(v)) => Ok(v),
+                                Ok(Err(e)) => Err(e),
+                                Err(_) => Err("no response".to_string()),
+                            },
+                            _ = tokio::time::sleep(remaining) => Err("timed out".to_string()),
+                        }
                     };
+                    outcome
+                        .map_err(|e| {
+                            crate::tools::errors::ToolError::failure(format!(
+                                "local tool unavailable ({e})"
+                            ))
+                        })
+                        .and_then(crate::chat::stream::local_tool_result)
+                } else {
+                    run_tool_call(
+                        &self.tools,
+                        &sub_ctx,
+                        &call.name,
+                        &parse_args(&call.arguments),
+                        &mut sub_budget,
+                    )
+                    .await
+                };
                 let (txt, status) = match result {
                     Ok(v) => (v.to_string(), "success"),
                     Err(ref e) => (e.message.clone(), "error"),
@@ -840,9 +868,9 @@ impl SubagentRunner {
             // misleading "produced no output".
             let thinking = thinking_buf.trim();
             if !thinking.is_empty() {
-                return Err("subagent produced no output (reasoning is not a final result)".to_string());
-
-
+                return Err(
+                    "subagent produced no output (reasoning is not a final result)".to_string(),
+                );
             }
             return Err("subagent produced no output".to_string());
         }
@@ -871,7 +899,17 @@ impl SubagentRunner {
             // the main agent's permitted set somehow contained them.
             let is_control = crate::tools::definitions::end_turn::is_end_turn(id)
                 || id == "ask_user"
-                || matches!(id.as_str(), "create_task_plan" | "get_task_plan" | "update_task" | "complete_task" | "revise_task_plan" | "cancel_task_plan" | "clear_task_plan" | "begin_task_execution")
+                || matches!(
+                    id.as_str(),
+                    "create_task_plan"
+                        | "get_task_plan"
+                        | "update_task"
+                        | "complete_task"
+                        | "revise_task_plan"
+                        | "cancel_task_plan"
+                        | "clear_task_plan"
+                        | "begin_task_execution"
+                )
                 || id == "delegate_to_agent";
             if is_control {
                 continue;
@@ -1042,10 +1080,21 @@ mod tests {
         assert_eq!(statuses[0].status, "queued");
         assert_eq!(statuses[1].status, "running");
         assert!(statuses.len() >= 3, "expected feed events: {:?}", statuses);
-        assert_eq!(statuses.last().unwrap().status, "completed", "last status: {:?}", statuses);
+        assert_eq!(
+            statuses.last().unwrap().status,
+            "completed",
+            "last status: {:?}",
+            statuses
+        );
         // Live feed events: some thinking and some content deltas were emitted.
-        assert!(statuses.iter().any(|s| s.thinking.is_some()), "expected thinking feed events");
-        assert!(statuses.iter().any(|s| s.delta.is_some()), "expected content feed events");
+        assert!(
+            statuses.iter().any(|s| s.thinking.is_some()),
+            "expected thinking feed events"
+        );
+        assert!(
+            statuses.iter().any(|s| s.delta.is_some()),
+            "expected content feed events"
+        );
     }
 
     #[tokio::test]

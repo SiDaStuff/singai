@@ -78,11 +78,17 @@ pub struct TurnBudget {
 
 impl TurnBudget {
     pub fn new(max_calls: usize) -> Self {
-        TurnBudget { max_calls: Some(max_calls), used: 0 }
+        TurnBudget {
+            max_calls: Some(max_calls),
+            used: 0,
+        }
     }
 
     pub fn unlimited() -> Self {
-        TurnBudget { max_calls: None, used: 0 }
+        TurnBudget {
+            max_calls: None,
+            used: 0,
+        }
     }
 
     pub fn available(&self) -> bool {

@@ -22,7 +22,8 @@ use crate::config::Config;
 use crate::errors::ApiError;
 use crate::models::authorize_and_resolve_provider;
 use crate::providers::traits::{
-    wait_for_cancellation, ChatMessage, ChatRequest, ChatRole, ProviderToolCall, StreamEvent, ToolSpec,
+    wait_for_cancellation, ChatMessage, ChatRequest, ChatRole, ProviderToolCall, StreamEvent,
+    ToolSpec,
 };
 use crate::providers::ProviderRegistry;
 use crate::tools::executor::run_tool_call;
@@ -1810,15 +1811,12 @@ fn run_tool_loop(
                                 }
                             }
                             maybe_tool = sub_tool_rx.recv() => {
-                                match maybe_tool {
-                                    Some(payload) => {
-                                        // Forward a subagent's browser-side tool
-                                        // request as SSE so the client executes it
-                                        // and POSTs the result back (same protocol
-                                        // as main-agent local tools).
-                                        yield Ok(Event::default().event("client_tool_request").data(payload));
-                                    }
-                                    None => {}
+                                if let Some(payload) = maybe_tool {
+                                    // Forward a subagent's browser-side tool
+                                    // request as SSE so the client executes it
+                                    // and POSTs the result back (same protocol
+                                    // as main-agent local tools).
+                                    yield Ok(Event::default().event("client_tool_request").data(payload));
                                 }
                             }
                             maybe_res = futs.next() => {
@@ -3059,8 +3057,8 @@ impl Drop for ReservationGuard {
 #[cfg(test)]
 mod tests {
     use super::{
-        could_be_model_warming_up, effort_mode_instruction, format_reset_date,
-        is_model_warming_up, sanitize_provider_error, tool_call_key,
+        could_be_model_warming_up, effort_mode_instruction, format_reset_date, is_model_warming_up,
+        sanitize_provider_error, tool_call_key,
     };
 
     /// Exercise the real Responses adapter AND the turn loop against localhost.
@@ -3263,7 +3261,11 @@ mod tests {
                 { "type": "message", "content": [{ "type": "output_text", "text": "The requested changes and relevant checks are complete." }] }
             ]))],
         ]).await;
-        assert_eq!(requests.len(), 2, "clean endpoint stop must be authoritative: {text}");
+        assert_eq!(
+            requests.len(),
+            2,
+            "clean endpoint stop must be authoritative: {text}"
+        );
         assert!(text.contains("partial set of changes"));
         assert!(!text.contains("The requested changes and relevant checks are complete."));
         assert!(!text.contains("Continuing the work"));
@@ -3280,10 +3282,16 @@ mod tests {
 
     #[tokio::test]
     async fn clean_endpoint_stop_is_authoritative_for_every_effort_and_text_shape() {
-        for answer in ["I'll inspect the project now.", "The value is", "Here is the plan:"] {
-            let (text, requests) = responses_turn(vec![vec![response_complete(serde_json::json!([
-                { "type": "message", "content": [{ "type": "output_text", "text": answer }] }
-            ]))]]).await;
+        for answer in [
+            "I'll inspect the project now.",
+            "The value is",
+            "Here is the plan:",
+        ] {
+            let (text, requests) =
+                responses_turn(vec![vec![response_complete(serde_json::json!([
+                    { "type": "message", "content": [{ "type": "output_text", "text": answer }] }
+                ]))]])
+                .await;
             assert_eq!(requests.len(), 1);
             assert!(text.contains("\"finish_reason\":\"stop\""));
             assert!(!text.contains("Continuing the work"));
@@ -3299,8 +3307,15 @@ mod tests {
             { "type": "message", "content": [{ "type": "output_text", "text": "The requested answer." }] }
         ]));
         let (text, requests) = responses_turn(vec![vec![placeholder], vec![answer]]).await;
-        assert_eq!(requests.len(), 2, "startup placeholder should trigger a retry: {text}");
-        assert!(!text.contains("The model is starting up"), "placeholder leaked to user: {text}");
+        assert_eq!(
+            requests.len(),
+            2,
+            "startup placeholder should trigger a retry: {text}"
+        );
+        assert!(
+            !text.contains("The model is starting up"),
+            "placeholder leaked to user: {text}"
+        );
         assert!(text.contains("The requested answer."));
         assert!(text.contains("event: answer_reset"));
         assert_eq!(text.matches("event: done").count(), 1);
@@ -3308,7 +3323,11 @@ mod tests {
 
     #[tokio::test]
     async fn interruptions_can_continue_beyond_the_old_forty_pass_limit() {
-        let mut replies = vec![vec![serde_json::json!({ "type": "response.output_text.delta", "delta": "part." })]; 42];
+        let mut replies =
+            vec![
+                vec![serde_json::json!({ "type": "response.output_text.delta", "delta": "part." })];
+                42
+            ];
         replies.push(vec![response_complete(serde_json::json!([
             { "type": "message", "content": [{ "type": "output_text", "text": "finished" }] }
         ]))]);
@@ -3334,7 +3353,10 @@ mod tests {
             "Here is the answer to your question about dogs."
         ));
         assert!(!is_model_warming_up(""));
-        assert!(!is_model_warming_up(&format!("{} warming up, please wait", "x".repeat(301))));
+        assert!(!is_model_warming_up(&format!(
+            "{} warming up, please wait",
+            "x".repeat(301)
+        )));
 
         for prefix in [
             "⌛ The model is starting up",
@@ -3589,6 +3611,5 @@ mod tests {
             r#"<｜DSML｜parameter name="path" string="true">src/holdings.ts</｜DSML｜parameter>"#;
         let v4 = super::validate_local_tool_args(&registry, "read_project_file", xml_args).unwrap();
         assert_eq!(v4["path"], "src/holdings.ts");
-
     }
 }

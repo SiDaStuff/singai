@@ -630,7 +630,13 @@ pub async fn upsert(
             .bind(operation_paths.as_deref())
             .bind(chat_protocol.as_deref())
             .bind(input.user_agent.is_some())
-            .bind(input.user_agent.as_deref().map(str::trim).filter(|v| !v.is_empty()))
+            .bind(
+                input
+                    .user_agent
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty()),
+            )
             .bind(key_action)
             .bind(encrypted.as_deref())
             .bind(key_action)

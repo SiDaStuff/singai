@@ -810,7 +810,13 @@ fn password_valid(password: &str) -> bool {
 /// it renders correctly across email clients (Gmail, Outlook, Apple Mail, etc.).
 /// Accepts a title, a short body paragraph, a CTA link + label, and an optional
 /// footer note (expires notice / ignore note).
-fn email_html(title: &str, body: &str, cta_url: &str, cta_label: &str, footer_note: &str) -> String {
+fn email_html(
+    title: &str,
+    body: &str,
+    cta_url: &str,
+    cta_label: &str,
+    footer_note: &str,
+) -> String {
     format!(
         r#"<!DOCTYPE html>
 <html lang="en">

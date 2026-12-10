@@ -5,10 +5,10 @@
 //! (e.g. an isolated Python sandbox, media generation models) are registered but
 //! report "unavailable" at execution time and default to disabled.
 
+pub mod advanced_project_tools;
 pub mod agent_tools;
 pub mod artifact_management;
 pub mod ask_user;
-pub mod advanced_project_tools;
 pub mod calculator;
 pub mod command_review;
 pub mod conversation_search;

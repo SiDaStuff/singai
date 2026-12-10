@@ -12,8 +12,13 @@ use crate::tools::registry::{ToolExecution, ToolRegistry};
 use super::params;
 
 /// Tool IDs for the desktop agent write/exec tools.
-pub const DESKTOP_AGENT_TOOLS: &[&str] =
-    &["create_file", "edit_file", "delete_file", "run_command", "make_dir"];
+pub const DESKTOP_AGENT_TOOLS: &[&str] = &[
+    "create_file",
+    "edit_file",
+    "delete_file",
+    "run_command",
+    "make_dir",
+];
 
 /// Register the desktop agent tools with schemas the model can call.
 pub fn register(reg: &mut ToolRegistry) {

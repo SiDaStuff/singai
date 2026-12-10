@@ -1363,10 +1363,23 @@ impl ResponseToolCallAssembler {
         if text.is_empty() {
             return None;
         }
-        let item_id = event.get("item_id").and_then(|v| v.as_str())
+        let item_id = event
+            .get("item_id")
+            .and_then(|v| v.as_str())
             .map(str::to_string)
-            .unwrap_or_else(|| event.get("output_index").map(ToString::to_string).unwrap_or_default());
-        let key = (item_id, event.get("summary_index").and_then(|v| v.as_u64()).unwrap_or(0));
+            .unwrap_or_else(|| {
+                event
+                    .get("output_index")
+                    .map(ToString::to_string)
+                    .unwrap_or_default()
+            });
+        let key = (
+            item_id,
+            event
+                .get("summary_index")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
+        );
         let previous = self.reasoning_parts.entry(key.clone()).or_default();
         let delta = if snapshot {
             // A final snapshot can supply a missing suffix, never replay the part.
@@ -1377,10 +1390,17 @@ impl ResponseToolCallAssembler {
         if delta.is_empty() {
             return None;
         }
-        let boundary = self.last_reasoning_part.as_ref().is_some_and(|last| last != &key);
+        let boundary = self
+            .last_reasoning_part
+            .as_ref()
+            .is_some_and(|last| last != &key);
         previous.push_str(delta);
         self.last_reasoning_part = Some(key);
-        Some(if boundary { format!("\n\n{delta}") } else { delta.to_string() })
+        Some(if boundary {
+            format!("\n\n{delta}")
+        } else {
+            delta.to_string()
+        })
     }
 
     fn absorb_item(&mut self, item: &serde_json::Value, output_index: usize) {
@@ -1519,7 +1539,9 @@ fn parse_response_data_line(
     if data == b"[DONE]" {
         // Responses requires a semantic terminal event; the transport marker
         // alone does not prove that the response completed.
-        out.push(LineOutcome::Finish(crate::providers::traits::FinishReason::Incomplete));
+        out.push(LineOutcome::Finish(
+            crate::providers::traits::FinishReason::Incomplete,
+        ));
         out.push(LineOutcome::Done);
         return out;
     }
@@ -1588,7 +1610,10 @@ fn parse_response_data_line(
         }
         "response.reasoning_summary_text.delta" | "response.reasoning_summary_text.done" => {
             let snapshot = event_type.ends_with(".done");
-            if let Some(text) = event.get(if snapshot { "text" } else { "delta" }).and_then(|v| v.as_str()) {
+            if let Some(text) = event
+                .get(if snapshot { "text" } else { "delta" })
+                .and_then(|v| v.as_str())
+            {
                 if let Some(delta) = tools.reasoning_text(&event, text, snapshot) {
                     out.push(LineOutcome::Thinking(delta));
                 }
@@ -1630,7 +1655,8 @@ fn parse_response_data_line(
         }
         "response.completed" | "response.incomplete" | "response.done" => {
             let completed = event_type == "response.completed"
-                || (event_type == "response.done" && response.get("status").and_then(|v| v.as_str()) == Some("completed"));
+                || (event_type == "response.done"
+                    && response.get("status").and_then(|v| v.as_str()) == Some("completed"));
             let terminal_reason = if completed {
                 crate::providers::traits::FinishReason::Stop
             } else {
@@ -1769,7 +1795,9 @@ fn parse_data_line(
     let finish_reason = choice
         .and_then(|c| c.get("finish_reason"))
         .and_then(|v| v.as_str());
-    if finish_reason.is_some_and(|reason| !matches!(reason, "stop" | "length" | "tool_calls" | "function_call")) {
+    if finish_reason
+        .is_some_and(|reason| !matches!(reason, "stop" | "length" | "tool_calls" | "function_call"))
+    {
         // Policy/provider failures are errors, not successful stops or endlessly
         // recoverable token truncations (e.g. content_filter).
         out.push(LineOutcome::Error);
@@ -1910,7 +1938,14 @@ fn sanitize_body(body: &str) -> Option<String> {
     // and replaced. This keeps surrounding prose (e.g. "user agent rejected")
     // intact so the admin sees the real reason, not "no detail".
     const SECRET_FIELDS: &[&str] = &[
-        "api_key", "apikey", "api-key", "key", "token", "secret", "password", "authorization",
+        "api_key",
+        "apikey",
+        "api-key",
+        "key",
+        "token",
+        "secret",
+        "password",
+        "authorization",
     ];
     for field in SECRET_FIELDS {
         let mut out = String::with_capacity(redacted.len());
@@ -1967,7 +2002,11 @@ fn sanitize_body(body: &str) -> Option<String> {
             .map(|(i, ch)| i + ch.len_utf8())
             .last()
             .unwrap_or(3);
-        cleaned.push_str(if token_end >= 6 { "<redacted>" } else { &tail[..token_end] });
+        cleaned.push_str(if token_end >= 6 {
+            "<redacted>"
+        } else {
+            &tail[..token_end]
+        });
         rest = &tail[token_end..];
     }
     cleaned.push_str(rest);
@@ -2540,7 +2579,13 @@ mod http_tests {
             br#"data: {"type":"response.completed","response":{"output":[{"id":"fc_item","type":"function_call","call_id":"call_2","name":"calculator","arguments":"{}"}]}}"#,
             &mut input, &mut output, &mut reasoning, &mut cached, &mut tools, &mut saw_text,
         ).events;
-        assert!(call_only_finish.iter().any(|event| matches!(event, LineOutcome::Finish(crate::providers::traits::FinishReason::Stop))), "completed tool-call response is still a completed endpoint response");
+        assert!(
+            call_only_finish.iter().any(|event| matches!(
+                event,
+                LineOutcome::Finish(crate::providers::traits::FinishReason::Stop)
+            )),
+            "completed tool-call response is still a completed endpoint response"
+        );
         assert!(completed
             .iter()
             .any(|event| matches!(event, LineOutcome::Done)));
@@ -2567,8 +2612,20 @@ mod http_tests {
             serde_json::json!({ "type": "response.reasoning_summary_part.done", "item_id": "r1", "summary_index": 1, "part": { "type": "summary_text", "text": "**Capturing command output**" } }),
             serde_json::json!({ "type": "response.reasoning_summary_part.done", "item_id": "r2", "summary_index": 0, "part": { "type": "summary_text", "text": "**Checking the result**" } }),
         ] {
-            for outcome in parse_response_data_line(format!("data: {event}").as_bytes(), &mut input, &mut output, &mut reasoning, &mut cached, &mut tools, &mut saw_text).events {
-                if let LineOutcome::Thinking(text) = outcome { summary.push_str(&text); }
+            for outcome in parse_response_data_line(
+                format!("data: {event}").as_bytes(),
+                &mut input,
+                &mut output,
+                &mut reasoning,
+                &mut cached,
+                &mut tools,
+                &mut saw_text,
+            )
+            .events
+            {
+                if let LineOutcome::Thinking(text) = outcome {
+                    summary.push_str(&text);
+                }
             }
         }
         assert_eq!(summary, "**Preparing frontend review**\n\n**Capturing command output**\n\n**Checking the result**");
@@ -2721,16 +2778,18 @@ mod http_tests {
         let cap = captured.clone();
         let app = Router::new().route(
             "/chat/completions",
-            post(|headers: HeaderMap, body: Json<serde_json::Value>| async move {
-                assert_eq!(body.0["stream"], false);
-                *cap.lock().unwrap() = headers
-                    .get("user-agent")
-                    .and_then(|v| v.to_str().ok())
-                    .map(|s| s.to_string());
-                Json(serde_json::json!({
-                    "choices": [{ "message": { "content": "ok" } }]
-                }))
-            }),
+            post(
+                |headers: HeaderMap, body: Json<serde_json::Value>| async move {
+                    assert_eq!(body.0["stream"], false);
+                    *cap.lock().unwrap() = headers
+                        .get("user-agent")
+                        .and_then(|v| v.to_str().ok())
+                        .map(|s| s.to_string());
+                    Json(serde_json::json!({
+                        "choices": [{ "message": { "content": "ok" } }]
+                    }))
+                },
+            ),
         );
         let base = start_server(app).await;
         let provider = OpenAiCompatProvider::from_endpoint(EndpointConfig {
@@ -2980,50 +3039,88 @@ mod http_tests {
             retry_count: 1,
             ..EndpointConfig::new("test", "test-key", base)
         });
-        let stream = p.stream(sample_request(), watch::channel(false).1).await.unwrap();
-        let events = tokio::time::timeout(Duration::from_secs(2), stream.collect::<Vec<_>>()).await.unwrap();
-        assert!(events.iter().any(|e| matches!(e, Ok(StreamEvent::Delta(s)) if s == "finished with")));
-        assert!(events.iter().any(|e| matches!(e, Ok(StreamEvent::Done { input_tokens: Some(3), output_tokens: Some(2), finish_reason: FinishReason::Stop, .. }))));
+        let stream = p
+            .stream(sample_request(), watch::channel(false).1)
+            .await
+            .unwrap();
+        let events = tokio::time::timeout(Duration::from_secs(2), stream.collect::<Vec<_>>())
+            .await
+            .unwrap();
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, Ok(StreamEvent::Delta(s)) if s == "finished with")));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Ok(StreamEvent::Done {
+                input_tokens: Some(3),
+                output_tokens: Some(2),
+                finish_reason: FinishReason::Stop,
+                ..
+            })
+        )));
         assert!(events.iter().all(|e| e.is_ok()));
     }
 
     #[tokio::test]
     async fn cancellation_releases_a_request_waiting_for_headers() {
         let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
-        let app = Router::new().route("/chat/completions", post(move || {
-            let started_tx = started_tx.clone();
-            async move {
-                let _ = started_tx.send(());
-                std::future::pending::<String>().await
-            }
-        }));
+        let app = Router::new().route(
+            "/chat/completions",
+            post(move || {
+                let started_tx = started_tx.clone();
+                async move {
+                    let _ = started_tx.send(());
+                    std::future::pending::<String>().await
+                }
+            }),
+        );
         let base = start_server(app).await;
         let p = provider(&base);
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let request = tokio::spawn(async move { p.stream(sample_request(), cancel_rx).await });
-        tokio::time::timeout(Duration::from_secs(2), started_rx.recv()).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
         cancel_tx.send(true).unwrap();
-        let result = tokio::time::timeout(Duration::from_secs(2), request).await.unwrap().unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(2), request)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(result.is_err());
     }
 
     #[tokio::test]
     async fn cancellation_releases_a_silent_body_without_claiming_clean_completion() {
         use axum::body::Body;
-        let app = Router::new().route("/chat/completions", post(|| async {
-            let chunks = async_stream::stream! {
-                yield Ok::<_, std::convert::Infallible>(": connected\n\n".to_string());
-                std::future::pending::<()>().await;
-            };
-            ([("content-type", "text/event-stream")], Body::from_stream(chunks))
-        }));
+        let app = Router::new().route(
+            "/chat/completions",
+            post(|| async {
+                let chunks = async_stream::stream! {
+                    yield Ok::<_, std::convert::Infallible>(": connected\n\n".to_string());
+                    std::future::pending::<()>().await;
+                };
+                (
+                    [("content-type", "text/event-stream")],
+                    Body::from_stream(chunks),
+                )
+            }),
+        );
         let base = start_server(app).await;
         let p = provider(&base);
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let stream = p.stream(sample_request(), cancel_rx).await.unwrap();
         cancel_tx.send(true).unwrap();
-        let events = tokio::time::timeout(Duration::from_secs(2), stream.collect::<Vec<_>>()).await.unwrap();
-        assert!(!events.iter().any(|e| matches!(e, Ok(StreamEvent::Done { finish_reason: FinishReason::Stop, .. }))));
+        let events = tokio::time::timeout(Duration::from_secs(2), stream.collect::<Vec<_>>())
+            .await
+            .unwrap();
+        assert!(!events.iter().any(|e| matches!(
+            e,
+            Ok(StreamEvent::Done {
+                finish_reason: FinishReason::Stop,
+                ..
+            })
+        )));
     }
 
     #[tokio::test]
@@ -3107,8 +3204,13 @@ mod http_tests {
         let (tx, rx) = tokio::sync::watch::channel(false);
         tx.send(true).unwrap();
 
-        let result = tokio::time::timeout(Duration::from_secs(2), p.stream(sample_request(), rx)).await.unwrap();
-        assert!(result.is_err(), "cancelled request must not start inference");
+        let result = tokio::time::timeout(Duration::from_secs(2), p.stream(sample_request(), rx))
+            .await
+            .unwrap();
+        assert!(
+            result.is_err(),
+            "cancelled request must not start inference"
+        );
     }
 
     #[tokio::test]

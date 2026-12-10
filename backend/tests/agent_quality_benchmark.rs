@@ -434,7 +434,8 @@ async fn run_infer(
                 metrics.saw_done = true;
                 if let Ok(done) = serde_json::from_str::<serde_json::Value>(&data) {
                     metrics.saw_stop = done["finish_reason"] == "stop";
-                    metrics.provider_passes = done["usage"]["passes"].as_u64().unwrap_or(0) as usize;
+                    metrics.provider_passes =
+                        done["usage"]["passes"].as_u64().unwrap_or(0) as usize;
                 }
             }
         }
@@ -617,7 +618,8 @@ async fn agent_quality_benchmark() {
         .await;
         let passed = m.saw_done
             && m.integrity_ok
-            && (live || (m.verification_stages == 0 && m.output.matches("ULTRA answer:").count() == 1));
+            && (live
+                || (m.verification_stages == 0 && m.output.matches("ULTRA answer:").count() == 1));
         let reason = if passed {
             "Effort turn completed with one intact output stream".into()
         } else {

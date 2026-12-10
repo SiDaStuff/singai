@@ -1801,7 +1801,10 @@ async fn local_tool_bridge_executes_all_tasks_at_low_effort() {
         }
         assert!(saw_done, "task execution must terminate");
         let stalled = prompt.contains("taskstalltest") || prompt.contains("taskcreatestalltest");
-        assert!(!saw_recovery, "task status must never veto an endpoint stop");
+        assert!(
+            !saw_recovery,
+            "task status must never veto an endpoint stop"
+        );
         if stalled {
             let expected = if prompt.contains("taskcreatestalltest") {
                 vec!["create_task_plan"]
@@ -1809,7 +1812,11 @@ async fn local_tool_bridge_executes_all_tasks_at_low_effort() {
                 vec!["create_task_plan", "begin_task_execution"]
             };
             assert_eq!(calls, expected);
-            assert!(plan["tasks"].as_array().unwrap().iter().any(|t| t["status"] != "completed"));
+            assert!(plan["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["status"] != "completed"));
             continue;
         }
         assert_eq!(
@@ -2394,17 +2401,38 @@ async fn stateless_infer_ask_user_awaits_real_answer_without_ending_the_turn() {
         while let Some(end) = buffer.find("\n\n") {
             let frame = buffer[..end].to_string();
             buffer.drain(..end + 2);
-            let event = frame.lines().find_map(|l| l.strip_prefix("event:")).unwrap_or("").trim();
-            let data = frame.lines().filter_map(|l| l.strip_prefix("data:")).map(str::trim_start).collect::<Vec<_>>().join("\n");
+            let event = frame
+                .lines()
+                .find_map(|l| l.strip_prefix("event:"))
+                .unwrap_or("")
+                .trim();
+            let data = frame
+                .lines()
+                .filter_map(|l| l.strip_prefix("data:"))
+                .map(str::trim_start)
+                .collect::<Vec<_>>()
+                .join("\n");
             if event == "ask_user" {
                 assert!(!answered);
                 let question: serde_json::Value = serde_json::from_str(&data).unwrap();
                 assert_eq!(question["pending_id"], question["request_id"]);
-                let active: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM usage_reservations WHERE status = 'active'").fetch_one(&srv.state.db).await.unwrap();
+                let active: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM usage_reservations WHERE status = 'active'",
+                )
+                .fetch_one(&srv.state.db)
+                .await
+                .unwrap();
                 assert_eq!(active, 1, "a question must keep the original turn alive");
-                let (status, _) = srv.json(reqwest::Method::POST, "/api/chat/tool-result", Some(&token), Some(serde_json::json!({
-                    "request_id": question["request_id"], "result": {"answer": "Modern"}
-                }))).await;
+                let (status, _) = srv
+                    .json(
+                        reqwest::Method::POST,
+                        "/api/chat/tool-result",
+                        Some(&token),
+                        Some(serde_json::json!({
+                            "request_id": question["request_id"], "result": {"answer": "Modern"}
+                        })),
+                    )
+                    .await;
                 assert_eq!(status, StatusCode::NO_CONTENT);
                 answered = true;
             }
@@ -2418,11 +2446,22 @@ async fn stateless_infer_ask_user_awaits_real_answer_without_ending_the_turn() {
                 break;
             }
         }
-        if done { break; }
+        if done {
+            break;
+        }
     }
-    assert!(answered && done, "question must resume within the same stream");
-    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages").fetch_one(&srv.state.db).await.unwrap();
-    assert_eq!(rows, 0, "stateless answers must never persist on the backend");
+    assert!(
+        answered && done,
+        "question must resume within the same stream"
+    );
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages")
+        .fetch_one(&srv.state.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        rows, 0,
+        "stateless answers must never persist on the backend"
+    );
 }
 
 /// Recover an output-limit pass instead of leaving a partial answer as the final turn.
@@ -2584,8 +2623,13 @@ async fn clean_short_answer_after_tool_work_is_not_replaced_by_a_forced_nudge() 
 
     assert_eq!(content, "NUDGE INTRO: let me look that up.");
     assert_eq!(done_json["finish_reason"], "stop");
-    assert_eq!(done_json["usage"]["passes"], 2, "tool pass plus model-owned final pass");
-    assert!(!frames.iter().any(|(e, d)| e == "activity" && d == "Continuing the work"));
+    assert_eq!(
+        done_json["usage"]["passes"], 2,
+        "tool pass plus model-owned final pass"
+    );
+    assert!(!frames
+        .iter()
+        .any(|(e, d)| e == "activity" && d == "Continuing the work"));
     assert!(!frames.iter().any(|(e, _)| e == "answer_reset"));
 }
 
@@ -2699,7 +2743,9 @@ async fn thinking_only_clean_stop_does_not_force_another_pass() {
     );
     assert_eq!(done_json["finish_reason"], "stop");
     assert_eq!(done_json["usage"]["passes"], 1);
-    assert!(!frames.iter().any(|(event, data)| event == "activity" && data == "Continuing the work"));
+    assert!(!frames
+        .iter()
+        .any(|(event, data)| event == "activity" && data == "Continuing the work"));
 }
 
 /// ULTRA must still do MORE work than HIGH: the multi-stage pipeline runs extra
@@ -2748,9 +2794,15 @@ async fn ultra_and_high_both_honor_the_endpoint_stop_without_extra_stages() {
     };
     assert_eq!(thinking_passes(&ultra), thinking_passes(&high));
     for frames in [&high, &ultra] {
-        let done: serde_json::Value = serde_json::from_str(&frames.iter().find(|(e, _)| e == "done").unwrap().1).unwrap();
-        assert_eq!(done["usage"]["passes"], 1, "no forced post-completion verification pass");
-        assert!(!frames.iter().any(|(e, d)| e == "activity" && (d.contains("Verifying") || d.contains("Reviewing"))));
+        let done: serde_json::Value =
+            serde_json::from_str(&frames.iter().find(|(e, _)| e == "done").unwrap().1).unwrap();
+        assert_eq!(
+            done["usage"]["passes"], 1,
+            "no forced post-completion verification pass"
+        );
+        assert!(!frames
+            .iter()
+            .any(|(e, d)| e == "activity" && (d.contains("Verifying") || d.contains("Reviewing"))));
     }
 
     // Both still terminate cleanly with a single copy of the answer.
@@ -2802,7 +2854,9 @@ async fn clean_stop_after_tool_work_is_not_vetoed_by_announcement_text() {
     let content = done_json["content"].as_str().unwrap_or("");
     assert!(content.trim_end().ends_with("Generate custom imagery"));
     assert_eq!(done_json["finish_reason"], "stop");
-    assert!(!frames.iter().any(|(e, d)| e == "activity" && d == "Continuing the work"));
+    assert!(!frames
+        .iter()
+        .any(|(e, d)| e == "activity" && d == "Continuing the work"));
 }
 
 /// LOW / MEDIUM / HIGH are unchanged by the ULTRA fix: each still produces one

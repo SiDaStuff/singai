@@ -10,9 +10,9 @@
 use serde_json::Value;
 
 use super::params;
-use crate::tools::schemas::{Param, ParamType};
 use crate::tools::errors::ToolError;
 use crate::tools::registry::{ToolContext, ToolExecution, ToolRegistry};
+use crate::tools::schemas::{Param, ParamType};
 
 pub fn register(reg: &mut ToolRegistry) {
     let mut params = vec![params::string(

@@ -331,7 +331,10 @@ mod tests {
         assert_eq!(schema["required"], serde_json::json!(["task"]));
         assert!(schema["properties"].get("role").is_none());
         assert!(registry
-            .validate("delegate_to_agent", &serde_json::json!({"task": "Audit storage"}))
+            .validate(
+                "delegate_to_agent",
+                &serde_json::json!({"task": "Audit storage"})
+            )
             .is_ok());
     }
 
