@@ -51,10 +51,11 @@ function Screens() {
   if (route === 'privacy') return <PrivacyPage />
   if (route === 'support') return <SupportPage />
   if (route === 'home') return <HomePage />
-  // Password-recovery and email-verification flows are public: the emailed token
-  // authenticates the action, so a signed-out user can complete them.
+  // Password-recovery flows are public: the emailed token authenticates the
+  // action, so a signed-out user can still land here and complete it.
   if (route === 'forgot-password') return <ForgotPasswordPage />
   if (route === 'reset-password') return <ResetPasswordPage />
+  // Email verification is public too (the token itself is the credential).
   if (route === 'verify-email') return <VerifyEmailPage />
 
   // Unauthenticated visitors land on the public HomePage by default;
@@ -82,7 +83,8 @@ function Screens() {
 
   // Email verification is REQUIRED before chat/agent features (the backend
   // enforces this). Show a friendly verify prompt instead of the chat until the
-  // account's email is confirmed. Admins keep their dashboard.
+  // account's email is confirmed. Admins keep their dashboard (they must be able
+  // to manage the system even if their own email is unverified).
   if (!user.email_verified && route !== 'admin') {
     return (
       <>
