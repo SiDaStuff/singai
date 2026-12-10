@@ -242,10 +242,17 @@ fn run_tool_sync(name: &str, args: &serde_json::Value) -> ToolEnvelope {
         },
         "get_project_structure" => crate::tools::get_project_structure()
             .map(|r| serde_json::to_value(r).unwrap_or(serde_json::Value::Null)),
-        "read_project_file_page" => match (args.get("path").and_then(|v| v.as_str()), args.get("start_line"), args.get("end_line")) {
+        "read_project_file_page" => match (
+            args.get("path").and_then(|v| v.as_str()),
+            args.get("start_line"),
+            args.get("end_line"),
+        ) {
             (Some(rel), _, _) => {
                 let start = args.get("start_line").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
-                let end = args.get("end_line").and_then(|v| v.as_u64()).unwrap_or((start.saturating_add(200)) as u64) as usize;
+                let end =
+                    args.get("end_line")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or((start.saturating_add(200)) as u64) as usize;
                 crate::tools::read_project_file_page(rel, start, end)
                     .map(|r| serde_json::to_value(r).unwrap_or(serde_json::Value::Null))
             }
@@ -266,13 +273,16 @@ fn run_tool_sync(name: &str, args: &serde_json::Value) -> ToolEnvelope {
             let query = args.get("query").and_then(|v| v.as_str());
             let in_dir = args.get("in_dir").and_then(|v| v.as_str());
             let glob = args.get("glob").and_then(|v| v.as_str());
-            let max_results = args.get("max_results").and_then(|v| v.as_u64()).map(|v| v as usize);
+            let max_results = args
+                .get("max_results")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize);
             match query {
                 Some(q) => crate::tools::project_find(q, in_dir, glob, max_results)
                     .map(|r| serde_json::to_value(r).unwrap_or(serde_json::Value::Null)),
                 None => Err("missing 'query' argument".to_string()),
             }
-        },
+        }
         "get_project_info" => match scope::root() {
             Ok(root) => {
                 let name = root
@@ -640,7 +650,13 @@ pub async fn run_command(
     macro_rules! execute {
         ($approved_now:expr) => {
             if background.unwrap_or(false) {
-                command_gate_spawn_background(&command, risk.risk_string(), $approved_now, timeout_secs).await
+                command_gate_spawn_background(
+                    &command,
+                    risk.risk_string(),
+                    $approved_now,
+                    timeout_secs,
+                )
+                .await
             } else {
                 run_in_root(&command, risk.risk_string(), $approved_now, timeout_secs).await
             }
@@ -890,9 +906,19 @@ pub async fn mcp_request(
     params: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        // Validate and clone the target server's session Arc out of the manager
+        // lock, then run the RPC WITHOUT holding it: each server serializes on
+        // its own session lock, so a slow call on one server never blocks
+        // another server, status, or config commands.
         let st = app.state::<crate::McpState>();
+        let server_session = {
+            let manager = st.manager.lock().map_err(|_| "MCP manager lock failed")?;
+            manager.begin_request(&server, &method, &params)?
+        };
+        let result = server_session.request(&server, &method, params);
         let mut manager = st.manager.lock().map_err(|_| "MCP manager lock failed")?;
-        manager.request(&server, &method, params)
+        manager.finish_request(&server, &result);
+        result
     })
     .await
     .map_err(|e| e.to_string())?
@@ -962,9 +988,9 @@ pub async fn save_data_file(
     // desktop); keep the wait bounded and cancellable.
     let handle = app.clone();
     let result = tauri::async_runtime::spawn_blocking(move || -> Result<bool, String> {
+        use std::io::Write;
         use tauri_plugin_dialog::DialogExt;
         use tauri_plugin_fs::FsExt;
-        use std::io::Write;
 
         let (tx, rx) = std::sync::mpsc::channel::<Option<FilePath>>();
         let file_name_for_cb = file_name.clone();

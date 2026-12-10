@@ -306,7 +306,7 @@ pub struct TreeLimits {
 /// the explorer share one source of truth).
 impl TreeLimits {
     pub const fn max_read_bytes() -> u64 {
-        40 * 1024
+        512 * 1024
     }
 }
 

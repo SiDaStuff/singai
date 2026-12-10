@@ -189,6 +189,8 @@ export function McpSettings() {
 
     <p className="text-xs text-ink-400">Remote (Streamable HTTP) servers connect <strong>directly from your browser</strong> — their URL and access token stay on this device and never pass through the Sing AI backend. Local (stdio) servers run with your account permissions, outside the project folder boundary.</p>
 
+    <p className="text-xs text-ink-400">Tip: the request timeout is <code className="rounded bg-surface-2 px-1">timeout_secs</code> in <code className="rounded bg-surface-2 px-1">mcp_servers.json</code> (default 30s, max 120). Slow tool servers — game-engine bridges like Unity MCP or Blender MCP, which render, compile or wait for play mode — should use <strong>120</strong>, or long calls will be reported as timeouts.</p>
+
     {/* Existing servers */}
     {status?.servers && status.servers.length > 0 && (
       <ul className="space-y-2">

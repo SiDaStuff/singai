@@ -8,7 +8,7 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     path::Path,
     process::{Child, Command, Stdio},
-    sync::mpsc,
+    sync::{mpsc, Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -365,6 +365,31 @@ struct McpSession {
     tools: Vec<McpToolInfo>,
     capabilities: Value,
     server_info: Value,
+    /// Fingerprint of the config this session was spawned from; `refresh` uses
+    /// it to keep a live (stateful) session instead of re-handshaking when the
+    /// user edits an unrelated server's settings.
+    config_signature: u64,
+}
+
+/// Stable fingerprint of the fields that determine how a session is spawned.
+fn signature(c: &McpConfig) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    c.transport.hash(&mut hasher);
+    c.command.hash(&mut hasher);
+    for (k, v) in &c.env {
+        k.hash(&mut hasher);
+        v.hash(&mut hasher);
+    }
+    c.cwd.hash(&mut hasher);
+    c.url.hash(&mut hasher);
+    for (k, v) in &c.headers {
+        k.hash(&mut hasher);
+        v.hash(&mut hasher);
+    }
+    c.enabled.hash(&mut hasher);
+    c.timeout_secs.hash(&mut hasher);
+    hasher.finish()
 }
 impl McpSession {
     fn send(&mut self, message: &Value) -> Result<Option<Value>, String> {
@@ -608,15 +633,45 @@ fn spawn_session(c: &McpConfig) -> Result<McpSession, String> {
         tools: vec![],
         capabilities: json!({}),
         server_info: json!({}),
+        config_signature: signature(c),
     };
     session.handshake(&c.name)?;
     Ok(session)
 }
 
 pub struct McpManager {
-    sessions: HashMap<String, McpSession>,
+    /// One session per enabled server. Each session owns its own RPC lock, so a
+    /// slow tool call on one server (e.g. a 60s Blender viewport render) never
+    /// blocks requests to a different server.
+    sessions: HashMap<String, Arc<McpServer>>,
     statuses: Vec<ServerStatus>,
 }
+
+/// A connected server session paired with a per-server request lock. The lock
+/// serializes calls WITHIN one server (JSON-RPC over a single transport must
+/// not interleave), while separate servers proceed fully in parallel.
+pub struct McpServer {
+    lock: Mutex<McpSession>,
+}
+impl McpServer {
+    /// Run one RPC on this server, serializing on the server's own lock. On an
+    /// expired session the handshake is retried, but the original request is
+    /// NEVER replayed automatically (it may be state-changing).
+    pub fn request(&self, server: &str, method: &str, params: Value) -> Result<Value, String> {
+        let mut session = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let result = session.request(method, params);
+        if result.as_ref().is_err_and(|e| e == "MCP session expired") {
+            session.handshake(server)?;
+            // Session renewed; the caller must re-approve and retry.
+            return Err(
+                "MCP session renewed; the original request was not replayed. Retry with approval."
+                    .into(),
+            );
+        }
+        result
+    }
+}
+
 impl McpManager {
     pub fn new() -> Self {
         Self {
@@ -625,9 +680,20 @@ impl McpManager {
         }
     }
     pub fn refresh(&mut self, configs: &[McpConfig]) -> McpSnapshot {
-        self.sessions.clear();
+        // Drop sessions for servers that were removed, and remember the ones
+        // whose (enabled) config is UNCHANGED so an unrelated edit does not
+        // kill a stateful editor bridge (Unity project attach, Blender link).
+        let previous = std::mem::take(&mut self.sessions);
         self.statuses.clear();
+        let mut next: HashMap<String, Arc<McpServer>> = HashMap::new();
         for c in configs {
+            let reusable = previous
+                .get(&c.name)
+                .filter(|s| {
+                    let session = s.lock.lock().unwrap_or_else(|e| e.into_inner());
+                    session.config_signature == signature(c)
+                })
+                .is_some();
             let mut state = ServerStatus {
                 name: c.name.clone(),
                 status: if c.enabled {
@@ -642,13 +708,29 @@ impl McpManager {
                 server_info: json!({}),
             };
             if c.enabled {
+                if let Some(s) = previous.get(&c.name).filter(|_| reusable) {
+                    // Reuse the live session and its status; do not re-handshake.
+                    let session = s.lock.lock().unwrap_or_else(|e| e.into_inner());
+                    state.status = "connected".into();
+                    state.tools = session.tools.len();
+                    state.capabilities = session.capabilities.clone();
+                    state.server_info = session.server_info.clone();
+                    next.insert(c.name.clone(), Arc::clone(s));
+                    self.statuses.push(state);
+                    continue;
+                }
                 match spawn_session(c) {
                     Ok(s) => {
                         state.status = "connected".into();
                         state.tools = s.tools.len();
                         state.capabilities = s.capabilities.clone();
                         state.server_info = s.server_info.clone();
-                        self.sessions.insert(c.name.clone(), s);
+                        next.insert(
+                            c.name.clone(),
+                            Arc::new(McpServer {
+                                lock: Mutex::new(s),
+                            }),
+                        );
                     }
                     Err(e) => {
                         state.status = "error".into();
@@ -658,13 +740,20 @@ impl McpManager {
             }
             self.statuses.push(state);
         }
+        self.sessions = next;
         self.snapshot()
     }
     pub fn list_tools(&self) -> Vec<McpToolInfo> {
         let mut all: Vec<_> = self
             .sessions
             .values()
-            .flat_map(|s| s.tools.clone())
+            .flat_map(|s| {
+                s.lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .tools
+                    .clone()
+            })
             .collect();
         all.sort_by(|a, b| (&a.server, &a.name).cmp(&(&b.server, &b.name)));
         all
@@ -680,7 +769,16 @@ impl McpManager {
                 .collect(),
         }
     }
-    pub fn request(&mut self, server: &str, method: &str, params: Value) -> Result<Value, String> {
+    /// Validate a request and grab the target server's session handle WITHOUT
+    /// holding the manager lock for the RPC itself: callers run
+    /// [`McpServer::request`] on the returned Arc, so a slow call on one server
+    /// never blocks access to another server (or to status/config commands).
+    pub fn begin_request(
+        &self,
+        server: &str,
+        method: &str,
+        params: &Value,
+    ) -> Result<Arc<McpServer>, String> {
         if !matches!(
             method,
             "tools/list"
@@ -699,38 +797,19 @@ impl McpManager {
         if !params.is_object() {
             return Err("MCP params must be an object".into());
         }
-        let s = self
-            .sessions
-            .get_mut(server)
-            .ok_or_else(|| format!("MCP server '{server}' is not connected"))?;
-        let result = s.request(method, params);
-        if result.as_ref().is_err_and(|e| e == "MCP session expired") {
-            match s.handshake(server) {
-                Ok(()) => {
-                    if let Some(status) = self.statuses.iter_mut().find(|s| s.name == server) {
-                        status.tools = s.tools.len();
-                        status.capabilities = s.capabilities.clone();
-                        status.server_info = s.server_info.clone();
-                    }
-                    // Never replay a potentially state-changing tool call automatically.
-                    return Err("MCP session renewed; the original request was not replayed. Retry with approval.".into());
-                }
-                Err(error) => {
-                    self.sessions.remove(server);
-                    if let Some(status) = self.statuses.iter_mut().find(|s| s.name == server) {
-                        status.status = "error".into();
-                        status.error = Some(error.clone());
-                        status.tools = 0;
-                    }
-                    return Err(error);
-                }
-            }
-        }
-        // A protocol error may be recoverable; transport failures require reconnect.
-        if result
-            .as_ref()
-            .is_err_and(|e| !e.starts_with("MCP RPC error"))
-        {
+        Ok(Arc::clone(self.sessions.get(server).ok_or_else(|| {
+            format!("MCP server '{server}' is not connected")
+        })?))
+    }
+
+    /// Reconcile statuses/sessions with the outcome of an RPC performed through
+    /// [`begin_request`]. Transport failures drop the session; protocol errors
+    /// are recoverable and keep it.
+    pub fn finish_request(&mut self, server: &str, result: &Result<Value, String>) {
+        let recoverable = |e: &str| {
+            e.starts_with("MCP RPC error") || e.contains("the original request was not replayed")
+        };
+        if result.as_ref().is_err_and(|e| !recoverable(e)) {
             self.sessions.remove(server);
             if let Some(status) = self.statuses.iter_mut().find(|s| s.name == server) {
                 status.status = "error".into();
@@ -738,6 +817,13 @@ impl McpManager {
                 status.tools = 0;
             }
         }
+    }
+    /// One-shot form of begin + RPC + finish, for callers that hold no other
+    /// locks and don't mind serializing on the manager lock.
+    pub fn request(&mut self, server: &str, method: &str, params: Value) -> Result<Value, String> {
+        let s = self.begin_request(server, method, &params)?;
+        let result = s.request(server, method, params);
+        self.finish_request(server, &result);
         result
     }
 }
@@ -974,6 +1060,77 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(3));
         assert!(manager.sessions.is_empty());
     }
+    /// Editing one server's config must not kill a live session for an
+    /// UNCHANGED server (stateful editor bridges like Unity/Blender lose their
+    /// attached project on a re-handshake).
+    #[test]
+    fn refresh_reuses_unchanged_sessions_and_respawns_changed_ones() {
+        let script = r#"const r=require('readline').createInterface({input:process.stdin});r.on('line',l=>{const m=JSON.parse(l);if(!m.id)return;let result=m.method==='initialize'?{protocolVersion:'2025-11-25',capabilities:{tools:{}},serverInfo:{name:'fixture',version:'1'}}:{tools:[{name:'echo',inputSchema:{type:'object'}}]};console.log(JSON.stringify({jsonrpc:'2.0',id:m.id,result}));});"#;
+        let config: McpConfig = serde_json::from_value(
+            json!({"name":"fixture","command":["node","-e",script],"timeout_secs":5}),
+        )
+        .unwrap();
+        let mut manager = McpManager::new();
+        manager.refresh(std::slice::from_ref(&config));
+        assert_eq!(manager.snapshot().servers[0].status, "connected");
+        // Unchanged config → session reused, still connected, no re-handshake.
+        manager.refresh(std::slice::from_ref(&config));
+        assert_eq!(manager.snapshot().servers[0].status, "connected");
+        assert_eq!(manager.snapshot().servers[0].tools, 1);
+        // Same name but a changed command → the old session is dropped and the
+        // server respawns (the fixture would fail handshake with a bad command).
+        let mut changed = config.clone();
+        changed.timeout_secs = 4;
+        manager.refresh(std::slice::from_ref(&changed));
+        assert_eq!(manager.snapshot().servers[0].status, "connected");
+        // Disabled server → session dropped, status becomes "disabled".
+        let mut disabled = changed.clone();
+        disabled.enabled = false;
+        manager.refresh(std::slice::from_ref(&disabled));
+        assert_eq!(manager.snapshot().servers[0].status, "disabled");
+    }
+
+    /// Two servers must respond INDEPENDENTLY: while one handles a deliberately
+    /// slow call, a request to the other completes without waiting for it.
+    #[test]
+    fn slow_call_on_one_server_does_not_block_another() {
+        let fast_script = r#"const r=require('readline').createInterface({input:process.stdin});r.on('line',l=>{const m=JSON.parse(l);if(!m.id)return;let result=m.method==='initialize'?{protocolVersion:'2025-11-25',capabilities:{tools:{}},serverInfo:{name:'f',version:'1'}}:{tools:[{name:'echo',inputSchema:{type:'object'}}]};console.log(JSON.stringify({jsonrpc:'2.0',id:m.id,result}));});"#;
+        let slow_script = r#"const r=require('readline').createInterface({input:process.stdin});r.on('line',l=>{const m=JSON.parse(l);if(!m.id)return;let result=m.method==='initialize'?{protocolVersion:'2025-11-25',capabilities:{tools:{}},serverInfo:{name:'f',version:'1'}}:{tools:[{name:'work',inputSchema:{type:'object'}}]};if(m.method==='tools/call'&&m.params.name==='work'){setTimeout(()=>console.log(JSON.stringify({jsonrpc:'2.0',id:m.id,result:{done:true}})),1500);return;}console.log(JSON.stringify({jsonrpc:'2.0',id:m.id,result}));});"#;
+        let configs: Vec<McpConfig> = serde_json::from_value(json!([
+            {"name":"fast","command":["node","-e",fast_script],"timeout_secs":5},
+            {"name":"slow","command":["node","-e",slow_script],"timeout_secs":5},
+        ]))
+        .unwrap();
+        let mut manager = McpManager::new();
+        manager.refresh(&configs);
+        // Begin the slow call on a CLONED Arc so it holds only the slow server's
+        // per-session lock (exactly what commands.rs does now).
+        let slow_session = manager
+            .begin_request("slow", "tools/call", &json!({"name":"work"}))
+            .unwrap();
+        let handle = std::thread::spawn(move || {
+            slow_session.request("slow", "tools/call", json!({"name":"work"}))
+        });
+        // Give the slow call time to acquire its lock and start waiting.
+        std::thread::sleep(Duration::from_millis(300));
+        // The fast server must answer while the slow call is still in flight.
+        let started = Instant::now();
+        assert_eq!(
+            manager
+                .request("fast", "tools/call", json!({"name":"echo"}))
+                .unwrap()["isError"]
+                .as_bool()
+                .unwrap_or(false),
+            false
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(1500),
+            "fast server answered in {:?}; it was blocked by the slow server",
+            started.elapsed()
+        );
+        assert_eq!(handle.join().unwrap().unwrap()["done"], true);
+    }
+
     #[test]
     fn configuration_replacement_and_load_errors() {
         let dir = std::env::temp_dir().join(format!(

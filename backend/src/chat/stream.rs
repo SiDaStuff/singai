@@ -2363,6 +2363,8 @@ fn run_tool_loop(
             // Provider-reported reasoning-token count for the last pass that
             // reported one (content-free metadata; never the reasoning itself).
             "reasoning_tokens": reasoning_tokens,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
             // Model-weighted usage summary for this turn. `credits` is a decimal
             // convenience value; `micro_credits` is the exact stored integer.
             "usage": {

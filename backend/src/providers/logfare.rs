@@ -344,6 +344,9 @@ impl OpenAiCompatProvider {
             "messages": messages,
             "stream": stream,
         });
+        if stream {
+            body["stream_options"] = serde_json::json!({ "include_usage": true });
+        }
         if let Some(tools) = &request.tools {
             if !tools.is_empty() {
                 if let Some(obj) = body.as_object_mut() {
@@ -774,6 +777,9 @@ fn stream_openai_events(
         // received, so an EOF without the `[DONE]` marker is still a clean finish
         // and is NOT mislabelled as incomplete.
         let mut terminal_completed = false;
+        // Chat Completions sends usage AFTER finish_reason, often in a separate
+        // network chunk. Allow a bounded drain for relays that never send [DONE].
+        let mut usage_deadline = None;
         let mut tool_assembler = ToolCallAssembler::default();
         let mut response_tool_assembler = ResponseToolCallAssembler::default();
         let mut dsml_filter = DsmlContentFilter::default();
@@ -790,6 +796,12 @@ fn stream_openai_events(
             let next = tokio::select! {
                 biased;
                 _ = wait_for_cancellation(&mut cancellation) => break,
+                _ = async {
+                    match usage_deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => break,
                 c = byte_stream.next() => c,
             };
 
@@ -916,11 +928,13 @@ fn stream_openai_events(
                 }
             }
 
-            // A semantic endpoint terminal is enough. Preserve all complete
-            // events (including usage) in this chunk, but never await another
-            // read/heartbeat after finish_reason or response.completed.
-            if eof || terminal_completed {
+            // Responses carries usage in its semantic terminal event. Chat
+            // Completions may send a separate choices:[] usage chunk afterwards.
+            if eof || (terminal_completed && (protocol == ChatProtocol::Responses || input_tokens.is_some())) {
                 break;
+            }
+            if terminal_completed && usage_deadline.is_none() {
+                usage_deadline = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(2));
             }
         }
 
@@ -3059,6 +3073,27 @@ mod http_tests {
             })
         )));
         assert!(events.iter().all(|e| e.is_ok()));
+    }
+
+    #[tokio::test]
+    async fn usage_after_finish_in_a_separate_chunk_is_preserved() {
+        use axum::body::Body;
+        let app = Router::new().route("/chat/completions", post(|Json(body): Json<serde_json::Value>| async move {
+            assert_eq!(body.pointer("/stream_options/include_usage"), Some(&serde_json::json!(true)));
+            let chunks = async_stream::stream! {
+                yield Ok::<_, std::convert::Infallible>("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                yield Ok("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1234,\"completion_tokens\":8}}\n\n");
+                std::future::pending::<()>().await;
+            };
+            ([("content-type", "text/event-stream")], Body::from_stream(chunks))
+        }));
+        let base = start_server(app).await;
+        let events = provider(&base).stream(sample_request(), watch::channel(false).1)
+            .await.unwrap().collect::<Vec<_>>().await;
+        assert!(events.iter().any(|e| matches!(e, Ok(StreamEvent::Done {
+            input_tokens: Some(1234), output_tokens: Some(8), finish_reason: FinishReason::Stop, ..
+        }))));
     }
 
     #[tokio::test]

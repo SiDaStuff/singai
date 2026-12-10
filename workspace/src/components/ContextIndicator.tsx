@@ -33,7 +33,7 @@ export function ContextIndicator({ data }: { data: ContextIndicatorData | null }
     <div className="relative select-none">
       <button
         onClick={() => setOpen((o) => !o)}
-        title="Context usage (approximate)"
+        title={data.approximate ? 'Context usage (estimated)' : 'Context usage (last provider report)'}
         className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${color} hover:bg-surface-2`}
       >
         <Cpu size={12} />
@@ -42,7 +42,7 @@ export function ContextIndicator({ data }: { data: ContextIndicatorData | null }
       </button>
       {open && (
         <div className="absolute bottom-full right-0 z-30 mb-2 w-56 rounded-xl border border-surface-3 bg-surface-1 p-3 text-[12px] shadow-lg">
-          <div className="mb-1 flex justify-between"><span className="text-ink-500">Estimated input</span><span className="font-mono text-ink-800">{fmt(data.used)} tok</span></div>
+          <div className="mb-1 flex justify-between"><span className="text-ink-500">{data.approximate ? 'Estimated input' : 'Last prompt input'}</span><span className="font-mono text-ink-800">{fmt(data.used)} tok</span></div>
           <div className="mb-1 flex justify-between"><span className="text-ink-500">Model capacity</span><span className="font-mono text-ink-800">{data.unknown ? 'unknown' : fmt(data.capacity) + ' tok'}</span></div>
           <div className="mb-1 flex justify-between"><span className="text-ink-500">Output reserved</span><span className="font-mono text-ink-800">{fmt(data.reservedOutput)} tok</span></div>
           <div className="mb-1 flex justify-between"><span className="text-ink-500">Older content</span><span className="text-ink-800">{data.summarized ? 'summarized' : 'full history'}</span></div>

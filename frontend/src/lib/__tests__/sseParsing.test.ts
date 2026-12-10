@@ -157,6 +157,16 @@ describe('SSE frame parsing — exact text reconstruction', () => {
     expect(cc.all).toBe('hi')
   })
 
+  it('preserves provider token counters including explicit zero', async () => {
+    mockStream('event: done\ndata: {"status":"success","input_tokens":1234,"output_tokens":0}\n\n', () => Infinity)
+    const events: { input_tokens?: number; output_tokens?: number }[] = []
+    inferChat('c', 'auto', 'hi', [], (u) => { if (u.type === 'done') events.push(u) }, () => {})
+    await flush()
+    expect(events).toHaveLength(1)
+    expect(events[0].input_tokens).toBe(1234)
+    expect(events[0].output_tokens).toBe(0)
+  })
+
   it('surfaces a terminal error event with its message (never a silent failure)', async () => {
     // A provider failure / insufficient-credit stop arrives as `event: error` with
     // a JSON payload. The UI must receive the human-readable message so it can

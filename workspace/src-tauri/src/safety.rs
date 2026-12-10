@@ -220,7 +220,9 @@ pub fn classify(command: &str) -> Risk {
     // Pipe-to-shell (download-and-execute) is remote code execution. Check the
     // WHOLE command before segmentation, because splitting on `|` would separate
     // `curl …` from `sh` and lose the pattern.
-    if (normalized.contains("curl ") || normalized.contains("wget ") || normalized.contains("invoke-webrequest"))
+    if (normalized.contains("curl ")
+        || normalized.contains("wget ")
+        || normalized.contains("invoke-webrequest"))
         && (normalized.contains("| sh")
             || normalized.contains("| bash")
             || normalized.contains("|sh")
@@ -449,7 +451,7 @@ mod tests {
             "cargo build",
             "npm run test",
             "git status",
-            "npm install x", // Elevated → runs (reviewer decides, no prompt)
+            "npm install x",  // Elevated → runs (reviewer decides, no prompt)
             "find . -delete", // Elevated (project-local) → runs; reviewer decides
         ] {
             assert!(

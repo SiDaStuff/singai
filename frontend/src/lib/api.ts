@@ -940,6 +940,9 @@ export interface StreamUpdate {
   /** Provider-reported reasoning (thinking) token count, when it reports one.
    *  Content-free metadata — proves whether an effort level actually reasoned. */
   reasoning_tokens?: number
+  /** Provider-reported counters for the last inference pass. */
+  input_tokens?: number
+  output_tokens?: number
   /** Tool activity event payload (name + lifecycle status). */
   tool?: ToolActivity
   /** A generated/edited image (data URL or url) produced by an image tool. */
@@ -1495,7 +1498,7 @@ function handleFrame(frame: string, onEvent: (u: StreamUpdate) => void): boolean
     try {
       const parsed = JSON.parse(payload)
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || typeof parsed.status !== 'string') throw new Error('Invalid completion event')
-      onEvent({ type: 'done', status: parsed.status, message_id: parsed.message_id, content: parsed.content, finish_reason: parsed.finish_reason, reasoning_tokens: parsed.reasoning_tokens ?? undefined, reason: parsed.reason ?? undefined })
+      onEvent({ type: 'done', status: parsed.status, message_id: parsed.message_id, content: parsed.content, finish_reason: parsed.finish_reason, reasoning_tokens: parsed.reasoning_tokens ?? undefined, input_tokens: parsed.input_tokens ?? undefined, output_tokens: parsed.output_tokens ?? undefined, reason: parsed.reason ?? undefined })
     } catch {
       onEvent({ type: 'error', status: 'stream_error', message: 'The completion event was invalid. Your partial answer is preserved.' })
     }

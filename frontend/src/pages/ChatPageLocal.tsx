@@ -595,13 +595,15 @@ export function ChatPageLocal() {
       try {
         const build = await buildContextForTurn(accountId, activeId, '', selectedModel, { keepRecentWindow: 14 })
         const est = indicatorEstimate(build)
+        const stored = await msgStore.listMessages(accountId, activeId)
+        const reported = [...stored].reverse().find((m) => m.role === 'assistant' && m.inputTokens != null && m.model === model)
         setContextInfo({
-          used: est.used,
+          used: reported?.inputTokens ?? est.used,
           capacity: est.capacity,
           reservedOutput: est.reservedOutput,
           unknown: est.capacity === 0,
           summarized: !!build.summary,
-          approximate: !est.exact,
+          approximate: reported == null,
         })
       } catch {
         /* storage unavailable in private mode — leave the indicator as-is */
@@ -1740,6 +1742,9 @@ export function ChatPageLocal() {
           // Only protocol metadata can mark output interrupted. Neither wording
           // nor task state may veto the endpoint's clean stop or rewrite its text.
           const deliveredText = finalContent
+          if (u.input_tokens != null) {
+            setContextInfo((prev) => prev ? { ...prev, used: u.input_tokens!, approximate: false } : prev)
+          }
           const interruptedReason = interruptionReason(u.finish_reason)
           if (trace) {
             trace.finalStatus = String(u.status ?? 'success')
@@ -1782,6 +1787,9 @@ export function ChatPageLocal() {
                 conversationId: convId,
                 role: 'assistant',
                 content: deliveredText,
+                model,
+                inputTokens: u.input_tokens,
+                outputTokens: u.output_tokens,
                 createdAt: Date.now(),
                 generation: {
                   pending: false,

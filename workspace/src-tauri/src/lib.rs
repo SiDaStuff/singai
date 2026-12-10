@@ -82,7 +82,9 @@ pub fn run() {
             if let Ok(dir) = app.path().app_config_dir() {
                 match mcp::load_config(Some(&dir)) {
                     Ok(configs) => {
-                        if let Ok(mut guard) = app.state::<McpState>().config.lock() { *guard = configs; }
+                        if let Ok(mut guard) = app.state::<McpState>().config.lock() {
+                            *guard = configs;
+                        }
                     }
                     Err(error) => eprintln!("{error}"),
                 }
