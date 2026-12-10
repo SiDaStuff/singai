@@ -65,6 +65,18 @@ jobs:
             runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             bundles: deb,appimage
+          # --- macOS (both Apple Silicon and Intel; native mac runners) ---
+          # Unsigned builds: users must right-click → Open on first launch (or
+          # `xattr -cr /Applications/Workspace.app`) unless the release adds
+          # Apple Developer ID signing + notarization secrets.
+          - platform: macos-arm64
+            runner: macos-14
+            target: aarch64-apple-darwin
+            bundles: dmg,app
+          - platform: macos-x64
+            runner: macos-13
+            target: x86_64-apple-darwin
+            bundles: dmg,app
           # --- Windows (all three MSVC arches, native windows runner) ---
           - platform: windows-x64
             runner: windows-latest
@@ -202,6 +214,47 @@ jobs:
         if: runner.os == 'Linux'
         run: npm run tauri -- build --ci --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} --config tauri.override.json
 
+      - name: Build production installers (macOS)
+        if: runner.os == 'MacOS'
+        run: npm run tauri -- build --ci --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} --config tauri.override.json
+
+      - name: Collect versioned macOS installers
+        if: runner.os == 'MacOS'
+        shell: bash
+        run: |
+          mkdir -p "${{ runner.temp }}/dist"
+          VER="${{ steps.version.outputs.version }}"
+          # Map the matrix target to a clean architecture suffix.
+          case "${{ matrix.target }}" in
+            aarch64-apple-darwin) ARCH="arm64" ;;
+            x86_64-apple-darwin)  ARCH="x64" ;;
+            *) echo "Unknown target ${{ matrix.target }}" >&2; exit 1 ;;
+          esac
+          # With `--target <triple>`, Cargo writes bundles under
+          # target/<triple>/release/bundle. Collect BOTH the .dmg (drag-to-install
+          # disk image) and the raw .app (zip-free bundle) as separate files.
+          BUNDLE="src-tauri/target/${{ matrix.target }}/release/bundle"
+          found=0
+          for f in "$BUNDLE"/dmg/*.dmg; do
+            [ -e "$f" ] || continue
+            cp "$f" "${{ runner.temp }}/dist/Workspace-${VER}-macos-${ARCH}.dmg"
+            found=1
+          done
+          # The raw .app lives at bundle/macos/*.app; zip it so it survives as a
+          # single file (macOS apps are directories — GitHub Releases needs one
+          # file per asset, and zipping preserves the executable bit and symlink).
+          if ls "$BUNDLE"/macos/*.app >/dev/null 2>&1; then
+            APP_NAME=$(ls "$BUNDLE"/macos/ | grep '\.app$' | head -1)
+            ditto -c -k --keepParent "$BUNDLE/macos/$APP_NAME" \
+              "${{ runner.temp }}/dist/Workspace-${VER}-macos-${ARCH}.app.zip"
+            found=1
+          fi
+          if [ "$found" -eq 0 ]; then
+            echo "No macOS installers found under $BUNDLE — listing target tree:" >&2
+            find src-tauri/target -maxdepth 4 -type d -name bundle 2>/dev/null >&2 || true
+            exit 1
+          fi
+
       - name: Collect versioned Linux installers
         if: runner.os == 'Linux'
         shell: bash
@@ -272,6 +325,15 @@ jobs:
 
       - name: Upload Windows installer
         if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: workspace-${{ matrix.platform }}-installers
+          path: ${{ runner.temp }}/dist/*
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Upload macOS installers
+        if: runner.os == 'MacOS'
         uses: actions/upload-artifact@v4
         with:
           name: workspace-${{ matrix.platform }}-installers
@@ -609,9 +671,4 @@ jobs:
           draft: false
           prerelease: false
           files: |
-            release/*.exe
-            release/*.deb
-            release/*.AppImage
-            release/*.apk
-            release/*.aab
-          fail_on_unmatched_files: false
+            release/*
