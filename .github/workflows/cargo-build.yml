@@ -70,11 +70,11 @@ jobs:
           # `xattr -cr /Applications/Workspace.app`) unless the release adds
           # Apple Developer ID signing + notarization secrets.
           - platform: macos-arm64
-            runner: macos-14
+            runner: macos-15
             target: aarch64-apple-darwin
             bundles: dmg,app
           - platform: macos-x64
-            runner: macos-13
+            runner: macos-15-intel
             target: x86_64-apple-darwin
             bundles: dmg,app
           # --- Windows (all three MSVC arches, native windows runner) ---
