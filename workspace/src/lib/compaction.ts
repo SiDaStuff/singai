@@ -16,12 +16,11 @@ export interface CompactionResult {
 }
 
 const SUMMARY_PROMPT =
-  'You are compacting a long conversation for later continuation. Produce a DETAILED ' +
-  'structured summary that preserves: important facts, user preferences, project ' +
-  'details, technical decisions, relevant code and identifiers, dates and numbers, ' +
-  'unresolved tasks, important user instructions, relevant tool results, sources and ' +
-  'citations, and references to local image/media IDs. Do not omit constraints needed ' +
-  'to continue the task. Reply with ONLY the summary text.'
+  'You are compacting a long conversation for later continuation. Reply with ONLY a structured handoff using exactly these headings, ' +
+  'each filled from the conversation (write "none recorded" when a heading has no content):\n' +
+  '## Goal\n## Constraints and user instructions\n## Decisions taken\n## Changed files and identifiers\n' +
+  '## Checks run and their results\n## Unresolved failures and next actions\n## Facts, preferences, dates, numbers, sources and local media IDs\n' +
+  'Preserve relevant code and citations verbatim where needed. Do not invent facts.'
 
 const MAX_ATTEMPTS = 2
 const activeCompactions = new Set<string>()

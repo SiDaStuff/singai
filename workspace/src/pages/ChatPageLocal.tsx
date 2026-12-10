@@ -2754,10 +2754,13 @@ export function ChatPageLocal() {
         )}
         <Suspense fallback={<span role="status" className="sr-only">Loading panel…</span>}>
           {showProject && (
+            <aside className="fixed inset-y-0 right-0 z-40 hidden w-[min(760px,58vw)] lg:block" aria-label="Project explorer">
             <WorkspaceExplorer
+              embedded
               onClose={() => setShowProject(false)}
               onProjectChanged={(ws) => void applyProjectFolderToChat(ws)}
             />
+            </aside>
           )}
         </Suspense>
       </main>

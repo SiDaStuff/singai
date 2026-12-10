@@ -397,11 +397,17 @@ pub async fn edit_file(
     if let Some(run) = review_run {
         let change = crate::edit_review::mutate(scope::root()?, path.clone(), run, |before| {
             let current = before.ok_or("file does not exist")?;
-            if current.matches(&search).count() != 1 {
+            let count = current.matches(&search).count();
+            if count == 0 {
                 return Err(
-                    "search must occur exactly once; copy the exact text from read_project_file"
+                    "the search text does not appear in the file. Copy it EXACTLY (including indentation and line breaks) from read_project_file; whitespace must match character-for-character."
                         .into(),
                 );
+            }
+            if count > 1 {
+                return Err(format!(
+                    "the search text occurs {count} times in {rel} — it must occur exactly once; include more surrounding lines to make it unique"
+                ));
             }
             Ok(Some(current.replacen(&search, &replace, 1)))
         })?;

@@ -2,7 +2,7 @@
   "name": "Sing AI",
   "description": "A private, multi-model chat app by Sing Developments. One assistant, many capabilities — questions, file analysis, code, image generation, and multi-step tasks.",
   "homepage": "https://singai.singdevelopments.com",
-  "resources": [
+  "entries": [
     {
       "name": "LLM guidance",
       "type": "text/plain",

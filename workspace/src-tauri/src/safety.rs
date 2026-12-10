@@ -356,18 +356,13 @@ pub fn gate(mode: crate::agent_mode::AgentMode, command: &str) -> Decision {
         Risk::Dangerous => Decision::Refuse(format!(
             "this command is classified as destructive, secret-accessing, or unsafe and is blocked by the safety checker: {command}"
         )),
-        // Auto/YOLO: the model is expected to consult the command-safety reviewer
-        // subagent (review_command_safety) BEFORE running. So in Auto mode a
-        // non-dangerous command runs WITHOUT a user prompt — the reviewer decides,
-        // the user is not interrupted. Ask mode still requires approval for
-        // everything.
-        Risk::Elevated | Risk::Safe if mode.auto_approves_commands() => Decision::Allow,
-        // Ask mode: EVERY command requires explicit approval (that is the point of
-        // Ask). Auto/YOLO already returned Allow above; Plan refused above.
-        Risk::Elevated | Risk::Safe => {
-            let _ = &normalized_command;
-            Decision::RequireApproval
-        }
+        // Native enforcement must not depend on the model remembering a reviewer.
+        Risk::Safe if mode == crate::agent_mode::AgentMode::Yolo => Decision::Allow,
+        Risk::Elevated if mode == crate::agent_mode::AgentMode::Yolo => Decision::Allow,
+        Risk::Safe if mode == crate::agent_mode::AgentMode::Auto
+            && matches_safe_prefix(&normalized_command)
+            && !command.contains(['&', '|', ';', '`', '$', '(', '>', '<', '\n', '\r']) => Decision::Allow,
+        Risk::Elevated | Risk::Safe => Decision::RequireApproval,
     }
 }
 
@@ -447,13 +442,7 @@ mod tests {
         // classifier is only the hard floor. So non-dangerous commands (including
         // mutating ones) run WITHOUT a prompt, while truly destructive ones are
         // ALWAYS refused — never bypassed by the reviewer or approval.
-        for cmd in [
-            "cargo build",
-            "npm run test",
-            "git status",
-            "npm install x",  // Elevated → runs (reviewer decides, no prompt)
-            "find . -delete", // Elevated (project-local) → runs; reviewer decides
-        ] {
+        for cmd in ["cargo build", "npm run test", "git status"] {
             assert!(
                 matches!(gate(AgentMode::Auto, cmd), Decision::Allow),
                 "command {cmd:?} should auto-run in Auto mode (reviewer decides)"
@@ -477,6 +466,23 @@ mod tests {
     }
 
     #[test]
+    fn unknown_and_compound_commands_require_approval() {
+        for command in [
+            "python script.py",
+            "find . -delete",
+            "npm install x",
+            "git status; echo x",
+            "git status\necho x",
+            "git diff > output.txt",
+        ] {
+            assert!(matches!(
+                gate(AgentMode::Auto, command),
+                Decision::RequireApproval
+            ));
+        }
+    }
+
+    #[test]
     fn mode_gates_behave_as_documented() {
         // Plan refuses everything.
         assert!(matches!(
@@ -496,7 +502,7 @@ mod tests {
         ));
         assert!(matches!(
             gate(AgentMode::Auto, "npm install x"),
-            Decision::Allow
+            Decision::RequireApproval
         ));
         // Dangerous is still the hard floor: always refused, even in Auto/YOLO.
         assert!(matches!(

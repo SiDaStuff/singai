@@ -13,12 +13,12 @@
     <meta property="og:site_name" content="Sing AI" />
     <meta property="og:url" content="https://singai.singdevelopments.com/" />
     <!-- Preconnect to the API origin (baked into the bundle via VITE_API_BASE_URL)
-         so the first auth/health request skips the DNS+TLS handshake. -->
-    <link rel="dns-prefetch" href="https://alpha.singdevelopments.com" />
+         so the first auth/health request skips the DNS+TLS handshake. The API
+         calls are CORS fetches, hence crossorigin. -->
     <link rel="preconnect" href="https://alpha.singdevelopments.com" crossorigin />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self' https: ws:; frame-src 'self' blob: data:; object-src 'none'; base-uri 'self'; form-action 'self'"
+      content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://static.cloudflareinsights.com https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self' https: ws:; frame-src 'self' blob: data:; object-src 'none'; base-uri 'self'; form-action 'self'"
     />
     <title>Sing AI</title>
   </head>

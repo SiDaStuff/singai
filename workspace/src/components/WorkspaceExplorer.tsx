@@ -84,9 +84,11 @@ function TreeRow({
 export function WorkspaceExplorer({
   onClose,
   onProjectChanged,
+  embedded = false,
 }: {
   onClose: () => void
   onProjectChanged?: (ws: WorkspaceInfo) => void
+  embedded?: boolean
 }) {
   const [workspace, setWorkspace] = useState<WorkspaceInfo | null>(null)
   const [tree, setTree] = useState<TreeNode[] | null>(null)
@@ -159,9 +161,9 @@ export function WorkspaceExplorer({
   }
 
   return (
-    <div className={backdrop} onClick={onClose}>
+    <div className={embedded ? 'h-full min-h-0' : backdrop} onClick={embedded ? undefined : onClose}>
       <div
-        className="flex h-[85vh] w-full max-w-5xl overflow-hidden rounded-2xl border border-surface-3 bg-surface-1 shadow-xl"
+        className={embedded ? 'flex h-full min-h-0 w-full overflow-hidden border-l border-surface-2 bg-surface-1' : 'flex h-[85vh] w-full max-w-5xl overflow-hidden rounded-2xl border border-surface-3 bg-surface-1 shadow-xl'}
         onClick={(e) => e.stopPropagation()}
       >
         {/* Explorer column */}
@@ -238,7 +240,7 @@ export function WorkspaceExplorer({
                 className="rounded p-1.5 text-ink-400 hover:bg-surface-2 hover:text-ink-700"
                 title="Close"
                 aria-label="Close project explorer"
-              >
+                >
                 <X size={16} />
               </button>
             </div>

@@ -17,10 +17,22 @@ export interface CommandRunRecord {
   stderr?: string
   background_pid?: number
 }
-const commandRuns: CommandRunRecord[] = []
+const CMD_KEY = 'singai:commandRuns:v1'
+function loadRuns(): CommandRunRecord[] {
+  try {
+    const raw = localStorage.getItem(CMD_KEY)
+    const parsed = raw ? JSON.parse(raw) : []
+    return Array.isArray(parsed) ? parsed.filter((r) => r && typeof r.id === 'string') : []
+  } catch { return [] }
+}
+const commandRuns: CommandRunRecord[] = loadRuns()
+function persistRuns(): void {
+  try { localStorage.setItem(CMD_KEY, JSON.stringify(commandRuns.slice(-100))) } catch { /* storage unavailable */ }
+}
 export function recordCommandRun(record: CommandRunRecord): void {
   commandRuns.push(record)
   if (commandRuns.length > 100) commandRuns.splice(0, commandRuns.length - 100)
+  persistRuns()
   changesUpdated()
 }
 export function listCommandRuns(scope: string): CommandRunRecord[] {

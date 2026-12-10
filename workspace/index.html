@@ -1,11 +1,26 @@
 <!doctype html>
-<html lang="en" class="dark">
+<html lang="en">
   <head>
     <meta charset="UTF-8" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <meta name="color-scheme" content="dark light" />
-    <title>Workspace</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="description" content="Sing AI — one assistant, many capabilities. Built by Sing Developments." />
+    <meta property="og:title" content="Sing AI" />
+    <meta property="og:description" content="One assistant. Many capabilities." />
+    <meta property="og:type" content="website" />
+    <meta name="theme-color" content="#27c350" />
+    <link rel="canonical" href="https://singai.singdevelopments.com/" />
+    <meta property="og:site_name" content="Sing AI" />
+    <meta property="og:url" content="https://singai.singdevelopments.com/" />
+    <!-- Preconnect to the API origin (baked into the bundle via VITE_API_BASE_URL)
+         so the first auth/health request skips the DNS+TLS handshake. The API
+         calls are CORS fetches, hence crossorigin. -->
+    <link rel="preconnect" href="https://alpha.singdevelopments.com" crossorigin />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://static.cloudflareinsights.com https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self' https: ws:; frame-src 'self' blob: data:; object-src 'none'; base-uri 'self'; form-action 'self'"
+    />
+    <title>Sing AI</title>
   </head>
   <body>
     <div id="root"></div>

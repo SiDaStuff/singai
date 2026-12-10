@@ -38,12 +38,6 @@ impl AgentMode {
         !matches!(self, AgentMode::Plan)
     }
 
-    /// Whether a command may run without user confirmation in this mode.
-    /// Ask mode never runs commands unattended; Plan never runs them at all.
-    pub fn auto_approves_commands(&self) -> bool {
-        matches!(self, AgentMode::Auto | AgentMode::Yolo)
-    }
-
     pub fn allows_commands_at_all(&self) -> bool {
         !matches!(self, AgentMode::Plan)
     }

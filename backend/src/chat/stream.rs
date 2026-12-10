@@ -116,10 +116,7 @@ const BASE_SYSTEM_PROMPT: &str = concat!(
     "Skip planning for a single simple step.\n",
     "\n",
     "## Shell commands (desktop)\n",
-    "Before run_command, call review_command_safety:\n",
-    "- allow → run it\n",
-    "- ask → show the user and wait for approval\n",
-    "- block → explain why it was blocked\n",
+    "The command runtime enforces approvals and safety. Use only tools present in this session. If review_command_safety is offered, consult it before run_command and honor its verdict; otherwise submit the command to run_command's integrated gate. Never bypass a refusal. An absent optional reviewer alone is not a reason to skip checks.\n",
     "\n",
     "## Subagents\n",
     "Use delegate_to_agent ONLY when you have ≥2 independent subtasks that benefit from parallel work.\n",
@@ -911,6 +908,8 @@ fn run_tool_loop(
         // No application-level call or pass limit may end a chat turn. Keep
         // accounting, permissions and billing, but let the endpoint choose finality.
         let mut budget = TurnBudget::unlimited();
+        // Bounded concurrency for independent server-side tool calls in one pass.
+        let tool_semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
         // Set when this turn actually ran any non-pause tool work (delegates, local
         // data tools, or a general tool call) and produced user-visible output. Used
         // to distinguish a genuinely empty completion from a tool-only flow where the
@@ -1059,6 +1058,17 @@ fn run_tool_loop(
             }
         }
         active_tools.sort_unstable();
+        // Describe the authoritative session tool set, rather than implying that
+        // every tool mentioned in generic guidance is callable.
+        let session_frame = format!(
+            "\n\n## Session capabilities\nAvailable tools: {}. Tool schemas are authoritative. Do not call or require tools absent from this list. Optional tools being unavailable must not prevent work supported by the available tools.",
+            active_tools.join(", ")
+        );
+        if let Some(first) = messages.first_mut().filter(|m| m.role == ChatRole::System) {
+            first.content.push_str(&session_frame);
+        } else {
+            messages.insert(0, ChatMessage::new(ChatRole::System, session_frame));
+        }
         // Phase 4C: give the `delegate_to_agent` tool a bounded, isolated
         // subagent runner bound to this turn's provider/model/cancellation.
         // It carries the main agent's PERMISSION-GATED tool set (`permitted`),
@@ -2055,14 +2065,23 @@ fn run_tool_loop(
                     };
                     request_id
                 } else {
+                    // Server-side tools have no shared mutable turn state beyond
+                    // the budget counter, so independent calls in one pass run
+                    // with bounded concurrency (max 4). Local-bridge and
+                    // ask_user calls stay sequential above: they await the UI.
                     let args = parse_args(&call.arguments);
+                    let budget = &mut budget;
                     tokio::select! {
                         biased;
                         _ = wait_for_cancellation(&mut cancel_rx) => {
                             conned = true;
                             Err(crate::tools::errors::ToolError::failure("cancelled"))
                         },
-                        result = run_tool_call(&tools, &tool_ctx, &call.name, &args, &mut budget) => result,
+                        result = async {
+                            let sem = &tool_semaphore;
+                            let _permit = sem.acquire().await;
+                            run_tool_call(&tools, &tool_ctx, &call.name, &args, budget).await
+                        } => result,
                     }
                 };
 
@@ -3280,6 +3299,8 @@ mod tests {
         assert!(prompt.contains("partial implementation"));
         assert!(prompt.contains("actual manifest"));
         assert!(prompt.contains("Never write 'End turn'"));
+        assert!(prompt.contains("otherwise submit the command to run_command's integrated gate"));
+        assert!(!prompt.contains("Before run_command, call review_command_safety:"));
     }
 
     #[tokio::test]

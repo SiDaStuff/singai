@@ -239,7 +239,13 @@ async function runAgentTool(
         return { ok: false, error: `unknown agent tool "${toolId}"` }
     }
   } catch (e) {
-    return { ok: false, error: e instanceof Error ? e.message : String(e) }
+    const error = e instanceof Error ? e.message : String(e)
+    if (toolId === 'run_command') recordCommandRun({
+      id: `${currentRunId ?? ''}:${crypto.randomUUID()}`,
+      command: String(args.command ?? ''), startedAt: Date.now(), endedAt: Date.now(),
+      ok: false, outcome: 'execution-error', error,
+    })
+    return { ok: false, error }
   } finally {
     settle(label)
   }

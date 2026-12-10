@@ -11,11 +11,37 @@ export interface AgentModeInfo {
 }
 
 export const AGENT_MODES: AgentModeInfo[] = [
-  { mode: 'plan', label: 'Plan', hint: 'Audit only — the agent can read and search, never write or run commands.' },
-  { mode: 'ask', label: 'Ask', hint: 'Every file edit and command asks for your approval first.' },
-  { mode: 'auto', label: 'Auto', hint: 'File edits run freely; safe commands run automatically, risky ones verified and asked.' },
-  { mode: 'yolo', label: 'YOLO', hint: 'Everything auto-runs except commands the safety checker blocks as destructive.' },
+  { mode: 'plan', label: 'Plan (task)', hint: 'Task mode — audit only: read and search, never write or run.' },
+  { mode: 'ask', label: 'Ask', hint: 'Approval policy: every file edit and command asks first.' },
+  { mode: 'auto', label: 'Auto', hint: 'Approval policy: file edits run freely; safe commands run, risky ones ask.' },
+  { mode: 'yolo', label: 'YOLO', hint: 'Approval policy: auto-run except destructive commands.' },
 ]
+
+/** Task intent, kept separate from the approval policy above. */
+export type TaskModeValue = 'ask' | 'plan' | 'implement' | 'review'
+export const TASK_MODES: { mode: TaskModeValue; label: string; hint: string }[] = [
+  { mode: 'ask', label: 'Ask', hint: 'Answer questions; make no changes unless asked.' },
+  { mode: 'plan', label: 'Plan', hint: 'Inspect and propose a plan; do not edit or run.' },
+  { mode: 'implement', label: 'Implement', hint: 'Make the change and verify it.' },
+  { mode: 'review', label: 'Review', hint: 'Examine the diff and checks; report findings.' },
+]
+const TASK_KEY = 'singai:taskmode'
+let taskCache: TaskModeValue = (() => {
+  try {
+    const raw = localStorage.getItem(TASK_KEY)
+    const v = raw ? JSON.parse(raw) : null
+    return ['ask', 'plan', 'implement', 'review'].includes(v) ? v : 'implement'
+  } catch { return 'implement' }
+})()
+export function getTaskMode(): TaskModeValue { return taskCache }
+export function setTaskMode(mode: TaskModeValue): void {
+  taskCache = mode
+  try { localStorage.setItem(TASK_KEY, JSON.stringify(mode)) } catch { /* keep in-memory */ }
+  window.dispatchEvent(new Event('singai:taskmode'))
+}
+export function useTaskMode(): TaskModeValue {
+  return useSyncExternalStore((cb) => { window.addEventListener('singai:taskmode', cb); return () => window.removeEventListener('singai:taskmode', cb) }, getTaskMode)
+}
 
 const KEY = 'singai:agentmode'
 const EVENT = 'singai:agentmode'
@@ -25,7 +51,10 @@ let cache: AgentModeValue = read()
 function read(): AgentModeValue {
   try {
     const raw = localStorage.getItem(KEY)
-    if (raw === 'plan' || raw === 'auto' || raw === 'yolo') return raw
+    const value = raw ? JSON.parse(raw) : null
+    if (value === 'plan' || value === 'ask' || value === 'auto' || value === 'yolo') return value
+    // Accept legacy unquoted values written by older builds.
+    if (raw === 'plan' || raw === 'ask' || raw === 'auto' || raw === 'yolo') return raw
     return 'ask'
   } catch {
     return 'ask'
