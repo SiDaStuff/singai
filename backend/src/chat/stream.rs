@@ -1013,6 +1013,10 @@ fn run_tool_loop(
                         || id == "inspect_image")
                         && !has_turn_image)
                 })
+                // run_python_browser is a web-only tool: the desktop app executes
+                // Python/PowerShell natively via run_command, and offering the
+                // browser interpreter there just burns a turn on a dead end.
+                .filter(|(id, _)| !(*id == "run_python_browser" && has_desktop_project))
                 .collect()
         } else {
             Vec::new()

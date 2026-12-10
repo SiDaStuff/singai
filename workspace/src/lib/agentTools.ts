@@ -149,11 +149,16 @@ async function runAgentTool(
         const path = String(args['path'] ?? '')
         const content = String(args['content'] ?? '')
         if (!path) return { ok: false, error: 'missing "path"' }
-        if (getAgentMode() !== 'yolo' && !editsAutoApproved()) {
+        if (!editsAutoApproved()) {
           const approved = await requestApproval('edit', `Create ${path}`, `${content.length} chars`)
           if (!approved) return { ok: false, error: 'the user declined this file creation' }
         }
-        const r = await workspaceApi.writeFile(path, content, true, reviewRun)
+        // createOnly=false: a model that re-creates an existing file (e.g.
+        // re-running a setup step) must not dead-end on "already exists" — the
+        // call is idempotent (full overwrite), and the overwrite is still tracked
+        // in the review run. `create_file` semantics stay "ensure file exists
+        // with exactly this content", matching what models actually intend.
+        const r = await workspaceApi.writeFile(path, content, false, reviewRun)
         return { ok: r.ok, path: r.path, bytes: r.bytes, ...changeSummary(r.change) }
       }
       case 'edit_file': {
@@ -171,16 +176,20 @@ async function runAgentTool(
       case 'delete_file': {
         const path = String(args['path'] ?? '')
         if (!path) return { ok: false, error: 'missing "path"' }
-        // Deletion ALWAYS asks, in every mode (fail-safe).
-        const approved = await requestApproval('edit', `Delete ${path}`)
-        if (!approved) return { ok: false, error: 'the user declined this deletion' }
+        // Deletion asks the user in Ask mode (and always in Plan, handled above).
+        // In Auto/YOLO the deletion runs unattended — it is still tracked in the
+        // edit-review run, so it stays revertible from the review panel.
+        if (!editsAutoApproved()) {
+          const approved = await requestApproval('edit', `Delete ${path}`)
+          if (!approved) return { ok: false, error: 'the user declined this deletion' }
+        }
         const r = await workspaceApi.deletePath(path, reviewRun)
         return { ok: r.ok, path: r.path, ...changeSummary(r.change) }
       }
       case 'make_dir': {
         const path = String(args['path'] ?? '')
         if (!path) return { ok: false, error: 'missing "path"' }
-        if (getAgentMode() !== 'yolo' && !editsAutoApproved()) {
+        if (!editsAutoApproved()) {
           const approved = await requestApproval('edit', `Create folder ${path}`)
           if (!approved) return { ok: false, error: 'the user declined this folder creation' }
         }

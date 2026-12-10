@@ -65,7 +65,9 @@ export async function handleMcpRequest(req: { tool_id: string; args: Record<stri
     // Descriptions and readOnly annotations come from the server and cannot grant permission.
     const readOnly = ['tools/list', 'resources/list', 'resources/templates/list', 'prompts/list', 'ping'].includes(method)
     if (getAgentMode() === 'plan' && !readOnly) return { error: 'Plan mode permits MCP discovery only' }
-    if (!readOnly || getAgentMode() === 'ask') {
+    // Ask mode prompts for every mutating call; Auto/YOLO run MCP calls unattended
+    // (server output is still treated as untrusted external content downstream).
+    if (getAgentMode() === 'ask' && !readOnly) {
       const approved = await requestExternalApproval(`MCP ${server}: ${method}`, JSON.stringify(params ?? {}, null, 2))
       if (!approved) return { error: 'The user declined this MCP request; it was not sent' }
     }

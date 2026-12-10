@@ -88,7 +88,7 @@ pub fn register(reg: &mut ToolRegistry) {
             params::integer("timeout_secs", "kill the command if it runs this many seconds (default 180, max 3600)", false, 180),
             params::boolean("background", "run detached in the background and return immediately (for long dev servers / watchers); the result is delivered separately", false),
         ],
-        timeout: std::time::Duration::from_secs(120),
+        timeout: std::time::Duration::from_secs(3700),
         run: local_only_run,
     });
 }

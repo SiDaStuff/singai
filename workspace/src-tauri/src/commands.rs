@@ -918,7 +918,7 @@ pub async fn mcp_request(
         // another server, status, or config commands.
         let st = app.state::<crate::McpState>();
         let server_session = {
-            let manager = st.manager.lock().map_err(|_| "MCP manager lock failed")?;
+            let mut manager = st.manager.lock().map_err(|_| "MCP manager lock failed")?;
             manager.begin_request(&server, &method, &params)?
         };
         let result = server_session.request(&server, &method, params);

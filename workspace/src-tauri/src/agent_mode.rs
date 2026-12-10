@@ -47,11 +47,12 @@ impl AgentMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Risk {
-    /// Safe to run unattended in Auto mode (build, test, git status, ...).
+    /// Safe to run unattended in Auto/YOLO mode (build, test, git status, ...).
     Safe,
-    /// Requires explicit approval in Auto mode (mutating git, installs, ...).
+    /// Requires explicit approval in Auto mode (mutating git, installs, ...);
+    /// runs unattended in YOLO.
     Elevated,
-    /// Refused outright in Auto mode; must go through Ask approval at minimum.
+    /// Refused outright in Auto/YOLO mode; must go through Ask approval at minimum.
     Dangerous,
 }
 

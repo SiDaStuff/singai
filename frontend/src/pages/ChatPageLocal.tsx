@@ -830,6 +830,9 @@ export function ChatPageLocal() {
     // Reset any previous execution contract result from a prior turn.
     executionContractRef.current = null
     planToolsTouchedRef.current = false
+    // The per-turn dev-stats panel is cleared when a new turn starts so stale
+    // numbers from the previous turn never linger while the new turn runs.
+    setDevStats(null)
     setIncompleteExecution(null)
 
     // Stable ids: user message + assistant message are distinct.
@@ -841,13 +844,13 @@ export function ChatPageLocal() {
     activityOwnerRef.current = assistantId
     streamTargetRef.current = assistantId
 
-    // Content-free latency instrumentation (dev-only; no monitoring framework, no
+    // Content-free latency instrumentation (runtime; no monitoring framework, no
     // prompts/contents/credentials logged). Captures submit→first-event→delta
     // timing, SSE tool counts, flush duration, and whether finalization ran more
     // than once, correlated by a turn-scoped id. Declared early (before context
     // prep) so it can timestamp submit→context-prep too.
     const turnId = assistantId
-    const trace = import.meta.env.DEV
+    const trace = devMode
       ? {
           submitMs: performance.now(),
           contextEndMs: 0,
@@ -1081,7 +1084,7 @@ export function ChatPageLocal() {
           // mid-stream can detect the interrupted turn and offer Continue.
           generation: { pending: true },
         })
-        if (import.meta.env.DEV) {
+        if (trace) {
           persistMsTotal += performance.now() - t0
           persistWrites += 1
         }
@@ -1094,7 +1097,7 @@ export function ChatPageLocal() {
         ? { ...m, content: assistantContent, streaming: true, pending: false, thinkingActive: false }
         : m
     const applyAssistantUI = () => {
-      if (uiUpdates < Infinity && import.meta.env.DEV) uiUpdates += 1
+      if (uiUpdates < Infinity && trace) uiUpdates += 1
       // The cached list is the AUTHORITATIVE view of this turn while it streams:
       // it keeps updating even after the user switches to another chat, so coming
       // back shows the live answer instead of a stale snapshot. React state is only
@@ -1205,7 +1208,7 @@ export function ChatPageLocal() {
           const rawDelta = (u.text ?? '').replace(/<[｜|]DSML[｜|][\s\S]*$/g, '')
           assistantContent += rawDelta
           applySegments((s) => appendText(s, rawDelta))
-          if (import.meta.env.DEV) deltas += 1
+          if (trace) deltas += 1
           // Streamlined UI: the streamed text itself IS the progress; no separate
           // "Generating your answer · N chars" line (reads as noise).
           // Persist coalesced (~500ms, latest-wins) and update UI coalesced
@@ -1837,7 +1840,7 @@ export function ChatPageLocal() {
                 }
               }
             }
-            if (import.meta.env.DEV && trace && deltas > 0) {
+            if (trace && deltas > 0) {
               // Content-free latency trace for this turn (never logs contents).
               // eslint-disable-next-line no-console
               console.log(

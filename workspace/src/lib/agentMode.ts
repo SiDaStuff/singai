@@ -12,8 +12,8 @@ export interface AgentModeInfo {
 
 export const AGENT_MODES: AgentModeInfo[] = [
   { mode: 'plan', label: 'Plan (task)', hint: 'Task mode — audit only: read and search, never write or run.' },
-  { mode: 'ask', label: 'Ask', hint: 'Approval policy: every file edit and command asks first.' },
-  { mode: 'auto', label: 'Auto', hint: 'Approval policy: file edits run freely; safe commands run, risky ones ask.' },
+  { mode: 'ask', label: 'Ask', hint: 'Approval policy: every edit, command and MCP call asks first.' },
+  { mode: 'auto', label: 'Auto', hint: 'Approval policy: everything runs unattended except destructive commands.' },
   { mode: 'yolo', label: 'YOLO', hint: 'Approval policy: auto-run except destructive commands.' },
 ]
 

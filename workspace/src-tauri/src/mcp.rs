@@ -645,6 +645,9 @@ pub struct McpManager {
     /// blocks requests to a different server.
     sessions: HashMap<String, Arc<McpServer>>,
     statuses: Vec<ServerStatus>,
+    /// The most recently applied configuration, kept so a dropped session can
+    /// transparently respawn on the next request (see `begin_request`).
+    configs: Option<Vec<McpConfig>>,
 }
 
 /// A connected server session paired with a per-server request lock. The lock
@@ -677,9 +680,11 @@ impl McpManager {
         Self {
             sessions: HashMap::new(),
             statuses: vec![],
+            configs: None,
         }
     }
     pub fn refresh(&mut self, configs: &[McpConfig]) -> McpSnapshot {
+        self.configs = Some(configs.to_vec());
         // Drop sessions for servers that were removed, and remember the ones
         // whose (enabled) config is UNCHANGED so an unrelated edit does not
         // kill a stateful editor bridge (Unity project attach, Blender link).
@@ -773,8 +778,9 @@ impl McpManager {
     /// holding the manager lock for the RPC itself: callers run
     /// [`McpServer::request`] on the returned Arc, so a slow call on one server
     /// never blocks access to another server (or to status/config commands).
+    /// Takes `&mut self` only to transparently respawn a dropped session.
     pub fn begin_request(
-        &self,
+        &mut self,
         server: &str,
         method: &str,
         params: &Value,
@@ -797,9 +803,48 @@ impl McpManager {
         if !params.is_object() {
             return Err("MCP params must be an object".into());
         }
-        Ok(Arc::clone(self.sessions.get(server).ok_or_else(|| {
-            format!("MCP server '{server}' is not connected")
-        })?))
+        if let Some(existing) = self.sessions.get(server) {
+            return Ok(Arc::clone(existing));
+        }
+        // Transparent reconnect: a session dropped by an earlier transport
+        // failure (stall, process death, frame overflow) respawns here on the
+        // next request, so the model never has to "discover" first just to
+        // revive it. Requires the server to still be in the CURRENT config and
+        // enabled — a removed/disabled server stays not-connected.
+        let st_config = self
+            .configs
+            .as_ref()
+            .and_then(|configs| configs.iter().find(|c| &c.name == server))
+            .filter(|c| c.enabled)
+            .ok_or_else(|| format!("MCP server '{server}' is not connected"))?;
+        match spawn_session(st_config) {
+            Ok(session) => {
+                let server_arc = Arc::new(McpServer {
+                    lock: Mutex::new(session),
+                });
+                self.sessions
+                    .insert(server.to_string(), Arc::clone(&server_arc));
+                if let Some(status) = self.statuses.iter_mut().find(|s| s.name == server) {
+                    let session = server_arc.lock.lock().unwrap_or_else(|e| e.into_inner());
+                    status.status = "connected".into();
+                    status.error = None;
+                    status.tools = session.tools.len();
+                    status.capabilities = session.capabilities.clone();
+                    status.server_info = session.server_info.clone();
+                }
+                Ok(server_arc)
+            }
+            Err(error) => {
+                if let Some(status) = self.statuses.iter_mut().find(|s| s.name == server) {
+                    status.status = "error".into();
+                    status.error = Some(error.clone());
+                    status.tools = 0;
+                }
+                Err(format!(
+                    "MCP server '{server}' could not be reconnected: {error}"
+                ))
+            }
+        }
     }
 
     /// Reconcile statuses/sessions with the outcome of an RPC performed through
@@ -1151,6 +1196,43 @@ mod tests {
         assert!(load_config(Some(&dir)).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
+    /// A session dropped by a transport failure must transparently respawn on
+    /// the next request — the caller never sees "not connected" for a server
+    /// that is still in the enabled config.
+    #[test]
+    fn dropped_session_reconnects_on_next_request() {
+        let script = r#"const r=require('readline').createInterface({input:process.stdin});r.on('line',l=>{const m=JSON.parse(l);if(!m.id)return;let result=m.method==='initialize'?{protocolVersion:'2025-11-25',capabilities:{tools:{}},serverInfo:{name:'f',version:'1'}}:{tools:[{name:'echo',inputSchema:{type:'object'}}]};if(m.method==='tools/call'&&m.params.name==='crash'){process.exit(1);}console.log(JSON.stringify({jsonrpc:'2.0',id:m.id,result}));});"#;
+        let config: McpConfig = serde_json::from_value(
+            json!({"name":"fixture","command":["node","-e",script],"timeout_secs":5}),
+        )
+        .unwrap();
+        let mut manager = McpManager::new();
+        manager.refresh(std::slice::from_ref(&config));
+        assert_eq!(manager.snapshot().servers[0].status, "connected");
+        // The crash kills the server process; the session is dropped.
+        assert!(manager
+            .request("fixture", "tools/call", json!({"name":"crash"}))
+            .is_err());
+        assert!(manager.sessions.is_empty());
+        // The NEXT request respawns the session from the stored config and succeeds.
+        assert_eq!(
+            manager
+                .request("fixture", "tools/call", json!({"name":"echo"}))
+                .unwrap()["isError"]
+                .as_bool()
+                .unwrap_or(false),
+            false
+        );
+        assert_eq!(manager.snapshot().servers[0].status, "connected");
+        // A removed config stays not-connected (no respawn).
+        let mut disabled = config.clone();
+        disabled.enabled = false;
+        manager.refresh(std::slice::from_ref(&disabled));
+        assert!(manager
+            .request("fixture", "tools/call", json!({"name":"echo"}))
+            .is_err());
+    }
+
     #[test]
     fn http_session_expiry_renews_without_replay_and_answers_sse_ping() {
         use std::net::TcpListener;
