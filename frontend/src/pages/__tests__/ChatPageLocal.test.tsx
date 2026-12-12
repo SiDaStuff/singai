@@ -272,6 +272,72 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
     })
   })
 
+  it.each(['network', 'error', 'failed_done', 'cancelled', 'thinking_only', 'stop'] as const)(
+    'drains in-flight persistence before clearing pending for %s', async (terminal) => {
+      const user = userEvent.setup()
+      renderPage()
+      await user.type(screen.getByPlaceholderText(/Message Sing AI/), 'persistence ordering')
+      await user.keyboard('{Enter}')
+      await waitFor(() => expect(latest).not.toBeNull())
+      const handlers = latest!
+      const originalPut = msgs.putMessage
+      let release!: () => void
+      const blocked = new Promise<void>((resolve) => { release = resolve })
+      const writes: boolean[] = []
+      const spy = vi.spyOn(msgs, 'putMessage').mockImplementation(async (accountId, message) => {
+        if (message.role === 'assistant') {
+          writes.push(message.generation?.pending === true)
+          if (message.generation?.pending) await blocked
+        }
+        return originalPut(accountId, message)
+      })
+      try {
+        act(() => {
+          handlers.onEvent({ type: 'delta', text: 'Partial verification evidence.' })
+          if (terminal === 'network') handlers.onError(new Error('connection lost'))
+          else if (terminal === 'error') handlers.onEvent({ type: 'error', message: 'provider failed' })
+          else if (terminal !== 'stop') handlers.onEvent({ type: 'done', status: terminal === 'failed_done' ? 'error' : terminal, reason: 'interrupted' })
+        })
+        if (terminal === 'stop') await user.click(screen.getByTitle(/Stop generating/i))
+        await waitFor(() => expect(writes).toEqual([true]))
+        // A terminal row must not race the blocked pending:true write.
+        release()
+        await waitFor(async () => {
+          const conversations = await conv.listConversations('7')
+          const rows = await msgs.listMessages('7', conversations[0].id)
+          const assistant = rows.find((m) => m.role === 'assistant')!
+          expect(assistant.content).toBe('Partial verification evidence.')
+          expect(assistant.generation?.pending).toBe(false)
+          expect(assistant.generation?.truncated).toBe(!['cancelled', 'stop'].includes(terminal))
+        })
+        expect(writes.at(-1)).toBe(false)
+        expect(screen.queryByTitle(/Stop generating/i)).toBeNull()
+      } finally {
+        release()
+        spy.mockRestore()
+      }
+    },
+  )
+
+  it('ignores an old turn error after a newer turn has started', async () => {
+    const user = userEvent.setup()
+    renderPage()
+    const input = screen.getByPlaceholderText(/Message Sing AI/)
+    await user.type(input, 'first turn')
+    await user.keyboard('{Enter}')
+    await waitFor(() => expect(latest).not.toBeNull())
+    const first = latest!
+    act(() => first.onEvent({ type: 'done', status: 'success', content: 'First result.' }))
+    await waitFor(() => expect(screen.queryByTitle(/Stop generating/i)).toBeNull())
+    await user.type(input, 'second turn')
+    await user.keyboard('{Enter}')
+    await waitFor(() => expect(inferCalls).toHaveLength(2))
+    act(() => first.onError(new Error('late old error')))
+    expect(screen.queryByTitle(/Stop generating/i)).not.toBeNull()
+    act(() => latest!.onEvent({ type: 'done', status: 'success', content: 'Second result.' }))
+    await waitFor(() => expect(screen.queryByTitle(/Stop generating/i)).toBeNull())
+  })
+
   it('coalesces many deltas into far fewer IndexedDB writes via the streaming writer', async () => {
     const user = userEvent.setup()
     renderPage()
@@ -492,9 +558,13 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
     })
 
     // Click Continue → a NEW inference fires with the SAME assistant id.
+    const firstRequest = latest!
     await user.click(screen.getByRole('button', { name: /continue generating/i }))
     await waitFor(() => expect(inferCalls.length).toBe(2))
     act(() => {
+      // The previous request shares this bubble id, but owns a different stream.
+      firstRequest.onError(new Error('late abort from prior continuation'))
+      firstRequest.onEvent({ type: 'delta', text: ' STALE OLD TEXT' })
       latest!.onEvent({ type: 'delta', text: ' Superseded draft.' })
       latest!.onEvent({ type: 'answer_reset' })
     })

@@ -81,8 +81,8 @@ export async function handleMcpRequest(req: { tool_id: string; args: Record<stri
 }
 export function enableMcpToolBridge(): void {
   const previous = getLocalToolHandler()
-  setLocalToolHandler((req) => {
-    if (req.tool_id !== 'discover_mcp' && req.tool_id !== 'mcp_request') { previous?.(req); return }
-    void handleMcpRequest(req).then((value) => postToolResult(req.request_id, value))
+  setLocalToolHandler(async (req) => {
+    if (req.tool_id !== 'discover_mcp' && req.tool_id !== 'mcp_request') return previous?.(req)
+    return postToolResult(req.request_id, await handleMcpRequest(req))
   })
 }

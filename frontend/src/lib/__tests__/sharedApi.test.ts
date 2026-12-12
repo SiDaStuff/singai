@@ -6,6 +6,10 @@ beforeEach(() => localStorage.clear())
 afterEach(() => {
   web.clearSessionToken()
   workspace.clearSessionToken()
+  web.setLocalToolHandler(null)
+  workspace.setLocalToolHandler(null)
+  web.setUnauthorizedHandler(null)
+  workspace.setUnauthorizedHandler(null)
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
 })
@@ -69,6 +73,101 @@ for (const [name, api] of [['web', web], ['workspace', workspace]] as const) {
       await Promise.resolve()
       expect(updates).toEqual([])
       expect(error).not.toHaveBeenCalled()
+    })
+
+    it('sends the current user prompt exactly once over the wire and restricts summary requests', async () => {
+      const body = new ReadableStream<Uint8Array>({start(c){c.enqueue(new TextEncoder().encode('event: done\ndata: {"status":"success"}\n\n'));c.close()}})
+      const fetch = vi.fn().mockResolvedValue(new Response(body))
+      vi.stubGlobal('fetch',fetch)
+      await new Promise<void>((resolve,reject)=>api.inferChat('fixture','auto','current',[{role:'user',content:'previous'},{role:'assistant',content:'prior answer'},{role:'user',content:'current'}],u=>{if(u.type==='done')resolve()},reject,{tools_enabled:false,max_output_tokens:2048}))
+      const request = JSON.parse(fetch.mock.calls[0][1].body)
+      expect(request.content).toBe('current')
+      expect(request.context).toEqual([{role:'user',content:'previous'},{role:'assistant',content:'prior answer'}])
+      expect(request).toMatchObject({tools_enabled:false,max_output_tokens:2048})
+    })
+
+    it.each([400,401,403,413,429,500])('does not replay an HTTP %s rejection as a new generation', async (status) => {
+      const unauthorized = vi.fn()
+      api.setUnauthorizedHandler(unauthorized)
+      const fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({error:{message:'rejected'}}),{status}))
+      vi.stubGlobal('fetch',fetch)
+      const error = await new Promise<Error>(resolve=>api.inferChat('fixture','auto','hello',[],()=>{},resolve))
+      expect(error.message).toBe('rejected')
+      expect(fetch).toHaveBeenCalledTimes(1)
+      expect(unauthorized).toHaveBeenCalledTimes(status===401?1:0)
+    })
+
+    it('never replays a generation whose POST acknowledgement was lost', async () => {
+      const fetch = vi.fn().mockRejectedValue(new TypeError('Failed to fetch'))
+      vi.stubGlobal('fetch', fetch)
+      const error = await new Promise<Error>((resolve) => api.inferChat('fixture', 'auto', 'create a file', [], () => {}, resolve))
+      expect(error.message).toContain('Failed to fetch')
+      expect(fetch).toHaveBeenCalledTimes(1)
+    })
+
+    it('executes a repeated client-tool request id at most once', async () => {
+      let stream!: ReadableStreamDefaultController<Uint8Array>
+      const frame = 'event: client_tool_request\ndata: {"request_id":"duplicate","tool_id":"create_file","args":{}}\n\n'
+      const body = new ReadableStream<Uint8Array>({ start(c) { stream = c; c.enqueue(new TextEncoder().encode(frame + frame)) } })
+      const execute = vi.fn(async (req: web.LocalToolRequest) => api.postToolResult(req.request_id, { ok: true }))
+      api.setLocalToolHandler(execute)
+      const fetch = vi.fn().mockImplementation((url: string) => {
+        if (url.endsWith('/chat/tool-result')) {
+          stream.enqueue(new TextEncoder().encode('event: done\ndata: {"status":"success"}\n\n'))
+          stream.close()
+          return Promise.resolve(new Response(null, { status: 204 }))
+        }
+        return Promise.resolve(new Response(body))
+      })
+      vi.stubGlobal('fetch', fetch)
+      await new Promise<void>((resolve, reject) => api.inferChat('fixture', 'auto', 'hello', [], (u) => { if (u.type === 'done') resolve() }, reject))
+      expect(execute).toHaveBeenCalledTimes(1)
+      expect(fetch.mock.calls.filter(([url]) => String(url).endsWith('/chat/tool-result'))).toHaveLength(1)
+    })
+
+    it('returns a tool error rather than leaving the backend waiting when no bridge is installed', async () => {
+      api.setLocalToolHandler(null)
+      let stream!: ReadableStreamDefaultController<Uint8Array>
+      const body = new ReadableStream<Uint8Array>({start(c){stream=c;c.enqueue(new TextEncoder().encode('event: client_tool_request\ndata: {"request_id":"r1","tool_id":"read_project_file","args":{}}\n\n'))}})
+      const fetch = vi.fn().mockImplementation((url: string)=>{
+        if(url.endsWith('/chat/tool-result')) {
+          stream.enqueue(new TextEncoder().encode('event: done\ndata: {"status":"success"}\n\n'));stream.close()
+          return Promise.resolve(new Response(null,{status:204}))
+        }
+        return Promise.resolve(new Response(body))
+      })
+      vi.stubGlobal('fetch',fetch)
+      await new Promise<void>((resolve,reject)=>api.inferChat('fixture','auto','hello',[],u=>{if(u.type==='done')resolve()},reject))
+      const post = fetch.mock.calls.find(([url])=>String(url).endsWith('/chat/tool-result'))!
+      expect(JSON.parse(post[1].body).result.error).toContain('unavailable')
+    })
+
+    it('ends only the owning stream if an executed tool result cannot be delivered', async () => {
+      const execute = vi.fn(async(req: web.LocalToolRequest)=>api.postToolResult(req.request_id,{ok:true}))
+      api.setLocalToolHandler(execute)
+      const body = new ReadableStream<Uint8Array>({start(c){c.enqueue(new TextEncoder().encode('event: client_tool_request\ndata: {"request_id":"r1","tool_id":"create_file","args":{}}\n\n'))}})
+      const fetch = vi.fn().mockImplementation((url:string)=>url.endsWith('/chat/tool-result')?Promise.reject(new Error('offline')):Promise.resolve(new Response(body)))
+      vi.stubGlobal('fetch',fetch)
+      const updates: web.StreamUpdate[]=[]
+      await new Promise<void>((resolve,reject)=>api.inferChat('fixture','auto','hello',[],u=>{updates.push(u);if(u.type==='error')resolve()},reject))
+      expect(execute).toHaveBeenCalledTimes(1)
+      expect(fetch.mock.calls.filter(([url])=>String(url).endsWith('/chat/tool-result'))).toHaveLength(2)
+      expect(updates.at(-1)).toMatchObject({type:'error',status:'local_tool_delivery_error'})
+    })
+
+    it('retries result delivery without executing a state-changing operation twice', async () => {
+      const fetch = vi.fn().mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce(new Response(null,{status:204}))
+      vi.stubGlobal('fetch',fetch)
+      expect(await api.postToolResult('r1',{ok:true,created:'file'})).toBe(true)
+      expect(fetch).toHaveBeenCalledTimes(2)
+      expect(fetch.mock.calls[0][1].body).toBe(fetch.mock.calls[1][1].body)
+    })
+
+    it('bounds oversized tool results before sending them to the backend', async () => {
+      const fetch=vi.fn().mockResolvedValue(new Response(null,{status:204}))
+      vi.stubGlobal('fetch',fetch)
+      expect(await api.postToolResult('r1',{stdout:'x'.repeat(150000)})).toBe(true)
+      expect(JSON.parse(fetch.mock.calls[0][1].body).result.error).toContain('too large')
     })
 
     it('preserves the desktop bearer token when /auth/me returns no replacement', async () => {

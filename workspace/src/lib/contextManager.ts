@@ -81,7 +81,8 @@ export async function buildContextForTurn(
 
   const messages = await msgs.listMessages(accountId, conversationId)
   const visible = opts.excludeMessageId ? messages.filter((m) => m.id !== opts.excludeMessageId) : messages
-  const summary = await summ.getSummary(accountId, conversationId)
+  const storedSummary = await summ.getSummary(accountId, conversationId)
+  const summary = storedSummary && summ.summaryCoversHistory(storedSummary, messages) ? storedSummary : undefined
 
   // Reserve approximate room for tool framing and image references.
   const reserve = 256 // tool defs / framing headroom (approximate)
@@ -122,9 +123,14 @@ export async function buildContextForTurn(
   const messageTokens = context.reduce((acc, m) => acc + segmentTokens(m.content), 0)
   const estimatedTokens = systemTokens + messageTokens + reserve
   const utilization = inputUtilization(estimatedTokens, budget)
-  const needsCompaction =
-    usable > 0 && (utilization !== null ? utilization >= thresholds.compact : false)
-  const excessTokens = usable > 0 ? Math.max(0, estimatedTokens - usable) : 0
+  // The API also bounds message count and each historical message's UTF-8
+  // bytes, independently of the model window. The current turn is sent separately.
+  const history = currentMessage.trim() ? context.slice(0, -1) : context
+  const oversizedHistory = history.some((m) => m.content.length > 250_000 && new TextEncoder().encode(m.content).length > 1_000_000)
+  const knownWindow = budget.contextWindow > 0
+  const needsCompaction = oversizedHistory || context.length > 90 ||
+    (knownWindow && (usable === 0 || (utilization !== null && utilization >= thresholds.compact)))
+  const excessTokens = knownWindow ? Math.max(0, estimatedTokens - usable) : 0
 
   return {
     context,

@@ -347,6 +347,9 @@ impl OpenAiCompatProvider {
         if stream {
             body["stream_options"] = serde_json::json!({ "include_usage": true });
         }
+        if let Some(tokens) = request.max_output_tokens {
+            body["max_tokens"] = serde_json::json!(tokens);
+        }
         if let Some(tools) = &request.tools {
             if !tools.is_empty() {
                 if let Some(obj) = body.as_object_mut() {
@@ -1893,7 +1896,7 @@ impl OpenAiCompatProvider {
                 }
             }
         };
-        anyhow::anyhow!(reason)
+        anyhow::Error::new(crate::providers::traits::ProviderHttpError { status: status.as_u16(), message: reason })
     }
 
     fn http_error(&self, status: StatusCode, body: &str) -> anyhow::Error {
@@ -2480,6 +2483,20 @@ mod http_tests {
         // The upstream API expects the bare model name.
         req.model = "logfare/auto".into();
         assert_eq!(p.upstream_model(&req), "auto");
+    }
+
+    #[test]
+    fn chat_body_preserves_explicit_output_limit_and_permanent_rejection_type() {
+        let p = provider("http://127.0.0.1:1");
+        let mut request = sample_request();
+        request.max_output_tokens = Some(2048);
+        assert_eq!(p.body(&request, true)["max_tokens"], 2048);
+        for status in [StatusCode::BAD_REQUEST, StatusCode::UNAUTHORIZED, StatusCode::PAYLOAD_TOO_LARGE] {
+            let error = p.http_error(status, "invalid request");
+            assert!(!crate::providers::traits::retryable_provider_error(&error));
+        }
+        assert!(crate::providers::traits::retryable_provider_error(&p.http_error(StatusCode::TOO_MANY_REQUESTS, "busy")));
+        assert!(crate::providers::traits::retryable_provider_error(&p.http_error(StatusCode::SERVICE_UNAVAILABLE, "busy")));
     }
 
     #[test]

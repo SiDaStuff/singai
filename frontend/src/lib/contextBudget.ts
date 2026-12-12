@@ -4,9 +4,9 @@
 // computes how many input tokens we can safely use, and estimates the cost of a
 // piece of conversation context (messages, tool messages, summaries, images).
 //
-// Token accounting uses a word/subword heuristic calibrated against GPT-4/Claude
-// tokenizers. Accuracy is ~90-95% for typical text, slightly conservative for
-// code/punctuation to avoid underestimating.
+// Token accounting is approximate, not a tokenizer. Combine a word/subword
+// heuristic with a character floor so dense source code and encoded text cannot
+// look nearly free. The context indicator must not claim calibrated accuracy.
 
 export interface ModelBudgetInfo {
   /** Model context window in tokens (0 → unknown/unlimited-ish). */
@@ -85,7 +85,7 @@ export function estimateTokens(text: string): number {
 
   // Final estimate with 5% safety margin
   const raw = cjkChars + wordTokens + specialTokens + jsonOverhead
-  return Math.max(1, Math.ceil(raw * 1.05))
+  return Math.max(1, Math.ceil(raw * 1.05), Math.ceil(text.length / 3.4))
 }
 
 /** Per-model exact tokenizer availability. Only models with a REAL wired tokenizer
@@ -119,7 +119,7 @@ export function inputBudget(
   let reservedOutput = maxOutputTokens > 0 ? maxOutputTokens : minOutput
   if (contextWindow > 0) {
     reservedOutput = Math.min(reservedOutput, Math.floor(contextWindow * 0.25))
-    reservedOutput = Math.max(reservedOutput, Math.min(minOutput, contextWindow))
+    reservedOutput = Math.max(1, reservedOutput)
   }
   const exactTokenizer = hasExactTokenizer(model.full_id ?? '')
   return { contextWindow, maxOutputTokens, reservedOutput, safetyMargin, exactTokenizer }

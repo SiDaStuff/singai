@@ -406,6 +406,10 @@ pub struct GenerateRequest {
     /// The client's operating system (e.g. "windows", "macos", "linux"), used to
     /// tell the model the real environment so it never assumes the wrong shell.
     pub platform: Option<String>,
+    /// Callers may restrict, never expand, capabilities (e.g. summary-only requests).
+    pub tools_enabled: bool,
+    /// Optional request-specific output ceiling for bounded handoff generation.
+    pub max_output_tokens: Option<u64>,
 }
 
 /// A validated upload, held in memory only for the duration of one request turn.
@@ -517,7 +521,7 @@ impl Generator {
 
         // Whether this model is allowed to call tools. Only models whose catalog
         // advertised `supports_tools` get tool schemas + the loop.
-        let model_supports_tools = model.supports_tools;
+        let model_supports_tools = model.supports_tools && req.tools_enabled;
         // Whether this model accepts image input (vision) — gates forwarding
         // image attachments as media parts to the provider.
         let model_supports_images = serde_json::from_str::<Vec<String>>(&model.input_modalities)
@@ -558,6 +562,8 @@ impl Generator {
                 .max_output_tokens
                 .and_then(|v| u64::try_from(v).ok())
                 .filter(|v| *v > 0),
+            model.context_window.and_then(|v| u64::try_from(v).ok()).filter(|v| *v > 0),
+            req.max_output_tokens,
             model_supports_tools,
             model_supports_images,
             request_id,
@@ -635,7 +641,7 @@ impl Generator {
         )
         .await?;
 
-        let model_supports_tools = model.supports_tools;
+        let model_supports_tools = model.supports_tools && req.tools_enabled;
         let model_supports_images = serde_json::from_str::<Vec<String>>(&model.input_modalities)
             .map(|m| m.iter().any(|x| x == "image"))
             .unwrap_or(false);
@@ -664,6 +670,8 @@ impl Generator {
                 .max_output_tokens
                 .and_then(|v| u64::try_from(v).ok())
                 .filter(|v| *v > 0),
+            model.context_window.and_then(|v| u64::try_from(v).ok()).filter(|v| *v > 0),
+            req.max_output_tokens,
             model_supports_tools,
             model_supports_images,
             request_id,
@@ -714,6 +722,8 @@ fn run_tool_loop(
     // The model's configured output ceiling (tokens), used to size credit
     // reservations. `None` falls back to `DEFAULT_OUTPUT_CEILING`.
     model_max_output_tokens: Option<u64>,
+    model_context_window: Option<u64>,
+    requested_max_output: Option<u64>,
     model_supports_tools: bool,
     model_supports_images: bool,
     request_id: String,
@@ -945,8 +955,6 @@ fn run_tool_loop(
         // Content-free instrumentation of the last provider pass: number of tools
         // offered and the approximate serialized tool-schema bytes → estimated
         // tokens (≈3.5 chars/token) without ever logging schema contents.
-        let mut last_pass_tool_count = 0usize;
-        let mut last_pass_tools_bytes = 0usize;
         let mut tool_ctx = ToolContext::new(db.clone(), config.clone(), user_id, conversation_id);
         tool_ctx.turn_attachments = turn_attachments.clone();
         // Desktop Workspace read-only project tools: expose ONLY when the
@@ -1155,11 +1163,109 @@ fn run_tool_loop(
                 messages.push(ChatMessage::new(ChatRole::System, mode_frame));
             }
         }
+        // Tool schemas and their size do not change during a turn. Rebuilding
+        // and serializing them on every follow-up wastes CPU on long tasks.
+        let model_tools = build_model_tools(&active_tools);
+        let last_pass_tool_count = model_tools.len();
+        let last_pass_tools_bytes: usize = model_tools.iter().map(|t| t.name.len() + t.description.len() + t.parameters.to_string().len()).sum();
+        let mut context_failed = false;
+        let mut compaction_no = 0usize;
+        let mut protected_user = messages.iter().rposition(|m| m.role == ChatRole::User);
+        let mut empty_interruptions = 0usize;
         loop {
             // Cancellation propagates to every provider pass.
             if *cancel_rx.borrow() {
                 conned = true;
                 break;
+            }
+            // Compaction must also run WITHIN a single tool-heavy turn, not only
+            // when the browser sends another user message. No transcript is stored.
+            let compaction = if model_supports_tools || requested_max_output.is_none() {
+                crate::chat::context::plan_compaction(&messages, &model_tools, model_context_window, model_max_output_tokens, protected_user)
+            } else { Ok(None) };
+            match compaction {
+                Err(message) => {
+                    context_failed = true;
+                    provider_error_message = Some(message);
+                    break;
+                }
+                Ok(Some(plan)) => {
+                    compaction_no += 1;
+                    yield Ok(Event::default().event("activity").data("Compacting task context"));
+                    let chars = plan.request.iter().map(|m| m.content.chars().count() as u64).sum();
+                    let reservation = format!("{request_id}:compact{compaction_no}");
+                    if !unlimited_quota {
+                        if let Err(error) = reserve_pass_credit(&db, user_id, &request_id, &reservation, chars, Some(plan.max_output_tokens), usage_recorder.rate()).await {
+                            context_failed = true;
+                            provider_error_message = Some(format!("Cannot reserve context compaction: {error}"));
+                            break;
+                        }
+                    }
+                    let summary_request = ChatRequest { model:model.clone(), messages:plan.request.clone(), max_output_tokens:Some(plan.max_output_tokens.min(model_max_output_tokens.unwrap_or(plan.max_output_tokens))), think_more:false, reasoning_effort:Some("low".into()), tools:None };
+                    let mut summary_text = String::new();
+                    let mut summary_usage = None;
+                    let mut complete = false;
+                    let mut failure = None;
+                    let summary_cancel = cancel_rx.clone();
+                    let summary_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(90);
+                    let summary_stream = tokio::select! {
+                        biased;
+                        _ = wait_for_cancellation(&mut cancel_rx) => { conned = true; None },
+                        _ = tokio::time::sleep_until(summary_deadline) => {
+                            failure = Some("Context compaction timed out. Original context and partial work are preserved.".to_string());
+                            None
+                        },
+                        result = provider.stream(summary_request, summary_cancel) => Some(result),
+                    };
+                    match summary_stream {
+                        Some(Ok(mut stream)) => loop {
+                            let event = tokio::select! {
+                                biased;
+                                _ = wait_for_cancellation(&mut cancel_rx) => { conned = true; None },
+                                _ = tokio::time::sleep_until(summary_deadline) => {
+                                    failure = Some("Context compaction timed out. Original context and partial work are preserved.".to_string());
+                                    None
+                                },
+                                event = stream.next() => event,
+                            };
+                            match event {
+                                Some(Ok(StreamEvent::Delta(text))) => summary_text.push_str(&text),
+                                Some(Ok(StreamEvent::Done { input_tokens, output_tokens, cached_input_tokens, reasoning_tokens, finish_reason })) => {
+                                    summary_usage = crate::usage::accounting::normalize_provider_usage(input_tokens, output_tokens, cached_input_tokens, reasoning_tokens);
+                                    complete = finish_reason == crate::providers::traits::FinishReason::Stop;
+                                    break;
+                                },
+                                Some(Ok(StreamEvent::Thinking(_))) => {},
+                                Some(Ok(StreamEvent::ToolCall(_))) => { failure = Some("Context compaction unexpectedly requested a tool".to_string()); break; },
+                                Some(Err(error)) => { failure = Some(sanitize_provider_error(&error.to_string())); break; },
+                                None => break,
+                            }
+                        },
+                        Some(Err(error)) => failure = Some(sanitize_provider_error(&error.to_string())),
+                        None => {},
+                    }
+                    let rejected = !complete && provider.last_failure_rejected() && summary_text.is_empty();
+                    if rejected {
+                        if !unlimited_quota { let _ = crate::usage::wallet::release(&db, user_id, &reservation).await; }
+                    } else {
+                        let tokens = crate::usage::accounting::resolve_usage(summary_usage, chars, summary_text.chars().count() as u64);
+                        let credits = usage_recorder.record(crate::usage::accounting::PassKind::Compaction, tokens).await;
+                        turn_micro_credits += credits;
+                        if !unlimited_quota { let _ = crate::usage::wallet::settle(&db, user_id, &reservation, credits).await; }
+                    }
+                    if conned { break; }
+                    if !complete { failure.get_or_insert_with(|| "Context compaction was interrupted. Original context and partial work are preserved.".into()); }
+                    if failure.is_none() { failure = plan.apply(&mut messages, summary_text, &mut protected_user).err(); }
+                    if let Some(message) = failure {
+                        context_failed = true;
+                        provider_error_message = Some(message);
+                        break;
+                    }
+                    // Re-evaluate size after each shrinking batch, before dispatching
+                    // any more work; several batches can cover an unusually large history.
+                    continue;
+                }
+                Ok(None) => {},
             }
             // Content-free stage diagnostics to spot latency without logging
             // prompts/responses. Gated by tracing::debug (off in prod).
@@ -1193,7 +1299,7 @@ fn run_tool_loop(
                     &request_id,
                     &credit_reservation_id,
                     pass_prompt_chars,
-                    model_max_output_tokens,
+                    requested_max_output.or(model_max_output_tokens),
                     usage_recorder.rate(),
                 )
                 .await
@@ -1240,25 +1346,10 @@ fn run_tool_loop(
             let provider_req = ChatRequest {
                 model: model.clone(),
                 messages: messages.clone(),
-                max_output_tokens: None,
+                max_output_tokens: requested_max_output.map(|v| v.min(model_max_output_tokens.unwrap_or(v))),
                 think_more: matches!(reasoning_effort.as_deref(), Some("high" | "ultra")),
                 reasoning_effort: reasoning_effort.clone(),
-                // Rebuild each pass: newly-activated groups are included immediately.
-                tools: {
-                    let model_tools = build_model_tools(&active_tools);
-                    // Content-free instrumentation memory: record the serialized
-                    // tool-schema size/count of this pass for the turn-end log.
-                    last_pass_tool_count = model_tools.len();
-                    last_pass_tools_bytes = model_tools
-                        .iter()
-                        .map(|t| t.name.len() + t.description.len() + t.parameters.to_string().len())
-                        .sum::<usize>();
-                    if model_tools.is_empty() {
-                        None
-                    } else {
-                        Some(model_tools)
-                    }
-                },
+                tools: if model_tools.is_empty() { None } else { Some(model_tools.clone()) },
             };
 
             let provider_cancel = cancel_rx.clone();
@@ -1281,7 +1372,7 @@ fn run_tool_loop(
                     // transparently moves to the next candidate/key on the next
                     // loop iteration, so the user never sees a hard error for a
                     // single bad upstream. Refund this pass's reservation first.
-                    if silent_retries < MAX_SILENT_RETRIES {
+                    if silent_retries < MAX_SILENT_RETRIES && crate::providers::traits::retryable_provider_error(&e) {
                         silent_retries += 1;
                         tracing::warn!(
                             error = %e,
@@ -1395,6 +1486,11 @@ fn run_tool_loop(
                         }
                     }
                     Ok(StreamEvent::ToolCall(call)) => {
+                        if !model_supports_tools {
+                            provider_failed = true;
+                            provider_error_message = Some("The provider requested a tool on a tool-free request.".to_string());
+                            break;
+                        }
                         calls_this_pass.push(call);
                     }
                     Ok(StreamEvent::Done { input_tokens: it, output_tokens: ot, reasoning_tokens: rt, cached_input_tokens: ct, finish_reason: fr }) => {
@@ -1703,12 +1799,26 @@ fn run_tool_loop(
             // A completed response containing tool calls is NOT a finished
             // turn: all calls get results and the model receives a follow-up.
             // Only a no-tool pass may finish normally through the endpoint.
+            if !calls_this_pass.is_empty() { empty_interruptions = 0; }
             if calls_this_pass.is_empty() {
                 if finish_reason == Some(crate::providers::traits::FinishReason::Stop) {
                     // The endpoint is authoritative, regardless of answer length,
                     // wording, thinking, task status or effort mode.
                     break;
                 }
+                // Bounded summary requests must report a truncated handoff rather
+                // than silently continue, enlarge it, or consume more agent passes.
+                if requested_max_output.is_some() && !model_supports_tools { break; }
+                // A raw EOF with no new text/tool work must not repeat forever.
+                // This is failure recovery, not a limit on productive task passes.
+                if pass_accumulated[pass_text_start..].trim().is_empty() {
+                    empty_interruptions += 1;
+                    if empty_interruptions >= 2 {
+                        context_failed = true;
+                        provider_error_message = Some("The provider repeatedly ended without producing new output. Partial work is preserved; use Continue to retry.".into());
+                        break;
+                    }
+                } else { empty_interruptions = 0; }
                 // A token cap or raw EOF is not the model choosing to finish.
                 // Continue without a pass limit, preserving the exact partial text.
                 if !pass_accumulated.trim().is_empty() {
@@ -2260,7 +2370,7 @@ fn run_tool_loop(
         let cancelled = *cancel_rx.borrow() || conned;
         let status = if cancelled {
             "cancelled"
-        } else if failed_work && accumulated.trim().is_empty() {
+        } else if context_failed || (failed_work && accumulated.trim().is_empty()) {
             "error"
         } else if accumulated.trim().is_empty() && !produced_work {
             // A turn that finished normally but produced no user-facing text AND no
@@ -3091,6 +3201,15 @@ mod tests {
     async fn responses_turn(
         replies: Vec<Vec<serde_json::Value>>,
     ) -> (String, Vec<serde_json::Value>) {
+        responses_turn_with_limits(replies, true, None, None).await
+    }
+
+    async fn responses_turn_with_limits(
+        replies: Vec<Vec<serde_json::Value>>,
+        tools_enabled: bool,
+        requested_output: Option<u64>,
+        context_window: Option<u64>,
+    ) -> (String, Vec<serde_json::Value>) {
         use axum::response::IntoResponse;
         use std::sync::{Arc, Mutex};
 
@@ -3160,7 +3279,9 @@ mod tests {
             Arc::new(provider),
             model_id,
             None,
-            true,
+            context_window,
+            requested_output,
+            tools_enabled,
             false,
             uuid::Uuid::new_v4().to_string(),
             0,
@@ -3250,6 +3371,27 @@ mod tests {
         assert!(text.contains("A short final answer"));
         assert!(text.contains("\"finish_reason\":\"stop\""));
         assert!(!text.contains("Continuing the work"));
+    }
+
+    #[tokio::test]
+    async fn bounded_tool_free_request_returns_truncation_without_another_pass() {
+        let (text, requests) = responses_turn_with_limits(vec![vec![
+            serde_json::json!({ "type": "response.output_text.delta", "delta": "Partial handoff" }),
+            serde_json::json!({ "type": "response.incomplete", "response": { "status": "incomplete", "incomplete_details": { "reason": "max_output_tokens" } } }),
+        ]], false, Some(256), None).await;
+        assert_eq!(requests.len(), 1, "bounded summary must not auto-continue: {text}");
+        assert_eq!(requests[0]["max_output_tokens"], 256);
+        assert!(requests[0]["tools"].is_null());
+        assert!(text.contains("\"finish_reason\":\"length\""));
+        assert!(!text.contains("Continuing the work"));
+    }
+
+    #[tokio::test]
+    async fn repeated_empty_interruption_terminates_without_an_infinite_retry_loop() {
+        let (text, requests) = responses_turn(vec![vec![], vec![]]).await;
+        assert_eq!(requests.len(), 2);
+        assert!(text.contains("\"status\":\"error\""));
+        assert!(text.contains("without producing new output"));
     }
 
     #[tokio::test]

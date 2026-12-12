@@ -7,6 +7,7 @@ import { ToastProvider } from '../../../../workspace/src/lib/toast'
 import { ConfirmProvider } from '../../../../workspace/src/lib/confirm'
 import { closeDB, openDB, DB_NAME } from '../../../../workspace/src/lib/storage/database'
 import { putConversation } from '../../../../workspace/src/lib/storage/conversations'
+import * as messages from '../../../../workspace/src/lib/storage/messages'
 import { putMessage } from '../../../../workspace/src/lib/storage/messages'
 import { inferChat, metaApi, getLocalToolHandler, type StreamUpdate } from '../../../../workspace/src/lib/api'
 
@@ -79,6 +80,42 @@ describe('desktop chat startup and bridge ownership', () => {
     act(() => onEvent({ type: 'reconnecting', status: 'Reconnecting fixture' }))
     act(() => onEvent({ type: 'done', status: 'success', content: 'Finished.' } as StreamUpdate))
     expect(screen.queryByText('Reconnecting fixture')).not.toBeInTheDocument()
+  })
+
+  it('drains pending desktop writes before persisting a failed terminal', async () => {
+    mount()
+    fireEvent.click(screen.getByText('Send fixture'))
+    await waitFor(() => expect(inferChat).toHaveBeenCalledOnce())
+    const onEvent = vi.mocked(inferChat).mock.calls[0][4]
+    const conversationId = vi.mocked(inferChat).mock.calls[0][0]
+    const originalPut = messages.putMessage
+    let release!: () => void
+    const blocked = new Promise<void>((resolve) => { release = resolve })
+    const writes: boolean[] = []
+    const spy = vi.spyOn(messages, 'putMessage').mockImplementation(async (accountId, message) => {
+      if (message.role === 'assistant') {
+        writes.push(message.generation?.pending === true)
+        if (message.generation?.pending) await blocked
+      }
+      return originalPut(accountId, message)
+    })
+    try {
+      act(() => {
+        onEvent({ type: 'delta', text: 'Desktop partial evidence.' })
+        onEvent({ type: 'done', status: 'error', reason: 'Context handoff failed' })
+      })
+      await waitFor(() => expect(writes).toEqual([true]))
+      release()
+      await waitFor(async () => {
+        const assistant = (await messages.listMessages('7', conversationId)).find((message) => message.role === 'assistant')!
+        expect(assistant.content).toBe('Desktop partial evidence.')
+        expect(assistant.generation).toMatchObject({ pending: false, truncated: true, incompleteReason: 'incomplete' })
+      })
+      expect(writes.at(-1)).toBe(false)
+    } finally {
+      release()
+      spy.mockRestore()
+    }
   })
 
   it('keeps the complete per-turn tool handler after a new chat gets its id and after navigation', async () => {

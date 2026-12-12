@@ -90,6 +90,8 @@ pub enum PassKind {
     Primary,
     /// A follow-up pass after tool results were fed back.
     ToolFollowUp,
+    /// A tool-free handoff that reduces a growing turn's context.
+    Compaction,
     /// A provider-level retry of a failed attempt.
     Retry,
     /// ULTRA verification stage.
@@ -107,6 +109,7 @@ impl PassKind {
         match self {
             PassKind::Primary => "primary",
             PassKind::ToolFollowUp => "tool_follow_up",
+            PassKind::Compaction => "compaction",
             PassKind::Retry => "retry",
             PassKind::UltraVerify => "ultra_verify",
             PassKind::UltraReview => "ultra_review",
@@ -119,6 +122,7 @@ impl PassKind {
         match s {
             "primary" => Some(PassKind::Primary),
             "tool_follow_up" => Some(PassKind::ToolFollowUp),
+            "compaction" => Some(PassKind::Compaction),
             "retry" => Some(PassKind::Retry),
             "ultra_verify" => Some(PassKind::UltraVerify),
             "ultra_review" => Some(PassKind::UltraReview),
@@ -813,6 +817,7 @@ mod tests {
         for k in [
             PassKind::Primary,
             PassKind::ToolFollowUp,
+            PassKind::Compaction,
             PassKind::Retry,
             PassKind::UltraVerify,
             PassKind::UltraReview,

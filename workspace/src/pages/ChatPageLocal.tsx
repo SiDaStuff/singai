@@ -80,7 +80,7 @@ import {
   type TurnSegment,
 } from '../lib/activity'
 import { buildContextForTurn, indicatorEstimate } from '../lib/contextManager'
-import { compactConversation } from '../lib/compaction'
+import { compactConversation, prepareContextForTurn } from '../lib/compaction'
 import { ContextIndicator, type ContextIndicatorData } from '../components/ContextIndicator'
 import { toolPresentation } from '../lib/toolPresentation'
 
@@ -389,7 +389,8 @@ export function ChatPageLocal() {
   })
   const scrollRef = scroll.ref
 
-  // Identify the currently streaming assistant message so deltas append only to it.
+  // Identify the inference request, not the reusable assistant bubble, so late
+  // events cannot mutate a continuation that extends the same message id.
   const streamTargetRef = useRef<string | null>(null)
 
   // Local chat restoration must not wait for API metadata.
@@ -992,10 +993,16 @@ export function ChatPageLocal() {
     // Continuation reuses the prior partial assistant message's id/row so the
     // appended text lands in the same bubble and the same IndexedDB message.
     const assistantId = continuePartial?.assistantId ?? newId()
+    // Continuations reuse the bubble id, never the stream-ownership token.
+    const streamId = newId()
     streamingAssistantId.current = assistantId
     activityOwnerRef.current = assistantId
-    streamTargetRef.current = assistantId
+    streamTargetRef.current = streamId
+    const preparation = new AbortController()
+    turnFlushRef.current = null
+    stopRef.current = () => preparation.abort()
 
+    try {
     // Content-free latency instrumentation (runtime; no monitoring framework, no
     // prompts/contents/credentials logged). Captures submit→first-event→delta
     // timing, SSE tool counts, flush duration, and whether finalization ran more
@@ -1054,6 +1061,7 @@ export function ChatPageLocal() {
           await msgStore.putMessage(accountId, { ...userMsg, attachments: userFiles })
         }
       }
+      if (preparation.signal.aborted || streamTargetRef.current !== streamId) return
       setMessages((prev) => {
         const next = [
           ...prev,
@@ -1131,9 +1139,8 @@ export function ChatPageLocal() {
       }
     }
 
-    // Build context from local messages with model-aware budgeting (Parts 1—3).
-    // (Streamlined UI: context prep is real work but NOT displayed as a stage —
-    // no "Preparing context" line; it completes in well under a second.)
+    // Prepare the current request against the model budget. This may await a
+    // cancellable handoff instead of sending an already oversized history.
     const selectedModel = models.find((m) => m.full_id === model) ?? { full_id: model }
     // The current turn's text is appended to the context exactly once, as
     // `currentMessage`. When this turn does NOT append a new user message
@@ -1146,10 +1153,12 @@ export function ChatPageLocal() {
       const lastUser = [...stored].reverse().find((m) => m.role === 'user')
       if (lastUser && lastUser.content.trim() === content.trim()) excludeId = lastUser.id
     }
-    const build = await buildContextForTurn(accountId, convId, content, selectedModel, {
+    const build = await prepareContextForTurn(accountId, convId, content, selectedModel, {
       keepRecentWindow: 14,
       excludeMessageId: excludeId,
+      signal: preparation.signal,
     })
+    if (preparation.signal.aborted || streamTargetRef.current !== streamId) return
     const context = build.context.map((c) => ({ role: c.role, content: c.content }))
     // Project intelligence (desktop): when a project is open, give the model its
     // name/root/stack and the read-only tool roster as a context line so
@@ -1161,6 +1170,8 @@ export function ChatPageLocal() {
       const proj = projectContextLines()
       if (proj) context.unshift(proj)
     }
+    // Stop may have been pressed while native MCP initialization was awaiting.
+    if (preparation.signal.aborted || streamTargetRef.current !== streamId) return
     if (trace) trace.contextEndMs = performance.now()
     // Surface the approximate usage in the subtle indicator.
     const est = indicatorEstimate(build)
@@ -1172,26 +1183,12 @@ export function ChatPageLocal() {
       summarized: !!build.summary,
       approximate: !est.exact,
     })
-    // Auto-compaction (configurable + non-blocking): if we're over the compact
-    // threshold and the model window is known, summarize an older range so future
-    // turns fit. Bounded; original messages are never deleted.
-    if (build.needsCompaction && est.capacity > 0) {
-      void (async () => {
-        const total = (await msgStore.listMessages(accountId, convId)).length
-        const toIndex = Math.max(build.coveredRange?.end ?? 0, total - 15)
-        await compactConversation(accountId, convId, model, {
-          fromIndex: build.coveredRange ? build.coveredRange.end + 1 : 0,
-          toIndex,
-          thinkingLevel,
-        }).then((r) => {
-          if (r.ok) {
-            setContextInfo((prev) => (prev ? { ...prev, summarized: true } : prev))
-          }
-        })
-      })()
-    }
 
     const priorContent = continuePartial?.priorContent ?? ''
+    const previousAssistant = continuePartial ? await msgStore.getMessage(accountId, assistantId) : undefined
+    // A delayed final flush must not move this answer AFTER the next user turn.
+    const assistantCreatedAt = previousAssistant?.createdAt ?? Date.now()
+    if (preparation.signal.aborted || streamTargetRef.current !== streamId) return
     let assistantContent = priorContent
     let thinkingChars = 0
     let turnPassCount = 0
@@ -1243,7 +1240,7 @@ export function ChatPageLocal() {
           conversationId: convId,
           role: 'assistant',
           content: snapshot,
-          createdAt: Date.now(),
+          createdAt: assistantCreatedAt,
           // Persist an in-flight marker with every streaming write so a refresh
           // mid-stream can detect the interrupted turn and offer Continue.
           generation: { pending: true },
@@ -1292,8 +1289,28 @@ export function ChatPageLocal() {
         trace.finalizeRuns += 1
       }
     }
-    // Expose the per-turn flush to `stop()` so partial content survives a user
-    // Stop even without the error callback firing.
+    // All non-success terminals must drain queued pending:true writes BEFORE
+    // saving pending:false. Snapshot trace/content now; another turn may start
+    // while IndexedDB finishes this one.
+    let terminalSave: Promise<void> | undefined
+    const saveTerminalAssistant = (generation: NonNullable<LocalMessage['generation']>) => {
+      if (terminalSave) return terminalSave
+      uiThrottle.stop()
+      const content = assistantContent
+      const trace = buildTrace()
+      terminalSave = (async () => {
+        await flushAssistantNow()
+        const saved = await msgStore.getMessage(accountId, assistantId)
+        await msgStore.putMessage(accountId, {
+          ...saved, id: assistantId, accountId, conversationId: convId,
+          role: 'assistant', content, createdAt: assistantCreatedAt,
+          generation, trace,
+        })
+        persist.dispose()
+      })().catch((error) => toast.error(`Could not save the response locally: ${errorMessage(error)}`))
+      return terminalSave
+    }
+    // Page hiding flushes an in-flight snapshot; Stop uses the terminal saver.
     turnFlushRef.current = flushAssistantNow
 
     // Sending the request to the model. Streamlined UI: no visible "Sending
@@ -1326,7 +1343,7 @@ export function ChatPageLocal() {
       content,
       context,
       (u) => {
-        if (streamTargetRef.current !== assistantId) return
+        if (streamTargetRef.current !== streamId) return
         if (trace && trace.firstEventMs === 0) trace.firstEventMs = performance.now() - trace.submitMs
         // First provider response completes the "sending request" phase.
         if (activityTrace.current.items.some((a) => a.id === 'req' && a.status === 'active')) {
@@ -1709,10 +1726,11 @@ export function ChatPageLocal() {
           const msg = u.message || 'The assistant could not complete this response. Please try again.'
           setError(msg)
           toast.error(msg)
+          void saveTerminalAssistant({ pending: false, truncated: !!assistantContent.trim(), incompleteReason: 'incomplete' })
           setMessages((prev) =>
             prev.map((m) =>
               m.id === assistantId
-                ? { ...m, streaming: false, pending: false, failed: true, errorMessage: msg }
+                ? { ...m, content: assistantContent, streaming: false, pending: false, failed: true, outputTruncated: !!assistantContent.trim(), incompleteReason: 'incomplete', errorMessage: msg }
                 : m,
             ),
           )
@@ -1735,26 +1753,10 @@ export function ChatPageLocal() {
             pushActivity({ id: 'ask', kind: 'tool', label: 'Asking you', status: 'completed' })
             uiThrottle.stop()
             turnFlushRef.current = null
-            void flushAssistantNow()
-            // The paused (ask_user) turn is not "still streaming" — clear the
-            // persisted in-flight marker so a refresh resumes via the pending
-            // question (pbStore), not the reconnect banner.
-            void (async () => {
-              try {
-                const cur = await msgStore.getMessage(accountId, assistantId)
-                await msgStore.putMessage(accountId, {
-                  id: assistantId,
-                  accountId,
-                  conversationId: convId,
-                  role: 'assistant',
-                  content: cur?.content ?? assistantContent,
-                  createdAt: Date.now(),
-                  generation: { pending: false, truncated: false },
-                })
-              } catch {
-                /* best-effort */
-              }
-            })()
+            stopRef.current = null
+            // A paused legacy turn resumes via its pending question, not a stale
+            // streaming marker. Drain every streaming write before clearing it.
+            void saveTerminalAssistant({ pending: false, truncated: false })
             setMessages((prev) =>
               prev.map((m) =>
                 m.id === assistantId
@@ -1782,21 +1784,8 @@ export function ChatPageLocal() {
           // claiming it "finished without generating a response".
           if (u.status === 'thinking_only') {
             settleCurrentActivity('completed')
-            void (async () => {
-              try {
-                await msgStore.putMessage(accountId, {
-                  id: assistantId,
-                  accountId,
-                  conversationId: convId,
-                  role: 'assistant',
-                  content: assistantContent,
-                  createdAt: Date.now(),
-                  generation: { pending: false, truncated: true, incompleteReason: 'thinking_only' },
-                })
-              } catch {
-                /* best-effort */
-              }
-            })()
+            turnFlushRef.current = null
+            void saveTerminalAssistant({ pending: false, truncated: true, incompleteReason: 'thinking_only' })
             setMessages((prev) =>
               prev.map((m) =>
                 m.id === assistantId
@@ -1817,22 +1806,7 @@ export function ChatPageLocal() {
             settleCurrentActivity('completed')
             uiThrottle.stop()
             turnFlushRef.current = null
-            void (async () => {
-              try {
-                await flushAssistantNow()
-                await msgStore.putMessage(accountId, {
-                  id: assistantId,
-                  accountId,
-                  conversationId: convId,
-                  role: 'assistant',
-                  content: assistantContent,
-                  createdAt: Date.now(),
-                  generation: { pending: false, truncated: !!continuePartial, incompleteReason: continuePartial ? 'incomplete' : undefined },
-                })
-              } catch (error) {
-                toast.error(`Could not save the response locally: ${errorMessage(error)}`)
-              }
-            })()
+            void saveTerminalAssistant({ pending: false, truncated: !!continuePartial, incompleteReason: continuePartial ? 'incomplete' : undefined })
             setMessages((prev) =>
               prev.map((m) =>
                 m.id === assistantId
@@ -1855,21 +1829,8 @@ export function ChatPageLocal() {
             if (u.status === 'cancelled') {
               settleCurrentActivity('cancelled')
               settleActivity('req', 'cancelled')
-              void (async () => {
-                try {
-                  await msgStore.putMessage(accountId, {
-                    id: assistantId,
-                    accountId,
-                    conversationId: convId,
-                    role: 'assistant',
-                    content: assistantContent,
-                    createdAt: Date.now(),
-                    generation: { pending: false, truncated: false },
-                  })
-                } catch {
-                  /* best-effort */
-                }
-              })()
+              turnFlushRef.current = null
+              void saveTerminalAssistant({ pending: false, truncated: false })
               setMessages((prev) => prev.map((m) =>
                 m.id === assistantId
                   ? { ...m, streaming: false, pending: false }
@@ -1880,22 +1841,10 @@ export function ChatPageLocal() {
             // A genuine failure terminal: mark running activities failed (no stale spinners).
             settleCurrentActivity('failed')
             settleActivity('req', 'failed')
-            void (async () => {
-              try {
-                await msgStore.putMessage(accountId, {
-                  id: assistantId,
-                  accountId,
-                  conversationId: convId,
-                  role: 'assistant',
-                  content: assistantContent,
-                  createdAt: Date.now(),
-                  generation: { pending: false, truncated: false },
-                })
-              } catch {
-                /* best-effort */
-              }
-            })()
-            setMessages((prev) => prev.map((m) => (m.id === assistantId ? { ...m, streaming: false, pending: false, failed: true } : m)))
+            turnFlushRef.current = null
+            void saveTerminalAssistant({ pending: false, truncated: !!assistantContent.trim(), incompleteReason: 'incomplete' })
+            setMessages((prev) => prev.map((m) => (m.id === assistantId ? { ...m, content: assistantContent, streaming: false, pending: false, failed: true, outputTruncated: !!assistantContent.trim(), incompleteReason: 'incomplete', errorMessage: u.reason } : m)))
+            if (u.reason) { setError(u.reason); toast.error(u.reason) }
             return
           }
           // `done.content` contains only this inference request's output.
@@ -1956,7 +1905,7 @@ export function ChatPageLocal() {
                 model,
                 inputTokens: u.input_tokens,
                 outputTokens: u.output_tokens,
-                createdAt: Date.now(),
+                createdAt: assistantCreatedAt,
                 generation: {
                   pending: false,
                   truncated: interruptedReason != null,
@@ -2070,61 +2019,60 @@ export function ChatPageLocal() {
         }
       },
       (err) => {
+        // A late abort/error from an older turn must not clear a newer turn.
+        if (streamTargetRef.current !== streamId) return
+        setReconnectNotice(null)
         setStreaming(false)
         setStreamingConv(null)
         turnConvRef.current = null
         streamingAssistantId.current = null
         streamTargetRef.current = null
         stopRef.current = null
-        // Persist whatever partial content streamed so an interrupted response
-        // (error/cancel) remains recoverable before marking the turn failed.
-        // When a user Stop already flushed partial content (stop() nulls
-        // turnFlushRef), do not double-finalize; drop the now-stale ref only.
-        uiThrottle.stop()
-        const alreadyFinalized = turnFlushRef.current === null
         turnFlushRef.current = null
-        if (!alreadyFinalized) {
-          void flushAssistantNow()
-          // Clear the persisted in-flight marker: the turn has ended (partial text
-          // or not), so a refresh must NOT keep offering "Continue streaming".
-          void (async () => {
-            try {
-              await msgStore.putMessage(accountId, {
-                id: assistantId,
-                accountId,
-                conversationId: convId,
-                role: 'assistant',
-                content: assistantContent,
-                createdAt: Date.now(),
-                generation: { pending: false, truncated: false },
-                trace: buildTrace(),
-              })
-            } catch {
-              /* best-effort */
-            }
-          })()
-        }
         if (userCancelledRef.current) {
           userCancelledRef.current = false
           // User deliberately stopped → cancel, never failed/truncated.
           settleCurrentActivity('cancelled')
           settleActivity('req', 'cancelled')
+          void saveTerminalAssistant({ pending: false, truncated: false })
           setMessages((prev) => prev.map((m) => (m.id === assistantId ? { ...m, streaming: false, pending: false } : m)))
           return
         }
         // A genuine stream error → clear all actives to failed (no stale spinners).
         settleCurrentActivity('failed')
         settleActivity('req', 'failed')
+        void saveTerminalAssistant({ pending: false, truncated: !!assistantContent.trim(), incompleteReason: 'incomplete' })
         const msg = errorMessage(err)
         setError(msg)
         toast.error(msg)
-        setMessages((prev) => prev.map((m) => (m.id === assistantId ? { ...m, streaming: false, pending: false, failed: true } : m)))
+        setMessages((prev) => prev.map((m) => (m.id === assistantId ? { ...m, content: assistantContent, streaming: false, pending: false, failed: true, outputTruncated: !!assistantContent.trim(), incompleteReason: 'incomplete', errorMessage: msg } : m)))
       },
       { thinking_level: thinkingLevel, auto_variant: autoVariant, attachments: forwardedAttachments },
     )
 
-    stopRef.current = cancelFn
+    stopRef.current = () => {
+      preparation.abort()
+      turnFlushRef.current = null
+      void saveTerminalAssistant({ pending: false, truncated: false })
+      cancelFn()
+    }
     scroll.jumpToLatest()
+    } catch (error) {
+      if (streamTargetRef.current !== streamId) return
+      stopRef.current = null
+      turnConvRef.current = null
+      streamingAssistantId.current = null
+      streamTargetRef.current = null
+      setStreaming(false)
+      setStreamingConv(null)
+      if (!preparation.signal.aborted) {
+        const message = errorMessage(error)
+        setError(message)
+        toast.error(message)
+      }
+      setMessages((prev) => prev.map((m) => String(m.id) === assistantId
+        ? { ...m, streaming: false, pending: false, failed: !preparation.signal.aborted } : m))
+    }
   }
 
   const answeringRef = useRef<string | null>(null)
@@ -2208,14 +2156,15 @@ export function ChatPageLocal() {
     turnConvRef.current = null
     userCancelledRef.current = true
     const pid = streamingAssistantId.current
+    streamTargetRef.current = null
+    // Settle before the cancellation closure snapshots the persisted trace.
+    settleCurrentActivity('cancelled')
+    settleActivity('req', 'cancelled')
     stopRef.current?.()
     stopRef.current = null
     streamingAssistantId.current = null
     setStreaming(false)
     setStreamingConv(null)
-    // User chose to stop → settle the activity timeline to cancelled (never failed).
-    settleCurrentActivity('cancelled')
-    settleActivity('req', 'cancelled')
     // Persist whatever partial content streamed so a stopped turn is recoverable.
     turnFlushRef.current?.()
     turnFlushRef.current = null
@@ -2690,7 +2639,7 @@ export function ChatPageLocal() {
             void (async () => {
               const all = await msgStore.listMessages(accountId, conversationId)
               if (all.length < 2) { toast.error('There are not enough messages to compact.'); return }
-              const result = await compactConversation(accountId, conversationId, model, { fromIndex: 0, toIndex: Math.max(0, all.length - 2) })
+              const result = await compactConversation(accountId, conversationId, model, { fromIndex: 0, toIndex: Math.max(0, all.length - 2), modelInfo: models.find((m) => m.full_id === model) })
               if (result.ok) { setContextInfo((prev) => prev ? { ...prev, summarized: true } : prev); toast.success('Conversation compacted. Original messages are preserved.') }
               else toast.error(result.error ?? 'Could not compact the conversation.')
             })().catch((e) => toast.error(errorMessage(e)))

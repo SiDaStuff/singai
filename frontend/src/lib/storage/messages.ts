@@ -14,7 +14,31 @@ export async function putMessage(
   m: LocalMessage,
 ): Promise<void> {
   const db = await openDB()
-  await db.put('messages', { ...m, accountId: String(accountId) }, key(accountId, m.id))
+  const aid = String(accountId)
+  const tx = db.transaction(['messages', 'summaries'], 'readwrite')
+  const store = tx.objectStore('messages')
+  const previous = await store.get(key(aid, m.id)) as LocalMessage | undefined
+  // Continuation/import paths also update messages through putMessage, not just
+  // replaceMessageContent. Never leave a handoff covering overwritten content.
+  const changed = !previous || previous.conversationId !== m.conversationId || previous.content !== m.content || previous.role !== m.role ||
+    previous.createdAt !== m.createdAt || JSON.stringify(previous.attachments) !== JSON.stringify(m.attachments) ||
+    JSON.stringify(previous.trace) !== JSON.stringify(m.trace)
+  if (changed) {
+    for (const conversationId of new Set([m.conversationId, ...(previous ? [previous.conversationId] : [])])) {
+      const summaryKey = pk(aid, conversationId)
+      const summary = await tx.objectStore('summaries').get(summaryKey)
+      if (!summary) continue
+      // Read just the boundary, not the full conversation on every streaming
+      // snapshot. Equal timestamps invalidate conservatively (index ties vary).
+      const end = await store.get(key(aid, summary.endMessageId)) as LocalMessage | undefined
+      if ((previous?.conversationId === conversationId && end && previous.createdAt <= end.createdAt) ||
+          (m.conversationId === conversationId && end && m.createdAt <= end.createdAt)) {
+        await tx.objectStore('summaries').delete(summaryKey)
+      }
+    }
+  }
+  await store.put({ ...m, accountId: aid }, key(aid, m.id))
+  await tx.done
 }
 
 export async function getMessage(
@@ -55,10 +79,11 @@ export async function deleteConversationMessages(
 ): Promise<void> {
   const db = await openDB()
   const rows = await listMessages(accountId, conversationId)
-  const tx = db.transaction('messages', 'readwrite')
+  const tx = db.transaction(['messages', 'summaries'], 'readwrite')
   for (const m of rows) {
     await tx.objectStore('messages').delete(key(accountId, m.id))
   }
+  await tx.objectStore('summaries').delete(pk(accountId, conversationId))
   await tx.done
 }
 
@@ -74,10 +99,11 @@ export async function deleteMessagesAfter(
   const idx = rows.findIndex((m) => String(m.id) === messageId)
   if (idx === -1) return
   const db = await openDB()
-  const tx = db.transaction('messages', 'readwrite')
+  const tx = db.transaction(['messages', 'summaries'], 'readwrite')
   for (const m of rows.slice(idx + 1)) {
     await tx.objectStore('messages').delete(key(accountId, m.id))
   }
+  await tx.objectStore('summaries').delete(pk(accountId, conversationId))
   await tx.done
 }
 
@@ -93,6 +119,9 @@ export async function replaceMessageContent(
     m.content = content
     if (tokens?.input !== undefined) m.inputTokens = tokens.input
     if (tokens?.output !== undefined) m.outputTokens = tokens.output
-    await db.put('messages', m, key(accountId, id))
+    const tx = db.transaction(['messages', 'summaries'], 'readwrite')
+    await tx.objectStore('messages').put(m, key(accountId, id))
+    await tx.objectStore('summaries').delete(pk(accountId, m.conversationId))
+    await tx.done
   }
 }

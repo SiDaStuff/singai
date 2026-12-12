@@ -290,15 +290,13 @@ export function enableProjectToolBridge(onActivity?: (activity: string) => void)
   // Capture the local-data handler BEFORE replacing it, so non-project tool ids
   // (personal memory, task tools, documents) still execute through it.
   const previous = getLocalToolHandler()
-  setLocalToolHandler((req) => {
+  setLocalToolHandler(async (req) => {
     if (isProjectTool(req.tool_id)) {
-      void (async () => {
-        const result = await handleProjectToolRequest(req)
-        await postToolResult(req.request_id, result)
-      })()
+      const result = await handleProjectToolRequest(req)
+      await postToolResult(req.request_id, result)
       return
     }
-    previous?.(req)
+    return previous?.(req)
   })
 }
 

@@ -44,6 +44,18 @@ describe('context budget', () => {
     expect(estimateTokens('a'.repeat(1000))).toBeGreaterThan(estimateTokens('a'.repeat(100)))
   })
 
+  it('does not grossly underestimate dense code, identifiers, or encoded text', () => {
+    for (const text of ['a'.repeat(4000), 'const x=foo(bar);'.repeat(300), 'aGVsbG93b3JsZA=='.repeat(250)]) {
+      expect(estimateTokens(text)).toBeGreaterThanOrEqual(Math.ceil(text.length / 3.4))
+    }
+  })
+
+  it('keeps usable input for small context windows', () => {
+    const b = inputBudget({ context_window: 1024, max_output_tokens: 256 })
+    expect(b.reservedOutput).toBeLessThanOrEqual(256)
+    expect(usableInputTokens(b)).toBeGreaterThan(0)
+  })
+
   it('image references add conservative image token cost', () => {
     const t = segmentTokens({ content: 'here is a photo', images: 1 })
     expect(t).toBeGreaterThan(segmentTokens({ content: 'here is a photo' }))

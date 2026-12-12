@@ -340,15 +340,13 @@ export function enableAgentToolBridge(onActivity?: (activity: string) => void): 
     }
   })
   const previous = getLocalToolHandler()
-  setLocalToolHandler((req) => {
+  setLocalToolHandler(async (req) => {
     if (isAgentTool(req.tool_id)) {
-      void (async () => {
-        const result = await handleAgentToolRequest(req)
-        await postToolResult(req.request_id, result)
-      })()
+      const result = await handleAgentToolRequest(req)
+      await postToolResult(req.request_id, result)
       return
     }
-    previous?.(req)
+    return previous?.(req)
   })
 }
 

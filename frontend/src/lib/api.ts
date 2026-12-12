@@ -1058,8 +1058,11 @@ export function inferChat(
   context: ContextMsg[],
   onEvent: (u: StreamUpdate) => void,
   onError: (e: Error) => void,
-  opts?: { thinking_level?: string; auto_variant?: string; attachments?: AttachmentInput[] },
+  opts?: { thinking_level?: string; auto_variant?: string; attachments?: AttachmentInput[]; tools_enabled?: boolean; max_output_tokens?: number },
 ): () => void {
+  // The endpoint appends `content`. Older context builders include it last too.
+  // Remove only that exact trailing copy, never a similar earlier user message.
+  const prior = context.at(-1)?.role === 'user' && context.at(-1)?.content === content ? context.slice(0, -1) : context
   return streamSse(
     '/chat/infer',
     {
@@ -1068,7 +1071,9 @@ export function inferChat(
       content,
       thinking_level: opts?.thinking_level,
       auto_variant: opts?.auto_variant,
-      context,
+      context: prior,
+      tools_enabled: opts?.tools_enabled,
+      max_output_tokens: opts?.max_output_tokens,
       attachments: opts?.attachments?.length ? opts.attachments : undefined,
       platform: clientPlatform(),
     },
@@ -1135,25 +1140,22 @@ function streamSse(
 ): () => void {
   const controller = new AbortController()
   let done = false
+  const turnToolHandler = localToolHandler
+  const pendingToolIds = new Set<string>()
+  const cleanupTools = () => {
+    for (const id of pendingToolIds) localToolDeliveryFailures.delete(id)
+    pendingToolIds.clear()
+  }
 
   ;(async () => {
-    // Resilience: a network blip mid-generation must not silently orphan the
-    // turn. We distinguish two phases:
-    //   * BEFORE any content has arrived — the server has not produced anything,
-    //     so re-POSTing the same request is safe (idempotent at the content
-    //     level). We retry up to `RETRY_BEFORE_CONTENT` times with backoff.
-    //   * AFTER content has started — a re-POST would re-run the turn server-side
-    //     and duplicate/append text (the backend only emits answer_reset between
-    //     passes, not for a fresh run). So we do NOT re-POST; instead we emit a
-    //     non-terminal `reconnecting` status (UI shows a banner) and then a
-    //     terminal `error`, preserving the partial content the user already has.
-    const RETRY_BEFORE_CONTENT = 2
-    let attempt = 0
+    // An inference POST can execute tools even if its response headers never
+    // reach us. Without server-side idempotency, a fetch rejection is NOT proof
+    // that nothing happened. Never replay the turn; upstream failover stays on
+    // the backend before tool execution, and partial answers remain recoverable.
     let sawContent = false
 
     const runOnce = async (): Promise<boolean> => {
-      // True = terminal (a backend done/error event, or stream cleanly finished).
-      // False = the loop should retry (network-level failure before content).
+      // A backend terminal is authoritative; raw transport EOF is not success.
       let terminal = false
       try {
         // Attach the session token as a Bearer header when present (desktop/Tauri
@@ -1178,9 +1180,11 @@ function streamSse(
           } catch {
             /* ignore */
           }
+          if (res.status === 401) { clearSessionToken(); unauthorizedHandler?.() }
           throw new ApiError(res.status, 'stream', message)
         }
 
+        sawContent = true
         const reader = res.body?.getReader()
         if (!reader) {
           throw new Error('No response body for stream')
@@ -1193,20 +1197,12 @@ function streamSse(
         // Dev-only, content-free diagnostics (Part 9): event counts + terminal state.
         const diag = { deltas: 0, thinking: 0, done: false, error: false, bytes: 0 }
 
-        // Once a response is accepted, tools may run even before text arrives.
-        // A lost body cannot safely be replayed as a new inference request.
-        sawContent = true
         // Wrap onEvent so that a backend terminal event (`done`/`error`) stops the
-        // reader loop �?" a proxy/upstream may otherwise keep the SSE open with
+        // reader loop: a proxy/upstream may otherwise keep the SSE open with
         // heartbeats after the model has finished, which previously left the UI in
         // a permanent loading state.
         const emit: typeof onEvent = (u) => {
           if (done || terminalSeen) return
-          // Any event may have started tool work; never replay it on disconnect.
-          if (u.type !== 'heartbeat') sawContent = true
-          if (u.type === 'delta' || u.type === 'thinking' || u.type === 'tool' || u.type === 'image' || u.type === 'activity') {
-            sawContent = true
-          }
           if (u.type === 'done' || u.type === 'error') {
             terminalSeen = true
             diag.done = true
@@ -1217,6 +1213,21 @@ function streamSse(
           onEvent(u)
         }
 
+        const dispatchTool = (req: LocalToolRequest) => {
+          if (done || terminalSeen || pendingToolIds.has(req.request_id)) return
+          pendingToolIds.add(req.request_id)
+          localToolDeliveryFailures.set(req.request_id, (message) => {
+            emit({ type: 'error', status: 'local_tool_delivery_error', message })
+            controller.abort()
+          })
+          void Promise.resolve().then(() => {
+            if (done || terminalSeen) return
+            if (!turnToolHandler) return postToolResult(req.request_id, { error: 'Local tool execution is unavailable in this session' })
+            return turnToolHandler(req)
+          }).catch(() => {
+            if (!done && !terminalSeen) return postToolResult(req.request_id, { error: 'The local tool failed to execute; inspect the failure before retrying' })
+          })
+        }
         while (!done && !terminalSeen) {
           const { value, done: streamDone } = await reader.read()
           if (done || streamDone || terminalSeen) break
@@ -1235,7 +1246,7 @@ function streamSse(
             const delimiterLength = useCrlf ? 4 : 2
             const frame = buffer.slice(0, frameEnd)
             buffer = buffer.slice(frameEnd + delimiterLength)
-            const emitted = handleFrame(frame, emit)
+            const emitted = handleFrame(frame, emit, dispatchTool)
             if (emitted && firstDeltaAt === 0 && import.meta.env.DEV) {
               firstDeltaAt = performance.now()
               console.log(
@@ -1245,7 +1256,7 @@ function streamSse(
           }
         }
         // Final frame if the stream ended without a trailing blank line.
-        if (!done && !terminalSeen && buffer.trim()) handleFrame(buffer, emit)
+        if (!done && !terminalSeen && buffer.trim()) handleFrame(buffer, emit, dispatchTool)
         if (import.meta.env.DEV) {
           console.log(`[sing-ai] stream done: ${JSON.stringify({ ...diag, bytes: diag.bytes, firstDeltaMs: firstDeltaAt ? Math.round(firstDeltaAt - startedAt) : null, terminalSeen })}`)
         }
@@ -1272,37 +1283,25 @@ function streamSse(
     }
 
     try {
-      while (!done) {
-        try {
-          const terminal = await runOnce()
-          if (terminal || done) break
-        } catch (e) {
-          // A network-level failure. If nothing was produced yet, retry safely.
-          if (!sawContent && attempt < RETRY_BEFORE_CONTENT) {
-            attempt += 1
-            const backoffMs = 500 * 2 ** (attempt - 1)
-            onEvent({ type: 'reconnecting', status: `Connection lost — retrying (${attempt}/${RETRY_BEFORE_CONTENT})…` })
-            await new Promise((r) => setTimeout(r, backoffMs))
-            continue
-          }
-          // Content already streamed: do NOT re-POST (it would duplicate). Tell
-          // the UI the connection dropped and surface a terminal error; the page
-          // keeps the partial content so the user can Continue.
-          if (sawContent) {
-            onEvent({ type: 'reconnecting', status: 'Connection lost — your partial answer is preserved.' })
-          }
-          throw e
-        }
-      }
+      await runOnce()
     } catch (e) {
       if (!done && !(controller.signal.aborted && isTerminalAbort(e))) {
+        if (sawContent && !(e instanceof ApiError)) {
+          onEvent({ type: 'reconnecting', status: 'Connection lost — your partial answer is preserved.' })
+        }
         onError(e instanceof Error ? e : new Error(String(e)))
       }
+    } finally {
+      done = true
+      cleanupTools()
+      // Also close an interrupted response, not only explicit done/error paths.
+      controller.abort()
     }
   })()
 
   return () => {
     done = true
+    cleanupTools()
     controller.abort()
   }
 }
@@ -1318,31 +1317,49 @@ export interface LocalToolRequest {
   tool_id: string
   args: Record<string, unknown>
 }
-let localToolHandler: ((req: LocalToolRequest) => void) | null = null
+type LocalToolHandler = (req: LocalToolRequest) => void | Promise<unknown>
+let localToolHandler: LocalToolHandler | null = null
+// Bound to the stream which owns the pending call; delivery failure ends only
+// that stream, never another account/conversation's generation.
+const localToolDeliveryFailures = new Map<string, (message: string) => void>()
 
 /** Set (or clear) the handler that executes local-data tools on the client. */
-export function setLocalToolHandler(fn: ((req: LocalToolRequest) => void) | null): void {
+export function setLocalToolHandler(fn: LocalToolHandler | null): void {
   localToolHandler = fn
 }
 
 /** The currently registered local tool handler. */
-export function getLocalToolHandler(): ((req: LocalToolRequest) => void) | null {
+export function getLocalToolHandler(): LocalToolHandler | null {
   return localToolHandler
 }
 
 /** Post a local tool result back to the backend for the pending turn request. */
 export async function postToolResult(requestId: string, result: unknown): Promise<boolean> {
-  try {
-    const res = await fetch(`${BASE}/chat/tool-result`, {
-      method: 'POST',
-      credentials: CREDENTIALS,
-      headers: jsonAuthHeaders(),
-      body: JSON.stringify({ request_id: requestId, result }),
-    })
-    return res.ok || res.status === 204
-  } catch {
-    return false
+  let body: string
+  try { body = JSON.stringify({ request_id: requestId, result }) } catch {
+    body = JSON.stringify({ request_id: requestId, result: { error: 'The tool returned a non-serializable result' } })
   }
+  if (new TextEncoder().encode(body).length > 128 * 1024) {
+    body = JSON.stringify({ request_id: requestId, result: { error: 'The tool result is too large. Read a smaller range or limit command output; do not repeat a state-changing operation.' } })
+  }
+  // Only delivery is retried, NEVER the operation. Request ids are consume-once.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 15_000)
+    try {
+      const res = await fetch(`${BASE}/chat/tool-result`, {
+        method: 'POST', credentials: CREDENTIALS, headers: jsonAuthHeaders(), body, signal: controller.signal,
+      })
+      if (res.ok || res.status === 204) { localToolDeliveryFailures.delete(requestId); return true }
+      if (res.status === 401) { clearSessionToken(); unauthorizedHandler?.() }
+      if (res.status < 500 && res.status !== 429) break
+    } catch { /* A lost acknowledgement may be retried with the SAME request id. */ }
+    finally { clearTimeout(timer) }
+  }
+  const fail = localToolDeliveryFailures.get(requestId)
+  localToolDeliveryFailures.delete(requestId)
+  fail?.('The local tool result could not be delivered. Partial work is preserved; check the connection before continuing. The operation was not rerun.')
+  return false
 }
 
 /**
@@ -1352,7 +1369,7 @@ export async function postToolResult(requestId: string, result: unknown): Promis
  * and never split across separate events. Returns `true` if it emitted a content
  * update. Never appends raw SSE metadata to content.
  */
-function handleFrame(frame: string, onEvent: (u: StreamUpdate) => void): boolean {
+function handleFrame(frame: string, onEvent: (u: StreamUpdate) => void, dispatchTool?: (req: LocalToolRequest) => void): boolean {
   // Normalize trailing CR from CRLF line endings.
   const lines = frame.split('\n').map((l) => (l.endsWith('\r') ? l.slice(0, -1) : l))
   let event = 'message'
@@ -1452,9 +1469,7 @@ function handleFrame(frame: string, onEvent: (u: StreamUpdate) => void): boolean
       const toolCallId = typeof parsed.tool_call_id === 'string' ? parsed.tool_call_id : undefined
       const toolId = parsed.tool_id as string
       const args = parsed.args ?? {}
-      if (reqId && toolId && typeof localToolHandler === 'function') {
-        void localToolHandler({ request_id: reqId, tool_call_id: toolCallId, tool_id: toolId, args })
-      }
+      if (reqId && toolId) dispatchTool?.({ request_id: reqId, tool_call_id: toolCallId, tool_id: toolId, args })
     } catch {
       /* ignore malformed event */
     }

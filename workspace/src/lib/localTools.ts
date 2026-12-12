@@ -116,7 +116,7 @@ export function enableLocalToolBridge(
       onTaskPlanChanged,
       onExecutionContract,
     })
-    // Post minimal result back (best-effort; if it fails the turn times out).
+    // Delivery retries the same result only; a persistent failure ends the owning stream.
     await postToolResult(req.request_id, result)
   })
 }

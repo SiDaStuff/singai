@@ -1075,6 +1075,8 @@ async fn stream_chat(
         upload_permit,
         failover_provider,
         platform: body.platform.clone(),
+        tools_enabled: true,
+        max_output_tokens: None,
     };
 
     let generator = Generator::new(
@@ -1161,7 +1163,14 @@ struct InferChatReq {
     /// The client's operating system, so the model knows the real environment.
     #[serde(default)]
     platform: Option<String>,
+    /// A restricted summary request can opt out of all tools. Cannot grant access.
+    #[serde(default = "tools_enabled_by_default")]
+    tools_enabled: bool,
+    #[serde(default)]
+    max_output_tokens: Option<u64>,
 }
+
+fn tools_enabled_by_default() -> bool { true }
 
 /// Local-first chat endpoint. The client owns the conversation (IndexedDB) and
 /// supplies its context here. The backend runs inference + the tool loop IN MEMORY
@@ -1316,6 +1325,8 @@ async fn infer_chat(
         upload_permit,
         failover_provider,
         platform: body.platform.clone(),
+        tools_enabled: body.tools_enabled,
+        max_output_tokens: body.max_output_tokens.map(|tokens| tokens.clamp(1, 16384)),
     };
     let generator = Generator::new(
         state.db.clone(),
