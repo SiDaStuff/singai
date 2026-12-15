@@ -1,6 +1,6 @@
 // ActivityTimeline component: the inline activity narrative. Real work items
-// render as plain lines in the conversation flow (Copilot-style) â€” no box, no
-// scroll region, no "N steps Â· done" summary. Lifecycle plumbing never renders.
+// render as plain lines in the conversation flow (Copilot-style) — no box, no
+// scroll region, no "N steps · done" summary. Lifecycle plumbing never renders.
 import { describe, it, expect } from 'vitest'
 import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
@@ -87,15 +87,15 @@ describe('ActivityTimeline (inline narrative)', () => {
     expect(screen.getAllByTestId('activity-active').length).toBeGreaterThan(0)
   })
 
-  it('keeps the narrative visible when done (no "N steps Â· done" summary line)', () => {
+  it('keeps the narrative visible when done (no "N steps · done" summary line)', () => {
     renderTimeline(done)
     expect(screen.getByText('Searching the web for "rust"')).toBeInTheDocument()
-    expect(screen.queryByText(/steps? Â· done/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/steps? · done/)).not.toBeInTheDocument()
     expect(screen.queryByText(/steps? done/)).not.toBeInTheDocument()
     expect(screen.queryByText('Hide steps')).not.toBeInTheDocument()
   })
 
-  it('is a plain inline list â€” no bordered box and no inner scroll region', () => {
+  it('is a plain inline list — no bordered box and no inner scroll region', () => {
     const { container } = renderTimeline(running)
     const list = container.querySelector('[data-testid="activity-timeline"]')
     expect(list?.tagName).toBe('UL')
@@ -278,8 +278,8 @@ describe('TurnTimeline (interleaved transcript)', () => {
     expect(container.firstChild).toBeNull()
   })
 
-  it('shows a live "Workingâ€¦" row while streaming with no visible activity', () => {
-    // Regression: a long silent provider pass used to look frozen â€” every row was
+  it('shows a live "Working…" row while streaming with no visible activity', () => {
+    // Regression: a long silent provider pass used to look frozen — every row was
     // settled and nothing indicated the turn was still running.
     render(
       <ThemeProvider>
@@ -287,10 +287,10 @@ describe('TurnTimeline (interleaved transcript)', () => {
       </ThemeProvider>,
     )
     expect(screen.getByTestId('working-row')).toBeInTheDocument()
-    expect(screen.getByText('Workingâ€¦')).toBeInTheDocument()
+    expect(screen.getByText('Working…')).toBeInTheDocument()
   })
 
-  it('does not show "Workingâ€¦" once the turn has finished', () => {
+  it('does not show "Working…" once the turn has finished', () => {
     render(
       <ThemeProvider>
         <TurnTimeline segments={segments} streaming={false} lastEventAt={() => Date.now() - 5000} />
@@ -299,7 +299,7 @@ describe('TurnTimeline (interleaved transcript)', () => {
     expect(screen.queryByTestId('working-row')).toBeNull()
   })
 
-  it('shows "Workingâ€¦" for a streaming turn with no segments yet', () => {
+  it('shows "Working…" for a streaming turn with no segments yet', () => {
     render(
       <ThemeProvider>
         <TurnTimeline segments={[]} streaming lastEventAt={() => Date.now()} />
@@ -350,7 +350,7 @@ describe('TurnTimeline (interleaved transcript)', () => {
     expect(screen.getByTestId('activity-output')).toHaveTextContent('test result: ok. 12 passed')
   })
 
-  it('preserves concurrent active states and shows Workingâ€¦ after a settled trailing tool step while streaming', () => {
+  it('preserves concurrent active states and shows Working… after a settled trailing tool step while streaming', () => {
     const multiActive: TurnSegment[] = [
       {
         kind: 'thinking',
@@ -377,7 +377,7 @@ describe('TurnTimeline (interleaved transcript)', () => {
     unmount()
 
     // When the trailing segment is a settled tool call and the turn is still
-    // streaming, the live Workingâ€¦ spinner appears at the bottom immediately.
+    // streaming, the live Working… spinner appears at the bottom immediately.
     const settledTrailing: TurnSegment[] = [
       {
         kind: 'activity',
