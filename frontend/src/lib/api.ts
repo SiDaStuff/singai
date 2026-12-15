@@ -249,6 +249,19 @@ export const releasesApi = {
 // ----------------------------------------------------------------------
 // Auth
 // ----------------------------------------------------------------------
+export interface GoogleAuthStart {
+  authorization_url: string
+  flow_id: string
+  poll_secret?: string
+  desktop: boolean
+}
+
+export interface GoogleAuthPoll {
+  status: 'pending' | 'complete'
+  user?: User
+  token?: string | null
+}
+
 export const authApi = {
   async me(): Promise<User> {
     const r = await request<{ user: User; token?: string | null }>('/auth/me')
@@ -289,6 +302,30 @@ export const authApi = {
     })
     adoptSessionToken(r.token)
     return r.user
+  },
+  async startGoogle(
+    intent: 'signup' | 'login',
+    termsAccepted: boolean,
+    personality: string,
+    personalizationEnabled = true,
+  ): Promise<GoogleAuthStart> {
+    return request<GoogleAuthStart>('/auth/google/start', {
+      method: 'POST',
+      body: JSON.stringify({
+        intent,
+        terms_accepted: termsAccepted,
+        personality,
+        personalization_enabled: personalizationEnabled,
+      }),
+    })
+  },
+  async pollGoogle(flowId: string, pollSecret: string): Promise<GoogleAuthPoll> {
+    const result = await request<GoogleAuthPoll>('/auth/google/poll', {
+      method: 'POST',
+      body: JSON.stringify({ flow_id: flowId, poll_secret: pollSecret }),
+    })
+    if (result.token) adoptSessionToken(result.token)
+    return result
   },
   async updateUsername(username: string): Promise<User> {
     const r = await request<{ user: User }>('/auth/username', {

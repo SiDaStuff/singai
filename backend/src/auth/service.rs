@@ -66,6 +66,17 @@ type UserRow = (
     i64,
 );
 
+pub struct GoogleAuthRequest<'a> {
+    pub subject: &'a str,
+    pub email: &'a str,
+    pub display_name: Option<&'a str>,
+    pub guest_user_id: Option<i64>,
+    pub intent: &'a str,
+    pub terms_accepted: bool,
+    pub personality: &'a str,
+    pub personalization_enabled: bool,
+}
+
 fn user_from_row(r: UserRow) -> User {
     User {
         id: r.0,
@@ -449,6 +460,254 @@ impl AuthService {
         // Rotate to a new user_limits row & update last-activity implicitly via session.
         let session = self.create_session(user.id).await?;
         Ok((session.raw, user.id))
+    }
+
+    /// Authenticate a verified Google identity. Signup claims the current guest
+    /// in place when present, preserving the local browser-data owner id.
+    pub async fn authenticate_google(
+        &self,
+        request: GoogleAuthRequest<'_>,
+    ) -> Result<User, ApiError> {
+        let GoogleAuthRequest {
+            subject,
+            email,
+            display_name,
+            guest_user_id,
+            intent,
+            terms_accepted,
+            personality,
+            personalization_enabled,
+        } = request;
+        if intent != "signup" && intent != "login" {
+            return Err(ApiError::bad_request("invalid Google sign-in intent"));
+        }
+        if intent == "signup" && !terms_accepted {
+            return Err(ApiError::bad_request(
+                "accept the Terms of Service and Privacy Policy to create an account",
+            ));
+        }
+        let personality = validate_personality(personality)?;
+        let email = normalize_email(email)?;
+        if email.len() > 254 || subject.is_empty() || subject.len() > 255 {
+            return Err(ApiError::bad_request("invalid Google account details"));
+        }
+        let prefix = email.split('@').next().unwrap_or("Sing user");
+        let name = display_name
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or(prefix)
+            .chars()
+            .take(64)
+            .collect::<String>();
+        let name = validate_name(&name)?;
+        let now = now_unix();
+
+        let linked_user_id =
+            sqlx::query_scalar::<_, i64>("SELECT id FROM users WHERE google_subject = ?")
+                .bind(subject)
+                .fetch_optional(&self.db)
+                .await
+                .map_err(|_| ApiError::internal())?;
+
+        if let Some(user_id) = linked_user_id {
+            if guest_user_id.is_some_and(|guest_id| guest_id != user_id) {
+                return Err(ApiError::conflict(
+                    "this Google account is already connected to another Sing AI account",
+                ));
+            }
+            let user = self.user_by_id(user_id).await?;
+            if user.status == "suspended" {
+                return Err(ApiError::forbidden("account is suspended"));
+            }
+            if intent == "signup" {
+                self.complete_onboarding(user_id, &personality, personalization_enabled)
+                    .await?;
+            }
+            return self.user_by_id(user_id).await;
+        }
+
+        if let Some(guest_id) = guest_user_id {
+            let guest = self.user_by_id(guest_id).await?;
+            if guest.role != "guest" {
+                return Err(ApiError::conflict(
+                    "this session is not an unclaimed guest account",
+                ));
+            }
+            let existing_email =
+                sqlx::query_scalar::<_, i64>("SELECT id FROM users WHERE lower(email) = lower(?)")
+                    .bind(&email)
+                    .fetch_optional(&self.db)
+                    .await
+                    .map_err(|_| ApiError::internal())?;
+            if existing_email.is_some() {
+                return Err(ApiError::conflict(
+                    "an account with this Google email already exists; sign in to that account",
+                ));
+            }
+
+            let password_hash = password::hash_password(&tokens::generate_token())
+                .map_err(|_| ApiError::internal())?;
+            let result = sqlx::query(
+                "UPDATE users
+                 SET name = ?, email = ?, password_hash = ?, google_subject = ?,
+                     role = 'user', email_verified_at = ?, terms_accepted_at = ?,
+                     privacy_accepted_at = ?, onboarding_completed_at = ?,
+                     personality = ?, personalization_enabled = ?, created_at = ?,
+                     updated_at = ?
+                 WHERE id = ? AND role = 'guest'",
+            )
+            .bind(&name)
+            .bind(&email)
+            .bind(password_hash)
+            .bind(subject)
+            .bind(now)
+            .bind(now)
+            .bind(now)
+            .bind(now)
+            .bind(&personality)
+            .bind(personalization_enabled as i64)
+            .bind(now)
+            .bind(now)
+            .bind(guest_id)
+            .execute(&self.db)
+            .await
+            .map_err(|error| match error {
+                sqlx::Error::Database(ref database_error)
+                    if database_error.code().as_deref() == Some("2067") =>
+                {
+                    ApiError::conflict(
+                        "this Google email or account is already connected to another user",
+                    )
+                }
+                _ => ApiError::internal(),
+            })?;
+            if result.rows_affected() != 1 {
+                return Err(ApiError::conflict(
+                    "this guest session has already been claimed",
+                ));
+            }
+            return self.user_by_id(guest_id).await;
+        }
+
+        let existing_user_id =
+            sqlx::query_scalar::<_, i64>("SELECT id FROM users WHERE lower(email) = lower(?)")
+                .bind(&email)
+                .fetch_optional(&self.db)
+                .await
+                .map_err(|_| ApiError::internal())?;
+
+        if let Some(user_id) = existing_user_id {
+            let user = self.user_by_id(user_id).await?;
+            if user.status == "suspended" {
+                return Err(ApiError::forbidden("account is suspended"));
+            }
+            let result = sqlx::query(
+                "UPDATE users
+                 SET google_subject = ?, email_verified_at = COALESCE(email_verified_at, ?),
+                     updated_at = ?
+                 WHERE id = ? AND (google_subject IS NULL OR google_subject = ?)",
+            )
+            .bind(subject)
+            .bind(now)
+            .bind(now)
+            .bind(user_id)
+            .bind(subject)
+            .execute(&self.db)
+            .await
+            .map_err(|error| match error {
+                sqlx::Error::Database(ref database_error)
+                    if database_error.code().as_deref() == Some("2067") =>
+                {
+                    ApiError::conflict(
+                        "this Google account is already connected to another Sing AI account",
+                    )
+                }
+                _ => ApiError::internal(),
+            })?;
+            if result.rows_affected() != 1 {
+                return Err(ApiError::conflict(
+                    "this email is connected to a different Google account",
+                ));
+            }
+            if intent == "signup" {
+                self.complete_onboarding(user_id, &personality, personalization_enabled)
+                    .await?;
+            }
+            return self.user_by_id(user_id).await;
+        }
+
+        if intent == "login" {
+            return Err(ApiError::unauthorized(
+                "no account is connected to this Google account; create an account first",
+            ));
+        }
+
+        let username = format!(
+            "google-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..16]
+        );
+        let password_hash =
+            password::hash_password(&tokens::generate_token()).map_err(|_| ApiError::internal())?;
+        let mut tx = self.db.begin().await.map_err(|_| ApiError::internal())?;
+        let row = sqlx::query(
+            "INSERT INTO users
+             (username, name, email, password_hash, role, status, email_verified_at,
+              google_subject, personality, personalization_enabled, onboarding_completed_at,
+              terms_accepted_at, privacy_accepted_at, created_at, updated_at)
+             VALUES (?, ?, ?, ?, 'user', 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&username)
+        .bind(&name)
+        .bind(&email)
+        .bind(password_hash)
+        .bind(now)
+        .bind(subject)
+        .bind(&personality)
+        .bind(personalization_enabled as i64)
+        .bind(now)
+        .bind(now)
+        .bind(now)
+        .bind(now)
+        .bind(now)
+        .bind(now)
+        .execute(&mut *tx)
+        .await;
+        let user_id = match row {
+            Ok(result) => result.last_insert_rowid(),
+            Err(sqlx::Error::Database(ref error)) if error.code().as_deref() == Some("2067") => {
+                return Err(ApiError::conflict(
+                    "an account with this Google email already exists",
+                ));
+            }
+            Err(_) => return Err(ApiError::internal()),
+        };
+        sqlx::query(
+            "INSERT INTO user_limits
+             (user_id, trial_request_limit, trial_requests_used, daily_request_limit,
+              daily_requests_used, daily_window_date, max_output_tokens,
+              max_concurrent_generations, unlimited)
+             VALUES (?, -1, 0, -1, 0, ?, -1, ?, 0)",
+        )
+        .bind(user_id)
+        .bind(now)
+        .bind(self.config.trial.max_concurrent_generations)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| ApiError::internal())?;
+        self.grant_default_model_access(&mut tx, user_id, &self.config.trial.default_model)
+            .await?;
+        tx.commit().await.map_err(|_| ApiError::internal())?;
+
+        if let Err(error) =
+            crate::usage::wallet::initialize_new_account(&self.db, user_id, now).await
+        {
+            tracing::warn!(%error, user_id, "could not initialize Google account allowance");
+        }
+        self.user_by_id(user_id).await
+    }
+
+    /// Create a session for an identity authenticated by an external provider.
+    pub async fn create_session_token(&self, user_id: i64) -> Result<String, ApiError> {
+        Ok(self.create_session(user_id).await?.raw)
     }
 
     /// Create a new session for a user; returns the raw token to give the client.

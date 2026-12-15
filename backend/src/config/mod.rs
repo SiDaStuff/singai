@@ -286,6 +286,7 @@ pub struct Config {
     pub session_ttl: time::Duration,
     pub allowed_origins: Vec<String>,
     pub app_base_url: String,
+    pub google_oauth: GoogleOAuthConfig,
     pub email: EmailConfig,
     /// Logfare developer-only API-key inference config.
     pub logfare: LogfareConfig,
@@ -323,6 +324,7 @@ impl std::fmt::Debug for Config {
             .field("session_ttl", &self.session_ttl)
             .field("allowed_origins", &self.allowed_origins)
             .field("app_base_url", &self.app_base_url)
+            .field("google_oauth", &self.google_oauth)
             .field("email", &self.email)
             .field("logfare", &self.logfare)
             .field("freeinference", &self.freeinference)
@@ -340,6 +342,49 @@ impl std::fmt::Debug for Config {
             .field("upload", &self.upload)
             .field("auto_probe_enabled", &self.auto_probe_enabled)
             .field("auto_probe_interval_secs", &self.auto_probe_interval_secs)
+            .finish()
+    }
+}
+
+#[derive(Clone)]
+pub struct GoogleOAuthConfig {
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
+    pub redirect_uri: Option<String>,
+}
+
+impl GoogleOAuthConfig {
+    fn from_env() -> Self {
+        Self {
+            client_id: env::var("SING_GOOGLE_CLIENT_ID")
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty()),
+            client_secret: env::var("SING_GOOGLE_CLIENT_SECRET")
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty()),
+            redirect_uri: env::var("SING_GOOGLE_REDIRECT_URI")
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty()),
+        }
+    }
+
+    pub fn is_configured(&self) -> bool {
+        self.client_id.is_some() && self.client_secret.is_some() && self.redirect_uri.is_some()
+    }
+}
+
+impl std::fmt::Debug for GoogleOAuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GoogleOAuthConfig")
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field("redirect_uri", &self.redirect_uri)
             .finish()
     }
 }
@@ -464,6 +509,7 @@ impl Config {
         let app_base_url = env::var("SING_APP_BASE_URL")
             .unwrap_or_else(|_| "https://ai.singdevelopments.com".to_string());
 
+        let google_oauth = GoogleOAuthConfig::from_env();
         let credential_master_key = env::var("SING_CREDENTIAL_MASTER_KEY")
             .ok()
             .and_then(|hex| decode_hex_key(&hex));
@@ -498,6 +544,7 @@ impl Config {
             session_ttl: time::Duration::days(30),
             allowed_origins,
             app_base_url,
+            google_oauth,
             email: EmailConfig::from_env(),
             logfare: LogfareConfig::from_env(),
             freeinference: FreeInferenceConfig::from_env(),
@@ -523,6 +570,31 @@ impl Config {
 
     /// Validate production-critical invariants and return a helpful error.
     fn validate(&self) -> Result<(), String> {
+        let google_fields = [
+            self.google_oauth.client_id.is_some(),
+            self.google_oauth.client_secret.is_some(),
+            self.google_oauth.redirect_uri.is_some(),
+        ];
+        if google_fields.iter().any(|set| *set) && !google_fields.iter().all(|set| *set) {
+            return Err("SING_GOOGLE_CLIENT_ID, SING_GOOGLE_CLIENT_SECRET, and \
+                 SING_GOOGLE_REDIRECT_URI must be configured together."
+                .to_string());
+        }
+        if let Some(uri) = self.google_oauth.redirect_uri.as_deref() {
+            let parsed = url::Url::parse(uri)
+                .map_err(|_| "SING_GOOGLE_REDIRECT_URI must be an absolute URL.".to_string())?;
+            if parsed.path() != "/api/auth/google/callback"
+                || parsed.query().is_some()
+                || parsed.fragment().is_some()
+            {
+                return Err("SING_GOOGLE_REDIRECT_URI must point directly to \
+                     /api/auth/google/callback without a query or fragment."
+                    .to_string());
+            }
+            if self.environment == Environment::Production && parsed.scheme() != "https" {
+                return Err("SING_GOOGLE_REDIRECT_URI must use HTTPS in production.".to_string());
+            }
+        }
         if self.environment != Environment::Production {
             return Ok(());
         }
@@ -663,6 +735,33 @@ mod tests {
             err.contains("openssl rand -hex 32"),
             "should suggest generation"
         );
+    }
+
+    #[test]
+    fn google_oauth_requires_a_complete_configuration_and_exact_callback_path() {
+        let mut config = Config::load();
+        config.environment = Environment::Development;
+        config.google_oauth = GoogleOAuthConfig {
+            client_id: Some("client-id".to_string()),
+            client_secret: None,
+            redirect_uri: None,
+        };
+        assert!(config
+            .validate()
+            .unwrap_err()
+            .contains("must be configured together"));
+
+        config.google_oauth.client_secret = Some("client-secret".to_string());
+        config.google_oauth.redirect_uri =
+            Some("http://localhost:8080/not-the-callback".to_string());
+        assert!(config
+            .validate()
+            .unwrap_err()
+            .contains("must point directly"));
+
+        config.google_oauth.redirect_uri =
+            Some("http://localhost:8080/api/auth/google/callback".to_string());
+        assert!(config.validate().is_ok());
     }
 
     #[test]

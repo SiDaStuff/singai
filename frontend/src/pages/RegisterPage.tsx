@@ -3,13 +3,24 @@ import { Eye, EyeOff } from 'lucide-react'
 import { AuthShell, Field, inputClass, useSubmit } from '../components/AuthShell'
 import { useAuth } from '../lib/auth'
 import { readAssistantSetup } from '../lib/assistantSetup'
+import { startGoogleAuth } from '../lib/googleAuth'
+
+function googleErrorFromHash(): string | null {
+  const code = new URLSearchParams(window.location.hash.split('?')[1] ?? '').get('google_error')
+  if (!code) return null
+  return code === 'access_denied'
+    ? 'Google sign-in was cancelled. You can try again or use email.'
+    : 'Google sign-in could not be completed. Please try again.'
+}
 
 export function RegisterPage({ onDone }: { onDone: () => void }) {
-  const { user, register, completeOnboarding } = useAuth()
+  const { user, register, completeOnboarding, refresh } = useAuth()
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [showPassword, setShowPassword] = useState(false)
   const [accepted, setAccepted] = useState(false)
+  const [googleBusy, setGoogleBusy] = useState(false)
+  const [googleError, setGoogleError] = useState<string | null>(googleErrorFromHash)
   const [accountCreated, setAccountCreated] = useState(user?.role === 'user')
   const [completed, setCompleted] = useState(false)
   const valid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim()) && password.length >= 8 && password.length <= 128 && accepted
@@ -36,15 +47,37 @@ export function RegisterPage({ onDone }: { onDone: () => void }) {
       onDone()
     }, 420)
   })
+  const signUpWithGoogle = async () => {
+    setGoogleBusy(true)
+    setGoogleError(null)
+    try {
+      const setup = readAssistantSetup()
+      const signedIn = await startGoogleAuth('signup', accepted, setup.personality)
+      if (!signedIn) return
+      const refreshed = await refresh()
+      if (!refreshed || refreshed.id !== signedIn.id) {
+        throw new Error('Google sign-in succeeded, but Sing AI could not load your account.')
+      }
+      window.location.hash = '#/done'
+    } catch (err) {
+      setGoogleError(err instanceof Error ? err.message : 'Google sign-in could not be completed.')
+    } finally {
+      setGoogleBusy(false)
+    }
+  }
 
   return (
     <AuthShell
       title="Keep what you made"
       subtitle="Your assistant is ready. Create an account to secure your identity; your setup and chats remain in this browser."
       footer={
-        <button type="button" onClick={() => { window.location.hash = '#/chat' }} className="text-brand-600 hover:underline">
-          Maybe later — return to your assistant
-        </button>
+        <>
+          <button type="button" onClick={() => { window.location.hash = '#/chat' }} className="text-brand-600 hover:underline">
+            Maybe later — return to your assistant
+          </button>
+          <span className="mx-2">·</span>
+          <a href="#/login" className="text-brand-600 hover:underline">Already have an account? Sign in</a>
+        </>
       }
     >
       <form onSubmit={submit} className="space-y-4">
@@ -54,18 +87,32 @@ export function RegisterPage({ onDone }: { onDone: () => void }) {
           </div>
           <p className="mt-2 text-xs font-medium text-ink-500">{completed ? 'Setup 100% — you built this.' : 'Setup 90% — account is the last step.'}</p>
         </div>
-        {error && (
+        {(error || googleError) && (
           <div role="alert" className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-sm text-red-600 dark:text-red-400">
-            {error}
+            {googleError || error}
           </div>
         )}
+        <label className="flex cursor-pointer items-start gap-2 rounded-xl border border-surface-3 bg-surface-0 p-3 text-xs leading-relaxed text-ink-600">
+          <input
+            type="checkbox"
+            checked={accepted}
+            onChange={(event) => setAccepted(event.target.checked)}
+            className="mt-0.5"
+          />
+          <span>
+            I agree to the{' '}
+            <a href="#/terms" className="text-brand-600 hover:underline">Terms of Service</a>
+            {' '}and{' '}
+            <a href="#/privacy" className="text-brand-600 hover:underline">Privacy Policy</a>.
+          </span>
+        </label>
         <button
           type="button"
-          disabled
-          title="Google sign-in is coming soon"
-          className="w-full cursor-not-allowed rounded-xl border border-surface-3 bg-surface-0 py-2.5 font-medium text-ink-400 opacity-75"
+          disabled={busy || googleBusy || !accepted}
+          onClick={() => { void signUpWithGoogle() }}
+          className="w-full rounded-xl border border-surface-3 bg-surface-0 py-2.5 font-medium text-ink-800 transition-colors hover:bg-surface-2 disabled:cursor-not-allowed disabled:opacity-50"
         >
-          Continue with Google · coming soon
+          {googleBusy ? 'Connecting to Google…' : 'Continue with Google'}
         </button>
         <div className="flex items-center gap-3 text-xs text-ink-400">
           <span className="h-px flex-1 bg-surface-3" />
@@ -112,20 +159,6 @@ export function RegisterPage({ onDone }: { onDone: () => void }) {
             <span className="mt-1 block text-xs text-ink-400">Use at least 8 characters</span>
           ) : null}
         </Field>
-        <label className="flex cursor-pointer items-start gap-2 rounded-xl border border-surface-3 bg-surface-0 p-3 text-xs leading-relaxed text-ink-600">
-          <input
-            type="checkbox"
-            checked={accepted}
-            onChange={(event) => setAccepted(event.target.checked)}
-            className="mt-0.5"
-          />
-          <span>
-            I agree to the{' '}
-            <a href="#/terms" className="text-brand-600 hover:underline">Terms of Service</a>
-            {' '}and{' '}
-            <a href="#/privacy" className="text-brand-600 hover:underline">Privacy Policy</a>.
-          </span>
-        </label>
         <button
           type="submit"
           disabled={busy || !valid}

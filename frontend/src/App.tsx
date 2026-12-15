@@ -67,6 +67,7 @@ function Screens() {
 
   if (user.role === 'guest') {
     if (route === 'starting') return <OnboardingFlow />
+    if (route === 'login') return <LoginPage onDone={() => (window.location.hash = '#/')} />
     if (route === 'register') return <RegisterPage onDone={() => (window.location.hash = '#/verify')} />
     if (route === 'save') return <SaveAssistantPage />
     return <ChatPageLocal key={user.id} />

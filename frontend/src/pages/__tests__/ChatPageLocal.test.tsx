@@ -81,7 +81,7 @@ function renderPage() {
   )
 }
 
-describe('ChatPageLocal — local-first lifecycle', () => {
+describe('ChatPageLocal â€” local-first lifecycle', () => {
   it('prefills deep links and examples without sending or reopening a previous chat', async () => {
     await conv.putConversation('7', { accountId: '7', id: 'old', title: 'Previous', archived: false, pinned: false, createdAt: 1, updatedAt: 1 })
     localStorage.setItem('singai:localactive:7', 'old')
@@ -157,7 +157,7 @@ describe('ChatPageLocal — local-first lifecycle', () => {
     // inferChat was called with the local conversation id + empty prior context.
     await waitFor(() => expect(inferCalls.length).toBe(1))
     expect(inferCalls[0].content).toBe('Hello local')
-    // Brand new conversation → only the current user turn (the backend adds the
+    // Brand new conversation â†’ only the current user turn (the backend adds the
     // base system prompt itself).
     expect(inferCalls[0].context).toEqual([{ role: 'user', content: 'Hello local' }])
 
@@ -195,7 +195,7 @@ describe('ChatPageLocal — local-first lifecycle', () => {
     latest!.onEvent({ type: 'done', status: 'success', content: 'First answer' })
     await waitFor(() => expect(inferCalls.length).toBe(1))
 
-    // Second message → context includes prior user + assistant messages.
+    // Second message â†’ context includes prior user + assistant messages.
     await user.type(input, 'Second question')
     await user.keyboard('{Enter}')
     await waitFor(() => expect(inferCalls.length).toBe(2))
@@ -216,7 +216,7 @@ describe('ChatPageLocal — local-first lifecycle', () => {
     await user.type(input, 'With image')
     await user.keyboard('{Enter}')
     await waitFor(() => expect(inferCalls.length).toBe(1))
-    // An image event → the assistant's output image is persisted locally.
+    // An image event â†’ the assistant's output image is persisted locally.
     latest!.onEvent({ type: 'image', image: 'data:image/png;base64,iVBORw0KGgo=' })
     latest!.onEvent({ type: 'done', status: 'success', content: 'done' })
     await waitFor(async () => {
@@ -241,7 +241,7 @@ describe('ChatPageLocal — local-first lifecycle', () => {
   })
 })
 
-describe('ChatPageLocal — generation reaches a terminal state and clears the indicator (bug #1)', () => {
+describe('ChatPageLocal â€” generation reaches a terminal state and clears the indicator (bug #1)', () => {
   it('a NORMAL completed response removes the generating indicator (stop/disabled gone)', async () => {
     const user = userEvent.setup()
     renderPage()
@@ -304,7 +304,7 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
     // Stream some content, then the provider errors mid-way (no done).
     latest!.onEvent({ type: 'delta', text: 'The capital of France is ' })
     latest!.onEvent({ type: 'delta', text: 'Paris and nothing else.' })
-    // Trigger an error (non-cancel) → ChatPageLocal flushes partial content.
+    // Trigger an error (non-cancel) â†’ ChatPageLocal flushes partial content.
     latest!.onError(new Error('boom'))
     // The partial content must be persisted so it survives (recoverable).
     const accountId = '7'
@@ -429,7 +429,7 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
     await waitFor(() => expect(latest).not.toBeNull())
     // The backend surfaces an explicit `empty` terminal (no content, no tool work).
     latest!.onEvent({ type: 'done', status: 'empty', content: '' })
-    // The user must see a useful, targeted error — NOT a blank success bubble.
+    // The user must see a useful, targeted error â€” NOT a blank success bubble.
     expect(await screen.findByText(/without generating a response/i)).toBeInTheDocument()
   })
 
@@ -515,7 +515,7 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
     await user.type(input, 'run subagents')
     await user.keyboard('{Enter}')
     await waitFor(() => expect(latest).not.toBeNull())
-    // Two delegates with distinct call ids → distinct named status rows.
+    // Two delegates with distinct call ids â†’ distinct named status rows.
     latest!.onEvent({
       type: 'tool',
       tool: { id: 'sa', name: 'delegate_to_agent', status: 'start', subagent: { call_id: 'sa', role: 'Researcher', status: 'running' } },
@@ -527,7 +527,7 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
     // Subagent progress is represented by the same flat narrative as tools;
     // there is no second status card or output preview.
     expect(screen.queryByText(/won'?t auto-retry/)).not.toBeInTheDocument()
-    // One completes, the other fails (non-retryable) → statuses update, no hang.
+    // One completes, the other fails (non-retryable) â†’ statuses update, no hang.
     latest!.onEvent({
       type: 'tool',
       tool: { id: 'sa', name: 'delegate_to_agent', status: 'success', subagent: { call_id: 'sa', role: 'Researcher', status: 'completed', output: 'The capital of France is Paris.' } },
@@ -601,7 +601,7 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
       originalId = String(rows0.find((m) => m.role === 'assistant')!.id)
     })
 
-    // Click Continue → a NEW inference fires with the SAME assistant id.
+    // Click Continue â†’ a NEW inference fires with the SAME assistant id.
     const firstRequest = latest!
     await user.click(screen.getByRole('button', { name: /continue generating/i }))
     await waitFor(() => expect(inferCalls.length).toBe(2))
@@ -691,11 +691,11 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
       args: { path: 'src/page.ts', start_line: 240, end_line: 300 },
       result: JSON.stringify({ ok: true, result: { file: 'src/page.ts', start_line: 240, end_line: 241, total_lines: 980, truncated: true, lines: ['const first = 1', 'const second = 2'] } }),
     } }))
-    expect(screen.getByText('Lines 240–241 of 980 (truncated)')).toBeInTheDocument()
+    expect(screen.getByText('Lines 240â€“241 of 980 (truncated)')).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: /Reading src\/page\.ts/ }))
     expect(screen.getByLabelText('Tool response')).toHaveTextContent('240: const first = 1')
     expect(screen.getByLabelText('Tool response')).toHaveTextContent('241: const second = 2')
-    expect(screen.queryByText(/\+0 −0/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/\+0 âˆ’0/)).not.toBeInTheDocument()
 
     act(() => latest!.onEvent({ type: 'done', status: 'success', content: 'Done.' }))
   })
@@ -753,7 +753,7 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
     await user.keyboard('{Enter}')
     await waitFor(() => expect(latest).not.toBeNull())
     latest!.onEvent({ type: 'tool', tool: { id: 'f1', name: 'web_search', status: 'start' } })
-    // The stream errors mid-tool → all running activities settle (no frozen spinner).
+    // The stream errors mid-tool â†’ all running activities settle (no frozen spinner).
     latest!.onError(new Error('boom'))
     await waitFor(() => {
       // The error path clears the streaming indicator; no stale active state remains.
@@ -853,7 +853,7 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
     await update('update_task', { plan_id: created.plan.id, task_id: created.plan.tasks[1].id, to: 'in_progress' })
     // The model genuinely works: it registers the execution contract, runs
     // update_task, and DELIVERS a substantive final answer describing the work done
-    // (scenario C — real progress with honest remaining tasks in the TaskPanel).
+    // (scenario C â€” real progress with honest remaining tasks in the TaskPanel).
     latest!.onEvent({ type: 'tool', tool: { id: 'c1', name: 'begin_task_execution', status: 'start' } })
     latest!.onEvent({ type: 'tool', tool: { id: 'c1', name: 'begin_task_execution', status: 'success' } })
     latest!.onEvent({ type: 'tool', tool: { id: 'c4', name: 'update_task', status: 'start' } })
@@ -907,7 +907,7 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
       args: { title: 'Demo', objective: 'do it', tasks: [{ title: 'T1' }, { title: 'T2' }] },
     })
     // The model runs the plan tools (creates plan, declares execution, updates a
-    // task) but the turn ends with NO visible answer text — the "did steps but never
+    // task) but the turn ends with NO visible answer text â€” the "did steps but never
     // produced output" case.
     latest!.onEvent({ type: 'tool', tool: { id: 'p1', name: 'create_task_plan', status: 'start' } })
     latest!.onEvent({ type: 'tool', tool: { id: 'p1', name: 'create_task_plan', status: 'success' } })
@@ -954,8 +954,8 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
     await user.type(textarea, 'subagent test')
     await user.keyboard('{Enter}')
     await waitFor(() => expect(latest).not.toBeNull())
-    // A complete answer ending in a question mark (e.g. "…would you like me to try a more
-    // complex task, like chaining agents together?") is a legitimate terminal — never the
+    // A complete answer ending in a question mark (e.g. "â€¦would you like me to try a more
+    // complex task, like chaining agents together?") is a legitimate terminal â€” never the
     // "answer was interrupted" banner.
     latest!.onEvent({
       type: 'delta',
@@ -1055,8 +1055,8 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
   })
 })
 
-describe('ChatPageLocal — LIVE context indicator recomputes from stored history', () => {
-  // This conversation has messages but NO send happens — the context indicator is
+describe('ChatPageLocal â€” LIVE context indicator recomputes from stored history', () => {
+  // This conversation has messages but NO send happens â€” the context indicator is
   // fed solely by the live recompute effect (not sendIn), proving it stays fresh
   // as the conversation grows instead of only updating at send time.
   it('renders the context chip after seeding history using the live recompute', async () => {
@@ -1096,9 +1096,9 @@ describe('ChatPageLocal — LIVE context indicator recomputes from stored histor
   })
 })
 
-describe('ChatPageLocal — reconnect after a mid-stream refresh (generation.pending)', () => {
+describe('ChatPageLocal â€” reconnect after a mid-stream refresh (generation.pending)', () => {
   // Seed a conversation + an assistant message whose row was persisted WHILE still
-  // streaming (`generation.pending:true`), set it active, then mount — the app
+  // streaming (`generation.pending:true`), set it active, then mount â€” the app
   // must reconcile it into a "Continue" affordance instead of silently dropping it.
   async function seedPendingThenMount(partial: string) {
     const convId = 'c-reconnect'
@@ -1133,7 +1133,7 @@ describe('ChatPageLocal — reconnect after a mid-stream refresh (generation.pen
     await waitFor(() => expect(screen.getByTestId('reconnect-continue')).toBeInTheDocument())
     expect(screen.getByTestId('reconnect-continue-btn')).toBeInTheDocument()
 
-    // Click Continue → a new inference resumes it (appendUser:false, same bubble).
+    // Click Continue â†’ a new inference resumes it (appendUser:false, same bubble).
     await user.click(screen.getByTestId('reconnect-continue-btn'))
     await waitFor(() => expect(inferCalls.length).toBe(1))
     // It must NOT duplicate the user's message as a new turn (appendUser:false):
@@ -1218,7 +1218,7 @@ describe('ChatPageLocal — reconnect after a mid-stream refresh (generation.pen
   })
 })
 
-describe('ChatPageLocal — persistent document workspace (open/edit/delete)', () => {
+describe('ChatPageLocal â€” persistent document workspace (open/edit/delete)', () => {
   // Seed a document through the same bridge executor the local-data pipeline uses,
   // then trigger the activity-tool refresh the page fires on a create_document
   // event so the documents panel appears.
@@ -1297,7 +1297,7 @@ describe('ChatPageLocal — persistent document workspace (open/edit/delete)', (
     expect(await (await import('../../lib/storage/documents')).getDocument('7', 'report.html', convId)).toBeUndefined()
   })
 
-  it('documents stay per chat: creating a new chat hides the panel and switching back restores that chat’s docs', async () => {
+  it('documents stay per chat: creating a new chat hides the panel and switching back restores that chatâ€™s docs', async () => {
     const user = userEvent.setup()
     const { getDocument, listConversationDocuments } = await import('../../lib/storage/documents')
     const firstConv = await createDocViaBridge(user)
@@ -1307,7 +1307,7 @@ describe('ChatPageLocal — persistent document workspace (open/edit/delete)', (
     await user.click(screen.getByTestId('preview-report.html'))
     await waitFor(() => expect(screen.getByRole('dialog')).toBeInTheDocument())
 
-    // New chat → welcome empty state; the previous chat's documents (panel AND
+    // New chat â†’ welcome empty state; the previous chat's documents (panel AND
     // preview popup) must hide immediately.
     await user.click(screen.getByRole('button', { name: 'New chat' }))
     await waitFor(() => expect(screen.queryByTestId('documents-panel')).not.toBeInTheDocument())
@@ -1316,7 +1316,7 @@ describe('ChatPageLocal — persistent document workspace (open/edit/delete)', (
     // The doc still exists, scoped to its own conversation.
     expect(await getDocument('7', 'report.html', firstConv)).toBeDefined()
 
-    // Switch back to the original conversation via the sidebar → its docs return.
+    // Switch back to the original conversation via the sidebar â†’ its docs return.
     // Finish the first turn so the title is derived, then find it in the sidebar.
     latest!.onEvent({ type: 'done', status: 'success', content: 'Report created.' })
     await waitFor(() => expect(screen.getAllByText('make a report').length).toBeGreaterThan(0))
@@ -1337,7 +1337,7 @@ describe('ChatPageLocal — persistent document workspace (open/edit/delete)', (
   })
 })
 
-describe('ChatPageLocal — Auto mode resolved-model secrecy', () => {
+describe('ChatPageLocal â€” Auto mode resolved-model secrecy', () => {
   it('never displays the resolved model name in the frontend', async () => {
     const user = userEvent.setup()
     renderPage()
@@ -1347,11 +1347,11 @@ describe('ChatPageLocal — Auto mode resolved-model secrecy', () => {
     await waitFor(() => expect(inferCalls.length).toBe(1))
 
     // The backend emits a `model` event with the resolved name; the frontend must
-    // drop it — no chip, no friendly name, no provider id anywhere.
+    // drop it â€” no chip, no friendly name, no provider id anywhere.
     latest!.onEvent({ type: 'model', display: 'my-fast-model' })
     await waitFor(() => expect(screen.queryByTitle(/Stop generating/i)).not.toBeNull())
     expect(screen.queryByTestId('auto-resolved-model')).not.toBeInTheDocument()
-    expect(screen.queryByText(/Auto · using/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/Auto Â· using/)).not.toBeInTheDocument()
     expect(screen.queryByText('my-fast-model')).not.toBeInTheDocument()
 
     // Complete the turn cleanly.

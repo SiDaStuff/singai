@@ -338,7 +338,7 @@ export function TurnTimeline({
           return (
             <div
               key={`text-${i}`}
-              className="md text-ink-700 dark:text-ink-700 [overflow-wrap:anywhere]"
+              className={`md text-ink-700 dark:text-ink-700 [overflow-wrap:anywhere] ${streaming && i === segments.length - 1 ? 'streaming-cursor' : ''}`}
             >
               <Markdown content={s.text} />
             </div>

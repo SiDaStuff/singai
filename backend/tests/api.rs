@@ -7,7 +7,7 @@ use std::sync::Arc;
 use futures::StreamExt;
 use reqwest::StatusCode;
 
-use sing_ai_backend::config::{Config, Environment};
+use sing_ai_backend::config::{Config, Environment, GoogleOAuthConfig};
 use sing_ai_backend::{auth, database, providers, routes, tools, usage, AppState};
 
 /// A running test server backed by an isolated in-memory database.
@@ -1040,6 +1040,189 @@ async fn guest_identity_can_be_claimed_without_changing_its_local_data_owner() {
     let session_user = svc.user_for_session(&token).await.unwrap();
     assert_eq!(session_user.id, guest.id);
     assert_eq!(session_user.role, "user");
+}
+
+#[tokio::test]
+async fn verified_google_signup_claims_guest_in_place_and_records_consent() {
+    let srv = TestServer::new().await;
+    let svc = auth::service::AuthService::new(
+        srv.state.db.clone(),
+        srv.state.config.clone(),
+        srv.state.email.clone(),
+    );
+    let (guest, token) = svc.create_guest("creative").await.unwrap();
+
+    let claimed = svc
+        .authenticate_google(auth::service::GoogleAuthRequest {
+            subject: "google-sub-guest",
+            email: "maker@example.test",
+            display_name: Some("Guest Maker"),
+            guest_user_id: Some(guest.id),
+            intent: "signup",
+            terms_accepted: true,
+            personality: "creative",
+            personalization_enabled: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(claimed.id, guest.id);
+    assert_eq!(claimed.role, "user");
+    assert_eq!(claimed.email, "maker@example.test");
+    assert_eq!(claimed.name, "Guest Maker");
+    assert!(claimed.email_verified_at.is_some());
+    assert!(claimed.onboarding_completed_at.is_some());
+    assert!(!claimed.personalization_enabled);
+
+    let (terms, privacy, subject): (Option<i64>, Option<i64>, Option<String>) = sqlx::query_as(
+        "SELECT terms_accepted_at, privacy_accepted_at, google_subject
+             FROM users WHERE id = ?",
+    )
+    .bind(guest.id)
+    .fetch_one(&srv.state.db)
+    .await
+    .unwrap();
+    assert!(terms.is_some());
+    assert!(privacy.is_some());
+    assert_eq!(subject.as_deref(), Some("google-sub-guest"));
+    assert_eq!(svc.user_for_session(&token).await.unwrap().id, guest.id);
+}
+
+#[tokio::test]
+async fn google_login_links_only_verified_matching_email_and_signup_requires_consent() {
+    let srv = TestServer::new().await;
+    let svc = auth::service::AuthService::new(
+        srv.state.db.clone(),
+        srv.state.config.clone(),
+        srv.state.email.clone(),
+    );
+    let user = svc
+        .register(
+            "google-link-user",
+            "link@example.test",
+            "correct-horse-battery9",
+        )
+        .await
+        .unwrap();
+    let linked = svc
+        .authenticate_google(auth::service::GoogleAuthRequest {
+            subject: "google-sub-link",
+            email: "link@example.test",
+            display_name: None,
+            guest_user_id: None,
+            intent: "login",
+            terms_accepted: false,
+            personality: "balanced",
+            personalization_enabled: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(linked.id, user.id);
+    assert!(linked.email_verified_at.is_some());
+
+    let no_consent = svc
+        .authenticate_google(auth::service::GoogleAuthRequest {
+            subject: "google-sub-new",
+            email: "new@example.test",
+            display_name: None,
+            guest_user_id: None,
+            intent: "signup",
+            terms_accepted: false,
+            personality: "balanced",
+            personalization_enabled: true,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(no_consent.code, "bad_request");
+    let created: Option<i64> =
+        sqlx::query_scalar("SELECT id FROM users WHERE email = 'new@example.test'")
+            .fetch_optional(&srv.state.db)
+            .await
+            .unwrap();
+    assert!(created.is_none());
+}
+
+#[tokio::test]
+async fn google_oauth_start_requires_consent_and_binds_desktop_guest_flow() {
+    let srv = TestServer::with_config(|config| {
+        config.google_oauth = GoogleOAuthConfig {
+            client_id: Some("test-client-id".into()),
+            client_secret: Some("test-client-secret".into()),
+            redirect_uri: Some("http://localhost:8080/api/auth/google/callback".into()),
+        };
+    })
+    .await;
+    let service = auth::service::AuthService::new(
+        srv.state.db.clone(),
+        srv.state.config.clone(),
+        srv.state.email.clone(),
+    );
+    let (guest, token) = service.create_guest("friendly").await.unwrap();
+    let endpoint = format!("{}/api/auth/google/start", srv.base);
+
+    let denied = srv
+        .client
+        .post(&endpoint)
+        .header("Origin", "tauri://localhost")
+        .bearer_auth(&token)
+        .json(&serde_json::json!({
+            "intent": "signup",
+            "terms_accepted": false,
+            "personality": "friendly"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::BAD_REQUEST);
+
+    let response = srv
+        .client
+        .post(endpoint)
+        .header("Origin", "tauri://localhost")
+        .bearer_auth(&token)
+        .json(&serde_json::json!({
+            "intent": "signup",
+            "terms_accepted": true,
+            "personality": "friendly"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["desktop"], true);
+    assert!(body["poll_secret"].as_str().is_some());
+
+    let flow_id = body["flow_id"].as_str().unwrap();
+    let authorization_url = url::Url::parse(body["authorization_url"].as_str().unwrap()).unwrap();
+    let query: std::collections::HashMap<_, _> =
+        authorization_url.query_pairs().into_owned().collect();
+    assert_eq!(
+        query.get("client_id").map(String::as_str),
+        Some("test-client-id")
+    );
+    assert_eq!(query.get("state").map(String::as_str), Some(flow_id));
+    assert_eq!(
+        query.get("scope").map(String::as_str),
+        Some("openid email profile")
+    );
+    assert_eq!(
+        query.get("code_challenge_method").map(String::as_str),
+        Some("S256")
+    );
+
+    let (user_id, intent, client_type, terms_accepted): (i64, String, String, i64) =
+        sqlx::query_as(
+            "SELECT user_id, intent, client_type, terms_accepted
+             FROM google_oauth_flows WHERE state_hash = ?",
+        )
+        .bind(auth::tokens::hash_token(flow_id))
+        .fetch_one(&srv.state.db)
+        .await
+        .unwrap();
+    assert_eq!(user_id, guest.id);
+    assert_eq!(intent, "signup");
+    assert_eq!(client_type, "desktop");
+    assert_eq!(terms_accepted, 1);
 }
 
 /// Basic chat remains available before and after the verification grace period;

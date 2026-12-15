@@ -173,6 +173,7 @@ export function ChatPageLocal() {
   if (!drafts.current.has(draftId)) drafts.current.set(draftId, { text: '' })
   const preparing = useRef(false)
   const [preparingChat, setPreparingChat] = useState(false)
+  const [pendingSubmission, setPendingSubmission] = useState<{ conversationId: string; text: string } | null>(null)
   const [streaming, setStreaming] = useState(false)
   /** The conversation that owns the in-flight turn. Lets the composer show the
    *  correct state per chat: switching to another chat must not leave its input
@@ -774,6 +775,7 @@ export function ChatPageLocal() {
     if (preparing.current || turnConvRef.current || streaming || !navigator.onLine) return false
     preparing.current = true
     setPreparingChat(true)
+    setPendingSubmission({ conversationId: activeRef.current ?? newChatId, text: content.trim() || attachments?.[0]?.name || 'your attachment' })
     try {
       return await startMessage(content, level, variant, attachments)
     } catch (error) {
@@ -782,6 +784,7 @@ export function ChatPageLocal() {
     } finally {
       preparing.current = false
       setPreparingChat(false)
+      setPendingSubmission(null)
     }
   }
 
@@ -973,6 +976,7 @@ export function ChatPageLocal() {
         ]
       liveMessagesRef.current = { convId, messages: next }
       if (activeRef.current === convId) setMessages(next)
+      setPendingSubmission(null)
     } else {
       // Regenerate or continuation: only an assistant bubble (no new user message).
       // For continuation, EXTEND the existing partial message in place (same id),
@@ -2409,6 +2413,12 @@ export function ChatPageLocal() {
         {/* Unified Workspace: tasks + artifacts in one clean, collapsible strip.
             Renders nothing when the conversation has neither, keeping an ordinary
             chat clean. */}
+        {pendingSubmission && pendingSubmission.conversationId === (activeId ?? newChatId) && (
+          <div role="status" aria-live="polite" className="mx-auto w-full max-w-3xl px-4 py-2 text-sm text-ink-700" data-testid="send-acknowledgment">
+            <span className="thinking-shimmer-text">Sending</span> · <span className="break-words">{pendingSubmission.text.slice(0, 160)}</span>
+          </div>
+        )}
+
         <WorkspacePanel
           plan={taskPlan}
           onCancelPlan={(id) => void handleCancelPlan(id)}

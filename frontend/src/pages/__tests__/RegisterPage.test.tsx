@@ -8,6 +8,8 @@ import { ToastProvider } from '../../lib/toast'
 const mocks = vi.hoisted(() => ({
   register: vi.fn(),
   completeOnboarding: vi.fn(),
+  refresh: vi.fn(),
+  startGoogleAuth: vi.fn(),
 }))
 
 vi.mock('../../lib/auth', () => ({
@@ -15,7 +17,12 @@ vi.mock('../../lib/auth', () => ({
     user: { id: 1, role: 'guest' },
     register: mocks.register,
     completeOnboarding: mocks.completeOnboarding,
+    refresh: mocks.refresh,
   }),
+}))
+
+vi.mock('../../lib/googleAuth', () => ({
+  startGoogleAuth: mocks.startGoogleAuth,
 }))
 
 function renderPage() {
@@ -33,6 +40,8 @@ beforeEach(() => {
   sessionStorage.clear()
   mocks.register.mockReset().mockResolvedValue({ id: 1, role: 'user' })
   mocks.completeOnboarding.mockReset().mockResolvedValue({ id: 1, role: 'user', onboarding_completed: true })
+  mocks.refresh.mockReset().mockResolvedValue({ id: 1, role: 'user', onboarding_completed: true })
+  mocks.startGoogleAuth.mockReset().mockResolvedValue(null)
 })
 
 describe('RegisterPage', () => {
@@ -69,8 +78,14 @@ describe('RegisterPage', () => {
     expect(password).toHaveAttribute('type', 'password')
   })
 
-  it('keeps Google sign-in visibly unavailable until OAuth is configured', () => {
+  it('requires explicit terms consent before starting Google signup', async () => {
+    const user = userEvent.setup()
     renderPage()
-    expect(screen.getByRole('button', { name: /Google.*coming soon/i })).toBeDisabled()
+    const google = screen.getByRole('button', { name: 'Continue with Google' })
+    expect(google).toBeDisabled()
+    await user.click(screen.getByRole('checkbox'))
+    expect(google).toBeEnabled()
+    await user.click(google)
+    await waitFor(() => expect(mocks.startGoogleAuth).toHaveBeenCalledWith('signup', true, 'balanced'))
   })
 })

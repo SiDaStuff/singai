@@ -98,7 +98,18 @@ pub async fn run() -> anyhow::Result<()> {
         .layer(axum::middleware::from_fn(catch_panic_middleware))
         .layer(PropagateRequestIdLayer::x_request_id())
         .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
-        .layer(TraceLayer::new_for_http())
+        .layer(
+            TraceLayer::new_for_http().make_span_with(|request: &axum::http::Request<_>| {
+                // OAuth callback URLs carry short-lived authorization codes in
+                // their query string; never include query parameters in logs.
+                tracing::info_span!(
+                    "http_request",
+                    method = %request.method(),
+                    path = %request.uri().path(),
+                    version = ?request.version(),
+                )
+            }),
+        )
         // Gzip ordinary JSON responses; tower-http's default predicate refuses to
         // compress `text/event-stream`, so the SSE chat stream is never buffered.
         .layer(tower_http::compression::CompressionLayer::new().gzip(true))
