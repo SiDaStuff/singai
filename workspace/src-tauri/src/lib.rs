@@ -21,12 +21,19 @@ mod edit_review;
 mod mcp;
 mod safety;
 mod scope;
+mod terminal;
 mod tools;
 mod tree;
 
 use std::path::PathBuf;
 use std::sync::Mutex;
 use tauri::Manager;
+
+#[cfg(desktop)]
+use tauri::{
+    menu::{Menu, MenuItem, PredefinedMenuItem, Submenu},
+    Emitter,
+};
 
 /// Persisted app state: the last workspace selection (restored on launch).
 pub struct WorkspaceState {
@@ -42,7 +49,76 @@ pub struct McpState {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+
+    #[cfg(desktop)]
+    let builder = builder
+        .menu(|handle| {
+            let new_chat = MenuItem::with_id(
+                handle,
+                "new-chat",
+                "New conversation",
+                true,
+                Some("CmdOrCtrl+N"),
+            )?;
+            let search = MenuItem::with_id(
+                handle,
+                "search-conversations",
+                "Search conversations",
+                true,
+                Some("CmdOrCtrl+K"),
+            )?;
+            let settings =
+                MenuItem::with_id(handle, "settings", "Settings", true, Some("CmdOrCtrl+,"))?;
+            let file_menu = Submenu::with_items(
+                handle,
+                "File",
+                true,
+                &[
+                    &new_chat,
+                    &search,
+                    &settings,
+                    &PredefinedMenuItem::separator(handle)?,
+                    &PredefinedMenuItem::quit(handle, None)?,
+                ],
+            )?;
+            let edit_menu = Submenu::with_items(
+                handle,
+                "Edit",
+                true,
+                &[
+                    &PredefinedMenuItem::undo(handle, None)?,
+                    &PredefinedMenuItem::redo(handle, None)?,
+                    &PredefinedMenuItem::separator(handle)?,
+                    &PredefinedMenuItem::cut(handle, None)?,
+                    &PredefinedMenuItem::copy(handle, None)?,
+                    &PredefinedMenuItem::paste(handle, None)?,
+                    &PredefinedMenuItem::select_all(handle, None)?,
+                ],
+            )?;
+            let window_menu = Submenu::with_items(
+                handle,
+                "Window",
+                true,
+                &[
+                    &PredefinedMenuItem::minimize(handle, None)?,
+                    &PredefinedMenuItem::maximize(handle, None)?,
+                    &PredefinedMenuItem::close_window(handle, None)?,
+                ],
+            )?;
+            Menu::with_items(handle, &[&file_menu, &edit_menu, &window_menu])
+        })
+        .on_menu_event(|app, event| {
+            let action = match event.id().as_ref() {
+                "new-chat" => "new-chat",
+                "search-conversations" => "search-conversations",
+                "settings" => "settings",
+                _ => return,
+            };
+            let _ = app.emit("workspace-menu-action", action);
+        });
+
+    builder
         .plugin(tauri_plugin_dialog::init())
         // Open external links (http/https/mailto) in the OS browser / default app
         // instead of navigating the webview or doing nothing.
@@ -55,6 +131,7 @@ pub fn run() {
             root: Mutex::new(None),
         })
         .manage(commands::AgentModeState::default())
+        .manage(terminal::TerminalSessions::default())
         .manage(McpState {
             manager: Mutex::new(mcp::McpManager::new()),
             config: Mutex::new(Vec::new()),
@@ -103,6 +180,10 @@ pub fn run() {
             commands::delete_path,
             commands::make_dir,
             commands::run_command,
+            commands::read_command,
+            commands::write_command_input,
+            commands::stop_command,
+            commands::close_command_sessions,
             commands::check_command,
             commands::list_edit_changes,
             commands::review_edits,
@@ -115,11 +196,13 @@ pub fn run() {
             commands::call_mcp_tool,
             commands::save_data_file,
             commands::copy_image_to_clipboard,
+            commands::read_dropped_file,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Workspace")
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
+                app.state::<terminal::TerminalSessions>().close_all();
                 if let Ok(mut manager) = app.state::<McpState>().manager.lock() {
                     *manager = mcp::McpManager::new();
                 }

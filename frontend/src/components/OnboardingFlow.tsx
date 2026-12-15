@@ -1,280 +1,311 @@
-// Onboarding: every account must complete this before it is considered verified.
-//
-// Four steps, in order:
-//   1. Terms of service + privacy policy (must be accepted).
-//   2. How the assistant works — local-first chats, what leaves the device.
-//   3. Choose an agent personality.
-//   4. Choose whether personalization (name + saved memory) is on.
-//
-// Nothing here is skippable: the account stays un-onboarded until the final step
-// succeeds, and the backend records the acceptance timestamps.
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Check, ChevronLeft, ChevronRight, ShieldCheck } from 'lucide-react'
 import { useAuth } from '../lib/auth'
-import { SingAIMark } from './SingAILogo'
+import { setSettings } from '../lib/storage/settings'
+import { readAssistantSetup, persistAssistantSetup, ACCENT_COLORS, USE_CASES, type AssistantSetup } from '../lib/assistantSetup'
 import { PERSONALITY_OPTIONS } from '../lib/personalities'
+import { SingAIMark } from './SingAILogo'
 
-const STEPS = ['Terms & privacy', 'How it works', 'Personality', 'Personalization'] as const
+const DEMO_PROMPTS = [
+  'What can you do?',
+  'Help me plan my day',
+  'Explain quantum computing simply',
+] as const
 
-/** Minimum time a user must spend on EACH onboarding step before advancing. */
-export const ONBOARDING_STEP_SECONDS = 7
+const DEMO_ANSWERS: Record<(typeof DEMO_PROMPTS)[number], string> = {
+  'What can you do?': 'I can help you think through questions, plan projects, write, and work with code or files. Tell me what you are trying to do and we can take it one step at a time.',
+  'Help me plan my day': 'Let’s make a plan that feels doable. Start with your one must-do, then we’ll fit in a couple of focused blocks and leave room for breaks.',
+  'Explain quantum computing simply': 'A regular bit is like a switch that is either off or on. A quantum bit can behave like a mix of both until measured, which lets quantum computers approach some problems in a very different way.',
+}
+
+const PERSONALITY_REPLIES: Record<string, string> = {
+  balanced: 'Let’s make this manageable. Pick the three topics that feel least familiar, then work through them in focused 25-minute blocks with short breaks. I can help you build a plan for tonight.',
+  concise: 'Focus on your three weakest topics first. Study in 25-minute blocks, take short breaks, and get enough sleep. Send me the subject and I’ll make a quick plan.',
+  friendly: 'You’ve got this — and you don’t have to tackle everything at once. Let’s pick the trickiest topics, make a few short study blocks, and leave time to rest. What subject is the exam?',
+  professional: 'Prioritize the topics with the highest exam weight and lowest confidence. Use timed practice questions to identify gaps, review those areas, and protect time for sleep. Which subject are you preparing for?',
+  creative: 'Let’s turn the exam into a series of small wins: one topic, one focused sprint, one satisfying checkmark. We’ll save your toughest subject for when your brain is freshest and keep a little energy in reserve.',
+}
+
+const PROGRESS = [12, 25, 60, 100]
+
+function Progress({ value, label }: { value: number; label: string }) {
+  return (
+    <div className="mt-6">
+      <div
+        role="progressbar"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={value}
+        aria-label={label}
+        className="h-2 overflow-hidden rounded-full bg-surface-3"
+      >
+        <div className="h-full rounded-full bg-brand-600" style={{ width: `${value}%`, transition: 'width 400ms ease-out' }} />
+      </div>
+      <div className="mt-2 text-xs font-medium text-ink-500">{label}</div>
+    </div>
+  )
+}
 
 export function OnboardingFlow() {
-  const { user, completeOnboarding } = useAuth()
+  const { createGuestSession } = useAuth()
   const [step, setStep] = useState(0)
-  const [accepted, setAccepted] = useState(false)
-  const [personality, setPersonality] = useState(user?.personality ?? 'balanced')
-  const [personalization, setPersonalization] = useState(user?.personalization_enabled ?? true)
+  const [setup, setSetup] = useState<AssistantSetup>(readAssistantSetup)
+  const [prompt, setPrompt] = useState<(typeof DEMO_PROMPTS)[number] | null>(null)
+  const [answerVisible, setAnswerVisible] = useState(false)
+  const [previewTyping, setPreviewTyping] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  /** Seconds remaining before the current step may be advanced. */
-  const [secondsLeft, setSecondsLeft] = useState(ONBOARDING_STEP_SECONDS)
-  /** Wall-clock time the current step was entered. A ref so the interval never
-   *  needs to be recreated on every tick. */
-  const enteredAt = useRef(Date.now())
 
-  // Reset the dwell timer whenever the step changes (including going Back).
   useEffect(() => {
-    enteredAt.current = Date.now()
-    setSecondsLeft(ONBOARDING_STEP_SECONDS)
-    const tick = () => {
-      const elapsed = Math.floor((Date.now() - enteredAt.current) / 1000)
-      setSecondsLeft(Math.max(0, ONBOARDING_STEP_SECONDS - elapsed))
+    if (!prompt) {
+      setAnswerVisible(false)
+      return
     }
-    const id = window.setInterval(tick, 250)
-    return () => window.clearInterval(id)
-  }, [step])
+    setAnswerVisible(false)
+    const timer = window.setTimeout(() => setAnswerVisible(true), 420)
+    return () => window.clearTimeout(timer)
+  }, [prompt])
 
-  const dwellComplete = secondsLeft === 0
-  const canAdvance = dwellComplete && (step === 0 ? accepted : true)
-  const isLast = step === STEPS.length - 1
+  useEffect(() => {
+    if (step !== 1) return
+    setPreviewTyping(true)
+    const timer = window.setTimeout(() => setPreviewTyping(false), 320)
+    return () => window.clearTimeout(timer)
+  }, [setup.personality, step])
 
-  const finish = async () => {
-    if (!dwellComplete) return
+  function updateSetup(patch: Partial<AssistantSetup>) {
+    const next = { ...setup, ...patch }
+    setSetup(next)
+    setError(null)
+    try {
+      persistAssistantSetup(next)
+    } catch {
+      setError('Your browser could not save this setup. Check that browser storage is available and try again.')
+    }
+  }
+
+  async function startChat() {
+    if (busy) return
     setBusy(true)
     setError(null)
     try {
-      await completeOnboarding(personality, personalization)
+      window.location.hash = '#/starting'
+      const guest = await createGuestSession(setup.personality)
+      await setSettings(String(guest.id), {
+        assistantName: setup.name.trim() || 'Sing',
+        assistantPersonality: setup.personality,
+        accentColor: setup.accentColor,
+        useCase: setup.useCase,
+      })
+      const welcome = `Introduce yourself, ${setup.name.trim() || 'Sing'}`
+      window.location.hash = `#/chat?prompt=${encodeURIComponent(welcome)}`
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Unable to finish onboarding')
+      setError(e instanceof Error ? e.message : 'Unable to start your chat')
       setBusy(false)
     }
   }
 
+  const progress = PROGRESS[step]
+  const progressLabel =
+    step === 1
+      ? 'Setup 25% — your assistant is taking shape.'
+      : step === 3
+        ? 'Setup 100% — you built this.'
+        : `Setup ${progress}% — your assistant is taking shape.`
+
   return (
-    <div className="flex min-h-full items-center justify-center bg-surface-0 p-4">
-      <div className="w-full max-w-lg rounded-2xl border border-surface-3 bg-surface-1 p-6 shadow-xl">
-        <div className="flex items-center gap-2.5">
-          <SingAIMark size={28} variant="idle" />
+    <div className="flex min-h-full items-center justify-center bg-surface-0 px-4 py-8">
+      <main className="w-full max-w-xl rounded-3xl border border-surface-3 bg-surface-1 p-6 shadow-xl sm:p-8">
+        <header className="flex items-center gap-3">
+          <SingAIMark size={38} variant="idle" />
           <div>
-            <div className="text-base font-semibold text-ink-900">Welcome to Sing AI</div>
-            <div className="text-[11px] text-ink-400">
-              Step {step + 1} of {STEPS.length} · {STEPS[step]}
-            </div>
+            <div className="text-base font-semibold text-ink-900">Sing AI</div>
+            <div className="text-xs text-ink-400">Your assistant, built your way</div>
           </div>
-        </div>
+        </header>
 
-        <div className="mt-4 flex gap-1" aria-hidden>
-          {STEPS.map((s, i) => (
-            <div
-              key={s}
-              className={`h-1 flex-1 rounded-full ${i <= step ? 'bg-brand-500' : 'bg-surface-3'}`}
-            />
-          ))}
-        </div>
+        <Progress value={progress} label={progressLabel} />
 
-        <div className="mt-5 min-h-[15rem] text-sm text-ink-700">
+        <section className="mt-7 min-h-[22rem]">
           {step === 0 && (
-            <div className="space-y-3">
-              <p className="font-medium text-ink-900">Before you start</p>
-              <p>
-                Sing AI is a private assistant. To use it you need to accept our{' '}
-                {/* In-app hash routes — must NOT carry target="_blank" (the Tauri
-                    shell resolves it against the webview origin and opens a broken
-                    tauri.localhost page in the system browser). */}
-                <a href="#/terms" className="text-brand-600 hover:underline">
-                  Terms of Service
-                </a>{' '}
-                and{' '}
-                <a href="#/privacy" className="text-brand-600 hover:underline">
-                  Privacy Policy
-                </a>
-                .
-              </p>
-              <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-surface-3 bg-surface-0 p-3">
-                <input
-                  type="checkbox"
-                  className="mt-0.5"
-                  checked={accepted}
-                  onChange={(e) => setAccepted(e.target.checked)}
-                />
-                <span>
-                  I have read and agree to the Terms of Service and Privacy Policy.
-                </span>
-              </label>
+            <div>
+              <h1 className="text-2xl font-semibold tracking-tight text-ink-900">Meet your new thinking partner.</h1>
+              <p className="mt-2 text-sm leading-relaxed text-ink-500">Ask anything, make a plan, or get unstuck — no account needed to try it.</p>
+              <div className="mt-6 rounded-2xl border border-surface-3 bg-surface-0 p-4">
+                <div className="mb-3 text-xs font-semibold uppercase tracking-wide text-ink-400">Try a quick question</div>
+                <div className="flex flex-wrap gap-2">
+                  {DEMO_PROMPTS.map((suggestion) => (
+                    <button
+                      key={suggestion}
+                      type="button"
+                      aria-pressed={prompt === suggestion}
+                      onClick={() => setPrompt(suggestion)}
+                      className={`rounded-full border px-3 py-2 text-xs transition-colors ${
+                        prompt === suggestion
+                          ? 'border-brand-500 bg-brand-500/10 text-brand-700'
+                          : 'border-surface-3 text-ink-600 hover:border-brand-400'
+                      }`}
+                    >
+                      {suggestion}
+                    </button>
+                  ))}
+                </div>
+                {prompt && (
+                  <div className="mt-4 space-y-3">
+                    <div className="ml-auto max-w-[88%] rounded-2xl rounded-br-sm bg-brand-600 px-4 py-3 text-sm text-white">{prompt}</div>
+                    <div className="max-w-[92%] rounded-2xl rounded-bl-sm bg-surface-2 px-4 py-3 text-sm leading-relaxed text-ink-700" aria-live="polite">
+                      {answerVisible ? DEMO_ANSWERS[prompt] : <span className="animate-pulse">Sing is thinking…</span>}
+                    </div>
+                  </div>
+                )}
+              </div>
             </div>
           )}
 
           {step === 1 && (
-            <div className="space-y-3">
-              <p className="font-medium text-ink-900">How Sing AI works</p>
-              <ul className="space-y-2">
-                <li className="flex gap-2">
-                  <ShieldCheck size={16} className="mt-0.5 shrink-0 text-brand-500" />
-                  <span>
-                    <strong className="text-ink-900">Your chats live on this device.</strong>{' '}
-                    Conversations, messages and images are stored in your browser, not on our
-                    servers.
-                  </span>
-                </li>
-                <li className="flex gap-2">
-                  <ShieldCheck size={16} className="mt-0.5 shrink-0 text-brand-500" />
-                  <span>
-                    <strong className="text-ink-900">Only the current turn is sent.</strong> To
-                    generate a reply, the relevant part of the conversation is sent to the model
-                    provider for that request. Nothing is stored there.
-                  </span>
-                </li>
-                <li className="flex gap-2">
-                  <ShieldCheck size={16} className="mt-0.5 shrink-0 text-brand-500" />
-                  <span>
-                    <strong className="text-ink-900">You control your data.</strong> Clearing your
-                    browser storage removes your chats permanently.
-                  </span>
-                </li>
-              </ul>
-            </div>
-          )}
-
-          {step === 2 && (
-            <div className="space-y-3">
-              <p className="font-medium text-ink-900">Choose a personality</p>
-              <p className="text-[12px] text-ink-400">
-                This sets the assistant's tone. You can change it any time in Settings.
-              </p>
-              <div className="space-y-1">
-                {PERSONALITY_OPTIONS.map((o) => (
-                  <label
-                    key={o.value}
-                    className={`flex cursor-pointer items-start gap-2 rounded-lg border p-2.5 ${
-                      personality === o.value
+            <div>
+              <h1 className="text-2xl font-semibold text-ink-900">Choose your assistant’s personality</h1>
+              <p className="mt-2 text-sm text-ink-500">Here’s how your assistant might respond to: “I have a big exam tomorrow, help!”</p>
+              <div className="mt-4 min-h-28 rounded-2xl rounded-bl-sm border border-surface-3 bg-surface-0 p-4 text-sm leading-relaxed text-ink-700" aria-live="polite">
+                {previewTyping ? <span className="animate-pulse">Your assistant is thinking…</span> : PERSONALITY_REPLIES[setup.personality]}
+              </div>
+              <div className="mt-4 grid gap-2 sm:grid-cols-2">
+                {PERSONALITY_OPTIONS.map((option) => (
+                  <button
+                    key={option.value}
+                    type="button"
+                    aria-pressed={setup.personality === option.value}
+                    onClick={() => updateSetup({ personality: option.value })}
+                    className={`rounded-2xl border p-3 text-left transition-colors ${
+                      setup.personality === option.value
                         ? 'border-brand-500 bg-brand-500/5'
-                        : 'border-surface-3 hover:bg-surface-2'
+                        : 'border-surface-3 hover:border-brand-300'
                     }`}
                   >
-                    <input
-                      type="radio"
-                      name="onboarding-personality"
-                      className="mt-1"
-                      checked={personality === o.value}
-                      onChange={() => setPersonality(o.value)}
-                    />
-                    <span>
-                      <span className="text-ink-900">{o.label}</span>
-                      <span className="block text-[11px] text-ink-400">{o.hint}</span>
+                    <span className="flex items-center justify-between gap-2">
+                      <span className="font-medium text-ink-900">{option.label}</span>
+                      {option.value === 'balanced' && <span className="rounded-full bg-brand-500/10 px-2 py-0.5 text-[10px] font-medium text-brand-700">Most people choose Balanced</span>}
                     </span>
-                  </label>
+                    <span className="mt-1 block text-xs text-ink-500">{option.hint}</span>
+                  </button>
                 ))}
               </div>
             </div>
           )}
 
-          {step === 3 && (
-            <div className="space-y-3">
-              <p className="font-medium text-ink-900">Personalization</p>
-              <p>
-                Personalization lets the assistant know your name and use memory you save, so
-                replies feel less repetitive.
-              </p>
-              <div className="space-y-1">
-                <label
-                  className={`flex cursor-pointer items-start gap-2 rounded-lg border p-2.5 ${
-                    personalization ? 'border-brand-500 bg-brand-500/5' : 'border-surface-3'
-                  }`}
-                >
-                  <input
-                    type="radio"
-                    name="onboarding-personalization"
-                    className="mt-1"
-                    checked={personalization}
-                    onChange={() => setPersonalization(true)}
-                  />
-                  <span>
-                    <span className="text-ink-900">On</span>
-                    <span className="block text-[11px] text-ink-400">
-                      The assistant may use your name and saved memory.
-                    </span>
-                  </span>
-                </label>
-                <label
-                  className={`flex cursor-pointer items-start gap-2 rounded-lg border p-2.5 ${
-                    !personalization ? 'border-brand-500 bg-brand-500/5' : 'border-surface-3'
-                  }`}
-                >
-                  <input
-                    type="radio"
-                    name="onboarding-personalization"
-                    className="mt-1"
-                    checked={!personalization}
-                    onChange={() => setPersonalization(false)}
-                  />
-                  <span>
-                    <span className="text-ink-900">Off</span>
-                    <span className="block text-[11px] text-ink-400">
-                      The assistant never sees your name or saved memory.
-                    </span>
-                  </span>
-                </label>
-              </div>
+          {step === 2 && (
+            <div>
+              <h1 className="text-2xl font-semibold text-ink-900">Make it yours</h1>
+              <p className="mt-2 text-sm text-ink-500">You’re building your assistant. Start with the details you like — you can change them later.</p>
+              <label className="mt-5 block">
+                <span className="mb-2 block text-sm font-medium text-ink-700">Assistant name</span>
+                <input
+                  aria-label="Assistant name"
+                  value={setup.name}
+                  maxLength={40}
+                  onChange={(event) => updateSetup({ name: event.target.value })}
+                  className="w-full rounded-xl border border-surface-3 bg-surface-0 px-3.5 py-2.5 text-sm text-ink-900 outline-none focus:border-brand-500"
+                />
+              </label>
+              <fieldset className="mt-5">
+                <legend className="mb-2 text-sm font-medium text-ink-700">Accent color</legend>
+                <div className="flex gap-3">
+                  {ACCENT_COLORS.map((color) => (
+                    <button
+                      key={color.value}
+                      type="button"
+                      aria-label={`${color.name} accent`}
+                      aria-pressed={setup.accentColor === color.value}
+                      onClick={() => updateSetup({ accentColor: color.value })}
+                      className={`flex h-10 w-10 items-center justify-center rounded-full border-2 ${setup.accentColor === color.value ? 'border-ink-900' : 'border-transparent'}`}
+                      style={{ backgroundColor: color.value }}
+                    >
+                      {setup.accentColor === color.value && <Check size={18} className="text-white" />}
+                    </button>
+                  ))}
+                </div>
+              </fieldset>
+              <fieldset className="mt-5">
+                <legend className="mb-2 text-sm font-medium text-ink-700">What will you use it for?</legend>
+                <div className="flex flex-wrap gap-2">
+                  {USE_CASES.map((useCase) => (
+                    <button
+                      key={useCase}
+                      type="button"
+                      aria-pressed={setup.useCase === useCase}
+                      onClick={() => updateSetup({ useCase })}
+                      className={`rounded-full border px-3.5 py-2 text-sm ${
+                        setup.useCase === useCase
+                          ? 'border-brand-500 bg-brand-500/10 text-brand-700'
+                          : 'border-surface-3 text-ink-600 hover:border-brand-400'
+                      }`}
+                    >
+                      {useCase}
+                    </button>
+                  ))}
+                </div>
+              </fieldset>
             </div>
           )}
-        </div>
 
-        {error && (
-          <div className="mt-3 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-sm text-red-600 dark:text-red-400">
-            {error}
-          </div>
-        )}
+          {step === 3 && (
+            <div>
+              <div className="setup-celebrate mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-brand-600/10 text-brand-600">
+                <Check size={30} />
+              </div>
+              <h1 className="text-2xl font-semibold text-ink-900">Meet {setup.name.trim() || 'Sing'}</h1>
+              <p className="mt-2 text-sm text-ink-500">You built this. Here’s the assistant you’re about to meet.</p>
+              <div className="mt-5 space-y-3 rounded-2xl border border-surface-3 bg-surface-0 p-5 text-sm">
+                <div className="flex justify-between gap-4"><span className="text-ink-500">Name</span><strong className="text-ink-900">{setup.name.trim() || 'Sing'}</strong></div>
+                <div className="flex justify-between gap-4"><span className="text-ink-500">Personality</span><strong className="text-ink-900">{PERSONALITY_OPTIONS.find((option) => option.value === setup.personality)?.label}</strong></div>
+                <div className="flex justify-between gap-4"><span className="text-ink-500">Use case</span><strong className="text-ink-900">{setup.useCase}</strong></div>
+                <div className="flex items-center justify-between gap-4 border-t border-surface-2 pt-3">
+                  <span className="text-ink-500">Privacy</span>
+                  <span className="inline-flex items-center gap-1 font-medium text-emerald-600"><ShieldCheck size={15} /> Chats stay on this device</span>
+                </div>
+              </div>
+              <p className="mt-4 text-xs leading-relaxed text-ink-400">Your assistant’s settings and chats stay in this browser. An account secures your identity but does not back up local data.</p>
+            </div>
+          )}
+        </section>
 
-        <div className="mt-5 flex items-center justify-between">
+        {error && <div role="alert" className="mt-4 rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-2 text-sm text-red-600">{error}</div>}
+
+        <footer className="mt-7 flex items-center justify-between">
           <button
-            onClick={() => setStep((s) => Math.max(0, s - 1))}
+            type="button"
+            onClick={() => setStep((current) => Math.max(0, current - 1))}
             disabled={step === 0 || busy}
-            className="inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-sm text-ink-600 hover:bg-surface-2 disabled:opacity-40"
+            className="inline-flex items-center gap-1 rounded-xl px-3 py-2 text-sm text-ink-600 hover:bg-surface-2 disabled:opacity-40"
           >
-            <ChevronLeft size={15} /> Back
+            <ChevronLeft size={16} /> Back
           </button>
-          <div className="flex items-center gap-3">
-            {!dwellComplete && (
-              <span
-                role="status"
-                aria-live="polite"
-                className="text-[11px] text-ink-400"
-                data-testid="onboarding-dwell"
-              >
-                Read for {secondsLeft}s
-              </span>
-            )}
-            {isLast ? (
-              <button
-                onClick={() => void finish()}
-                disabled={busy || !dwellComplete}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-brand-600 px-4 py-2 text-sm font-medium text-white hover:bg-brand-500 disabled:opacity-60"
-              >
-                {busy ? 'Finishing…' : 'Finish setup'} <Check size={15} />
-              </button>
-            ) : (
-              <button
-                onClick={() => setStep((s) => s + 1)}
-                disabled={!canAdvance}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-brand-600 px-4 py-2 text-sm font-medium text-white hover:bg-brand-500 disabled:opacity-50"
-              >
-                Continue <ChevronRight size={15} />
-              </button>
-            )}
-          </div>
-        </div>
-      </div>
+          {step < 3 ? (
+            <button
+              type="button"
+              onClick={() => setStep((current) => current + 1)}
+              disabled={step === 0 && !prompt}
+              className="inline-flex items-center gap-2 rounded-xl bg-brand-600 px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-brand-500 disabled:opacity-50"
+            >
+              {step === 0 ? 'Build your assistant' : 'Continue'} <ChevronRight size={16} />
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => void startChat()}
+              disabled={busy}
+              className="inline-flex items-center gap-2 rounded-xl bg-brand-600 px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-brand-500 disabled:opacity-60"
+            >
+              {busy ? 'Getting your chat ready…' : 'Start chatting'} <ChevronRight size={16} />
+            </button>
+          )}
+        </footer>
+        {step === 3 && (
+          <p className="mt-4 text-center text-xs text-ink-400">
+            Create an account to secure your identity — {setup.name.trim() || 'Sing'}, your settings and chats stay in this browser. Takes 20 seconds.
+          </p>
+        )}
+      </main>
     </div>
   )
 }

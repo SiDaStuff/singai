@@ -153,11 +153,9 @@ impl TestServer {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
-        // Email verification is now REQUIRED for chat/agent features. Registration
-        // no longer grants feature access, so the suite's shared helper marks the
-        // account verified here, exactly as clicking the emailed verification link
-        // would. (The unverified→403 path is covered explicitly by
-        // `unverified_user_blocked_from_chat`.)
+        // Most tests use verification-sensitive tools, so mark the shared test
+        // account verified. Unverified users can still chat; the grace-window
+        // behavior is covered in `unverified_user_can_chat_but_tools_require_verification_after_grace`.
         sqlx::query("UPDATE users SET email_verified_at = ?, updated_at = ? WHERE email = ?")
             .bind(now_unix())
             .bind(now_unix())
@@ -1005,11 +1003,49 @@ async fn email_verification_flow() {
     assert!(user.email_verified_at.is_some());
 }
 
-/// HARD REQUIRE: an account that has not verified its email must be blocked from
-/// chat + tool execution with a distinct 403 (`email_not_verified`), while still
-/// being able to call `/api/auth/me` and resend verification.
 #[tokio::test]
-async fn unverified_user_blocked_from_chat_and_tools() {
+async fn guest_identity_can_be_claimed_without_changing_its_local_data_owner() {
+    let srv = TestServer::new().await;
+    let svc = auth::service::AuthService::new(
+        srv.state.db.clone(),
+        srv.state.config.clone(),
+        srv.state.email.clone(),
+    );
+
+    let (guest, token) = svc.create_guest("creative").await.unwrap();
+    assert_eq!(guest.role, "guest");
+    assert_eq!(guest.personality, "creative");
+    assert!(guest.onboarding_completed_at.is_none());
+    let accepted: Option<i64> =
+        sqlx::query_scalar("SELECT terms_accepted_at FROM users WHERE id = ?")
+            .bind(guest.id)
+            .fetch_one(&srv.state.db)
+            .await
+            .unwrap();
+    assert!(
+        accepted.is_none(),
+        "guest sessions do not accept terms implicitly"
+    );
+
+    let claimed = svc
+        .claim_guest(guest.id, "maker@test.dev", "correct-horse-battery9")
+        .await
+        .unwrap();
+    assert_eq!(claimed.id, guest.id);
+    assert_eq!(claimed.role, "user");
+    assert_eq!(claimed.email, "maker@test.dev");
+    assert_eq!(claimed.name, "maker");
+    assert!(claimed.email_verified_at.is_none());
+
+    let session_user = svc.user_for_session(&token).await.unwrap();
+    assert_eq!(session_user.id, guest.id);
+    assert_eq!(session_user.role, "user");
+}
+
+/// Basic chat remains available before and after the verification grace period;
+/// verification-sensitive tool access is deferred until that window expires.
+#[tokio::test]
+async fn unverified_user_can_chat_but_tools_require_verification_after_grace() {
     let srv = TestServer::new().await;
     let svc = auth::service::AuthService::new(
         srv.state.db.clone(),
@@ -1030,8 +1066,18 @@ async fn unverified_user_blocked_from_chat_and_tools() {
     let token = srv
         .login_token("unverified@test.dev", "correct-horse-battery9")
         .await;
+    sqlx::query("UPDATE tools SET enabled = 1 WHERE tool_id = 'calculator'")
+        .execute(&srv.state.db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO user_tool_access (user_id, tool_id, enabled, is_override, updated_by, updated_at) VALUES (?, 'calculator', 1, 1, ?, 0)")
+        .bind(user.id)
+        .bind(user.id)
+        .execute(&srv.state.db)
+        .await
+        .unwrap();
 
-    // Chat inference is blocked.
+    // Basic chat works immediately after account creation.
     {
         let (status, body) = srv
             .json(
@@ -1046,11 +1092,10 @@ async fn unverified_user_blocked_from_chat_and_tools() {
                 })),
             )
             .await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        assert_eq!(body["error"]["code"], "email_not_verified");
+        assert_eq!(status, StatusCode::OK, "{body}");
     }
 
-    // Streaming chat is blocked.
+    // Streaming chat also remains available during the grace period.
     {
         let resp = srv
             .client
@@ -1064,10 +1109,10 @@ async fn unverified_user_blocked_from_chat_and_tools() {
             .send()
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 
-    // Tool execution is blocked.
+    // Verification-sensitive tools remain available during the 24-hour grace.
     {
         let (status, body) = srv
             .json(
@@ -1075,13 +1120,51 @@ async fn unverified_user_blocked_from_chat_and_tools() {
                 "/api/tools/execute",
                 Some(&token),
                 Some(serde_json::json!({
-                    "tool_id": "example_tool",
-                    "arguments": {}
+                    "tool_id": "calculator",
+                    "arguments": { "expression": "2 + 3" }
+                })),
+            )
+            .await;
+        assert_ne!(status, StatusCode::FORBIDDEN, "{body}");
+    }
+
+    // Once the grace window expires, tools are locked but basic chat still works.
+    sqlx::query("UPDATE users SET created_at = ? WHERE id = ?")
+        .bind(now_unix() - 24 * 60 * 60 - 1)
+        .bind(user.id)
+        .execute(&srv.state.db)
+        .await
+        .unwrap();
+    {
+        let (status, body) = srv
+            .json(
+                reqwest::Method::POST,
+                "/api/tools/execute",
+                Some(&token),
+                Some(serde_json::json!({
+                    "tool_id": "calculator",
+                    "arguments": { "expression": "2 + 3" }
                 })),
             )
             .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert_eq!(body["error"]["code"], "email_not_verified");
+    }
+    {
+        let (status, body) = srv
+            .json(
+                reqwest::Method::POST,
+                "/api/chat/infer",
+                Some(&token),
+                Some(serde_json::json!({
+                    "conversation_id": "test-conv",
+                    "model": "auto",
+                    "content": "hi again",
+                    "context": []
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
     }
 
     // Account-management flows remain reachable: /me works, and resend succeeds.
@@ -2002,7 +2085,39 @@ async fn memory_runs_without_activation() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 
-    let text = String::from_utf8_lossy(&resp.bytes().await.unwrap()).to_string();
+    let mut stream = resp.bytes_stream();
+    let mut text = String::new();
+    let mut offset = 0;
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while let Some(chunk) = stream.next().await {
+            text.push_str(&String::from_utf8_lossy(&chunk.unwrap()));
+            while let Some(end) = text[offset..].find("\n\n") {
+                let frame = &text[offset..offset + end];
+                offset += end + 2;
+                if frame.starts_with("event: client_tool_request") {
+                    let data = frame
+                        .lines()
+                        .find_map(|line| line.strip_prefix("data:"))
+                        .unwrap();
+                    let request: serde_json::Value = serde_json::from_str(data).unwrap();
+                    let (status, _) = srv
+                        .json(
+                            reqwest::Method::POST,
+                            "/api/chat/tool-result",
+                            Some(&token),
+                            Some(serde_json::json!({
+                                "request_id": request["request_id"],
+                                "result": { "found": true, "key": "color", "value": "blue" }
+                            })),
+                        )
+                        .await;
+                    assert_eq!(status, StatusCode::NO_CONTENT);
+                }
+            }
+        }
+    })
+    .await
+    .expect("memory turn did not finish after the client reply");
     assert!(
         !text.contains("activate_capabilities"),
         "memory must be core: no activation events; got: {text}"

@@ -9,6 +9,7 @@ import rehypeKatex from 'rehype-katex'
 import 'katex/dist/katex.min.css'
 import { Check, Copy, Download, ChevronDown, ChevronUp } from 'lucide-react'
 import { saveTextFile } from '../lib/nativeSave'
+import { useCopy } from '../lib/useCopy'
 
 // Module-level plugin arrays: a NEW array each render would make react-markdown
 // re-run the whole pipeline. Stable identities let it skip unchanged processing.
@@ -33,7 +34,6 @@ function CodeBlock({
   children?: React.ReactNode
   lang?: string
 }) {
-  const [copied, setCopied] = useState(false)
   const [collapsed, setCollapsed] = useState(false)
   const match = /language-([\w+-]+)/.exec(className ?? '')
   const lang = (forcedLang ?? (match ? match[1] : '')) || 'text'
@@ -42,21 +42,16 @@ function CodeBlock({
   const code = String(children ?? '').replace(/\n$/, '')
   const long = code.length > AUTO_COLLAPSE_CHARS
 
-  const copy = () => {
-    navigator.clipboard?.writeText(code).then(() => {
-      setCopied(true)
-      setTimeout(() => setCopied(false), 1500)
-    })
-  }
+  const { copy, copied, label } = useCopy(code)
   const download = () => {
     void saveTextFile(code, lang ? `snippet.${lang}` : 'snippet.txt', 'text/plain')
   }
 
   return (
     <div className="my-2 overflow-hidden rounded-lg border border-surface-3">
-      <div className="flex items-center justify-between gap-2 bg-surface-2 px-3 py-1 text-[11px] text-ink-500">
-        <span className="font-mono uppercase tracking-wide">{lang}</span>
-        <div className="flex items-center gap-0.5">
+      <div className="flex flex-wrap items-center justify-between gap-1 bg-surface-2 px-2 py-1 text-xs text-ink-500">
+        <span className="max-w-full truncate font-mono uppercase tracking-wide">{lang}</span>
+        <div className="flex flex-wrap items-center gap-0.5">
           {long && (
             <button
               onClick={() => setCollapsed((c) => !c)}
@@ -81,7 +76,7 @@ function CodeBlock({
             title="Copy code"
           >
             {copied ? <Check size={12} /> : <Copy size={12} />}
-            <span>{copied ? 'Copied' : 'Copy'}</span>
+            <span aria-live="polite">{label}</span>
           </button>
         </div>
       </div>
@@ -108,22 +103,23 @@ function CodeBlock({
 function detectUnclosedFence(md: string): { before: string; language: string; content: string } | null {
   // A code fence is a line that begins (possibly indented ≤3 spaces) with ``` or ~~~.
   const fenceLines = md.split('\n')
-  let inFence = false
+  let fence = ''
   let openerLang = ''
   let lastIdx = -1
   for (let i = 0; i < fenceLines.length; i++) {
     const line = fenceLines[i]
-    const m = /^\s{0,3}(```|~~~)/.exec(line)
+    const m = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line)
     if (!m) continue
-    if (!inFence) {
-      inFence = true
-      openerLang = line.slice(m[0].length).trim()
+    if (!fence) {
+      if (m[1][0] === '`' && m[2].includes('`')) continue
+      fence = m[1]
+      openerLang = m[2].trim().split(/\s+/)[0]
       lastIdx = i
-    } else {
-      inFence = false
+    } else if (m[1].startsWith(fence) && !m[2].trim()) {
+      fence = ''
     }
   }
-  if (!inFence) return null // all fences balanced
+  if (!fence) return null
   const language = openerLang || 'text'
   // Everything BEFORE the still-open opener line (the opener itself is excluded —
   // it may carry a language tag like ```html, which a simple trailing ``` replace

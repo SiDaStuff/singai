@@ -14,6 +14,8 @@ use crate::AppState;
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/auth/register", post(register))
+        .route("/api/auth/guest", post(create_guest))
+        .route("/api/auth/claim-guest", post(claim_guest))
         .route("/api/auth/login", post(login))
         .route("/api/auth/logout", post(logout))
         .route("/api/auth/verify-email", post(verify_email))
@@ -36,6 +38,17 @@ pub fn router() -> Router<AppState> {
 #[derive(Deserialize)]
 struct RegisterReq {
     username: String,
+    email: String,
+    password: String,
+}
+
+#[derive(Deserialize)]
+struct GuestReq {
+    personality: String,
+}
+
+#[derive(Deserialize)]
+struct ClaimGuestReq {
     email: String,
     password: String,
 }
@@ -188,6 +201,40 @@ async fn register(
         .headers_mut()
         .insert(header::SET_COOKIE, cookie.parse().expect("valid cookie"));
     Ok(response)
+}
+
+async fn create_guest(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<GuestReq>,
+) -> Result<Response, crate::errors::ApiError> {
+    let auth = AuthService::new(state.db.clone(), state.config.clone(), state.email.clone());
+    let (user, token) = auth.create_guest(&body.personality).await?;
+    let cookie = session_cookie(&token, is_secure(&state));
+    let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
+
+    let response =
+        Json(AuthResponse::for_request(user.into(), Some(&token), origin)).into_response();
+    let mut response = response;
+    response
+        .headers_mut()
+        .insert(header::SET_COOKIE, cookie.parse().expect("valid cookie"));
+    Ok(response)
+}
+
+async fn claim_guest(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Json(body): Json<ClaimGuestReq>,
+) -> Result<Json<AuthResponse>, crate::errors::ApiError> {
+    let auth = AuthService::new(state.db.clone(), state.config.clone(), state.email.clone());
+    let claimed = auth
+        .claim_guest(user.id, &body.email, &body.password)
+        .await?;
+    Ok(Json(AuthResponse {
+        user: claimed.into(),
+        token: None,
+    }))
 }
 
 async fn login(

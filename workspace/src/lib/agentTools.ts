@@ -120,6 +120,22 @@ function gateToResult(gate: CommandGate): Record<string, unknown> {
   if (gate.kind === 'needsApproval') {
     return { ok: false, needs_approval: true, risk: gate.risk, command: gate.command, error: 'the command requires user approval and was not run' }
   }
+  if (gate.kind === 'session') {
+    return {
+      ok: gate.running || gate.exit_code === 0,
+      interactive: true,
+      session_id: gate.session_id,
+      pid: gate.pid,
+      running: gate.running,
+      exit_code: gate.exit_code,
+      output: gate.output,
+      cursor: gate.cursor,
+      output_truncated: gate.output_truncated,
+      timed_out: gate.timed_out,
+      risk: gate.risk,
+      required_approval: gate.required_approval,
+    }
+  }
   return {
     ok: gate.ok,
     exit_code: gate.exit_code,

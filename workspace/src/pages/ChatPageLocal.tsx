@@ -1,14 +1,13 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { lazy, Suspense } from 'react'
 import { Menu, AlertTriangle } from 'lucide-react'
-import { metaApi, inferChat, convApi, transcribeAudio, feedbackApi, postToolResult, type LimitInfo, type ModelInfo, type ToolActivity, type AttachmentInput } from '../lib/api'
+import { metaApi, inferChat, transcribeAudio, feedbackApi, postToolResult, type LimitInfo, type ModelInfo, type ToolActivity, type AttachmentInput } from '../lib/api'
 import { Composer, type PendingAttachment } from '../components/Composer'
 import { MessageBubble } from '../components/MessageBubble'
 import { Sidebar } from '../components/Sidebar'
 import { UpdateBanner } from '../components/UpdateBanner'
 import { registerBackHandler } from '../lib/androidBack'
 import { SettingsModal } from '../components/SettingsModal'
-import { MigrationModal } from '../components/MigrationModal'
 import { ImageLightbox } from '../components/ImageLightbox'
 import { SingAIMark } from '../components/SingAILogo'
 import { MessageListSkeleton } from '../components/ChatSkeleton'
@@ -35,10 +34,10 @@ import * as convStore from '../lib/storage/conversations'
 import * as msgStore from '../lib/storage/messages'
 import * as attStore from '../lib/storage/attachments'
 import * as pqStore from '../lib/storage/pendingQuestions'
-import * as summaryStore from '../lib/storage/summaries'
 import * as docStore from '../lib/storage/documents'
 import type { LocalDocument } from '../lib/storage/documents'
 import { mimeForExtension } from '../lib/fileKinds'
+import { MAX_FILES_PER_MESSAGE, MAX_TOTAL_BYTES, formatBytes } from '../lib/attachmentLimits'
 import { newId, type LocalConversation, type LocalMessage, type LocalMessageAttachment } from '../lib/storage/interface'
 import { saveMediaContext, selectMediaForTurn, storedToAttachment } from '../lib/mediaContext'
 import { buildStickyAttachments } from '../lib/attachmentContext'
@@ -83,6 +82,8 @@ import { buildContextForTurn, indicatorEstimate } from '../lib/contextManager'
 import { compactConversation, prepareContextForTurn } from '../lib/compaction'
 import { ContextIndicator, type ContextIndicatorData } from '../components/ContextIndicator'
 import { toolPresentation } from '../lib/toolPresentation'
+import { VerificationBanner } from '../components/VerificationBanner'
+import { readAssistantSetup } from '../lib/assistantSetup'
 
 /** Lifecycle kinds that are internal plumbing and never rendered in the transcript. */
 const HIDDEN_ACTIVITY_KINDS = new Set(['context', 'request', 'saving', 'capability'])
@@ -148,8 +149,16 @@ interface ViewMessage extends LocalMessage {
   imaging?: boolean
 }
 
+const HISTORY_BATCH = 80
+
+function chatTitle(text: string, attachments?: PendingAttachment[]) {
+  const label = text === '[attachment]' ? attachments?.[0]?.name ?? text : text
+  return Array.from(label.trim().replace(/\s+/g, ' ')).slice(0, 60).join('') || 'New conversation'
+}
+
 export function ChatPageLocal() {
   const { user } = useAuth()
+  const [assistantSetup] = useState(readAssistantSetup)
   const chatUi = useChatUi()
   const toast = useToast()
   const confirm = useConfirm()
@@ -157,19 +166,20 @@ export function ChatPageLocal() {
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [conversations, setConversations] = useState<LocalConversation[]>([])
   const [activeId, setActiveId] = useState<string | null>(() => {
-    let startNew = false
-    try { startNew = getChatUi().openNewChatOnStart } catch { startNew = false }
-    if (startNew) return null
     try {
       const q = typeof window !== 'undefined' && window.location.hash.includes('?')
         ? new URLSearchParams(window.location.hash.split('?')[1])
         : null
-      return q?.get('conv') || localStorage.getItem(`singai:localactive:${accountId}`) || null
+      if (q?.get('conv')) return q.get('conv')
+      if (q?.get('prompt') || getChatUi().openNewChatOnStart) return null
+      return localStorage.getItem(`singai:localactive:${accountId}`) || null
     } catch {
       return null
     }
   })
   const [messages, setMessages] = useState<ViewMessage[]>([])
+  const [firstVisible, setFirstVisible] = useState(0)
+  const scrollAnchor = useRef<{ height: number; top: number } | null>(null)
   // Mirror of `messages` for synchronous reads inside async turn callbacks.
   const messagesRef = useRef<ViewMessage[]>([])
   useEffect(() => {
@@ -179,13 +189,18 @@ export function ChatPageLocal() {
   const [limits, setLimits] = useState<LimitInfo | null>(null)
   const [model, setModel] = useState('')
   const [draftPrompt, setDraftPrompt] = useState('')
+  const [newChatId, setNewChatId] = useState(() => newId())
+  const drafts = useRef(new Map<string, { text: string }>())
+  const draftId = activeId ?? newChatId
+  if (!drafts.current.has(draftId)) drafts.current.set(draftId, { text: '' })
+  const preparing = useRef(false)
+  const [preparingChat, setPreparingChat] = useState(false)
   const [streaming, setStreaming] = useState(false)
   /** The conversation that owns the in-flight turn. Lets the composer show the
    *  correct state per chat: switching to another chat must not leave its input
    *  stuck in the generating state. */
   const [streamingConv, setStreamingConv] = useState<string | null>(null)
   const [showSettings, setShowSettings] = useState(false)
-  const [showMigration, setShowMigration] = useState(false)
   /** Workspace extension: the project explorer modal (desktop only). */
   const [showProject, setShowProject] = useState(false)
   /** Desktop only: folder chosen for a new chat before its first message is sent. */
@@ -388,6 +403,17 @@ export function ChatPageLocal() {
     contentKey: `${activeId ?? ''}:${messages.length}:${lastMsgContentLen}:${turnSegments.length}:${activityGroups.length}`,
   })
   const scrollRef = scroll.ref
+  useLayoutEffect(() => {
+    const anchor = scrollAnchor.current
+    const container = scrollRef.current
+    if (container && anchor) container.scrollTop = anchor.top + container.scrollHeight - anchor.height
+    scrollAnchor.current = null
+  }, [firstVisible, scrollRef])
+  const showEarlier = () => {
+    const container = scrollRef.current
+    if (container) scrollAnchor.current = { height: container.scrollHeight, top: container.scrollTop }
+    setFirstVisible((current) => Math.max(0, current - HISTORY_BATCH))
+  }
 
   // Identify the inference request, not the reusable assistant bubble, so late
   // events cannot mutate a continuation that extends the same message id.
@@ -410,13 +436,6 @@ export function ChatPageLocal() {
         const convs = await convStore.listConversations(accountId)
         if (cancelled) return
         setConversations(convs)
-        // Offer migration only when there are NO local conversations but the
-        // server still holds some (a one-time move; never auto-deletes).
-        if (convs.length === 0) {
-          void convApi.list().then((serverConvs) => {
-            if (!cancelled && serverConvs.length > 0) setShowMigration(true)
-          }).catch(() => { /* server unreachable — skip migration offer */ })
-        }
         // Home-page / deep-link handoff: `#/?conv=<id>` opens that conversation,
         // `#/?prompt=<text>` pre-fills the composer for a new chat. Consumed once,
         // then the query is cleared so a refresh doesn't re-trigger it.
@@ -427,11 +446,8 @@ export function ChatPageLocal() {
         const deepPrompt = q?.get('prompt')
         if (deepConv && convs.some((c) => c.id === deepConv)) {
           setActiveId(deepConv)
-        } else {
-          // Restore last active conversation if present; clear if it no longer exists.
-          const stored = localStorage.getItem(`singai:localactive:${accountId}`)
-          if (stored && convs.some((c) => c.id === stored)) setActiveId(stored)
-          else if (activeRef.current && !convs.some((c) => c.id === activeRef.current)) setActiveId(null)
+        } else if (deepPrompt || (activeRef.current && !convs.some((conversation) => conversation.id === activeRef.current && !conversation.archived))) {
+          setActiveId(null)
         }
         if (deepPrompt) setDraftPrompt(deepPrompt)
         if (q) window.history.replaceState(null, '', '#/')
@@ -453,6 +469,17 @@ export function ChatPageLocal() {
     setDocuments([])
     setPreviewingDoc(null)
     setEditingDoc(null)
+    setReconnectContinue(null)
+    setIncompleteExecution(null)
+    setTaskPlan(undefined)
+    setLightbox(null)
+    pendingImageRef.current = null
+    setFirstVisible(0)
+    try {
+      const key = `singai:localactive:${accountId}`
+      if (activeId === null) localStorage.removeItem(key)
+      else localStorage.setItem(key, activeId)
+    } catch {}
     if (activeId === null) {
       setLoadingMessages(false)
       setMessages([])
@@ -460,7 +487,6 @@ export function ChatPageLocal() {
       scroll.jumpToLatest()
       return
     }
-    localStorage.setItem(`singai:localactive:${accountId}`, activeId)
     void refreshDocs(activeId)
     scroll.jumpToLatest()
     // A turn that is STILL STREAMING in this session owns the live message list.
@@ -474,6 +500,7 @@ export function ChatPageLocal() {
       // lags by up to ~500ms and would drop the in-flight bubble).
       const cached = liveMessagesRef.current
       if (cached && cached.convId === activeId) {
+        setFirstVisible(Math.max(0, cached.messages.length - HISTORY_BATCH))
         setMessages(cached.messages.map((m) =>
           String(m.id) === streamingAssistantId.current ? { ...m, streaming: true } : m,
         ))
@@ -487,12 +514,18 @@ export function ChatPageLocal() {
     const cachedView = messageViewCache.get(accountId, activeId)
     if (cachedView && cachedView.length > 0) {
       setLoadingMessages(false)
+      const last = cachedView.at(-1) as ViewMessage | undefined
+      if (last?.role === 'assistant' && last.generation?.pending && !last.pendingQuestion && last.content.trim()) {
+        setReconnectContinue({ assistantId: String(last.id), content: last.content })
+      }
       setMessages(cachedView as ViewMessage[])
+      setFirstVisible(Math.max(0, cachedView.length - HISTORY_BATCH))
       scroll.jumpToLatest()
       return
     }
     let cancelled = false
     setLoadingMessages(true)
+    setMessages([])
     void (async () => {
       try {
         const rows = await msgStore.listMessages(accountId, activeId)
@@ -501,9 +534,11 @@ export function ChatPageLocal() {
           // Restore the persisted turn trace (reasoning + activity rows) so a
           // reload shows the full working narrative, not just the final answer.
           const t = m.trace
-          if (!t) return { ...m }
+          const flags = { outputTruncated: m.generation?.truncated, incompleteReason: m.generation?.incompleteReason }
+          if (!t) return { ...m, ...flags }
           return {
             ...m,
+            ...flags,
             thinking: t.thinking,
             thinkingTitle: t.thinkingTitle,
             toolActivity: (t.activities ?? []).map((a) => ({
@@ -554,6 +589,7 @@ export function ChatPageLocal() {
         // Restore any paused ask_user question for this conversation (survives
         // refresh / navigation): attach it to the last assistant message.
         const pending = await pqStore.listPendingQuestions(accountId)
+        if (cancelled || activeRef.current !== activeId || turnConvRef.current === activeId) return
         const fresh = pending.find((p) => p.conversationId === activeId && !p.answer)
         if (fresh) {
           const lastAssistant = [...view].reverse().find((m) => m.role === 'assistant')
@@ -610,6 +646,7 @@ export function ChatPageLocal() {
         }
         // Cache the fully-loaded list so a switch away and back is O(1).
         messageViewCache.set(accountId, activeId, view)
+        setFirstVisible(Math.max(0, view.length - HISTORY_BATCH))
         setMessages(view)
       } catch (e) {
         if (!cancelled) setError(errorMessage(e))
@@ -634,11 +671,13 @@ export function ChatPageLocal() {
       setContextInfo(null)
       return
     }
+    let cancelled = false
     const timer = setTimeout(async () => {
       const selectedModel = models.find((m) => m.full_id === model) ?? { full_id: model }
       try {
         const build = await buildContextForTurn(accountId, activeId, '', selectedModel, { keepRecentWindow: 14 })
         const stored = await msgStore.listMessages(accountId, activeId)
+        if (cancelled || activeRef.current !== activeId) return
         const reported = [...stored].reverse().find((m) => m.role === 'assistant' && m.inputTokens != null && m.model === model)
         const est = { ...indicatorEstimate(build), ...(reported ? { used: reported.inputTokens!, exact: true } : {}) }
         setContextInfo({
@@ -653,7 +692,7 @@ export function ChatPageLocal() {
         /* storage unavailable in private mode — leave the indicator as-is */
       }
     }, 350)
-    return () => clearTimeout(timer)
+    return () => { cancelled = true; clearTimeout(timer) }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [messages, activeId, accountId, model])
 
@@ -662,6 +701,11 @@ export function ChatPageLocal() {
   // state renders, and a conversation is created fresh only when the user actually
   // sends a message (sendMessage handles activeId===null).
   const newConversation = async () => {
+    if (!activeRef.current) drafts.current.delete(newChatId)
+    setNewChatId(newId())
+    setDraftPrompt('')
+    setSidebarOpen(false)
+    setError(null)
     setActiveId(null)
     setPendingProject(null)
     setMessages([])
@@ -671,6 +715,94 @@ export function ChatPageLocal() {
     setEditingDoc(null)
     scroll.jumpToLatest()
   }
+
+  // Native desktop menu actions use the same handlers as the in-app controls.
+  // Keep the current handlers in a ref so the Tauri listener only needs to be
+  // registered once, while still seeing the latest conversation state.
+  const nativeMenuAction = useRef<(action: string) => void>(() => {})
+  nativeMenuAction.current = (action) => {
+    if (action === 'new-chat') void newConversation()
+    if (action === 'settings') setShowSettings(true)
+    if (action === 'search-conversations') {
+      const isMac = /mac/i.test(navigator.platform)
+      window.dispatchEvent(new KeyboardEvent('keydown', {
+        key: 'k',
+        ctrlKey: !isMac,
+        metaKey: isMac,
+        bubbles: true,
+      }))
+    }
+  }
+  useEffect(() => {
+    if (!isDesktop()) return
+    let unlisten: (() => void) | undefined
+    let cancelled = false
+    void import('@tauri-apps/api/event').then(({ listen }) =>
+      listen<string>('workspace-menu-action', ({ payload }) => nativeMenuAction.current(payload)),
+    ).then((stop) => {
+      if (cancelled) stop()
+      else unlisten = stop
+    }).catch((error) => console.error('Unable to register desktop menu actions', error))
+    return () => {
+      cancelled = true
+      unlisten?.()
+    }
+  }, [])
+
+  // Tauri reports OS file drops as paths rather than DOM File objects. Convert
+  // only the user's explicit drops to Files and hand them to Composer's normal
+  // validation pipeline; read sequentially so large batches stay bounded.
+  useEffect(() => {
+    if (!isDesktop()) return
+    let unlisten: (() => void) | undefined
+    let cancelled = false
+    void import('@tauri-apps/api/webview').then(({ getCurrentWebview }) =>
+      getCurrentWebview().onDragDropEvent(({ payload }) => {
+        if (payload.type === 'enter') {
+          window.dispatchEvent(new CustomEvent('singai:native-file-drag', { detail: true }))
+          return
+        }
+        if (payload.type === 'leave') {
+          window.dispatchEvent(new CustomEvent('singai:native-file-drag', { detail: false }))
+          return
+        }
+        if (payload.type !== 'drop') return
+        window.dispatchEvent(new CustomEvent('singai:native-file-drag', { detail: false }))
+        if (!payload.paths.length) return
+        void (async () => {
+          const files: File[] = []
+          let totalBytes = 0
+          for (const path of payload.paths.slice(0, MAX_FILES_PER_MESSAGE)) {
+            try {
+              const dropped = await workspaceApi.readDroppedFile(path)
+              if (totalBytes + dropped.size > MAX_TOTAL_BYTES) {
+                toast.error(`Dropped files exceed the ${formatBytes(MAX_TOTAL_BYTES)} total limit.`)
+                break
+              }
+              totalBytes += dropped.size
+              const binary = atob(dropped.data_base64)
+              const bytes = new Uint8Array(binary.length)
+              for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index)
+              files.push(new File([bytes], dropped.name, { type: mimeForExtension(dropped.name) }))
+            } catch (error) {
+              toast.error(errorMessage(error))
+            }
+          }
+          if (payload.paths.length > MAX_FILES_PER_MESSAGE) {
+            toast.error(`Only ${MAX_FILES_PER_MESSAGE} files can be sent at a time.`)
+          }
+          if (files.length) window.dispatchEvent(new CustomEvent('singai:native-file-drop', { detail: files }))
+        })().catch((error) => toast.error(errorMessage(error)))
+      }),
+    ).then((stop) => {
+      if (cancelled) void stop()
+      else unlisten = stop
+    }).catch((error) => console.error('Unable to register desktop file drop', error))
+    return () => {
+      cancelled = true
+      if (unlisten) void unlisten()
+    }
+  }, [toast])
 
   // Per-chat project folder (desktop only): derived from the active conversation
   // (or pendingProject on a brand-new unsent chat). Switching chats automatically
@@ -745,7 +877,7 @@ export function ChatPageLocal() {
     }
   }, [applyProjectFolderToChat, toast])
 
-  const ensureConv = async (id: string) => {
+  const ensureConv = async (id: string, title: string) => {
     const existing = await convStore.getConversation(accountId, id)
     if (existing) return
     const now = Date.now()
@@ -754,7 +886,7 @@ export function ChatPageLocal() {
     await convStore.putConversation(accountId, {
       id,
       accountId,
-      title: 'New conversation',
+      title,
       pinned: false,
       archived: false,
       createdAt: now,
@@ -777,6 +909,9 @@ export function ChatPageLocal() {
       /* storage unavailable */
     }
     setConversations([])
+    drafts.current.clear()
+    setNewChatId(newId())
+    setDraftPrompt('')
     setActiveId(null)
     setMessages([])
     setDocuments([])
@@ -793,7 +928,7 @@ export function ChatPageLocal() {
       setTaskPlan(undefined)
       return
     }
-    const p = await taskPlanStore.latestPlan(accountId, convId)
+    const p = await taskPlanStore.latestPlan(accountId, convId).catch(() => undefined)
     if (activeRef.current === convId) setTaskPlan(p)
   }
 
@@ -806,18 +941,12 @@ export function ChatPageLocal() {
   const handleDeleted = async (id: string | number) => {
     const cid = String(id)
     // Delete every conversation-scoped local record.
+    if (turnConvRef.current === cid || preparing.current) throw new Error('Wait for generation to finish or stop it before deleting this chat.')
     await convStore.deleteConversation(accountId, cid)
-    await msgStore.deleteConversationMessages(accountId, cid)
-    await attStore.deleteConversationAttachments(accountId, cid)
-    await docStore.deleteConversationDocuments(accountId, cid)
-    await taskPlanStore.deleteConversationTaskPlans(accountId, cid)
-    await summaryStore.deleteSummary(accountId, cid)
-    for (const pending of await pqStore.listPendingQuestions(accountId)) {
-      if (pending.conversationId === cid) {
-        await pqStore.deletePendingQuestion(accountId, pending.id)
-      }
-    }
+    messageViewCache.invalidate(accountId, cid)
+    drafts.current.delete(cid)
     if (activeRef.current === cid) {
+      setNewChatId(newId())
       setActiveId(null)
       setMessages([])
       setDocuments([])
@@ -841,6 +970,7 @@ export function ChatPageLocal() {
 
   const handleArchived = async (id: string | number, archived: boolean) => {
     await convStore.setArchived(accountId, String(id), archived)
+    if (archived && activeRef.current === String(id)) void newConversation()
     setConversations((p) => p.map((c) => (c.id === String(id) ? { ...c, archived } : c)))
   }
 
@@ -850,6 +980,21 @@ export function ChatPageLocal() {
   const lastVariantRef = useRef<string>('auto')
 
   const sendMessage = async (content: string, level: string, variant?: string, attachments?: PendingAttachment[]) => {
+    if (preparing.current || turnConvRef.current || streaming || !navigator.onLine) return false
+    preparing.current = true
+    setPreparingChat(true)
+    try {
+      return await startMessage(content, level, variant, attachments)
+    } catch (error) {
+      toast.error(errorMessage(error))
+      return false
+    } finally {
+      preparing.current = false
+      setPreparingChat(false)
+    }
+  }
+
+  const startMessage = async (content: string, level: string, variant?: string, attachments?: PendingAttachment[]) => {
     const text = content.trim() || (attachments && attachments.length > 0 ? '[attachment]' : '')
     // If the user chose an image to edit / use-as-reference, forward it with this
     // turn so the media context targets it explicitly (no re-upload).
@@ -862,23 +1007,19 @@ export function ChatPageLocal() {
     }
     let convId = activeRef.current
     if (convId === null) {
-      convId = newId()
+      convId = newChatId
+      await ensureConv(convId, chatTitle(text, combined))
+      if (activeRef.current !== null) return false
+      activeRef.current = convId
       setActiveId(convId)
-      await ensureConv(convId)
       // Show the new conversation in the sidebar IMMEDIATELY (titled from the
       // first message) instead of only after the turn completes. Otherwise a
       // user who switches chats mid-stream cannot navigate back to it.
-      const head = text.trim().slice(0, 60) || 'New conversation'
-      const c = await convStore.getConversation(accountId, convId)
-      if (c) {
-        if (!c.title || c.title === 'New conversation') c.title = head
-        await convStore.putConversation(accountId, c)
-      }
-      await refreshList()
+      void refreshList().catch((error) => toast.error(errorMessage(error)))
     }
     lastEffortRef.current = level
     if (variant) lastVariantRef.current = variant
-    await sendIn(convId, text, { thinkingLevel: level, autoVariant: variant, attachments: combined })
+    return await sendIn(convId, text, { thinkingLevel: level, autoVariant: variant, attachments: combined })
   }
 
   // Persist whatever content was actively streaming when the user navigates away
@@ -911,7 +1052,7 @@ export function ChatPageLocal() {
       continuePartial?: { assistantId: string; priorContent: string }
     },
   ) => {
-    if (streaming) return
+    if (streaming || turnConvRef.current || !navigator.onLine) return false
     turnConvRef.current = convId
     // This turn will write to the conversation; drop any stale cached list so a
     // later switch-back reloads the real (newer) state instead of the snapshot.
@@ -1062,9 +1203,8 @@ export function ChatPageLocal() {
         }
       }
       if (preparation.signal.aborted || streamTargetRef.current !== streamId) return
-      setMessages((prev) => {
-        const next = [
-          ...prev,
+      const next = [
+          ...messages.filter((message) => message.conversationId === convId),
           {
             ...userMsg,
             images: userImgs.length ? userImgs : undefined,
@@ -1072,9 +1212,8 @@ export function ChatPageLocal() {
           },
           { ...blankAssistant(assistantId, convId), pending: true, streaming: true },
         ]
-        liveMessagesRef.current = { convId, messages: next }
-        return next
-      })
+      liveMessagesRef.current = { convId, messages: next }
+      if (activeRef.current === convId) setMessages(next)
     } else {
       // Regenerate or continuation: only an assistant bubble (no new user message).
       // For continuation, EXTEND the existing partial message in place (same id),
@@ -1919,13 +2058,10 @@ export function ChatPageLocal() {
               /* best-effort: the streaming writes already persisted the content */
             }
             // Update local conversation title/metadata.
-            const head = content.trim().slice(0, 60) || 'New conversation'
-            const c = await convStore.getConversation(accountId, convId)
-            if (c) {
-              if (!c.title || c.title === 'New conversation') c.title = head
-              c.updatedAt = now
-              await convStore.putConversation(accountId, c)
-            }
+            await convStore.updateConversation(accountId, convId, (conversation) => {
+              if (!conversation.title || conversation.title === 'New conversation') conversation.title = chatTitle(content, attachments)
+              conversation.updatedAt = now
+            })
             await refreshList()
             // (Streamlined UI: the "Saving response" stage was removed — nothing to
             // settle; persistence is silent.)
@@ -1950,7 +2086,7 @@ export function ChatPageLocal() {
                 const declaredExecution = contract != null
                 const stillActionable = remaining.length > 0
                 if (ok && stopNotTruncated && declaredExecution && stillActionable) {
-                  setIncompleteExecution({ remaining })
+                  if (activeRef.current === convId) setIncompleteExecution({ remaining })
                 }
               }
             }
@@ -1978,7 +2114,7 @@ export function ChatPageLocal() {
                 ),
               )
             }
-          })()
+          })().catch((error) => toast.error(errorMessage(error)))
           // Persisted flags and visible state use the same protocol metadata.
           if (devMode && trace) {
             // Content-free dev-stats for the Developer-mode panel (never contents).
@@ -2057,6 +2193,7 @@ export function ChatPageLocal() {
       cancelFn()
     }
     scroll.jumpToLatest()
+    return true
     } catch (error) {
       if (streamTargetRef.current !== streamId) return
       stopRef.current = null
@@ -2072,6 +2209,7 @@ export function ChatPageLocal() {
       }
       setMessages((prev) => prev.map((m) => String(m.id) === assistantId
         ? { ...m, streaming: false, pending: false, failed: !preparation.signal.aborted } : m))
+      return messagesRef.current.some((message) => message.id === userMsgId)
     }
   }
 
@@ -2216,58 +2354,11 @@ export function ChatPageLocal() {
     toast.success('Task list cleared.')
   }
 
-  const regenerate = (assistantMessageId?: number | string) => {
-    if (streaming || activeId === null) return
-    const targetIndex = assistantMessageId == null
-      ? messages.length - 1
-      : messages.findIndex((m) => String(m.id) === String(assistantMessageId))
-    if (targetIndex < 0 || messages[targetIndex]?.role !== 'assistant') return
-    const lastUser = [...messages.slice(0, targetIndex)].reverse().find((m) => m.role === 'user')
-    if (!lastUser) return
-    void (async () => {
-      try {
-        await msgStore.deleteMessagesAfter(accountId, String(activeId), String(lastUser.id))
-        setMessages((prev) => {
-          const idx = prev.findIndex((m) => String(m.id) === String(lastUser.id))
-          const next = idx < 0 ? prev : prev.slice(0, idx + 1)
-          liveMessagesRef.current = { convId: String(activeId), messages: next }
-          return next
-        })
-        activityOwnerRef.current = null
-        turnSegmentsRef.current = []
-        setTurnSegments([])
-        void sendIn(activeId, lastUser.content, { appendUser: false })
-      } catch (e) {
-        toast.error(errorMessage(e))
-      }
-    })()
-  }
-
-  const thinkMore = (assistantMessageId?: number | string) => {
-    if (streaming || activeId === null) return
-    const targetIndex = assistantMessageId == null
-      ? messages.length - 1
-      : messages.findIndex((m) => String(m.id) === String(assistantMessageId))
-    if (targetIndex < 0 || messages[targetIndex]?.role !== 'assistant') return
-    const lastUser = [...messages.slice(0, targetIndex)].reverse().find((m) => m.role === 'user')
-    if (!lastUser) return
-    void (async () => {
-      try {
-        await msgStore.deleteMessagesAfter(accountId, String(activeId), String(lastUser.id))
-        setMessages((prev) => {
-          const idx = prev.findIndex((m) => String(m.id) === String(lastUser.id))
-          const next = idx < 0 ? prev : prev.slice(0, idx + 1)
-          liveMessagesRef.current = { convId: String(activeId), messages: next }
-          return next
-        })
-        activityOwnerRef.current = null
-        turnSegmentsRef.current = []
-        setTurnSegments([])
-        void sendIn(activeId, lastUser.content, { appendUser: false, thinkingLevel: 'high' })
-      } catch (e) {
-        toast.error(errorMessage(e))
-      }
-    })()
+  const regenerate = (assistantId: string, thinkingLevel?: string) => {
+    const index = messages.findIndex((message) => message.id === assistantId)
+    if (index < 1 || messages[index].role !== 'assistant') return
+    const prompt = messages.slice(0, index).reverse().find((message) => message.role === 'user')
+    if (prompt) void replayTurn(prompt.id, undefined, thinkingLevel)
   }
 
   const continueGenerating = () => {
@@ -2318,6 +2409,7 @@ export function ChatPageLocal() {
    *  partial content, exactly like continueGenerating, so no duplicate bubble. */
   const continueReconnect = () => {
     if (streaming || activeId === null || !reconnectContinue) return
+    if (!navigator.onLine) { toast.error('Reconnect to continue this reply.'); return }
     const { assistantId, content } = reconnectContinue
     setReconnectContinue(null)
     void sendIn(activeId, 'Please continue your previous answer from where you left off. Continue it exactly, do not repeat what is already written.', {
@@ -2326,34 +2418,47 @@ export function ChatPageLocal() {
     })
   }
 
-  const editMessage = async (convId: string | number, messageId: string | number, newContent: string): Promise<boolean> => {
-    const mid = String(messageId)
+  const replayTurn = async (mid: string, newContent?: string, thinkingLevel?: string): Promise<boolean> => {
+    if (activeId === null || streaming || preparing.current || turnConvRef.current) return false
+    if (!navigator.onLine) { toast.error('Reconnect before changing this conversation.'); return false }
+    const index = messages.findIndex((message) => message.role === 'user' && message.id === mid)
+    if (index < 0) return false
+    preparing.current = true
+    setPreparingChat(true)
     try {
-      // Replace the edited user message, then REVERT the chat thread to it: delete
-      // every later message (IndexedDB + state) so the edited message becomes the
-      // latest user turn. Then regenerate the assistant reply from that edit.
-      await msgStore.replaceMessageContent(accountId, mid, newContent)
-      await msgStore.deleteMessagesAfter(accountId, String(convId), mid)
-      messageViewCache.invalidate(accountId, String(convId))
-      setMessages((prev) => {
-        const idx = prev.findIndex((m) => String(m.id) === mid)
-        if (idx === -1) return prev
-        const edited = { ...prev[idx], content: newContent }
-        return prev.map((m, i) => (i === idx ? edited : m)).slice(0, idx + 1)
-      })
-      // Clear stale per-turn state tied to the discarded tail.
+      if (messages.slice(index + 1).some((message) => message.role === 'user')) {
+        const accepted = await confirm('This will replace the reply and permanently remove all later messages in this chat.', {
+          title: 'Replace later messages?', confirmText: 'Replace messages', danger: true,
+        })
+        if (!accepted) return false
+      }
+      if (activeRef.current !== activeId || !navigator.onLine || turnConvRef.current) return false
+      await msgStore.deleteMessagesAfter(accountId, activeId, mid, newContent)
+      messageViewCache.invalidate(accountId, activeId)
+      if (activeRef.current !== activeId) return false
+      const content = newContent ?? messages[index].content
+      const next = [...messages.slice(0, index), { ...messages[index], content }]
+      setFirstVisible((current) => Math.min(current, index))
+      liveMessagesRef.current = { convId: activeId, messages: next }
+      setMessages(next)
       activityOwnerRef.current = null
       turnSegmentsRef.current = []
       setTurnSegments([])
       setIncompleteExecution(null)
-      // Regenerate: run a fresh assistant turn in response to the edited user message.
-      void sendIn(String(convId), newContent, { appendUser: false })
+      setReconnectContinue(null)
+      void sendIn(activeId, content, { appendUser: false, thinkingLevel })
       return true
     } catch (e) {
       toast.error(errorMessage(e))
       return false
+    } finally {
+      preparing.current = false
+      setPreparingChat(false)
     }
   }
+
+  const editMessage = (convId: string | number, messageId: string | number, content: string) =>
+    String(convId) === activeId ? replayTurn(String(messageId), content) : Promise.resolve(false)
 
   const openLightbox = (assistantId: string, index: number) => {
     const msg = messages.find((m) => m.id === assistantId)
@@ -2370,6 +2475,7 @@ export function ChatPageLocal() {
       if (!convId) return
       const current = messagesRef.current.find((m) => m.id === assistantId)?.feedback
       const next = current === rating ? undefined : rating
+      messageViewCache.invalidate(accountId, convId)
       setMessages((prev) =>
         prev.map((m) =>
           m.id === assistantId ? { ...m, feedback: next } : m,
@@ -2416,14 +2522,16 @@ export function ChatPageLocal() {
         <Sidebar
           open={sidebarOpen}
           onClose={() => setSidebarOpen(false)}
-          conversations={conversations.map((c) => ({ id: c.id, title: c.title, pinned: c.pinned, archived: c.archived }))}
+          conversations={conversations}
+          onOpen={() => setSidebarOpen(true)}
+          searchAccount={accountId}
           activeId={activeId}
-          onSelect={(id) => setActiveId(String(id))}
+          onSelect={(id) => { setDraftPrompt(''); setActiveId(String(id)) }}
           onNew={() => void newConversation()}
-          onDeleted={(id) => void handleDeleted(id)}
-          onRenamed={(id, title) => void handleRenamed(id, title)}
-          onPin={(id, pinned) => void handlePinned(id, pinned)}
-          onArchive={(id, archived) => void handleArchived(id, archived)}
+          onDeleted={handleDeleted}
+          onRenamed={handleRenamed}
+          onPin={handlePinned}
+          onArchive={handleArchived}
           onOpenSettings={() => setShowSettings(true)}
           onOpenProject={isDesktop() ? () => setShowProject(true) : undefined}
           loading={loadingConversations}
@@ -2431,28 +2539,30 @@ export function ChatPageLocal() {
 
       <main className="flex h-full min-w-0 flex-1 flex-col bg-surface-0">
         <header className="flex items-center gap-2 border-b border-surface-2 px-3 py-2 pt-[max(var(--safe-top),0.5rem)] lg:hidden">
-          <button onClick={() => setSidebarOpen(true)} className="rounded-lg p-2 text-ink-500 hover:bg-surface-2">
+          <button aria-label="Open sidebar" onClick={() => setSidebarOpen(true)} className="h-12 w-12 rounded-lg p-0 text-ink-500 hover:bg-surface-2">
             <Menu size={20} />
           </button>
           <div className="flex items-center gap-2">
             <SingAIMark size={22} variant="idle" />
-            <span className="text-sm font-semibold text-ink-900">Sing AI</span>
+            <span className="text-sm font-semibold text-ink-900">{user?.role === 'guest' ? assistantSetup.name : 'Sing AI'}</span>
           </div>
           <div className="ml-auto"><ContextIndicator data={contextInfo} /></div>
         </header>
+
+        <VerificationBanner />
 
         {error && (
           <div className="mx-auto mt-3 w-full max-w-3xl px-6">
             <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-2 text-sm text-red-600 dark:text-red-400">
               {error}
-              <button onClick={() => setError(null)} className="float-right font-medium">×</button>
+              <button aria-label="Dismiss error" onClick={() => setError(null)} className="float-right font-medium">×</button>
             </div>
           </div>
         )}
 
-        <div className="relative flex-1">
+        <div className="relative min-h-0 flex-1">
           <div ref={scrollRef} onScroll={scroll.onScroll} className="absolute inset-0 overflow-y-auto [overflow-anchor:none]">
-            {reconnectNotice && (
+            {reconnectNotice && streamingConv === activeId && (
               <div className="sticky top-2 z-10 mx-auto mb-1 flex w-[calc(100%-2rem)] max-w-3xl items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[12px] text-amber-700">
                 <span>{reconnectNotice}</span>
                 <button
@@ -2464,11 +2574,8 @@ export function ChatPageLocal() {
             )}
             {showEmpty ? (
               <LocalEmptyState
-                onNew={() => void newConversation()}
                 displayName={user?.username ?? (user?.email ? user.email.split('@')[0] : '')}
-                onExample={(prompt) => {
-                  void newConversation().then(() => setDraftPrompt(prompt))
-                }}
+                onExample={(prompt) => setDraftPrompt(prompt)}
               />
             ) : loadingMessages && messages.length === 0 ? (
               <MessageListSkeleton />
@@ -2478,7 +2585,12 @@ export function ChatPageLocal() {
               </div>
             ) : (
               <div ref={scroll.contentRef} className={`mx-auto flex max-w-3xl flex-col ${chatUi.compactMode ? 'gap-3' : 'gap-6'} px-4 py-6`}>
-                {messages.map((m) => (
+                {firstVisible > 0 && (
+                  <button onClick={showEarlier} className="self-center rounded-lg border border-surface-3 px-3 py-2 text-sm text-ink-700 hover:bg-surface-2">
+                    Show earlier messages ({firstVisible})
+                  </button>
+                )}
+                {messages.slice(firstVisible).map((m) => (
                   <MessageBubble
                     key={m.id}
                     message={m}
@@ -2503,14 +2615,14 @@ export function ChatPageLocal() {
                     }
                     canRegenerate={m.role === 'assistant' && !streaming}
                     onRegenerate={() => regenerate(m.id)}
-                    onContinue={m.outputTruncated ? continueGenerating : undefined}
+                    onContinue={m.outputTruncated && m === messages.at(-1) ? continueGenerating : undefined}
                     onAskUserAnswer={
                       m.pendingQuestion
                         ? (pendingId, answer) => void handleAskUserAnswer(pendingId, m.pendingQuestion!.conversationId, answer)
                         : undefined
                     }
-                    onThinkMore={m.role === 'assistant' && !streaming ? () => thinkMore(m.id) : undefined}
-                    onEditMessage={editMessage}
+                    onThinkMore={m.role === 'assistant' && !streaming ? () => regenerate(m.id, 'high') : undefined}
+                    onEditMessage={streaming ? undefined : editMessage}
                     onOpenLightbox={(i) => openLightbox(m.id, i)}
                     onFeedback={m.role === 'assistant' && !streaming ? (r) => handleFeedback(String(m.id), r) : undefined}
                     feedback={m.feedback}
@@ -2606,6 +2718,21 @@ export function ChatPageLocal() {
           </div>
         )}
 
+        {user?.role === 'guest' && !streaming && messages.some((message) => message.role === 'assistant' && message.content.trim()) && (
+          <div className="shrink-0 border-t border-surface-2 bg-surface-1/70 px-4 py-2">
+            <div className="mx-auto flex w-full max-w-3xl items-center justify-between gap-3">
+              <span className="text-xs text-ink-500">Keep what you made.</span>
+              <button
+                type="button"
+                onClick={() => { window.location.hash = '#/save' }}
+                className="rounded-full border border-brand-500/30 px-3 py-1.5 text-xs font-medium text-brand-700 hover:bg-brand-500/10"
+              >
+                Save my assistant
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Developer-mode debug stats for diagnosing why a response ended. */}
         {devMode && devStats && (
           <div className="shrink-0 border-t border-surface-2">
@@ -2624,6 +2751,9 @@ export function ChatPageLocal() {
         )}
 
         <Composer
+          key={draftId}
+          draft={drafts.current.get(draftId)}
+          preparingChat={preparingChat || loadingMessages || loadingConversations}
           models={models}
           model={model}
           onModelChange={setModel}
@@ -2646,7 +2776,7 @@ export function ChatPageLocal() {
           }}
           onSend={(c, t, v, a) => {
             setDraftPrompt('')
-            void sendMessage(c, t, v, a)
+            return sendMessage(c, t, v, a)
           }}
           onStop={stop}
           streaming={streaming && streamingConv === activeId}
@@ -2676,6 +2806,7 @@ export function ChatPageLocal() {
           <SettingsModal
             onClose={() => setShowSettings(false)}
             onLocalDataCleared={handleLocalDataCleared}
+            onSaveRequired={user?.role === 'guest' ? () => { window.location.hash = '#/save' } : undefined}
           />
         )}
         {previewingDoc && (
@@ -2689,13 +2820,6 @@ export function ChatPageLocal() {
         )}
         {viewingSubagent && messages.some((m) => Boolean(m.subagents?.[viewingSubagent.callId]) || m.trace?.activities?.some((a) => a.id === `subagent-${viewingSubagent.callId}`)) && (
           <SubagentDetailModal sub={{ ...viewingSubagent, ...(messages.flatMap((m) => m.subagents?.[viewingSubagent.callId] ? [m.subagents[viewingSubagent.callId]] : [])[0] ?? {}) }} onClose={() => setViewingSubagent(null)} />
-        )}
-        {showMigration && (
-          <MigrationModal
-            accountId={accountId}
-            onDone={() => void refreshList()}
-            onClose={() => setShowMigration(false)}
-          />
         )}
         {lightbox && (
           <ImageLightbox
@@ -2755,12 +2879,11 @@ function blankAssistant(id: string, convId: string): ViewMessage {
 }
 
 interface LocalEmptyStateProps {
-  onNew: () => void
   displayName: string
   onExample: (prompt: string) => void
 }
 
-function LocalEmptyState({ onNew, displayName, onExample }: LocalEmptyStateProps) {
+function LocalEmptyState({ displayName, onExample }: LocalEmptyStateProps) {
   const firstName = displayName?.trim() || ''
   const examples = [
     'Explain a difficult idea simply',
@@ -2769,11 +2892,11 @@ function LocalEmptyState({ onNew, displayName, onExample }: LocalEmptyStateProps
     'Analyze a file or image',
   ]
   return (
-    <div className="animate-fade-in flex h-full flex-col items-center justify-center px-6 text-center">
+    <div className="animate-fade-in flex min-h-full flex-col items-center justify-center px-6 py-6 text-center">
       <div className="mb-5 flex items-center justify-center">
         <SingAIMark size={58} variant="hover" />
       </div>
-      <h1 className="text-2xl font-semibold tracking-tight text-ink-900">Welcome{firstName ? `, ${firstName}` : ''}</h1>
+      <h1 className="max-w-full text-2xl font-semibold tracking-tight text-ink-900 [overflow-wrap:anywhere] sm:text-3xl">Welcome{firstName ? `, ${firstName}` : ''}</h1>
       <p className="mt-2 max-w-md text-[0.95rem] text-ink-500">What would you like to work on?</p>
       <div className="mt-7 grid w-full max-w-xl grid-cols-1 gap-2.5 sm:grid-cols-2">
         {examples.map((example) => (
@@ -2786,13 +2909,6 @@ function LocalEmptyState({ onNew, displayName, onExample }: LocalEmptyStateProps
           </button>
         ))}
       </div>
-      <button onClick={onNew} className="mt-6 inline-flex items-center gap-2 rounded-xl bg-brand-600 px-4 py-2.5 text-sm font-medium text-white shadow-sm transition-all duration-150 hover:bg-brand-500 active:scale-[0.98]">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-          <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2Z" />
-          <path d="M12 8v6" /><path d="M9 11h6" />
-        </svg>
-        Start new conversation
-      </button>
     </div>
   )
 }

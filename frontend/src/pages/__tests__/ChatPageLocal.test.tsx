@@ -9,6 +9,7 @@ import userEvent from '@testing-library/user-event'
 import { ThemeProvider } from '../../lib/theme'
 import { ToastProvider } from '../../lib/toast'
 import { ConfirmProvider } from '../../lib/confirm'
+import { metaApi } from '../../lib/api'
 import { ChatPageLocal } from '../ChatPageLocal'
 import { closeDB, openDB, DB_NAME } from '../../lib/storage/database'
 import * as msgs from '../../lib/storage/messages'
@@ -81,6 +82,49 @@ function renderPage() {
 }
 
 describe('ChatPageLocal — local-first lifecycle', () => {
+  it('prefills deep links and examples without sending or reopening a previous chat', async () => {
+    await conv.putConversation('7', { accountId: '7', id: 'old', title: 'Previous', archived: false, pinned: false, createdAt: 1, updatedAt: 1 })
+    localStorage.setItem('singai:localactive:7', 'old')
+    window.history.replaceState(null, '', '#/?prompt=Hello%20world')
+    renderPage()
+    const prompt = await screen.findByDisplayValue('Hello world')
+    expect(prompt).toHaveFocus()
+    expect(localStorage.getItem('singai:localactive:7')).toBeNull()
+    await userEvent.click(screen.getByText('Help me write something'))
+    expect(await screen.findByDisplayValue('Help me write something')).toHaveFocus()
+    expect(inferCalls).toHaveLength(0)
+  })
+
+  it('preserves the unsent draft when a new conversation cannot be stored', async () => {
+    const fail = vi.spyOn(conv, 'putConversation').mockRejectedValueOnce(new Error('Storage is full'))
+    try {
+      const user = userEvent.setup()
+      renderPage()
+      const prompt = screen.getByLabelText('Message Sing AI')
+      await user.type(prompt, 'Keep this draft{Enter}')
+      expect(await screen.findByText('Storage is full')).toBeInTheDocument()
+      expect(prompt).toHaveValue('Keep this draft')
+      expect(inferCalls).toHaveLength(0)
+    } finally { fail.mockRestore() }
+  })
+
+  it('isolates drafts and pending files across chats during a live turn', async () => {
+    const user = userEvent.setup()
+    renderPage()
+    await user.type(screen.getByLabelText('Message Sing AI'), 'Own thread{Enter}')
+    await waitFor(() => expect(inferCalls).toHaveLength(1))
+    await user.type(screen.getByLabelText('Message Sing AI'), 'Next turn{Enter}')
+    await user.click(screen.getByRole('button', { name: 'New chat' }))
+    expect(screen.getByLabelText('Message Sing AI')).toHaveValue('')
+    await user.upload(document.querySelector<HTMLInputElement>('input[type="file"]')!, new File(['hello'], 'isolated.txt', { type: 'text/plain' }))
+    await screen.findByText('isolated.txt')
+    await user.click(screen.getByRole('button', { name: 'Own thread' }))
+    expect(screen.getByLabelText('Message Sing AI')).toHaveValue('Next turn')
+    expect(screen.queryByText('isolated.txt')).toBeNull()
+    expect(inferCalls).toHaveLength(1)
+    act(() => latest!.onEvent({ type: 'done', status: 'success', content: 'Reply' }))
+  })
+
   it.each(['The value is', 'Here is the plan:', 'Computed with', 'I will check the files.'])('accepts clean endpoint stop for %s without a prose override', async (answer) => {
     const user = userEvent.setup()
     renderPage()
@@ -952,6 +996,12 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
     await user.clear(screen.getByTestId('edit-textarea'))
     await user.type(screen.getByTestId('edit-textarea'), 'First question (edited)')
     await user.click(screen.getByRole('button', { name: /save/i }))
+    expect(document.activeElement).toHaveTextContent('Cancel')
+    await user.keyboard('{Escape}')
+    expect(screen.getByText('Second question')).toBeInTheDocument()
+    expect(inferCalls).toHaveLength(2)
+    await user.click(screen.getByRole('button', { name: /save/i }))
+    await user.click(await screen.findByRole('button', { name: 'Replace messages' }))
 
     // Thread reverts to the edited message (second question + its answer gone),
     // and a new inference fires to regenerate from the edit.
@@ -1009,7 +1059,10 @@ describe('ChatPageLocal — LIVE context indicator recomputes from stored histor
   // This conversation has messages but NO send happens — the context indicator is
   // fed solely by the live recompute effect (not sendIn), proving it stays fresh
   // as the conversation grows instead of only updating at send time.
-  it('renders the context chip after seeding history (live recompute fires with model window unknown → "context n/a")', async () => {
+  it('renders the context chip after seeding history using the live recompute', async () => {
+    vi.mocked(metaApi.models).mockResolvedValueOnce([
+      { id: 1, display_name: 'auto', full_id: 'auto', input_modalities: ['text'], context_window: 128_000 },
+    ])
     await conv.putConversation('7', {
       id: 'c-live',
       accountId: '7',
@@ -1035,11 +1088,9 @@ describe('ChatPageLocal — LIVE context indicator recomputes from stored histor
     renderPage()
     // The last assistant message is NOT pending, so no reconnect banner.
     expect(screen.queryByTestId('reconnect-continue')).not.toBeInTheDocument()
-    // The LIVE recompute effect fires (debounced ~350ms) and sets contextInfo →
-    // the indicator renders. With the mocked model lacking context_window, capacity
-    // is 0 → the truthful "context n/a" chip proves the recompute reached the UI.
+    // The LIVE recompute effect fires (debounced ~350ms) and sets contextInfo.
     await waitFor(
-      () => expect(screen.getAllByText(/context n\/a/).length).toBeGreaterThan(0),
+      () => expect(screen.getAllByText(/\d+% context/).length).toBeGreaterThan(0),
       { timeout: 3000 },
     )
   })

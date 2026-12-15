@@ -49,6 +49,10 @@ export async function getMessage(
   return (await db.get('messages', key(accountId, id))) as LocalMessage | undefined
 }
 
+function compareMessages(first: LocalMessage, second: LocalMessage) {
+  return first.createdAt - second.createdAt || Number(first.role === 'assistant') - Number(second.role === 'assistant')
+}
+
 export async function listMessages(
   accountId: string | number,
   conversationId: string,
@@ -58,7 +62,7 @@ export async function listMessages(
   const aid = String(accountId)
   return (filtered as LocalMessage[])
     .filter((m) => m.accountId === aid)
-    .sort((a, b) => a.createdAt - b.createdAt)
+    .sort(compareMessages)
 }
 
 /** Every message this account owns, newest first. Used by conversation-wide
@@ -68,8 +72,8 @@ export async function listAccountMessages(
   accountId: string | number,
 ): Promise<LocalMessage[]> {
   const db = await openDB()
-  const all = (await db.getAll('messages')) as LocalMessage[]
   const aid = String(accountId)
+  const all = (await db.getAll('messages', IDBKeyRange.bound(`${aid}:`, `${aid};`, false, true))) as LocalMessage[]
   return all.filter((m) => m.accountId === aid).sort((a, b) => b.createdAt - a.createdAt)
 }
 
@@ -94,12 +98,19 @@ export async function deleteMessagesAfter(
   accountId: string | number,
   conversationId: string,
   messageId: string,
+  editedContent?: string,
 ): Promise<void> {
-  const rows = await listMessages(accountId, conversationId)
-  const idx = rows.findIndex((m) => String(m.id) === messageId)
-  if (idx === -1) return
   const db = await openDB()
   const tx = db.transaction(['messages', 'summaries'], 'readwrite')
+  const store = tx.objectStore('messages')
+  const rows = (await store.index('byConversation').getAll(conversationId) as LocalMessage[])
+    .filter((message) => message.accountId === String(accountId))
+    .sort(compareMessages)
+  const idx = rows.findIndex((message) => message.id === messageId)
+  if (idx === -1) throw new Error('The original message is no longer available.')
+  if (editedContent !== undefined) {
+    await store.put({ ...rows[idx], content: editedContent }, key(accountId, messageId))
+  }
   for (const m of rows.slice(idx + 1)) {
     await tx.objectStore('messages').delete(key(accountId, m.id))
   }

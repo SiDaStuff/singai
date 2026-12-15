@@ -31,9 +31,11 @@ async function clearStoresStandalone(accountId: string): Promise<void> {
 export function LocalStoragePane({
   accountId,
   onClearAll,
+  onSaveRequired,
 }: {
   accountId: string
   onClearAll?: () => void
+  onSaveRequired?: () => void
 }) {
   const toast = useToast()
   const confirm = useConfirm()
@@ -53,6 +55,10 @@ export function LocalStoragePane({
   }, [accountId])
 
   const exportData = async () => {
+    if (onSaveRequired) {
+      onSaveRequired()
+      return
+    }
     setBusy(true)
     try {
       const manifest = await exportLocalData(accountId)
@@ -71,6 +77,10 @@ export function LocalStoragePane({
   }
 
   const importData = () => {
+    if (onSaveRequired) {
+      onSaveRequired()
+      return
+    }
     const input = document.createElement('input')
     input.type = 'file'
     input.accept = 'application/json'
@@ -108,7 +118,7 @@ export function LocalStoragePane({
 
   const clearAll = async () => {
     const ok = await confirm(
-      'Delete ALL local conversations, messages and images for this account? This cannot be undone and does NOT affect server data.',
+      'Delete all conversations, messages and images saved in this browser? This cannot be undone. Your account will remain intact.',
       { title: 'Clear local data', danger: true, confirmText: 'Delete everything' },
     )
     if (!ok) return
@@ -146,7 +156,7 @@ export function LocalStoragePane({
         </div>
       )}
       <p className="mb-3 text-xs text-ink-400">
-        All your conversations and images are stored privately on this device. Nothing is uploaded to the server while you chat.
+        Your conversations and images are saved in this browser. The current turn is sent to generate a response.
       </p>
       <div className="flex flex-wrap gap-2">
         <button type="button" onClick={() => void exportData()} disabled={busy} className="rounded-lg bg-brand-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-brand-500 disabled:opacity-50">

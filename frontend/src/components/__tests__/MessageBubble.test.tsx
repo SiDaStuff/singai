@@ -107,6 +107,14 @@ describe('MessageBubble — output-limit (Continue) handling', () => {
 })
 
 describe('MessageBubble — attachments above the message', () => {
+  it('shows a failed clipboard write without an unhandled rejection', async () => {
+    const writeText = vi.fn().mockRejectedValue(new Error('Denied'))
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
+    renderMsg({ role: 'user', content: 'Copy this' })
+    await userEvent.click(screen.getByTitle('Copy message'))
+    expect(await screen.findByText('Copy failed')).toBeInTheDocument()
+  })
+
   it('renders uploaded files above the message text', () => {
     renderMsg({
       role: 'user',

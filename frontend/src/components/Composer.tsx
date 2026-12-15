@@ -34,7 +34,7 @@ interface ComposerProps {
   models: ModelInfo[]
   model: string
   onModelChange: (m: string) => void
-  onSend: (content: string, thinkingLevel: string, autoVariant: string, attachments?: PendingAttachment[]) => void
+  onSend: (content: string, thinkingLevel: string, autoVariant: string, attachments?: PendingAttachment[]) => void | Promise<boolean | undefined>
   onStop: () => void
   streaming: boolean
   /** Another conversation is generating. Sending is blocked (one turn at a time),
@@ -44,6 +44,8 @@ interface ComposerProps {
   disabled?: boolean
   /** A prompt chosen from the empty-state examples; pre-fills the composer. */
   initialPrompt?: string
+  draft?: { text: string }
+  preparingChat?: boolean
   /** A previously-attached image from this session (browser memory only) that the
    *  user can re-use with one click, so image edits keep context without a
    *  re-upload and without any server-side persistence. */
@@ -183,9 +185,28 @@ export function Composer({
   reusableImage,
   onTranscribe,
   onCommand,
+  initialPrompt,
+  draft,
+  preparingChat,
 }: ComposerProps) {
   const chatUi = useChatUi()
-  const [text, setText] = useState('')
+  const [text, setText] = useState(() => initialPrompt || draft?.text || '')
+  const [offline, setOffline] = useState(() => !navigator.onLine)
+  const mounted = useRef(true)
+  useEffect(() => {
+    mounted.current = true
+    const sync = () => setOffline(!navigator.onLine)
+    window.addEventListener('online', sync)
+    window.addEventListener('offline', sync)
+    return () => {
+      mounted.current = false
+      window.removeEventListener('online', sync)
+      window.removeEventListener('offline', sync)
+    }
+  }, [])
+  useEffect(() => {
+    if (draft) draft.text = text
+  }, [draft, text])
   // Default effort is LOW: fast, minimal tool use. The user can raise it per turn.
   const [thinkingLevel, setThinkingLevel] = useState('low')
   // Routing is automatic; effort and model remain explicit choices.
@@ -196,6 +217,22 @@ export function Composer({
   const cameraRef = useRef<HTMLInputElement>(null)
   const audioRef = useRef<HTMLInputElement>(null)
   const taRef = useRef<HTMLTextAreaElement>(null)
+  const appliedInitialPrompt = useRef(initialPrompt || '')
+  useEffect(() => {
+    if (!initialPrompt) {
+      appliedInitialPrompt.current = ''
+      return
+    }
+    // The state initializer already seeded this prompt on the first render.
+    // Reapplying it in a passive effect can overwrite a quick user edit.
+    if (appliedInitialPrompt.current === initialPrompt) {
+      if (document.activeElement === document.body) taRef.current?.focus()
+      return
+    }
+    appliedInitialPrompt.current = initialPrompt
+    setText(initialPrompt)
+    taRef.current?.focus()
+  }, [initialPrompt])
   const [addMenuOpen, setAddMenuOpen] = useState(false)
   /** "/" command menu open state (typing '/' at the start opens it). */
   const [cmdOpen, setCmdOpen] = useState(false)
@@ -270,6 +307,10 @@ export function Composer({
     setRecordErr(null)
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+      if (!mounted.current) {
+        stream.getTracks().forEach((track) => track.stop())
+        return
+      }
       streamRef.current = stream
       const rec = new MediaRecorder(stream)
       recorderRef.current = rec
@@ -287,6 +328,8 @@ export function Composer({
         if (elapsedRef.current >= 300) stopRecording(true)
       }, 1000)
     } catch (e) {
+      streamRef.current?.getTracks().forEach((track) => track.stop())
+      streamRef.current = null
       const name = (e as DOMException)?.name
       if (name === 'NotAllowedError') setRecordErr('Microphone permission was denied. Allow mic access and try again.')
       else if (name === 'NotFoundError') setRecordErr('No microphone was found on this device.')
@@ -298,7 +341,7 @@ export function Composer({
   // With the "queue messages while busy" setting on (default), sending is blocked
   // while another chat generates; typing always stays enabled. Off lets you send
   // immediately even mid-generation elsewhere.
-  const canSend = available && (!chatUi.queueWhileBusy || !busyElsewhere)
+  const canSend = available && !busyElsewhere && !offline && !preparingChat && !transcribing && !recording
 
   // Release the microphone if the composer unmounts mid-recording.
   useEffect(() => () => {
@@ -315,8 +358,13 @@ export function Composer({
   useEffect(() => {
     const ta = taRef.current
     if (!ta) return
-    ta.style.height = 'auto'
-    ta.style.height = Math.min(ta.scrollHeight, 200) + 'px'
+    const resize = () => {
+      ta.style.height = 'auto'
+      ta.style.height = Math.min(ta.scrollHeight, 200) + 'px'
+    }
+    resize()
+    window.addEventListener('resize', resize)
+    return () => window.removeEventListener('resize', resize)
   }, [text])
 
   const atFileLimit = attachments.length >= MAX_FILES_PER_MESSAGE
@@ -340,15 +388,22 @@ export function Composer({
     pendingBatches.current += 1
     setPreparingFiles(true)
     if (fileRef.current) fileRef.current.value = ''
+    if (audioRef.current) audioRef.current.value = ''
+    if (cameraRef.current) cameraRef.current.value = ''
     fileQueue.current = fileQueue.current.then(async () => {
       setFileErr(null)
       const errors: string[] = []
       for (const file of incoming) {
+        if (!mounted.current) return
         if (attachmentsRef.current.length >= MAX_FILES_PER_MESSAGE) {
           errors.push(`Only ${MAX_FILES_PER_MESSAGE} files can be sent at a time. Remaining files were not added.`)
           break
         }
         const mime = resolveMime(file)
+        if (!file.size || file.size > MAX_FILE_BYTES) {
+          errors.push(!file.size ? `"${file.name}" is empty.` : `"${file.name}" is ${formatBytes(file.size)} - the limit is ${formatBytes(MAX_FILE_BYTES)}.`)
+          continue
+        }
         if (!isAcceptedMime(mime)) {
           errors.push(`"${file.name}" has an unsupported type (${mime || 'unknown'}).`)
           continue
@@ -453,7 +508,10 @@ export function Composer({
     }
   }, [available])
 
-  const submit = () => {
+  const submitting = useRef(false)
+  const submit = async () => {
+    if (submitting.current) return
+    if (pendingBatches.current > 0 || recording || transcribing) return
     const value = text.trim()
     const command = CMD_LIST.find((entry) => entry.id === value.toLowerCase())
     if (command?.action && onCommand && attachments.length === 0) {
@@ -462,27 +520,59 @@ export function Composer({
       setCmdOpen(false)
       return
     }
-    if ((!value && attachments.length === 0) || !canSend || pendingBatches.current > 0) return
+    if ((!value && attachments.length === 0) || !canSend || !navigator.onLine) return
     // A re-used image carries no measured size; derive it from the payload so the
     // server's "no usable payload" check never rejects a valid attachment.
     const normalized = attachments.map((a) => ({
       ...a,
       size: a.size > 0 ? a.size : dataUrlByteSize(a.dataUrl),
     }))
-    onSend(value, thinkingLevel, autoVariant, normalized.length ? normalized : undefined)
+    submitting.current = true
+    let sent
+    try {
+      sent = onSend(value, thinkingLevel, autoVariant, normalized.length ? normalized : undefined)
+    } catch {
+      submitting.current = false
+      setFileErr('Could not send. Please try again.')
+      return
+    }
+    setCmdOpen(false)
+    taRef.current?.focus()
     setText('')
     attachmentsRef.current = []
     setAttachments([])
     setFileErr(null)
+    try {
+      if (sent && await sent === false) throw new Error()
+    } catch {
+      if (draft && !draft.text) draft.text = text
+      setText((current) => current || text)
+      if (normalized.length) {
+        attachmentsRef.current = normalized
+        setAttachments(normalized)
+      }
+      setFileErr('Message was not sent. Check your connection and local storage.')
+    } finally {
+      submitting.current = false
+    }
   }
 
   const onKeyDown = (e: React.KeyboardEvent) => {
     // Shortcuts: Enter send (or Shift+Enter when "Enter to send" is off),
     // Shift+Enter newline, Ctrl/Cmd+Enter send, Esc stop/cancel when streaming,
     // Ctrl/Cmd+Shift+A attach a file.
-    if (e.key === 'Enter' && !(e.ctrlKey || e.metaKey)) {
-      const sends = chatUi.enterToSend ? !e.shiftKey : e.shiftKey
-      if (sends) { e.preventDefault(); submit(); return }
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return
+    if (e.key === 'Enter' && !e.altKey) {
+      const sends = e.ctrlKey || e.metaKey || (chatUi.enterToSend ? !e.shiftKey : e.shiftKey)
+      if (sends) {
+        e.preventDefault()
+        if (!e.repeat) submit()
+        return
+      }
+    }
+    if (e.key === 'Escape' && cmdOpen) {
+      setCmdOpen(false)
+      return
     }
     if (e.key === 'Escape' && streaming) {
       e.preventDefault()
@@ -499,18 +589,17 @@ export function Composer({
       const ta = taRef.current
       if (ta && (ta.selectionStart ?? 0) === 0) setCmdOpen(true)
     }
-    if (e.key === 'Escape' && cmdOpen) {
-      setCmdOpen(false)
-    }
   }
 
   return (
-    <div className="bg-gradient-to-t from-surface-0 via-surface-0/95 to-surface-0/0 px-3 pb-3.5 pt-2 sm:px-6">
+    <div className="shrink-0 bg-gradient-to-t from-surface-0 via-surface-0/95 to-surface-0/0 px-3 pb-[max(0.875rem,var(--safe-bottom))] pt-2 sm:px-6">
       {draggingFiles && (
         <div role="status" className="pointer-events-none fixed inset-4 z-50 flex items-center justify-center rounded-2xl border-2 border-dashed border-brand-400 bg-surface-0/95 p-6 text-center font-medium text-brand-600">
           Drop files to attach to your message
         </div>
       )}
+      {offline && <p role="status" className="mb-2 text-center text-sm text-ink-700">You’re offline. Reconnect to send your draft.</p>}
+      {busyElsewhere && <p role="status" className="mb-2 text-center text-xs text-ink-500">Another chat is generating. You can draft your next message here.</p>}
       {preparingFiles && <p role="status" className="mb-1 text-center text-xs text-ink-500">Preparing attachments...</p>}
       <div className="mx-auto max-w-3xl">
         <div className="rounded-2xl border border-surface-3/90 bg-surface-1 shadow-[0_2px_12px_rgba(0,0,0,0.05)] transition-all duration-150 focus-within:border-brand-400/80 focus-within:ring-2 focus-within:ring-brand-500/15 dark:shadow-[0_4px_20px_rgba(0,0,0,0.32)]">
@@ -519,7 +608,7 @@ export function Composer({
           {(attachments.length > 0 || fileErr) && (
             <div className="flex flex-col gap-1.5 px-3 pt-2.5" data-testid="composer-attachments">
               {attachments.length > 0 && (
-                <div className="flex flex-wrap items-center gap-1.5">
+                <div className="flex max-h-[20dvh] flex-wrap items-center gap-1.5 overflow-y-auto">
                   {attachments.map((a, i) => (
                     <span
                       key={`${a.name}-${i}`}
@@ -543,7 +632,7 @@ export function Composer({
                           attachmentsRef.current = next
                           setAttachments(next)
                         }}
-                        className="shrink-0 rounded p-0.5 text-ink-400 hover:bg-surface-3 hover:text-ink-700"
+                        className="h-12 w-12 shrink-0 rounded p-0.5 text-ink-400 hover:bg-surface-3 hover:text-ink-700 lg:h-auto lg:w-auto"
                         title={`Remove ${a.name}`}
                         aria-label={`Remove ${a.name}`}
                       >
@@ -557,7 +646,7 @@ export function Composer({
                 </div>
               )}
               {fileErr && (
-                <span className="text-[11px] text-red-600" data-testid="attachment-error">
+                <span role="alert" className="max-h-20 overflow-y-auto text-xs text-red-600 [overflow-wrap:anywhere]" data-testid="attachment-error">
                   {fileErr}
                 </span>
               )}
@@ -578,19 +667,21 @@ export function Composer({
           )}
           <textarea
             ref={taRef}
+            data-chat-input="true"
             rows={1}
             value={text}
             onChange={(e) => { const value = e.target.value; setText(value); setCmdOpen(/^\/[a-z]*$/i.test(value)) }}
             onKeyDown={onKeyDown}
             placeholder="Message Sing AI…"
-            disabled={!available}
-            className="block max-h-50 w-full resize-none bg-transparent px-4 pb-1 pt-3 text-[0.95rem] text-ink-900 outline-none placeholder:text-ink-400 disabled:cursor-not-allowed"
+            aria-label="Message Sing AI"
+            disabled={disabled || (streaming && !chatUi.queueWhileBusy)}
+            className="block max-h-[min(200px,35dvh)] w-full resize-none bg-transparent px-4 pb-1 pt-3 text-base text-ink-900 outline-none placeholder:text-ink-400 disabled:cursor-not-allowed"
           />
-          {cmdOpen && (
+          {cmdOpen && onCommand && CMD_LIST.some((command) => command.id.startsWith(text.toLowerCase())) && (
             <div className="relative">
               <div
                 role="menu"
-                className="absolute bottom-full left-3 z-30 mb-1.5 w-72 rounded-xl border border-surface-3 bg-surface-0 p-1 shadow-lg"
+                className="absolute bottom-full left-3 z-30 mb-1.5 max-h-[42dvh] w-[min(18rem,calc(100%-1.5rem))] overflow-y-auto rounded-xl border border-surface-3 bg-surface-0 p-1 shadow-lg"
                 data-testid="cmd-menu"
               >
                 <div className="px-3 pb-1 pt-2 text-[10px] font-semibold uppercase tracking-wide text-ink-400">
@@ -637,7 +728,12 @@ export function Composer({
                   onThinkingLevel={setThinkingLevel}
                 />
               {!streaming && (
-                <div ref={addMenuRef} className="relative">
+                <div ref={addMenuRef} className="relative" onKeyDown={(event) => {
+                  if (event.key === 'Escape') {
+                    setAddMenuOpen(false)
+                    addMenuRef.current?.querySelector('button')?.focus()
+                  }
+                }}>
                   <button
                     onClick={() => setAddMenuOpen((o) => !o)}
                     disabled={!available || atFileLimit}
@@ -648,7 +744,7 @@ export function Composer({
                     }
                     aria-haspopup="menu"
                     aria-expanded={addMenuOpen}
-                    className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-ink-500 transition-colors hover:bg-surface-2 hover:text-ink-700 disabled:opacity-50"
+                    className="inline-flex h-12 w-12 items-center justify-center rounded-lg text-ink-500 transition-colors hover:bg-surface-2 hover:text-ink-700 disabled:opacity-50 lg:h-8 lg:w-8"
                     data-testid="add-button"
                   >
                     <Plus size={16} />
@@ -712,7 +808,7 @@ export function Composer({
                       : recordErr ?? 'Record audio with your microphone'
                   }
                   aria-pressed={recording}
-                  className={`inline-flex h-8 w-8 items-center justify-center rounded-lg transition-colors disabled:opacity-50 ${
+                  className={`inline-flex h-12 w-12 items-center justify-center rounded-lg transition-colors disabled:opacity-50 lg:h-8 lg:w-8 ${
                     recording
                       ? 'animate-pulse bg-red-500/15 text-red-600 hover:bg-red-500/25'
                       : 'text-ink-500 hover:bg-surface-2 hover:text-ink-700'
@@ -747,8 +843,8 @@ export function Composer({
             {streaming ? (
               <button
                 onClick={onStop}
-                aria-keyshortcuts="Escape" title="Stop generating"
-                className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-brand-600 text-white transition-opacity hover:bg-brand-500"
+                aria-keyshortcuts="Escape" aria-label="Stop generating" title="Stop generating"
+                className="inline-flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-brand-600 text-white transition-opacity hover:bg-brand-500 lg:h-9 lg:w-9"
               >
                 <Square size={15} fill="currentColor" />
               </button>
@@ -756,8 +852,9 @@ export function Composer({
               <button
                 onClick={submit}
                 disabled={(!text.trim() && attachments.length === 0) || !canSend || preparingFiles}
+                aria-label="Send"
                 aria-keyshortcuts="Control+Enter Meta+Enter" title={busyElsewhere ? 'Another chat is still generating' : 'Send'}
-                className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-brand-600 text-white transition-colors hover:bg-brand-500 disabled:cursor-not-allowed disabled:bg-surface-3 disabled:text-ink-400"
+                className="inline-flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-brand-600 text-white transition-colors hover:bg-brand-500 disabled:cursor-not-allowed disabled:bg-surface-3 disabled:text-ink-400 lg:h-9 lg:w-9"
               >
                 <ArrowUp size={18} />
               </button>
@@ -827,9 +924,9 @@ export function Composer({
         <p className="mt-2 text-center text-[11px] text-ink-400">
           Sing AI can make mistakes. Check important information.
         </p>
-        <p className="mt-1 text-center text-[10.5px] text-ink-300">
-          <kbd className="rounded border border-surface-3 bg-surface-1 px-1 font-sans text-[10px]">Enter</kbd> send &nbsp;·&nbsp;
-          <kbd className="rounded border border-surface-3 bg-surface-1 px-1 font-sans text-[10px]">Shift+Enter</kbd> newline &nbsp;·&nbsp;
+        <p className="mt-1 hidden text-center text-[11px] text-ink-500 sm:block">
+          <kbd className="rounded border border-surface-3 bg-surface-1 px-1 font-sans text-[10px]">Enter</kbd> {chatUi.enterToSend ? 'send' : 'newline'} &nbsp;·&nbsp;
+          <kbd className="rounded border border-surface-3 bg-surface-1 px-1 font-sans text-[10px]">Shift+Enter</kbd> {chatUi.enterToSend ? 'newline' : 'send'} &nbsp;·&nbsp;
           <kbd className="rounded border border-surface-3 bg-surface-1 px-1 font-sans text-[10px]">Ctrl+Enter</kbd> send &nbsp;·&nbsp;
           <kbd className="rounded border border-surface-3 bg-surface-1 px-1 font-sans text-[10px]">Esc</kbd> stop &nbsp;·&nbsp;
           <span className="font-mono text-[10px]">/</span> commands
@@ -865,11 +962,17 @@ function ModelSelect({
   ]
 
   return (
-    <div className="relative">
+    <div className="relative min-w-0 max-w-full" onKeyDown={(event) => {
+      if (event.key === 'Escape' && open) {
+        setOpen(false)
+        event.currentTarget.querySelector('button')?.focus()
+      }
+    }}>
       <button
         onClick={() => !disabled && setOpen((o) => !o)}
+        aria-expanded={open}
         disabled={disabled}
-        className="inline-flex max-w-56 items-center gap-1.5 rounded-lg px-2 py-1.5 text-[13px] font-medium text-ink-700 transition-colors hover:bg-surface-2 disabled:opacity-50"
+        className="inline-flex max-w-[min(14rem,39vw)] items-center gap-1.5 rounded-lg px-2 py-1.5 text-[13px] font-medium text-ink-700 transition-colors hover:bg-surface-2 disabled:opacity-50"
         data-testid="model-select-toggle"
       >
         <span className="truncate">
@@ -883,7 +986,7 @@ function ModelSelect({
         <>
           <div className="fixed inset-0 z-10" onClick={() => setOpen(false)} />
           <div
-            className="absolute bottom-full left-0 z-20 mb-1 w-72 overflow-hidden rounded-xl border border-surface-3 bg-surface-1 py-1 shadow-lg"
+            className="absolute bottom-full left-0 z-20 mb-1 max-h-[min(60dvh,26rem)] w-[min(18rem,calc(100vw-3.25rem))] overflow-y-auto rounded-xl border border-surface-3 bg-surface-1 py-1 shadow-lg"
             data-testid="model-panel"
           >
 
@@ -899,14 +1002,15 @@ function ModelSelect({
                     key={o.v}
                     type="button"
                     onClick={() => onThinkingLevel(o.v)}
+                    aria-pressed={active}
                     className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors ${
-                      active ? 'bg-ink-900/90 text-white' : 'text-ink-700 hover:bg-surface-2'
+                      active ? 'bg-brand-600 text-white' : 'text-ink-700 hover:bg-surface-2'
                     }`}
                     data-testid={`effort-${o.v}`}
                   >
                     <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${active ? 'bg-white' : o.dot}`} />
                     <span className="text-[13px] font-medium">{o.label}</span>
-                    <span className={`ml-auto text-[11px] ${active ? 'text-white/70' : 'text-ink-400'}`}>
+                    <span className={`ml-auto text-[11px] ${active ? 'text-white' : 'text-ink-400'}`}>
                       {o.hint}
                     </span>
                   </button>
@@ -928,6 +1032,7 @@ function ModelSelect({
                   isAuto ? 'text-brand-600' : 'text-ink-700'
                 }`}
                 data-testid="model-auto"
+                aria-pressed={isAuto}
               >
                 Auto (routed)
               </button>
@@ -936,6 +1041,7 @@ function ModelSelect({
                 .map((m) => (
                   <button
                     key={m.id}
+                    aria-pressed={m.full_id === value}
                     onClick={() => {
                       onChange(m.full_id)
                       setOpen(false)

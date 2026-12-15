@@ -13,11 +13,10 @@ export function PrivacyPage() {
         </p>
         <p>
           Sing AI is designed around local-first conversations. Your chats, messages, documents,
-          attachments, and saved memories are stored in your browser’s local storage or IndexedDB
-          rather than in a server-side conversation database. This design does not mean that no
-          information leaves your device: account data, operational metadata, and the content
-          needed to answer a request may be transmitted to us and to the providers used for that
-          request.
+          attachments, and saved memories are stored in browser storage on this device. This
+          design does not mean that no information leaves your device: account data, operational
+          metadata, and the current turn needed to answer a request may be transmitted to us and
+          to the providers used for that request.
         </p>
       </LegalSection>
 
@@ -67,16 +66,15 @@ export function PrivacyPage() {
         <p>
           Conversations, messages, documents, saved memories, and media are generally kept in
           your browser. You can delete local conversations and clear local storage through the
-          Service or your browser. Clearing browser data, using private browsing, changing
-          browsers or devices, or losing a device may permanently delete this content. We cannot
+          Service or your browser. Clearing browser data, using private browsing, or losing
+          access to this browser may permanently delete this content. We cannot
           restore content that exists only in your browser.
         </p>
         <p>
           Uploaded files and generated media are processed in memory for the request in which
           they are used. The backend does not intentionally persist their binary content to its
-          database or disk. Generated media is returned to your browser for the session and may
-          be stored locally by your browser. A file may need to be uploaded again for a later
-          request. Do not assume that a file remains available on the server after a turn ends.
+          database or disk. Generated media is returned to your browser and may be stored locally.
+          A file may need to be selected again for a later request; it is not kept for future turns.
         </p>
       </LegalSection>
 

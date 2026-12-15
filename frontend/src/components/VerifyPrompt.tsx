@@ -5,9 +5,6 @@ import { useTheme } from '../lib/theme'
 import { SingAIMark, Wordmark } from './SingAILogo'
 import { errorMessage } from '../lib/mutation'
 
-/** Full-screen prompt shown to a logged-in account whose email is not yet
- *  verified (chat/agent features are hard-gated on the backend). Offers to send
- *  a fresh verification link and to re-check once the user has clicked it. */
 export function VerifyPrompt() {
   const { user, resendVerification, refresh, logout } = useAuth()
   const { theme, toggle } = useTheme()
@@ -29,6 +26,11 @@ export function VerifyPrompt() {
     }
   }
 
+  async function continueToChat() {
+    const refreshedUser = await refresh()
+    window.location.hash = refreshedUser?.email_verified ? '#/done' : '#/chat'
+  }
+
   return (
     <div className="flex min-h-full flex-col bg-surface-0">
       <header className="flex items-center justify-between px-6 py-4">
@@ -36,11 +38,7 @@ export function VerifyPrompt() {
           <SingAIMark size={40} variant="idle" />
           <Wordmark subtitle="by Sing Developments" />
         </div>
-        <button
-          onClick={toggle}
-          className="rounded-lg p-2 text-ink-500 hover:bg-surface-2"
-          title="Toggle theme"
-        >
+        <button onClick={toggle} className="rounded-lg p-2 text-ink-500 hover:bg-surface-2" title="Toggle theme">
           {theme === 'dark' ? (
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
           ) : (
@@ -55,44 +53,23 @@ export function VerifyPrompt() {
             <Mail size={24} />
           </div>
           <h1 className="text-2xl font-semibold text-ink-900">Check your inbox</h1>
-          <p className="mt-1 text-sm text-ink-500">
-            We sent a verification link to <span className="font-medium text-ink-800">{user?.email}</span>.
-            You'll need to confirm your email before using chat and agent features.
+          <p className="mt-2 text-sm leading-relaxed text-ink-500">
+            Verify <span className="font-medium text-ink-800">{user?.email}</span> to secure your account. You can keep chatting while you do.
           </p>
 
           <div className="mt-6 space-y-3">
-            {error && (
-              <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-sm text-red-600 dark:text-red-400">
-                {error}
-              </div>
-            )}
-
-            <button
-              onClick={() => void send()}
-              disabled={busy}
-              className="w-full rounded-xl bg-brand-600 py-2.5 font-medium text-white transition-colors hover:bg-brand-500 disabled:opacity-60"
-            >
+            {error && <div role="alert" className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-sm text-red-600">{error}</div>}
+            <button onClick={() => void send()} disabled={busy} className="w-full rounded-xl bg-brand-600 py-2.5 font-medium text-white transition-colors hover:bg-brand-500 disabled:opacity-60">
               {sent ? 'Link sent — check your inbox' : busy ? 'Sending…' : 'Resend verification link'}
             </button>
-
-            <button
-              onClick={() => void refresh()}
-              className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-surface-3 py-2.5 text-sm font-medium text-ink-700 transition-colors hover:bg-surface-2"
-            >
-              <RefreshCw size={14} />
-              I've verified — continue
+            <button onClick={() => void continueToChat()} className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-surface-3 py-2.5 text-sm font-medium text-ink-700 transition-colors hover:bg-surface-2">
+              <RefreshCw size={14} /> I&apos;ve verified — continue
             </button>
-
-            <div className="text-center text-xs text-ink-400">
-              Not showing up? Check spam, or use the link from the email.
-            </div>
-
-            <button
-              onClick={() => void logout()}
-              className="w-full text-center text-xs text-ink-400 hover:text-ink-600 hover:underline"
-            >
-              Sign out
+            <button onClick={() => { window.location.hash = '#/done' }} className="w-full rounded-xl px-3 py-2 text-sm text-brand-600 hover:bg-brand-500/5">
+              Skip for now — keep chatting
             </button>
+            <div className="text-center text-xs text-ink-400">Not showing up? Check spam, or use the link from the email.</div>
+            <button onClick={() => void logout()} className="w-full text-center text-xs text-ink-400 hover:text-ink-600 hover:underline">Sign out</button>
           </div>
         </div>
       </main>

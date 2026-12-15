@@ -27,6 +27,7 @@ export function ContextIndicator({ data }: { data: ContextIndicatorData | null }
   const [open, setOpen] = useState(false)
   if (!data) return null
   const pct = data.unknown || data.capacity <= 0 ? null : Math.round((data.used / data.capacity) * 100)
+  if (pct === null && !data.summarized) return null
   const color = pct === null ? 'text-ink-400' : pct >= 80 ? 'text-amber-600' : pct >= 65 ? 'text-amber-500' : 'text-ink-400'
 
   return (
@@ -37,8 +38,8 @@ export function ContextIndicator({ data }: { data: ContextIndicatorData | null }
         className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${color} hover:bg-surface-2`}
       >
         <Cpu size={12} />
-        {pct === null ? 'context n/a' : `${pct}% context`}
-        {data.summarized && <span className="text-brand-600">· summarized</span>}
+        {pct === null ? 'context summarized' : `${pct}% context`}
+        {pct !== null && data.summarized && <span className="text-brand-600">· summarized</span>}
       </button>
       {open && (
         <div className="absolute bottom-full right-0 z-30 mb-2 w-56 rounded-xl border border-surface-3 bg-surface-1 p-3 text-[12px] shadow-lg">

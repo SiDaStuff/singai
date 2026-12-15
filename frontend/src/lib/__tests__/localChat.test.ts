@@ -89,9 +89,10 @@ describe('local-first chat lifecycle', () => {
       () => {},
       () => {},
     )
-    await new Promise((r) => setTimeout(r, 40))
-    const c = await conv.getConversation(accountId, convId)
-    expect(c?.title).toContain('What is weather')
+    await vi.waitFor(async () => {
+      const c = await conv.getConversation(accountId, convId)
+      expect(c?.title).toContain('What is weather')
+    }, { timeout: 2000 })
   })
 
   it('different accounts never see each other local chats', async () => {

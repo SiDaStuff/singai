@@ -1,108 +1,140 @@
 import { useState } from 'react'
+import { Eye, EyeOff } from 'lucide-react'
 import { AuthShell, Field, inputClass, useSubmit } from '../components/AuthShell'
 import { useAuth } from '../lib/auth'
+import { readAssistantSetup } from '../lib/assistantSetup'
 
 export function RegisterPage({ onDone }: { onDone: () => void }) {
-  const { register } = useAuth()
-  const [username, setUsername] = useState('')
+  const { user, register, completeOnboarding } = useAuth()
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
-  const [confirm, setConfirm] = useState('')
+  const [showPassword, setShowPassword] = useState(false)
+  const [accepted, setAccepted] = useState(false)
+  const [accountCreated, setAccountCreated] = useState(user?.role === 'user')
+  const [completed, setCompleted] = useState(false)
+  const valid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim()) && password.length >= 8 && password.length <= 128 && accepted
   const { busy, error, submit } = useSubmit(async () => {
-    const name = username.trim()
-    if (!name) {
-      throw new Error('Username is required')
+    if (!accountCreated) {
+      await register(email.trim(), password)
+      setAccountCreated(true)
     }
-    if (name.length > 32) {
-      throw new Error('Username must be 32 characters or fewer')
+    const setup = readAssistantSetup()
+    try {
+      sessionStorage.setItem('singai:signup-complete', '1')
+    } catch {
+      // The success screen is still reachable without session storage.
     }
-    if (!/^[A-Za-z0-9_.-]+$/.test(name)) {
-      throw new Error('Username may only contain letters, numbers, underscores, hyphens, and dots')
-    }
-    if (password !== confirm) {
-      throw new Error('Passwords do not match')
-    }
-    if (password.length < 8) {
-      throw new Error('Password must be at least 8 characters')
-    }
-    await register(name, email, password)
-    onDone()
+    window.location.hash = '#/register?signup-complete=1'
+    await completeOnboarding(setup.personality, true)
+    setCompleted(true)
+    window.setTimeout(() => {
+      try {
+        sessionStorage.removeItem('singai:signup-complete')
+      } catch {
+        // Continue even if this browser disables session storage.
+      }
+      onDone()
+    }, 420)
   })
 
   return (
     <AuthShell
-      title="Create your account"
-      subtitle="One assistant. Many capabilities."
+      title="Keep what you made"
+      subtitle="Your assistant is ready. Create an account to secure your identity; your setup and chats remain in this browser."
       footer={
-        <>
-          Already have an account?{' '}
-          <a href="#/login" className="text-brand-600 hover:underline">
-            Sign in
-          </a>
-        </>
+        <button type="button" onClick={() => { window.location.hash = '#/chat' }} className="text-brand-600 hover:underline">
+          Maybe later — return to your assistant
+        </button>
       }
     >
       <form onSubmit={submit} className="space-y-4">
+        <div className="rounded-xl border border-surface-3 bg-surface-1 p-3">
+          <div className="h-2 overflow-hidden rounded-full bg-surface-3" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={completed ? 100 : 90} aria-label={completed ? 'Setup 100%' : 'Setup 90% — account is the last step'}>
+            <div className="h-full rounded-full bg-brand-600" style={{ width: completed ? '100%' : '90%', transition: 'width 400ms ease-out' }} />
+          </div>
+          <p className="mt-2 text-xs font-medium text-ink-500">{completed ? 'Setup 100% — you built this.' : 'Setup 90% — account is the last step.'}</p>
+        </div>
         {error && (
-          <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-sm text-red-600 dark:text-red-400">
+          <div role="alert" className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-sm text-red-600 dark:text-red-400">
             {error}
           </div>
         )}
-        <Field label="Username">
-          <input
-            type="text"
-            required
-            autoComplete="username"
-            value={username}
-            onChange={(e) => setUsername(e.target.value)}
-            className={inputClass}
-            placeholder="e.g. alice"
-            minLength={1}
-            maxLength={32}
-          />
-        </Field>
+        <button
+          type="button"
+          disabled
+          title="Google sign-in is coming soon"
+          className="w-full cursor-not-allowed rounded-xl border border-surface-3 bg-surface-0 py-2.5 font-medium text-ink-400 opacity-75"
+        >
+          Continue with Google · coming soon
+        </button>
+        <div className="flex items-center gap-3 text-xs text-ink-400">
+          <span className="h-px flex-1 bg-surface-3" />
+          or use email
+          <span className="h-px flex-1 bg-surface-3" />
+        </div>
         <Field label="Email">
           <input
             type="email"
             required
             autoComplete="email"
             value={email}
-            onChange={(e) => setEmail(e.target.value)}
+            onChange={(event) => setEmail(event.target.value)}
             className={inputClass}
             placeholder="you@example.com"
           />
         </Field>
         <Field label="Password">
-          <input
-            type="password"
-            required
-            autoComplete="new-password"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            className={inputClass}
-            placeholder="At least 8 characters"
-          />
+          <div className="relative">
+            <input
+              type={showPassword ? 'text' : 'password'}
+              required
+              autoComplete="new-password"
+              value={password}
+              onChange={(event) => setPassword(event.target.value)}
+              className={`${inputClass} pr-12`}
+              placeholder="At least 8 characters"
+              minLength={8}
+              maxLength={128}
+            />
+            <button
+              type="button"
+              aria-label={showPassword ? 'Hide password' : 'Show password'}
+              aria-pressed={showPassword}
+              onClick={() => setShowPassword((value) => !value)}
+              className="absolute inset-y-0 right-2 flex w-9 items-center justify-center rounded-lg text-ink-400 hover:bg-surface-2"
+            >
+              {showPassword ? <EyeOff size={17} /> : <Eye size={17} />}
+            </button>
+          </div>
+          {password.length >= 8 ? (
+            <span className="mt-1 block text-xs font-medium text-emerald-600">Good — that works</span>
+          ) : password.length > 0 ? (
+            <span className="mt-1 block text-xs text-ink-400">Use at least 8 characters</span>
+          ) : null}
         </Field>
-        <Field label="Confirm password">
+        <label className="flex cursor-pointer items-start gap-2 rounded-xl border border-surface-3 bg-surface-0 p-3 text-xs leading-relaxed text-ink-600">
           <input
-            type="password"
-            required
-            autoComplete="new-password"
-            value={confirm}
-            onChange={(e) => setConfirm(e.target.value)}
-            className={inputClass}
-            placeholder="Repeat password"
+            type="checkbox"
+            checked={accepted}
+            onChange={(event) => setAccepted(event.target.checked)}
+            className="mt-0.5"
           />
-        </Field>
+          <span>
+            I agree to the{' '}
+            <a href="#/terms" className="text-brand-600 hover:underline">Terms of Service</a>
+            {' '}and{' '}
+            <a href="#/privacy" className="text-brand-600 hover:underline">Privacy Policy</a>.
+          </span>
+        </label>
         <button
           type="submit"
-          disabled={busy}
-          className="w-full rounded-xl bg-brand-600 py-2.5 font-medium text-white transition-colors hover:bg-brand-500 disabled:opacity-60"
+          disabled={busy || !valid}
+          className="w-full rounded-xl bg-brand-600 py-2.5 font-medium text-white transition-colors hover:bg-brand-500 disabled:cursor-not-allowed disabled:opacity-50"
         >
           {busy ? 'Creating account…' : 'Create account'}
         </button>
         <p className="text-center text-xs text-ink-400">
-          You'll finish setup (terms, privacy and preferences) right after creating your account.
+          Your chats stay in this browser. Your account is for identity and account security.
         </p>
       </form>
     </AuthShell>

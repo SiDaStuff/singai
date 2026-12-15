@@ -21,6 +21,12 @@ export interface WorkspaceInfo {
   path: string
 }
 
+export interface DroppedFile {
+  name: string
+  size: number
+  data_base64: string
+}
+
 /** The agent permission mode (Codex-style): Plan is audit-only, Ask approves
  *  every action, Auto runs safe commands + file edits and verifies commands
  *  through the safety checker, Yolo auto-runs everything except destructive. */
@@ -35,10 +41,27 @@ export interface CommandResult {
   required_approval: boolean
 }
 
+/** Local, account/conversation/project-scoped PTY session. Output is combined. */
+export interface CommandSession {
+  session_id: string
+  pid: number | null
+  running: boolean
+  exit_code: number | null
+  output: string
+  cursor: number
+  output_truncated: boolean
+  timed_out: boolean
+  reason: string | null
+  risk: string
+  required_approval: boolean
+}
+export interface InteractiveCommandOptions { owner: string; interactive: boolean; waitMs?: number }
+
 /** Discriminated union returned by the Rust command gate. */
 export type CommandGate =
   | { kind: 'ran'; ok: boolean; exit_code: number | null; stdout: string; stderr: string; risk: string; required_approval: boolean }
   | { kind: 'background'; pid: number; started: string }
+  | ({ kind: 'session' } & CommandSession)
   | { kind: 'needsApproval'; risk: string; command: string }
   | { kind: 'refused'; reason: string }
 
@@ -68,6 +91,11 @@ export const workspaceApi = {
   async getWorkspace(): Promise<WorkspaceInfo | null> {
     const { invoke } = await import('@tauri-apps/api/core')
     return invoke<WorkspaceInfo | null>('get_workspace')
+  },
+  /** Read one regular file delivered by Tauri's native user drag/drop event. */
+  async readDroppedFile(path: string): Promise<DroppedFile> {
+    const { invoke } = await import('@tauri-apps/api/core')
+    return invoke<DroppedFile>('read_dropped_file', { path })
   },
   async listTree(): Promise<TreeNode[]> {
     const { invoke } = await import('@tauri-apps/api/core')
@@ -113,6 +141,7 @@ export const workspaceApi = {
     approved = false,
     timeoutSecs?: number,
     background = false,
+    session?: InteractiveCommandOptions,
   ): Promise<CommandGate> {
     const { invoke } = await import('@tauri-apps/api/core')
     return invoke<CommandGate>('run_command', {
@@ -121,7 +150,24 @@ export const workspaceApi = {
       approved,
       timeoutSecs,
       background,
+      ...(session ? { interactive: session.interactive, owner: session.owner, waitMs: session.waitMs } : {}),
     })
+  },
+  async readCommand(owner: string, sessionId: string, cursor = 0, waitMs = 1000): Promise<CommandSession> {
+    const { invoke } = await import('@tauri-apps/api/core')
+    return invoke('read_command', { owner, sessionId, cursor, waitMs })
+  },
+  async writeCommandInput(mode: AgentMode, owner: string, sessionId: string, input: string, approved = false, cursor = 0, waitMs = 1000): Promise<CommandGate> {
+    const { invoke } = await import('@tauri-apps/api/core')
+    return invoke('write_command_input', { mode, owner, sessionId, input, approved, cursor, waitMs })
+  },
+  async stopCommand(owner: string, sessionId: string, cursor = 0): Promise<CommandSession> {
+    const { invoke } = await import('@tauri-apps/api/core')
+    return invoke('stop_command', { owner, sessionId, cursor })
+  },
+  async closeCommandSessions(): Promise<void> {
+    const { invoke } = await import('@tauri-apps/api/core')
+    return invoke('close_command_sessions')
   },
   /** Classify a command without running it. */
   async checkCommand(mode: AgentMode, command: string): Promise<CommandGate> {

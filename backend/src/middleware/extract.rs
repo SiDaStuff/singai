@@ -68,13 +68,13 @@ impl FromRequestParts<AppState> for AuthUser {
     }
 }
 
-/// Extractor mirroring [`AuthUser`] but additionally **enforces** that the
-/// authenticated account has verified its email address. Used on the paid/agent
-/// feature endpoints (chat, tool execution) so an unverified account cannot spend
-/// credits or drive agents — it must verify first. Account-management endpoints
-/// (auth, profile, `/me`, verify, reset) deliberately stay on plain [`AuthUser`]
-/// so a user can always reach the flows that let them verify.
+/// Extractor mirroring [`AuthUser`] but requiring verified email for
+/// verification-sensitive features after the account's 24-hour grace period.
+/// Basic chat uses [`AuthUser`] and remains available while verification is
+/// pending. Guest sessions cannot use these sensitive features.
 pub struct VerifiedUser(pub User);
+
+pub const EMAIL_VERIFICATION_GRACE_SECONDS: i64 = 24 * 60 * 60;
 
 #[async_trait]
 impl FromRequestParts<AppState> for VerifiedUser {
@@ -85,7 +85,10 @@ impl FromRequestParts<AppState> for VerifiedUser {
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
         let AuthUser(user) = AuthUser::from_request_parts(parts, state).await?;
-        if user.email_verified_at.is_none() {
+        if user.role == "guest"
+            || (user.email_verified_at.is_none()
+                && crate::auth::now_unix() - user.created_at >= EMAIL_VERIFICATION_GRACE_SECONDS)
+        {
             return Err(ApiError::new(
                 axum::http::StatusCode::FORBIDDEN,
                 "email_not_verified",

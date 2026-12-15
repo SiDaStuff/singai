@@ -13,6 +13,36 @@ const base = {
 }
 
 describe('Composer shortcuts + /commands', () => {
+  it.each(['ctrlKey', 'metaKey'])('sends once with %s + Enter, respecting IME and repeat', (modifier) => {
+    const onSend = vi.fn()
+    render(<Composer {...base} onSend={onSend} initialPrompt="日本語 🙂" />)
+    const input = screen.getByLabelText('Message Sing AI')
+    fireEvent.keyDown(input, { key: 'Enter', isComposing: true })
+    fireEvent.keyDown(input, { key: 'Enter', repeat: true })
+    fireEvent.keyDown(input, { key: 'Enter', shiftKey: true })
+    expect(onSend).not.toHaveBeenCalled()
+    fireEvent.keyDown(input, { key: 'Enter', [modifier]: true })
+    expect(onSend).toHaveBeenCalledTimes(1)
+    expect(input).toHaveValue('')
+  })
+
+  it('retains text offline and re-enables send when connectivity returns', () => {
+    const onSend = vi.fn()
+    const online = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false)
+    try {
+      render(<Composer {...base} onSend={onSend} initialPrompt="Keep this" />)
+      const input = screen.getByLabelText('Message Sing AI')
+      fireEvent.keyDown(input, { key: 'Enter' })
+      expect(screen.getByRole('status')).toHaveTextContent('offline')
+      expect(onSend).not.toHaveBeenCalled()
+      expect(input).toHaveValue('Keep this')
+      online.mockReturnValue(true)
+      fireEvent(window, new Event('online'))
+      fireEvent.keyDown(input, { key: 'Enter' })
+      expect(onSend).toHaveBeenCalledTimes(1)
+    } finally { online.mockRestore() }
+  })
+
   it('shows filtered commands from mobile-style input and executes selection', () => {
     const onCommand = vi.fn()
     render(<Composer {...base} onSend={vi.fn()} onCommand={onCommand} />)

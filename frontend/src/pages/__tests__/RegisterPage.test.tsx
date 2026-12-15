@@ -1,20 +1,20 @@
-import { describe, it, expect, vi } from 'vitest'
-import { render, screen } from '@testing-library/react'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { RegisterPage } from '../RegisterPage'
 import { ThemeProvider } from '../../lib/theme'
 import { ToastProvider } from '../../lib/toast'
 
-// Mock the auth hook so we can observe what the form submits.
+const mocks = vi.hoisted(() => ({
+  register: vi.fn(),
+  completeOnboarding: vi.fn(),
+}))
+
 vi.mock('../../lib/auth', () => ({
   useAuth: () => ({
-    register: vi.fn().mockResolvedValue({
-      id: 1,
-      email: 'x@test.dev',
-      username: 'alice',
-      role: 'user',
-      email_verified: false,
-    }),
+    user: { id: 1, role: 'guest' },
+    register: mocks.register,
+    completeOnboarding: mocks.completeOnboarding,
   }),
 }))
 
@@ -28,52 +28,49 @@ function renderPage() {
   )
 }
 
+beforeEach(() => {
+  localStorage.clear()
+  sessionStorage.clear()
+  mocks.register.mockReset().mockResolvedValue({ id: 1, role: 'user' })
+  mocks.completeOnboarding.mockReset().mockResolvedValue({ id: 1, role: 'user', onboarding_completed: true })
+})
+
 describe('RegisterPage', () => {
-  it('shows a validation error when passwords do not match', async () => {
+  it('requires a valid email, password, and explicit terms consent', async () => {
     const user = userEvent.setup()
     renderPage()
 
-    await user.type(screen.getByLabelText(/Username/), 'alice')
-    await user.type(screen.getByLabelText(/Email/), 'a@b.dev')
-    await user.type(screen.getByLabelText('Password'), 'password123')
-    await user.type(screen.getByLabelText('Confirm password'), 'different123')
-    await user.click(screen.getByRole('button', { name: /Create account/i }))
+    expect(screen.getByRole('checkbox')).not.toBeChecked()
+    const create = screen.getByRole('button', { name: 'Create account' })
+    expect(create).toBeDisabled()
 
-    expect(await screen.findAllByText('Passwords do not match')).not.toHaveLength(0)
+    await user.type(screen.getByLabelText('Email'), 'person@example.com')
+    await user.type(screen.getByLabelText('Password'), 'secure-password')
+    expect(screen.getByText('Good — that works')).toBeInTheDocument()
+    expect(create).toBeDisabled()
+    await user.click(screen.getByRole('checkbox'))
+    expect(create).toBeEnabled()
+    await user.click(create)
+
+    await waitFor(() => expect(mocks.register).toHaveBeenCalledWith('person@example.com', 'secure-password'))
+    await waitFor(() => expect(mocks.completeOnboarding).toHaveBeenCalledWith('balanced', true))
   })
 
-  it('requires at least 8 characters', async () => {
+  it('provides a show/hide password toggle without a confirmation field', async () => {
     const user = userEvent.setup()
     renderPage()
-    await user.type(screen.getByLabelText(/Username/), 'alice')
-    await user.type(screen.getByLabelText(/Email/), 'a@b.dev')
-    await user.type(screen.getByLabelText('Password'), 'short')
-    await user.type(screen.getByLabelText('Confirm password'), 'short')
-    await user.click(screen.getByRole('button', { name: /Create account/i }))
-    expect(await screen.findAllByText(/at least 8 characters/)).not.toHaveLength(0)
+
+    const password = screen.getByLabelText('Password')
+    expect(password).toHaveAttribute('type', 'password')
+    expect(screen.queryByLabelText(/Confirm password/i)).not.toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Show password' }))
+    expect(password).toHaveAttribute('type', 'text')
+    await user.click(screen.getByRole('button', { name: 'Hide password' }))
+    expect(password).toHaveAttribute('type', 'password')
   })
 
-  it('rejects a blank username', async () => {
-    const user = userEvent.setup()
+  it('keeps Google sign-in visibly unavailable until OAuth is configured', () => {
     renderPage()
-    // A whitespace-only value passes the browser's native `required` check but
-    // must still be rejected by our trim + validation.
-    await user.type(screen.getByLabelText(/Username/), '   ')
-    await user.type(screen.getByLabelText(/Email/), 'a@b.dev')
-    await user.type(screen.getByLabelText('Password'), 'password123')
-    await user.type(screen.getByLabelText('Confirm password'), 'password123')
-    await user.click(screen.getByRole('button', { name: /Create account/i }))
-    expect(await screen.findAllByText('Username is required')).not.toHaveLength(0)
-  })
-
-  it('rejects a username with invalid characters', async () => {
-    const user = userEvent.setup()
-    renderPage()
-    await user.type(screen.getByLabelText(/Username/), 'bad name!')
-    await user.type(screen.getByLabelText(/Email/), 'a@b.dev')
-    await user.type(screen.getByLabelText('Password'), 'password123')
-    await user.type(screen.getByLabelText('Confirm password'), 'password123')
-    await user.click(screen.getByRole('button', { name: /Create account/i }))
-    expect(await screen.findAllByText(/may only contain letters/i)).not.toHaveLength(0)
+    expect(screen.getByRole('button', { name: /Google.*coming soon/i })).toBeDisabled()
   })
 })

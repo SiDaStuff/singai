@@ -107,7 +107,7 @@ const BASE_SYSTEM_PROMPT: &str = concat!(
     "**Tool call rules:**\n",
     "1. Pass REQUIRED arguments exactly as the schema names them.\n",
     "2. Know a file's path before reading/editing it (from list_project_files or user input).\n",
-    "3. If a call fails, check the schema and retry ONCE with corrected arguments.\n",
+    "3. For tool errors, inspect the result before retrying. Retry only when the call was clearly rejected before execution (such as a validation error, after correcting its cause), or when the tool explicitly says the failure is retryable and the retry is safe. Never repeat a write/action after a timeout, network interruption, or ambiguous result; explain the uncertainty or ask before retrying.\n",
     "4. Tool calls request work, not completion. Continue until the request is handled, then provide your final answer and finish normally through the endpoint. Do not call end_turn or another stop tool.\n",
     "\n",
     "## Multi-step tasks\n",
@@ -562,7 +562,10 @@ impl Generator {
                 .max_output_tokens
                 .and_then(|v| u64::try_from(v).ok())
                 .filter(|v| *v > 0),
-            model.context_window.and_then(|v| u64::try_from(v).ok()).filter(|v| *v > 0),
+            model
+                .context_window
+                .and_then(|v| u64::try_from(v).ok())
+                .filter(|v| *v > 0),
             req.max_output_tokens,
             model_supports_tools,
             model_supports_images,
@@ -670,7 +673,10 @@ impl Generator {
                 .max_output_tokens
                 .and_then(|v| u64::try_from(v).ok())
                 .filter(|v| *v > 0),
-            model.context_window.and_then(|v| u64::try_from(v).ok()).filter(|v| *v > 0),
+            model
+                .context_window
+                .and_then(|v| u64::try_from(v).ok())
+                .filter(|v| *v > 0),
             req.max_output_tokens,
             model_supports_tools,
             model_supports_images,
@@ -3379,7 +3385,11 @@ mod tests {
             serde_json::json!({ "type": "response.output_text.delta", "delta": "Partial handoff" }),
             serde_json::json!({ "type": "response.incomplete", "response": { "status": "incomplete", "incomplete_details": { "reason": "max_output_tokens" } } }),
         ]], false, Some(256), None).await;
-        assert_eq!(requests.len(), 1, "bounded summary must not auto-continue: {text}");
+        assert_eq!(
+            requests.len(),
+            1,
+            "bounded summary must not auto-continue: {text}"
+        );
         assert_eq!(requests[0]["max_output_tokens"], 256);
         assert!(requests[0]["tools"].is_null());
         assert!(text.contains("\"finish_reason\":\"length\""));
@@ -3446,6 +3456,7 @@ mod tests {
         assert!(prompt.contains("actual manifest"));
         assert!(prompt.contains("Never write 'End turn'"));
         assert!(prompt.contains("otherwise submit the command to run_command's integrated gate"));
+        assert!(prompt.contains("Never repeat a write/action after a timeout"));
         assert!(!prompt.contains("Before run_command, call review_command_safety:"));
     }
 

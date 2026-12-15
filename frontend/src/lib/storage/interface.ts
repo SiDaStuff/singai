@@ -129,6 +129,10 @@ export interface LocalSettings {
   theme?: string
   responseStyle?: 'concise' | 'balanced' | 'detailed'
   customInstructions?: string
+  assistantName?: string
+  assistantPersonality?: string
+  accentColor?: string
+  useCase?: string
   [k: string]: unknown
 }
 

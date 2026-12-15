@@ -36,6 +36,69 @@ pub struct WorkspaceInfo {
     pub path: String,
 }
 
+/// A user-dropped file copied into the composer as a normal browser File.
+#[derive(Serialize)]
+pub struct DroppedFile {
+    pub name: String,
+    pub size: u64,
+    pub data_base64: String,
+}
+
+/// Read a regular file only after the desktop user drops it onto the app.
+/// Files are capped to the same per-file limit as the composer; directories,
+/// symlinks and oversized inputs are refused before their contents are read.
+#[tauri::command]
+pub async fn read_dropped_file(path: String) -> Result<DroppedFile, String> {
+    #[cfg(not(desktop))]
+    {
+        let _ = path;
+        Err("File drop is only available in the desktop app".to_string())
+    }
+    #[cfg(desktop)]
+    {
+        const MAX_DROPPED_BYTES: u64 = 50 * 1024 * 1024;
+        tauri::async_runtime::spawn_blocking(move || {
+            use std::io::Read;
+
+            let path = std::path::PathBuf::from(path);
+            let metadata = std::fs::symlink_metadata(&path)
+                .map_err(|error| format!("Cannot read dropped file: {error}"))?;
+            if !metadata.file_type().is_file() {
+                return Err("Only regular files can be attached".to_string());
+            }
+            if metadata.len() > MAX_DROPPED_BYTES {
+                return Err("Dropped files must be 50 MB or smaller".to_string());
+            }
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .filter(|name| !name.is_empty())
+                .ok_or_else(|| "Dropped file has an invalid name".to_string())?
+                .to_string();
+            let file = std::fs::File::open(&path)
+                .map_err(|error| format!("Cannot open dropped file: {error}"))?;
+            let mut bytes = Vec::with_capacity(metadata.len() as usize);
+            file.take(MAX_DROPPED_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|error| format!("Cannot read dropped file: {error}"))?;
+            if bytes.is_empty() {
+                return Err("Dropped file is empty".to_string());
+            }
+            if bytes.len() as u64 > MAX_DROPPED_BYTES {
+                return Err("Dropped files must be 50 MB or smaller".to_string());
+            }
+            use base64::Engine as _;
+            Ok(DroppedFile {
+                name,
+                size: bytes.len() as u64,
+                data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+            })
+        })
+        .await
+        .map_err(|error| format!("Dropped-file read task failed: {error}"))?
+    }
+}
+
 /// Open the native directory picker and set the selection as the workspace.
 ///
 /// Uses the `tauri-plugin-dialog` so the picker is the OS-native one. The
@@ -551,6 +614,9 @@ pub enum CommandGate {
     /// the agent should keep working and check `background_result` later. The
     /// process is NOT subject to the foreground timeout.
     Background { pid: u32, started: String },
+    /// A desktop PTY session; output/input use its opaque scoped handle.
+    #[cfg_attr(mobile, allow(dead_code))]
+    Session(crate::terminal::TerminalSnapshot),
     /// Ask the user; if they approve, call `run_command(approved: true)`.
     NeedsApproval { risk: String, command: String },
     /// Refused outright.
@@ -639,11 +705,15 @@ pub async fn check_command(mode: String, command: String) -> Result<CommandGate,
 /// clicked Approve; the gate re-validates and only proceeds for Elevated risk.
 #[tauri::command]
 pub async fn run_command(
+    sessions: State<'_, crate::terminal::TerminalSessions>,
     mode: String,
     command: String,
     approved: Option<bool>,
     timeout_secs: Option<u64>,
     background: Option<bool>,
+    interactive: Option<bool>,
+    owner: Option<String>,
+    wait_ms: Option<u64>,
 ) -> Result<CommandGate, String> {
     let m = AgentMode::parse(Some(&mode));
     let risk = safety::classify(&command);
@@ -651,6 +721,49 @@ pub async fn run_command(
     // killed too early but a hung command can't run forever. Bounded to a sane
     // range; default 180s.
     let timeout_secs = timeout_secs.unwrap_or(180).clamp(1, 3600);
+
+    if interactive.unwrap_or(false) {
+        if background.unwrap_or(false) {
+            return Err("interactive and background cannot both be true".into());
+        }
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            let _ = (&sessions, &owner, &wait_ms);
+            return Err("Interactive terminals are available only on desktop".into());
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            let approved = approved.unwrap_or(false);
+            match crate::terminal::interactive_gate(m, &command) {
+                Decision::Refuse(reason) => return Ok(CommandGate::Refused { reason }),
+                Decision::RequireApproval if !approved => {
+                    return Ok(CommandGate::NeedsApproval {
+                        risk: risk.risk_string(),
+                        command,
+                    })
+                }
+                _ => {}
+            }
+            let owner =
+                owner.ok_or("Interactive commands require a local account/conversation owner")?;
+            let root = scope::root()?;
+            let sessions = sessions.inner().clone();
+            return tauri::async_runtime::spawn_blocking(move || {
+                sessions.start(
+                    owner,
+                    root,
+                    command,
+                    risk.risk_string(),
+                    approved,
+                    timeout_secs,
+                    wait_ms.unwrap_or(1000),
+                )
+            })
+            .await
+            .map_err(|e| format!("Terminal startup failed: {e}"))?
+            .map(CommandGate::Session);
+        }
+    }
 
     // Foreground (default) vs detached background runner.
     macro_rules! execute {
@@ -688,6 +801,124 @@ pub async fn run_command(
         }
         Decision::Refuse(reason) => Ok(CommandGate::Refused { reason }),
     }
+}
+
+/// Polling output never writes input or restarts a command.
+#[tauri::command]
+pub async fn read_command(
+    sessions: State<'_, crate::terminal::TerminalSessions>,
+    owner: String,
+    session_id: String,
+    cursor: Option<u64>,
+    wait_ms: Option<u64>,
+) -> Result<crate::terminal::TerminalSnapshot, String> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (sessions, owner, session_id, cursor, wait_ms);
+        Err("Interactive terminals are available only on desktop".into())
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let root = scope::root()?;
+        let sessions = sessions.inner().clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            sessions.read(
+                &owner,
+                &root,
+                &session_id,
+                cursor.unwrap_or(0),
+                wait_ms.unwrap_or(1000),
+            )
+        })
+        .await
+        .map_err(|e| format!("Terminal read failed: {e}"))?
+    }
+}
+
+/// Each complete input line is independently approved and classified; approval
+/// to open SSH is not blanket permission to execute arbitrary remote commands.
+#[tauri::command]
+pub async fn write_command_input(
+    sessions: State<'_, crate::terminal::TerminalSessions>,
+    owner: String,
+    session_id: String,
+    mode: String,
+    input: String,
+    approved: Option<bool>,
+    cursor: Option<u64>,
+    wait_ms: Option<u64>,
+) -> Result<CommandGate, String> {
+    crate::terminal::validate_input(&input)?;
+    let mode = AgentMode::parse(Some(&mode));
+    match crate::terminal::interactive_gate(mode, &input) {
+        Decision::Refuse(reason) => return Ok(CommandGate::Refused { reason }),
+        Decision::RequireApproval if !approved.unwrap_or(false) => {
+            return Ok(CommandGate::NeedsApproval {
+                risk: safety::classify(&input).risk_string(),
+                command: input,
+            })
+        }
+        _ => {}
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (sessions, owner, session_id, cursor, wait_ms);
+        Err("Interactive terminals are available only on desktop".into())
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let root = scope::root()?;
+        let sessions = sessions.inner().clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            sessions.write(
+                &owner,
+                &root,
+                &session_id,
+                &input,
+                cursor.unwrap_or(0),
+                wait_ms.unwrap_or(1000),
+            )
+        })
+        .await
+        .map_err(|e| format!("Terminal input failed: {e}"))?
+        .map(CommandGate::Session)
+    }
+}
+
+/// Stops only a process tree created by this session manager; never accepts a PID.
+#[tauri::command]
+pub async fn stop_command(
+    sessions: State<'_, crate::terminal::TerminalSessions>,
+    owner: String,
+    session_id: String,
+    cursor: Option<u64>,
+) -> Result<crate::terminal::TerminalSnapshot, String> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (sessions, owner, session_id, cursor);
+        Err("Interactive terminals are available only on desktop".into())
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let root = scope::root()?;
+        let sessions = sessions.inner().clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            sessions.stop(&owner, &root, &session_id, cursor.unwrap_or(0))
+        })
+        .await
+        .map_err(|e| format!("Terminal stop failed: {e}"))?
+    }
+}
+
+/// Local lifecycle cleanup, not a model tool. Called on logout/account changes.
+#[tauri::command]
+pub async fn close_command_sessions(
+    sessions: State<'_, crate::terminal::TerminalSessions>,
+) -> Result<(), String> {
+    let sessions = sessions.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || sessions.close_all())
+        .await
+        .map_err(|e| e.to_string())
 }
 
 async fn run_in_root(

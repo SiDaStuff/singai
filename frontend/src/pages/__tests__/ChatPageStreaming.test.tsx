@@ -45,7 +45,7 @@ vi.mock('../../lib/api', async (importOriginal) => {
   }
 })
 
-import { streamChat } from '../../lib/api'
+import { convApi, streamChat } from '../../lib/api'
 
 function renderChat() {
   return render(
@@ -70,6 +70,26 @@ beforeEach(() => {
 })
 
 describe('ChatPage streaming placement', () => {
+  it('commits legacy renames and deletes through the API and retains failed deletes', async () => {
+    const user = userEvent.setup()
+    vi.mocked(convApi.list).mockResolvedValueOnce([{ id: 7, title: 'Legacy', created_at: 1, updated_at: 1 }])
+    renderChat()
+    await user.click(await screen.findByTitle('Rename'))
+    const field = screen.getByLabelText('Conversation title')
+    await user.clear(field)
+    await user.type(field, 'Revised{Enter}')
+    expect(convApi.rename).toHaveBeenCalledWith(7, 'Revised')
+    vi.mocked(convApi.remove).mockRejectedValueOnce(new Error('Could not delete'))
+    await user.click(screen.getByTitle('Delete'))
+    await user.keyboard('{Tab}{Enter}')
+    expect(await screen.findByText('Could not delete')).toBeInTheDocument()
+    expect(screen.getByText('Revised')).toBeInTheDocument()
+    await user.click(screen.getByTitle('Delete'))
+    await user.keyboard('{Tab}{Enter}')
+    expect(convApi.remove).toHaveBeenCalledWith(7)
+    await waitFor(() => expect(screen.queryByText('Revised')).toBeNull())
+  })
+
   it('creates a separate assistant placeholder when the user submits', async () => {
     const user = userEvent.setup()
     renderChat()

@@ -17,6 +17,9 @@ pub const DESKTOP_AGENT_TOOLS: &[&str] = &[
     "edit_file",
     "delete_file",
     "run_command",
+    "read_command",
+    "write_command_input",
+    "stop_command",
     "make_dir",
 ];
 

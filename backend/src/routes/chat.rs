@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::chat::service::{ChatService, Conversation, Message};
 use crate::chat::stream::{GenerateRequest, Generator};
 use crate::errors::ApiError;
-use crate::middleware::{AuthUser, VerifiedUser};
+use crate::middleware::AuthUser;
 use crate::models;
 use crate::AppState;
 
@@ -949,9 +949,15 @@ fn priority_order<'a>(
 /// The streaming chat endpoint (SSE).
 async fn stream_chat(
     State(state): State<AppState>,
-    VerifiedUser(user): VerifiedUser,
+    AuthUser(user): AuthUser,
     Json(body): Json<StreamChatReq>,
 ) -> Result<Response, ApiError> {
+    if user.role == "guest" {
+        return Err(ApiError::forbidden(
+            "Guest conversations must use local chat.",
+        ));
+    }
+
     // The frontend sends a user-facing model name (e.g. `auto`); resolve it to
     // the internal provider/identifier and enforce access before streaming.
     // "auto" is a REAL model router now (not a fixed alias): pick the best
@@ -1075,7 +1081,7 @@ async fn stream_chat(
         upload_permit,
         failover_provider,
         platform: body.platform.clone(),
-        tools_enabled: true,
+        tools_enabled: user.role != "guest" && verification_sensitive_features_allowed(&user),
         max_output_tokens: None,
     };
 
@@ -1170,7 +1176,9 @@ struct InferChatReq {
     max_output_tokens: Option<u64>,
 }
 
-fn tools_enabled_by_default() -> bool { true }
+fn tools_enabled_by_default() -> bool {
+    true
+}
 
 /// Local-first chat endpoint. The client owns the conversation (IndexedDB) and
 /// supplies its context here. The backend runs inference + the tool loop IN MEMORY
@@ -1178,9 +1186,18 @@ fn tools_enabled_by_default() -> bool { true }
 /// conversation or message record, and never logs the content.
 async fn infer_chat(
     State(state): State<AppState>,
-    VerifiedUser(user): VerifiedUser,
+    AuthUser(user): AuthUser,
     Json(body): Json<InferChatReq>,
 ) -> Result<Response, ApiError> {
+    if user.role == "guest" {
+        check_guest_inference_limit(&state.db, user.id).await?;
+        if !body.attachments.is_empty() {
+            return Err(ApiError::forbidden(
+                "Guest chat supports text messages only.",
+            ));
+        }
+    }
+
     // Validate context (roles + bounded size) BEFORE allocating.
     if body.context.len() > 100 {
         return Err(ApiError::bad_request("conversation context is too large"));
@@ -1325,8 +1342,12 @@ async fn infer_chat(
         upload_permit,
         failover_provider,
         platform: body.platform.clone(),
-        tools_enabled: body.tools_enabled,
-        max_output_tokens: body.max_output_tokens.map(|tokens| tokens.clamp(1, 16384)),
+        tools_enabled: body.tools_enabled
+            && user.role != "guest"
+            && verification_sensitive_features_allowed(&user),
+        max_output_tokens: body
+            .max_output_tokens
+            .map(|tokens| tokens.clamp(1, if user.role == "guest" { 2048 } else { 16384 })),
     };
     let generator = Generator::new(
         state.db.clone(),
@@ -1362,4 +1383,73 @@ async fn infer_chat(
         axum::http::HeaderValue::from_static("no"),
     );
     Ok(response)
+}
+
+fn verification_sensitive_features_allowed(user: &crate::auth::User) -> bool {
+    user.email_verified_at.is_some()
+        || crate::auth::now_unix() - user.created_at
+            < crate::middleware::EMAIL_VERIFICATION_GRACE_SECONDS
+}
+
+/// Keep anonymous inference bounded even if a browser repeatedly creates guest
+/// identities. The proxy also applies its existing per-IP request limits.
+async fn check_guest_inference_limit(db: &sqlx::SqlitePool, user_id: i64) -> Result<(), ApiError> {
+    let now = crate::auth::now_unix();
+    sqlx::query("DELETE FROM guest_inference_events WHERE created_at < ?")
+        .bind(now - 24 * 60 * 60)
+        .execute(db)
+        .await
+        .map_err(|_| ApiError::internal())?;
+
+    let inserted = sqlx::query(
+        "INSERT INTO guest_inference_events (user_id, created_at)
+         SELECT ?, ?
+         WHERE (SELECT COUNT(*) FROM guest_inference_events
+                WHERE user_id = ? AND created_at >= ?) < 6
+           AND (SELECT COUNT(*) FROM guest_inference_events
+                WHERE user_id = ? AND created_at >= ?) < 20",
+    )
+    .bind(user_id)
+    .bind(now)
+    .bind(user_id)
+    .bind(now - 60 * 60)
+    .bind(user_id)
+    .bind(now - 24 * 60 * 60)
+    .execute(db)
+    .await
+    .map_err(|_| ApiError::internal())?;
+
+    if inserted.rows_affected() == 0 {
+        return Err(ApiError::too_many_requests(
+            "Guest chat is temporarily rate-limited. Create an account to keep chatting.",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod guest_limit_tests {
+    use super::check_guest_inference_limit;
+    use crate::{auth, config::Config, database};
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn anonymous_inference_is_limited_per_guest_session() {
+        let db = database::init("sqlite::memory:").await.unwrap();
+        database::run_migrations(&db).await.unwrap();
+        let config = Arc::new(Config::load());
+        let email: Arc<dyn auth::email::EmailSender + Send + Sync> =
+            Arc::new(auth::email::NullEmailSender);
+        let service = auth::service::AuthService::new(db.clone(), config, email);
+        let (guest, _) = service.create_guest("balanced").await.unwrap();
+
+        for _ in 0..6 {
+            check_guest_inference_limit(&db, guest.id).await.unwrap();
+        }
+        let error = check_guest_inference_limit(&db, guest.id)
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, axum::http::StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(error.code, "rate_limited");
+    }
 }

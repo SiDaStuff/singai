@@ -10,12 +10,12 @@ type State =
   | { kind: 'done' }
 
 /** Landing page for the emailed verification link (`#/verify-email?token=...`).
- *  Runs the token through the backend, then — if the user is signed in — re-syncs
- *  their stored profile so `email_verified` flips true and the app unblocks.
+ *  Runs the token through the backend, then refreshes the signed-in profile.
  *  No active session is required; the token itself authenticates the action. */
 export function VerifyEmailPage() {
   const token = new URLSearchParams(window.location.hash.split('?')[1] ?? '').get('token') ?? ''
-  const { markVerified } = useAuth()
+  const { user, markVerified } = useAuth()
+  const destination = user ? '#/done' : '#/login'
   const [state, setState] = useState<State>({ kind: 'working' })
 
   useEffect(() => {
@@ -47,8 +47,8 @@ export function VerifyEmailPage() {
       subtitle="Confirm this email belongs to your Sing AI account."
       footer={
         state.kind === 'done' ? (
-          <a href="#/" className="text-brand-600 hover:underline">
-            Continue to Sing AI
+          <a href={destination} className="text-brand-600 hover:underline">
+            {user ? 'Continue to Sing AI' : 'Sign in to continue'}
           </a>
         ) : undefined
       }
@@ -66,15 +66,15 @@ export function VerifyEmailPage() {
             <div>
               <p className="font-medium text-emerald-700">Email verified</p>
               <p className="mt-1 text-sm">
-                Your email is confirmed. You can now use chat and agent features.
+                Your email is confirmed. Your account is secure, and your assistant is ready.
               </p>
             </div>
           </div>
           <a
-            href="#/"
+            href={destination}
             className="block rounded-xl bg-brand-600 py-2.5 text-center font-medium text-white transition-colors hover:bg-brand-500"
           >
-            Continue to Sing AI
+            {user ? 'Continue to Sing AI' : 'Sign in to continue'}
           </a>
         </div>
       )}

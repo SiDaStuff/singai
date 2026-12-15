@@ -246,11 +246,9 @@ impl AuthService {
             tracing::warn!(error = %e, user_id, "could not apply default credit allowance");
         }
 
-        // Email verification is REQUIRED before an account can use chat/agent
-        // features (see VerifiedUser). Send the verification email immediately so
-        // the new account gets its prompt in the same flow. Best-effort: build the
-        // token + row, then hand it to the email sender; a send failure must not
-        // roll back the just-created account.
+        // Send verification immediately; the frontend lets the account keep
+        // chatting and applies the grace period only to sensitive features.
+        // Best-effort: email delivery must not roll back account creation.
         if let Err(e) = self.send_verification(user_id).await {
             tracing::warn!(error = %e, user_id, "could not send initial verification email");
         }
@@ -271,6 +269,128 @@ impl AuthService {
             updated_at: now,
         };
         Ok(user)
+    }
+
+    /// Create a server-side guest identity for rate-limited, account-free chat.
+    /// Conversation content is never written to the backend for this identity.
+    pub async fn create_guest(&self, personality: &str) -> Result<(User, String), ApiError> {
+        let personality = validate_personality(personality)?;
+        let guest_id = uuid::Uuid::new_v4().simple().to_string();
+        let username = format!("guest-{}", &guest_id[..16]);
+        let email = format!("guest+{guest_id}@guest.singai.invalid");
+        let password_hash =
+            password::hash_password(&tokens::generate_token()).map_err(|_| ApiError::internal())?;
+        let now = now_unix();
+        let mut tx = self.db.begin().await.map_err(|_| ApiError::internal())?;
+
+        let row = sqlx::query(
+            "INSERT INTO users (username, name, email, password_hash, role, status, personality, created_at, updated_at)
+             VALUES (?, 'Guest', ?, ?, 'guest', 'active', ?, ?, ?)",
+        )
+        .bind(&username)
+        .bind(&email)
+        .bind(&password_hash)
+        .bind(&personality)
+        .bind(now)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| ApiError::internal())?;
+        let user_id = row.last_insert_rowid();
+
+        sqlx::query(
+            "INSERT INTO user_limits
+               (user_id, trial_request_limit, trial_requests_used, daily_request_limit,
+                daily_requests_used, daily_window_date, max_output_tokens, max_concurrent_generations, unlimited)
+             VALUES (?, -1, 0, -1, 0, ?, 2048, 1, 0)",
+        )
+        .bind(user_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| ApiError::internal())?;
+
+        self.grant_default_model_access(&mut tx, user_id, "auto")
+            .await?;
+        tx.commit().await.map_err(|_| ApiError::internal())?;
+
+        if let Err(e) = crate::usage::wallet::initialize_new_account(&self.db, user_id, now).await {
+            tracing::warn!(error = %e, user_id, "could not initialize guest chat allowance");
+        }
+
+        let token = self.create_session(user_id).await?.raw;
+        let user = self.user_by_id(user_id).await?;
+        Ok((user, token))
+    }
+
+    /// Convert a guest identity in place so its local browser data keeps the
+    /// same owner id when the user chooses to create an account.
+    pub async fn claim_guest(
+        &self,
+        user_id: i64,
+        email: &str,
+        password: &str,
+    ) -> Result<User, ApiError> {
+        let email = normalize_email(email)?;
+        if email.len() > 254 {
+            return Err(ApiError::unprocessable("email address is too long"));
+        }
+        if !password_valid(password) {
+            return Err(ApiError::unprocessable(
+                "password must be between 8 and 128 characters",
+            ));
+        }
+        let current = self.user_by_id(user_id).await?;
+        if current.role != "guest" {
+            return Err(ApiError::conflict(
+                "this guest session has already been claimed",
+            ));
+        }
+
+        let prefix = email.split('@').next().unwrap_or_default().trim();
+        let display_name = if prefix.is_empty() {
+            "Sing user".to_string()
+        } else {
+            prefix.chars().take(64).collect()
+        };
+        let username = current.username;
+        let password_hash = password::hash_password(password).map_err(|_| ApiError::internal())?;
+        let now = now_unix();
+        let result = sqlx::query(
+            "UPDATE users
+             SET username = ?, name = ?, email = ?, password_hash = ?, role = 'user',
+                 email_verified_at = NULL, created_at = ?, updated_at = ?
+             WHERE id = ? AND role = 'guest'",
+        )
+        .bind(username)
+        .bind(&display_name)
+        .bind(&email)
+        .bind(password_hash)
+        .bind(now)
+        .bind(now)
+        .bind(user_id)
+        .execute(&self.db)
+        .await;
+
+        match result {
+            Ok(result) if result.rows_affected() == 1 => {}
+            Ok(_) => {
+                return Err(ApiError::conflict(
+                    "this guest session has already been claimed",
+                ))
+            }
+            Err(sqlx::Error::Database(ref e)) if e.code().as_deref() == Some("2067") => {
+                return Err(ApiError::conflict(
+                    "an account with that email already exists",
+                ))
+            }
+            Err(_) => return Err(ApiError::internal()),
+        }
+
+        if let Err(e) = self.send_verification(user_id).await {
+            tracing::warn!(error = %e, user_id, "could not send initial verification email");
+        }
+        self.user_by_id(user_id).await
     }
 
     /// Resolve the default model granted to new accounts: app_config override if

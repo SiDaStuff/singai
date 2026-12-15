@@ -32,11 +32,11 @@ export function TermsPage() {
         </p>
         <p>
           The Service is designed to store your conversations, messages, attachments, documents,
-          and saved memories locally in your browser rather than in a server-side conversation
-          database. To answer a request, relevant conversation context, instructions, files, and
+          and saved memories in your browser storage on this device. To answer a request, relevant
+          conversation context, instructions, files, and
           tool inputs may be transmitted to the model or tool provider used for that request.
-          Local storage is not a backup: clearing browser data, using a different device or
-          browser, or losing access to the device may permanently remove your content.
+          Local storage is not a backup: clearing browser data or losing access to this browser
+          may permanently remove your content.
         </p>
         <p>
           We may add, change, suspend, or discontinue features, models, providers, limits, or
@@ -47,10 +47,10 @@ export function TermsPage() {
 
       <LegalSection title="3. Accounts, registration, and security">
         <p>
-          You must provide accurate, current, and complete registration information, including a
-          unique username and a valid email address. You must complete the required onboarding
-          steps, including acceptance of these Terms and the Privacy Policy, before using the
-          Service. You are responsible for maintaining the confidentiality of your password and
+          You may try Sing AI before creating an account. To create an account, provide a valid
+          email address and password and explicitly agree to these Terms and the Privacy Policy.
+          Your display name is initially based on your email prefix and can be changed in
+          Settings. You are responsible for maintaining the confidentiality of your password and
           for all activity that occurs through your account, whether or not you authorized it.
         </p>
         <p>

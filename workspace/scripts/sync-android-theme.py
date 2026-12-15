@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fix the Android status bar after `tauri android init`.
+"""Match Android system bars to the active OS light/dark appearance.
 
 `env(safe-area-inset-*)` is NOT supported in the Android System WebView (it
 returns 0), and Android 15+ (targetSdk >= 35) forces edge-to-edge drawing — so
@@ -8,24 +8,24 @@ status-bar icons (clock/battery/signal) also default to WHITE, making them
 invisible against the white background.
 
 This script patches the generated app theme (after `tauri android init`, before
-`tauri android build`) so the OS reserves the status-bar area and draws readable
-icons:
+`tauri android build`) so the OS reserves the status-bar area and uses readable
+system-bar colors for both light and dark OS appearances:
 
   * android:windowOptOutEdgeToEdgeEnforcement=true  -> content is inset BELOW the
     status bar again. Honored on API 35, and IGNORED when targetSdk >= 36, so
     the build must pin targetSdk = 35 for this to take effect (the CI
     "Align Android SDK" step clamps targetSdk to 35 while leaving compileSdk at
     the newest installed platform).
-  * android:windowLightStatusBar=true               -> DARK status-bar icons
-    (visible on the light/white app theme).
-  * android:statusBarColor=#FFFFFF                  -> status bar matches the app.
-  * android:windowLightNavigationBar=true + navigationBarColor=#FFFFFF.
+  * Light appearance: dark status-bar icons on white system bars.
+  * Dark appearance: light status-bar icons on dark system bars.
 
 ALSO patches the generated `MainActivity.kt`: the Tauri template calls
 `enableEdgeToEdge()` in `onCreate`, which RE-APPLIES edge-to-edge at runtime and
-STOMPS the theme attributes above (transparent bars, light icons following the
-SYSTEM dark mode — not the app's). Removing that call lets the theme govern the
-bars again. Without this, the theme patch alone silently does nothing.
+STOMPS the theme attributes above. Removing that call lets the OS-selected light
+or dark resource theme govern the bars again. Without this, the theme patch alone
+silently does nothing. On Android 15+ it also applies visible IME insets to the
+WebView container, because edge-to-edge windows deliver keyboard insets without
+automatically shrinking the WebView's layout bounds.
 
 Idempotent and safe to run after every `android init` (like sync-android-*.py).
 
@@ -47,6 +47,13 @@ ATTRS = [
     ("windowLightNavigationBar", "true"),
     ("navigationBarColor", "#FFFFFF"),
 ]
+DARK_ATTRS = [
+    ("windowOptOutEdgeToEdgeEnforcement", "true"),
+    ("windowLightStatusBar", "false"),
+    ("statusBarColor", "#0D1117"),
+    ("windowLightNavigationBar", "false"),
+    ("navigationBarColor", "#0D1117"),
+]
 
 
 def find_theme_names(manifest_path: str) -> list[str]:
@@ -65,7 +72,7 @@ def find_theme_names(manifest_path: str) -> list[str]:
     return seen
 
 
-def patch_theme_file(path: str, theme_name: str) -> bool | None:
+def patch_theme_file(path: str, theme_name: str, attrs: list[tuple[str, str]]) -> bool | None:
     """Patch one values xml. Returns None if the theme isn't in this file,
     False if it was found but needed no change, True if it was modified."""
     with open(path, "r", encoding="utf-8") as f:
@@ -96,7 +103,7 @@ def patch_theme_file(path: str, theme_name: str) -> bool | None:
     new_block = block
     additions = []
     corrected = 0
-    for name, value in ATTRS:
+    for name, value in attrs:
         # Match the item both ways it can appear: the element form we inject
         # (`<item name="android:X">v</item>`) and an attribute on the open tag.
         item_re = re.compile(
@@ -162,6 +169,8 @@ def main() -> int:
 
     res_values = os.path.join(gen, "app/src/main/res")
     patched = False
+    if patch_window_soft_input_mode(manifest):
+        patched = True
     found: list[str] = []
     for theme_name in theme_names:
         theme_found = False
@@ -170,7 +179,8 @@ def main() -> int:
                 if fname not in ("themes.xml", "styles.xml"):
                     continue
                 path = os.path.join(root, fname)
-                result = patch_theme_file(path, theme_name)
+                attrs = DARK_ATTRS if os.path.basename(root).startswith("values-night") else ATTRS
+                result = patch_theme_file(path, theme_name, attrs)
                 if result is not None:
                     theme_found = True
                     if result:
@@ -198,37 +208,164 @@ def main() -> int:
     # theme attribute patched above (transparent bars; icon brightness follows
     # the SYSTEM dark mode instead of the app). Remove the call + its import so
     # the theme is the single source of truth.
-    main_activity = os.path.join(gen, "app/src/main/MainActivity.kt")
-    if os.path.isfile(main_activity):
-        if patch_main_activity(main_activity):
-            patched = True
+    main_activities: list[str] = []
+    main_source = os.path.join(gen, "app/src/main")
+    for root, _dirs, files in os.walk(main_source):
+        if "MainActivity.kt" in files:
+            main_activities.append(os.path.join(root, "MainActivity.kt"))
+    if main_activities:
+        for main_activity in main_activities:
+            if patch_main_activity(main_activity):
+                patched = True
     else:
         print(
-            f"note: MainActivity.kt not found at {main_activity} (skipping edge-to-edge removal)",
+            f"note: MainActivity.kt not found under {main_source} (skipping edge-to-edge removal)",
             file=sys.stderr,
         )
 
     print(
-        "Android status bar theme patched." if patched
-        else "Android status bar theme already up to date."
+        "Android system-bar themes patched." if patched
+        else "Android system-bar themes already up to date."
     )
     return 0
 
 
+def patch_window_soft_input_mode(manifest_path: str) -> bool:
+    """Ask Android to resize the WebView's available height when the IME opens."""
+    with open(manifest_path, "r", encoding="utf-8") as f:
+        text = f.read()
+    activity = re.search(r"<activity\b[^>]*>", text, flags=re.DOTALL)
+    if not activity:
+        print("error: no activity element in AndroidManifest.xml", file=sys.stderr)
+        return False
+    tag = activity.group(0)
+    mode = re.search(r'android:windowSoftInputMode="([^"]*)"', tag)
+    if mode and mode.group(1) == "adjustResize":
+        print("  AndroidManifest.xml: adjustResize already enabled")
+        return False
+    if mode:
+        next_tag = tag[: mode.start(1)] + "adjustResize" + tag[mode.end(1):]
+    else:
+        next_tag = tag[:-1] + '\n            android:windowSoftInputMode="adjustResize">'
+    new_text = text[: activity.start()] + next_tag + text[activity.end():]
+    with open(manifest_path, "w", encoding="utf-8") as f:
+        f.write(new_text)
+    print("  AndroidManifest.xml: enabled adjustResize for the soft keyboard")
+    return True
+
+
 def patch_main_activity(path: str) -> bool:
-    """Strip the runtime `enableEdgeToEdge()` call (and its import) from the
-    generated MainActivity.kt. Returns True when the file was modified."""
+    """Keep native system bars in sync as Android changes its night mode.
+
+    The generated manifest handles `uiMode` in place, so Android does not
+    recreate MainActivity when the user changes OS appearance. Theme resource
+    colors alone therefore leave the existing system bars stale until restart.
+    """
     with open(path, "r", encoding="utf-8") as f:
         text = f.read()
-    new_text = text.replace(
-        "import androidx.activity.enableEdgeToEdge\n", ""
-    ).replace("    enableEdgeToEdge()\n", "")
+
+    # Avoid stacking handlers if `tauri android build` regenerates the host.
+    new_text = text.replace("import androidx.activity.enableEdgeToEdge\n", "").replace(
+        "    enableEdgeToEdge()\n", ""
+    )
+    new_text = new_text.replace(
+        '    android.util.Log.d("WorkspaceBars", "uiMode=$uiMode night=$night color=$color")\n',
+        "",
+    )
+    if "import android.content.res.Configuration\n" not in new_text:
+        new_text = new_text.replace(
+            "import android.os.Bundle\n",
+            "import android.content.res.Configuration\n"
+            "import android.graphics.Color\n"
+            "import android.os.Build\n"
+            "import android.os.Bundle\n"
+            "import android.view.View\n",
+            1,
+        )
+    if "private fun updateSystemBars(uiMode: Int)" not in new_text:
+        new_text = new_text.replace(
+            "class MainActivity : TauriActivity() {\n",
+            "class MainActivity : TauriActivity() {\n"
+            "  private fun updateSystemBars(uiMode: Int) {\n"
+            "    val night = (uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES\n"
+            "    val color = if (night) Color.rgb(13, 17, 23) else Color.WHITE\n"
+            "    window.statusBarColor = color\n"
+            "    window.navigationBarColor = color\n"
+            "    window.decorView.setBackgroundColor(color)\n"
+            "    var lightFlags = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR\n"
+            "    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {\n"
+            "      lightFlags = lightFlags or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR\n"
+            "    }\n"
+            "    val currentFlags = window.decorView.systemUiVisibility\n"
+            "    window.decorView.systemUiVisibility = if (night) currentFlags and lightFlags.inv() else currentFlags or lightFlags\n"
+            "  }\n\n",
+            1,
+        )
+    if "    window.decorView.setBackgroundColor(color)\n" not in new_text:
+        new_text = new_text.replace(
+            "    window.navigationBarColor = color\n",
+            "    window.navigationBarColor = color\n"
+            "    window.decorView.setBackgroundColor(color)\n",
+            1,
+        )
+    ime_method = (
+        "  private fun installImeInsets() {\n"
+        "    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) return\n"
+        "    val content = findViewById<View>(android.R.id.content) ?: return\n"
+        "    val originalBottom = content.paddingBottom\n"
+        "    val decor = window.decorView\n"
+        "    decor.setOnApplyWindowInsetsListener { _, insets ->\n"
+        "      val visible = insets.isVisible(android.view.WindowInsets.Type.ime())\n"
+        "      val imeBottom = if (visible) insets.getInsets(android.view.WindowInsets.Type.ime()).bottom else 0\n"
+        "      content.setPadding(content.paddingLeft, content.paddingTop, content.paddingRight, originalBottom + imeBottom)\n"
+        "      insets\n"
+        "    }\n"
+        "    decor.requestApplyInsets()\n"
+        "  }\n\n"
+    )
+    if "private fun installImeInsets()" in new_text:
+        start = new_text.index("  private fun installImeInsets()")
+        end = new_text.index("  override fun onCreate", start)
+        new_text = new_text[:start] + ime_method + new_text[end:]
+    else:
+        new_text = new_text.replace(
+            "  override fun onCreate(savedInstanceState: Bundle?) {\n",
+            ime_method + "  override fun onCreate(savedInstanceState: Bundle?) {\n",
+            1,
+        )
+    if "updateSystemBars(resources.configuration.uiMode)" not in new_text:
+        new_text = new_text.replace(
+            "    super.onCreate(savedInstanceState)\n",
+            "    super.onCreate(savedInstanceState)\n"
+            "    updateSystemBars(resources.configuration.uiMode)\n",
+            1,
+        )
+    if "    installImeInsets()\n" not in new_text:
+        new_text = new_text.replace(
+            "    updateSystemBars(resources.configuration.uiMode)\n",
+            "    updateSystemBars(resources.configuration.uiMode)\n"
+            "    installImeInsets()\n",
+            1,
+        )
+    if "override fun onConfigurationChanged(newConfig: Configuration)" not in new_text:
+        closing = new_text.rfind("}")
+        if closing == -1:
+            print(f"error: no class closing brace in {path}", file=sys.stderr)
+            return False
+        new_text = (
+            new_text[:closing]
+            + "  override fun onConfigurationChanged(newConfig: Configuration) {\n"
+            + "    super.onConfigurationChanged(newConfig)\n"
+            + "    updateSystemBars(newConfig.uiMode)\n"
+            + "  }\n"
+            + new_text[closing:]
+        )
     if new_text == text:
-        print(f"  {os.path.basename(path)}: enableEdgeToEdge already absent")
+        print(f"  {os.path.basename(path)}: system-bar updater already installed")
         return False
     with open(path, "w", encoding="utf-8") as f:
         f.write(new_text)
-    print(f"  {os.path.basename(path)}: removed runtime enableEdgeToEdge()")
+    print(f"  {os.path.basename(path)}: installed live system-bar theme updates")
     return True
 
 

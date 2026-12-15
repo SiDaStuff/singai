@@ -1,16 +1,14 @@
-import { lazy, Suspense, useEffect, useState } from 'react'
+import { Component, lazy, Suspense, useEffect, useState, type ReactNode } from 'react'
 import { AuthProvider, useAuth } from './lib/auth'
 import { ThemeProvider } from './lib/theme'
 import { ToastProvider } from './lib/toast'
 import { ConfirmProvider } from './lib/confirm'
-import { LOCAL_CHAT_ENABLED } from './lib/localFlags'
 import { VerifyPrompt } from './components/VerifyPrompt'
 
 // Load only the selected screen, not admin, onboarding, both chat engines and
 // their Markdown/math dependencies before auth can even start.
 const LoginPage = lazy(() => import('./pages/LoginPage').then((m) => ({ default: m.LoginPage })))
 const RegisterPage = lazy(() => import('./pages/RegisterPage').then((m) => ({ default: m.RegisterPage })))
-const ChatPage = lazy(() => import('./pages/ChatPage').then((m) => ({ default: m.ChatPage })))
 const ChatPageLocal = lazy(() => import('./pages/ChatPageLocal').then((m) => ({ default: m.ChatPageLocal })))
 const HomePage = lazy(() => import('./pages/HomePage').then((m) => ({ default: m.HomePage })))
 const DownloadPage = lazy(() => import('./pages/DownloadPage').then((m) => ({ default: m.DownloadPage })))
@@ -21,8 +19,9 @@ const SupportPage = lazy(() => import('./pages/SupportPage').then((m) => ({ defa
 const ForgotPasswordPage = lazy(() => import('./pages/ForgotPasswordPage').then((m) => ({ default: m.ForgotPasswordPage })))
 const ResetPasswordPage = lazy(() => import('./pages/ResetPasswordPage').then((m) => ({ default: m.ResetPasswordPage })))
 const VerifyEmailPage = lazy(() => import('./pages/VerifyEmailPage').then((m) => ({ default: m.VerifyEmailPage })))
-const UsernamePromptModal = lazy(() => import('./components/UsernamePromptModal').then((m) => ({ default: m.UsernamePromptModal })))
 const OnboardingFlow = lazy(() => import('./components/OnboardingFlow').then((m) => ({ default: m.OnboardingFlow })))
+const SaveAssistantPage = lazy(() => import('./components/SaveAssistantPage').then((m) => ({ default: m.SaveAssistantPage })))
+const AccountDonePage = lazy(() => import('./components/AccountDonePage').then((m) => ({ default: m.AccountDonePage })))
 
 function LoadingScreen() {
   return <div role="status" className="flex h-full items-center justify-center bg-surface-0 text-sm text-ink-400">Loading…</div>
@@ -60,54 +59,57 @@ function Screens() {
   // Email verification is public too (the token itself is the credential).
   if (route === 'verify-email') return <VerifyEmailPage />
 
-  // Unauthenticated visitors land on the public HomePage by default;
-  // explicit #/login and #/register open the auth screens.
+  // New visitors try the assistant before reaching account creation.
   if (!user) {
-    if (route === 'register') return <RegisterPage onDone={() => (window.location.hash = '#/')} />
     if (route === 'login') return <LoginPage onDone={() => (window.location.hash = '#/')} />
-    return <HomePage />
+    return <OnboardingFlow />
   }
 
-  // Existing accounts created before usernames were introduced may have no
-  // username; challenge the user (in a modal) to set one before continuing.
-  const needsUsername = !!user && !user.username?.trim()
+  if (user.role === 'guest') {
+    if (route === 'starting') return <OnboardingFlow />
+    if (route === 'register') return <RegisterPage onDone={() => (window.location.hash = '#/verify')} />
+    if (route === 'save') return <SaveAssistantPage />
+    return <ChatPageLocal key={user.id} />
+  }
 
-  // Every account must complete onboarding (terms + privacy, how it works,
-  // personality, personalization) before it can use the app.
-  if (!user.onboarding_completed) {
+  let signupAnimating = false
+  try {
+    signupAnimating =
+      hash.includes('signup-complete=1') ||
+      window.sessionStorage.getItem('singai:signup-complete') === '1'
+  } catch {
+    // The animation is optional; the route still works if session storage is disabled.
+  }
+  const isFinishingGuestSignup =
+    user.role === 'user' &&
+    user.username.startsWith('guest-') &&
+    !user.onboarding_completed
+  if (isFinishingGuestSignup || (route === 'register' && signupAnimating)) {
+    return <RegisterPage onDone={() => (window.location.hash = '#/verify')} />
+  }
+  if (route === 'register' || route === 'save') return <ChatPageLocal key={user.id} />
+  if (route === 'done') return <AccountDonePage />
+  if (route === 'verify' && !user.email_verified) return <VerifyPrompt />
+
+  if (route === 'admin') return <AdminPage />
+  return <ChatPageLocal key={user.id} />
+}
+
+class ScreenBoundary extends Component<{ children: ReactNode }> {
+  state = { failed: false }
+
+  static getDerivedStateFromError() { return { failed: true } }
+
+  render() {
+    if (!this.state.failed) return this.props.children
     return (
-      <>
-        {needsUsername && <UsernamePromptModal />}
-        <OnboardingFlow />
-      </>
+      <main role="alert" className="flex h-full flex-col items-center justify-center gap-4 px-6 text-center">
+        <h1 className="text-xl font-semibold">Sing AI couldn’t display this page</h1>
+        <p className="text-sm text-ink-700">Check your connection and reload. Unsaved drafts may be lost.</p>
+        <button className="rounded-lg bg-brand-600 px-4 py-2 text-white" onClick={() => window.location.reload()}>Reload page</button>
+      </main>
     )
   }
-
-  // Email verification is REQUIRED before chat/agent features (the backend
-  // enforces this). Show a friendly verify prompt instead of the chat until the
-  // account's email is confirmed. Admins keep their dashboard (they must be able
-  // to manage the system even if their own email is unverified).
-  if (!user.email_verified && route !== 'admin') {
-    return (
-      <>
-        {needsUsername && <UsernamePromptModal />}
-        <VerifyPrompt />
-      </>
-    )
-  }
-
-  if (route === 'admin') return (
-    <>
-      {needsUsername && <UsernamePromptModal />}
-      <AdminPage />
-    </>
-  )
-  return (
-    <>
-      {needsUsername && <UsernamePromptModal />}
-      {LOCAL_CHAT_ENABLED ? <ChatPageLocal /> : <ChatPage />}
-    </>
-  )
 }
 
 export default function App() {
@@ -116,9 +118,11 @@ export default function App() {
       <ToastProvider>
         <ConfirmProvider>
           <AuthProvider>
-            <Suspense fallback={<LoadingScreen />}>
-              <Screens />
-            </Suspense>
+            <ScreenBoundary>
+              <Suspense fallback={<LoadingScreen />}>
+                <Screens />
+              </Suspense>
+            </ScreenBoundary>
           </AuthProvider>
         </ConfirmProvider>
       </ToastProvider>

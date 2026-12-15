@@ -13,7 +13,8 @@ type AuthState = {
   user: User | null
   loading: boolean
   login: (email: string, password: string) => Promise<User>
-  register: (username: string, email: string, password: string) => Promise<User>
+  createGuestSession: (personality: string) => Promise<User>
+  register: (email: string, password: string) => Promise<User>
   updateUsername: (username: string) => Promise<User>
   updateProfile: (patch: {
     name?: string
@@ -23,7 +24,7 @@ type AuthState = {
   }) => Promise<User>
   completeOnboarding: (personality: string, personalizationEnabled: boolean) => Promise<User>
   logout: () => Promise<void>
-  refresh: () => Promise<void>
+  refresh: () => Promise<User | null>
   /** Resend the email-verification link for the signed-in account. */
   resendVerification: () => Promise<void>
   /** Mark the signed-in account's email as verified (called after verify-email). */
@@ -67,6 +68,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     try {
       const u = await authApi.me()
       commitUser(u)
+      return u
     } catch (e) {
       // Only clear an authenticated user on a definitive session-expiry (401).
       // A transient network/5xx failure must NOT log the user out — that would
@@ -75,6 +77,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (unauthorized || readCachedUser() === null) {
         commitUser(null)
       }
+      return null
     } finally {
       setLoading(false)
     }
@@ -101,11 +104,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return u
   }, [commitUser])
 
-  const register = useCallback(async (username: string, email: string, password: string) => {
-    const u = await authApi.register(username, email, password)
+  const createGuestSession = useCallback(async (personality: string) => {
+    if (user?.role === 'guest') return user
+    const u = await authApi.createGuest(personality)
     commitUser(u)
     return u
-  }, [commitUser])
+  }, [commitUser, user])
+
+  const register = useCallback(async (email: string, password: string) => {
+    if (user?.role !== 'guest') {
+      throw new Error('Start with your assistant before creating an account.')
+    }
+    const u = await authApi.claimGuest(email, password)
+    commitUser(u)
+    return u
+  }, [commitUser, user?.role])
 
   const updateUsername = useCallback(async (username: string) => {
     const u = await authApi.updateUsername(username)
@@ -164,6 +177,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       user,
       loading,
       login,
+      createGuestSession,
       register,
       updateUsername,
       updateProfile,
@@ -177,6 +191,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       user,
       loading,
       login,
+      createGuestSession,
       register,
       updateUsername,
       updateProfile,

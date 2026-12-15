@@ -74,8 +74,8 @@ export function HomePage() {
           <div className="rounded-xl border border-surface-2 bg-surface-1 p-5">
             <div className="text-sm font-semibold text-ink-900">Local-first storage</div>
             <p className="mt-1.5 text-[13px] leading-relaxed text-ink-500">
-              Conversations, attachments and memories are stored in your browser,
-              not on a server. Inference is stateless; your data stays with you.
+              Your conversations, attachments and memories stay in this browser.
+              Only the current turn is sent to generate a response.
             </p>
           </div>
         </section>

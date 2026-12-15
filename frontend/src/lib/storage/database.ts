@@ -64,5 +64,5 @@ export async function closeDB(): Promise<void> {
 // Pre-warm the IndexedDB connection at module load so the first read on mount
 // does not pay cold-open latency.
 if (typeof indexedDB !== 'undefined') {
-  void openDB()
+  void openDB().catch(() => undefined)
 }

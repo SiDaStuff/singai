@@ -15,7 +15,7 @@ export interface User {
   name: string
   role: string
   email_verified: boolean
-  /** Whether onboarding (terms, privacy, personality, personalization) is done. */
+  /** Whether terms/privacy consent and setup preferences have been recorded. */
   onboarding_completed: boolean
   personality: string
   personalization_enabled: boolean
@@ -267,6 +267,21 @@ export const authApi = {
     adoptSessionToken(r.token)
     return r.user
   },
+  async createGuest(personality: string): Promise<User> {
+    const r = await request<{ user: User; token?: string | null }>('/auth/guest', {
+      method: 'POST',
+      body: JSON.stringify({ personality }),
+    })
+    adoptSessionToken(r.token)
+    return r.user
+  },
+  async claimGuest(email: string, password: string): Promise<User> {
+    const r = await request<{ user: User }>('/auth/claim-guest', {
+      method: 'POST',
+      body: JSON.stringify({ email, password }),
+    })
+    return r.user
+  },
   async login(email: string, password: string): Promise<User> {
     const r = await request<{ user: User; token?: string | null }>('/auth/login', {
       method: 'POST',
@@ -295,7 +310,7 @@ export const authApi = {
     })
     return r.user
   },
-  /** Complete onboarding (terms + privacy acceptance, personality, personalization). */
+  /** Record explicit terms/privacy consent and finalize account setup preferences. */
   async completeOnboarding(personality: string, personalizationEnabled: boolean): Promise<User> {
     const r = await request<{ user: User }>('/auth/onboarding', {
       method: 'POST',
@@ -401,7 +416,7 @@ export interface MigrationExport {
   conversations: MigrationConversation[]
 }
 
-/** One-time export of the authenticated user's legacy server conversations. */
+/** One-time export of older conversation data for local import. */
 export const migrateApi = {
   async export(): Promise<MigrationExport> {
     return request('/chat/migrate/export')

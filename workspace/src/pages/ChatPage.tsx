@@ -469,15 +469,19 @@ export function ChatPage() {
     }
   }
 
-  const handleDeleted = (id: number) => {
+  const handleDeleted = async (id: number) => {
+    if (streaming && activeRef.current === id) throw new Error('Stop generating before deleting this chat.')
+    await convApi.remove(id)
+    try { localStorage.removeItem(mediaKey(id)) } catch { /* storage unavailable */ }
     setConversations((p) => p.filter((c) => c.id !== id))
-    if (activeId === id) {
+    if (activeRef.current === id) {
       setActiveId(null)
       setMessages([])
     }
   }
 
-  const handleRenamed = (id: number, title: string) => {
+  const handleRenamed = async (id: number, title: string) => {
+    await convApi.rename(id, title)
     setConversations((p) => p.map((c) => (c.id === id ? { ...c, title } : c)))
   }
 
@@ -517,6 +521,7 @@ export function ChatPage() {
     <div className="flex h-full overflow-hidden">
       <Sidebar
         open={sidebarOpen}
+        onOpen={() => setSidebarOpen(true)}
         onClose={() => setSidebarOpen(false)}
         conversations={conversations}
         activeId={activeId}
@@ -530,7 +535,7 @@ export function ChatPage() {
       <main className="flex h-full min-w-0 flex-1 flex-col bg-surface-0">
         {/* Top bar (mobile) */}
         <header className="flex items-center gap-2 border-b border-surface-2 px-3 py-2 pt-[max(var(--safe-top),0.5rem)] lg:hidden">
-          <button onClick={() => setSidebarOpen(true)} className="rounded-lg p-2 text-ink-500 hover:bg-surface-2">
+          <button aria-label="Open sidebar" onClick={() => setSidebarOpen(true)} className="rounded-lg p-2 text-ink-500 hover:bg-surface-2">
             <Menu size={20} />
           </button>
           <div className="flex items-center gap-2">

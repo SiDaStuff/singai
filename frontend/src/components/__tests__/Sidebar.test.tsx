@@ -23,9 +23,9 @@ function renderSidebar(overrides: Partial<Parameters<typeof Sidebar>[0]> = {}) {
           <Sidebar
             open
             onClose={() => {}}
-            conversations={conversations}
+            conversations={overrides.conversations ?? conversations}
             activeId={1}
-            onSelect={() => {}}
+            onSelect={overrides.onSelect ?? (() => {})}
             onNew={() => {}}
           onDeleted={overrides.onDeleted ?? (() => {})}
           onRenamed={overrides.onRenamed ?? (() => {})}
@@ -42,6 +42,19 @@ function renderSidebar(overrides: Partial<Parameters<typeof Sidebar>[0]> = {}) {
 beforeEach(() => vi.clearAllMocks())
 
 describe('Sidebar conversation mutations', () => {
+  it('separates archived rows and makes title search and activation keyboard accessible', async () => {
+    const user = userEvent.setup()
+    const onSelect = vi.fn()
+    renderSidebar({ onSelect, conversations: [conversations[0], { ...conversations[1], archived: true }] })
+    expect(screen.queryByText('Second chat')).toBeNull()
+    await user.click(screen.getByText('View archive'))
+    expect(screen.queryByText('First chat')).toBeNull()
+    await user.keyboard('{Control>}k{/Control}')
+    expect(screen.getByLabelText('Search conversations')).toHaveFocus()
+    await user.keyboard(' first {Tab}{Tab}{Tab}{Enter}')
+    expect(onSelect).toHaveBeenCalledWith(1)
+  })
+
   it('delegates a rename to onRenamed with the confirmed title', async () => {
     const onRenamed = vi.fn().mockResolvedValue(undefined)
     const user = userEvent.setup()

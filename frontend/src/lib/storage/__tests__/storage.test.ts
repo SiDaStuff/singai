@@ -56,6 +56,29 @@ async function seedMsg(accountId: string, convId: string, content: string, role:
 }
 
 describe('local-first storage', () => {
+  it('merges concurrent metadata changes and deletes only the selected account and thread', async () => {
+    for (const accountId of ['1', '10']) {
+      await seed(accountId, 'thread')
+      for (const store of ['messages', 'attachments', 'documents', 'taskPlans', 'pendingQuestions', 'summaries']) {
+        await db.put(store, { accountId, conversationId: 'thread' }, `${accountId}:thread`)
+      }
+    }
+    await Promise.all([conv.setArchived('1', 'thread', true), conv.setPinned('1', 'thread', true), conv.updateTitle('1', 'thread', 'Title')])
+    expect(await conv.listConversations('1')).toMatchObject([{ pinned: true, archived: true, title: 'Title' }])
+    await conv.deleteConversation('1', 'thread')
+    for (const store of ['conversations', 'messages', 'attachments', 'documents', 'taskPlans', 'pendingQuestions', 'summaries']) {
+      expect(await db.getAllKeys(store)).toEqual(['10:thread'])
+    }
+  })
+
+  it('keeps a same-millisecond prompt before its answer and edits the matching row only', async () => {
+    const prompt = await seedMsg('1', 'chat', 'Question', 'user', 'z')
+    await msgs.putMessage('1', { ...prompt, role: 'assistant', id: 'a', content: 'Answer' })
+    expect((await msgs.listMessages('1', 'chat')).map((message) => message.id)).toEqual(['z', 'a'])
+    await msgs.deleteMessagesAfter('1', 'chat', 'z', 'Edited')
+    expect(await msgs.listMessages('1', 'chat')).toMatchObject([{ content: 'Edited' }])
+  })
+
   it('exports attachments only for the requested account in both clients', async () => {
     const web = await import('../index')
     const native = await import('../../../../../workspace/src/lib/storage/index')

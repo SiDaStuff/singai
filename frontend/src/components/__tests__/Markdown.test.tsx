@@ -121,7 +121,7 @@ describe('Markdown', () => {
     // SyntaxHighlighter injects token spans (Prism) inside the <code>. The
     // lazy chunk + Prism highlight can exceed 1s under full-suite load, so wait
     // generously (this also renders exactly ONE <pre>; see Markdown#components).
-    await waitFor(() => expect(container.querySelector('pre code .token, pre code span')).toBeTruthy(), { timeout: 5000 })
+    await waitFor(() => expect(container.querySelector('pre code .token, pre code span')).toBeTruthy(), { timeout: 15_000 })
     expect(container.querySelectorAll('pre').length).toBe(1)
     // The raw code text is preserved verbatim.
     expect(container.textContent).toContain('const x = 1;')

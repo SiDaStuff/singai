@@ -1,5 +1,6 @@
 import { AlertTriangle, BrainCircuit, Check, Copy, FileText, Pencil, RefreshCw, ThumbsDown, ThumbsUp } from 'lucide-react'
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
+import { useCopy } from '../lib/useCopy'
 import { Markdown } from './Markdown'
 import { SingAIMark } from './SingAILogo'
 import { ActivityTimeline, TurnTimeline } from './ActivityTimeline'
@@ -127,23 +128,21 @@ function CollapsibleText({ text }: { text: string }) {
 }
 
 function MessageBubbleInner({ message, mediaAccountId, streaming, activityGroups, turnSegments, lastEventAt, onViewSubagent, onRegenerate, canRegenerate, onThinkMore, onEditMessage, onContinue, onAskUserAnswer, onOpenLightbox, onFeedback, feedback }: MessageBubbleProps) {
-  const [copied, setCopied] = useState(false)
+  const { copied, copy, label } = useCopy(message.content)
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState('')
   const [saving, setSaving] = useState(false)
   const [askAnswer, setAskAnswer] = useState('')
   const ui = useChatUi()
-  const storedImages = useStoredImages(mediaAccountId, message.outputMediaIds, message.outputImages)
+  const uploadedIds = useMemo(() => message.attachments?.flatMap((file) =>
+    file.mime.startsWith('image/') && file.mediaId ? [file.mediaId] : [],
+  ), [message.attachments])
+  const isUser = message.role === 'user'
+  const storedImages = useStoredImages(mediaAccountId, isUser ? uploadedIds : message.outputMediaIds, isUser ? message.images : message.outputImages)
   // Normalized send-time for the (optional) timestamp row.
   const sentAt = message.createdAt != null && message.createdAt > 0
     ? (message.createdAt > 1e12 ? message.createdAt / 1000 : message.createdAt)
     : null
-  const copy = () => {
-    navigator.clipboard?.writeText(message.content).then(() => {
-      setCopied(true)
-      setTimeout(() => setCopied(false), 1500)
-    })
-  }
 
   // Compact mode: tighter bubble spacing; timestamps: an optional send-time on
   // both roles. All read from the chat-appearance settings (lib/chatUi).
@@ -163,21 +162,22 @@ function MessageBubbleInner({ message, mediaAccountId, streaming, activityGroups
     // Images are shown as thumbnails; every other file is a labelled chip. Both
     // sit ABOVE the message text, matching the composer's preview.
     const files = (message.attachments ?? []).filter((a) => !a.mime.startsWith('image/'))
-    const imageCount = (message.images ?? []).length
+    const imageCount = message.images?.length || uploadedIds?.length || 0
     return (
       <div className={`group animate-fade-in flex ${rowGap} px-2`}>
-        <div className={`flex max-w-[85%] flex-col items-end gap-1 ${userAlign}`}>
-          {(message.images ?? []).length > 0 && (
-            <div className="flex flex-wrap justify-end gap-1.5">
-              {(message.images ?? []).map((src, i) => (
+        <div className={`flex min-w-0 max-w-[90%] flex-col items-end gap-1 sm:max-w-[85%] ${userAlign}`}>
+          {imageCount > 0 && (
+            <div ref={storedImages.ref} className="flex min-h-8 max-w-full flex-wrap justify-end gap-1.5">
+              {storedImages.images.map((src, i) => src ? (
                 <a key={`${i}`} href={src} target="_blank" rel="noopener noreferrer">
                   <img
                     src={src}
                     alt="Attached"
+                    loading="lazy"
                     className="h-36 w-36 rounded-xl object-cover border border-white/20 shadow-sm"
                   />
                 </a>
-              ))}
+              ) : <span key={i} className="text-xs text-ink-500">Image unavailable</span>)}
             </div>
           )}
           {files.length > 0 && (
@@ -199,6 +199,10 @@ function MessageBubbleInner({ message, mediaAccountId, streaming, activityGroups
             <div className="flex w-full flex-col gap-1.5">
               <textarea
                 value={draft}
+                aria-label="Edit message text"
+                onKeyDown={(event) => {
+                  if (event.key === 'Escape' && !event.nativeEvent.isComposing && !saving) setEditing(false)
+                }}
                 onChange={(e) => setDraft(e.target.value)}
                 rows={2}
                 autoFocus
@@ -226,15 +230,15 @@ function MessageBubbleInner({ message, mediaAccountId, streaming, activityGroups
                       if (ok) setEditing(false)
                     })
                   }}
-                  disabled={saving || !draft.trim()}
+                  disabled={saving || !draft.trim() || !onEditMessage}
                   className="rounded-lg bg-brand-600 px-3 py-1 text-xs font-medium text-white hover:bg-brand-500 disabled:opacity-50"
                 >
                   {saving ? 'Saving…' : 'Save'}
                 </button>
               </div>
             </div>
-          ) : message.content ? (
-            <div className={`rounded-2xl rounded-br-md bg-brand-600 px-4 py-2.5 ${textSize} leading-relaxed text-white shadow-sm`}>
+          ) : message.content && !(message.content === '[attachment]' && (imageCount || files.length)) ? (
+            <div dir="auto" className={`max-w-full whitespace-pre-wrap rounded-2xl rounded-br-md bg-brand-600 px-4 py-2.5 ${textSize} leading-relaxed text-white shadow-sm [overflow-wrap:anywhere]`}>
               {message.content}
             </div>
           ) : (
@@ -249,7 +253,7 @@ function MessageBubbleInner({ message, mediaAccountId, streaming, activityGroups
               previous styling used a very low-contrast icon-only button on the
               page background, which read as invisible; these are now labelled,
               bordered controls with a real hover state. */}
-          <div className="flex items-center gap-1 pr-1" data-testid="user-message-actions">
+          <div className="flex flex-wrap items-center gap-1 pr-1" data-testid="user-message-actions">
             {timestamp}
             <button
               onClick={() => {
@@ -258,6 +262,7 @@ function MessageBubbleInner({ message, mediaAccountId, streaming, activityGroups
               }}
               className="inline-flex items-center gap-1 rounded-md border border-surface-3 bg-surface-1 px-2 py-1 text-[11px] font-medium text-ink-500 transition-colors hover:border-brand-400 hover:bg-surface-2 hover:text-ink-900"
               title="Edit message"
+              disabled={!onEditMessage || editing}
               aria-label="Edit message"
               data-testid="user-edit-button"
             >
@@ -272,7 +277,7 @@ function MessageBubbleInner({ message, mediaAccountId, streaming, activityGroups
               data-testid="user-copy-button"
             >
               {copied ? <Check size={12} className="text-emerald-500" /> : <Copy size={12} />}
-              <span>{copied ? 'Copied' : 'Copy'}</span>
+              <span aria-live="polite">{label}</span>
             </button>
           </div>
         </div>
@@ -345,13 +350,14 @@ function MessageBubbleInner({ message, mediaAccountId, streaming, activityGroups
               <span>Sorry, something went wrong while generating a response. Please try again.</span>
             )}
           </div>
-          <div className="mt-1 flex items-center gap-1.5">
+          <div className="mt-1 flex flex-wrap items-center gap-1.5">
             <button
               onClick={copy}
+              disabled={!message.content}
               className="inline-flex items-center gap-1 rounded p-1 text-[12px] text-ink-400 hover:bg-surface-2 hover:text-ink-500"
               title="Copy response"
             >
-              {copied ? <Check size={13} /> : <Copy size={13} />} {copied ? 'Copied' : 'Copy'}
+              {copied ? <Check size={13} /> : <Copy size={13} />} <span aria-live="polite">{label}</span>
             </button>
             {canRegenerate && onRegenerate && (
               <button
@@ -532,7 +538,7 @@ function MessageBubbleInner({ message, mediaAccountId, streaming, activityGroups
             )}
           </div>
         )}
-        <div className="mt-1 flex items-center gap-1.5">
+        <div className="mt-1 flex flex-wrap items-center gap-1.5">
           {timestamp}
           {!isEmpty && (
             <button
@@ -542,7 +548,7 @@ function MessageBubbleInner({ message, mediaAccountId, streaming, activityGroups
               aria-label="Copy response"
             >
               {copied ? <Check size={12} className="text-emerald-500" /> : <Copy size={12} />}
-              <span>{copied ? 'Copied' : 'Copy'}</span>
+              <span aria-live="polite">{label}</span>
             </button>
           )}
           {canRegenerate && onRegenerate && (

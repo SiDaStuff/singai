@@ -19,9 +19,9 @@
   --color-brand-200: #c7d2fe;
   --color-brand-300: #a5b4fc;
   --color-brand-400: #818cf8;
-  --color-brand-500: #6366f1;
-  --color-brand-600: #4f46e5;
-  --color-brand-700: #4338ca;
+  --color-brand-500: #6448f6;
+  --color-brand-600: #5b3df5;
+  --color-brand-700: #4c33cd;
   --color-brand-800: #3730a3;
   --color-brand-900: #312e81;
 
@@ -32,8 +32,10 @@
   --color-surface-3: #e4e4e7;
   --color-ink-900: #18181b;
   --color-ink-700: #3f3f46;
-  --color-ink-500: #71717a;
-  --color-ink-400: #6f6f78;
+  --color-ink-800: #27272a;
+  --color-ink-500: #60606b;
+  --color-ink-400: #676771;
+  --color-ink-300: #676771;
 }
 
 /* Dark-mode overrides of the same token names. */
@@ -43,6 +45,8 @@
   --color-surface-2: #1d2026;
   --color-surface-3: #2a2e37;
   --color-ink-900: #f4f4f5;
+  --color-ink-800: #e4e4e7;
+  --color-ink-300: #a6a6af;
   --color-ink-700: #d4d4d8;
   --color-ink-500: #a1a1aa;
   --color-ink-400: #a6a6af;
@@ -52,6 +56,66 @@ html,
 body,
 #root {
   height: 100%;
+}
+
+/* When Android resizes its visual viewport for the IME, apply that height to
+   the app roots so the flex composer follows the visible area. */
+html[data-platform="android"],
+html[data-platform="android"] body,
+html[data-platform="android"] #root {
+  height: var(--app-height, 100dvh);
+}
+
+html.dark { color-scheme: dark; }
+
+:where(button, a, [tabindex], input, textarea, select):focus-visible {
+  outline: 2px solid var(--color-brand-500);
+  outline-offset: 2px;
+}
+
+button:enabled { cursor: pointer; }
+button:disabled { cursor: not-allowed; }
+[data-chat-input]:focus-visible, aside input[aria-label='Search conversations']:focus-visible { outline: none; }
+.md:has(> .md) { font-size: inherit; }
+.dark .text-brand-600 { color: var(--color-brand-300); }
+.dark .text-brand-500 { color: var(--color-brand-300); }
+.dark .text-red-600 { color: #fca5a5; }
+.dark .text-amber-700 { color: #fcd34d; }
+.dark .text-emerald-600 { color: #6ee7b7; }
+
+.conversation-row { position: relative; }
+.conversation-row button[aria-current] { font-weight: 600; }
+
+@keyframes setup-pop {
+  0% { transform: scale(0.82); opacity: 0; }
+  65% { transform: scale(1.12); opacity: 1; }
+  100% { transform: scale(1); opacity: 1; }
+}
+
+.setup-celebrate { animation: setup-pop 450ms ease-out both; }
+
+@media (min-width: 64rem) and (hover: hover) {
+  .conversation-row:not(:hover, :focus-within) > div:last-child {
+    position: absolute;
+    right: 0.5rem;
+    opacity: 0;
+    pointer-events: none;
+  }
+}
+
+@media (max-width: 40rem) {
+  aside input, main textarea { font-size: 1rem; }
+  [data-testid='add-menu'] { left: max(-4rem, -20vw); }
+  [data-testid='model-select-toggle'], [data-testid='add-button'], [aria-pressed], [data-testid='user-message-actions'] button { min-height: 2.5rem; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition: none !important; }
+}
+
+.md-reduce-motion *, .md-reduce-motion *::before, .md-reduce-motion *::after {
+  animation: none !important;
+  transition: none !important;
 }
 
 /* Safe-area insets for edge-to-edge mobile browsers/webviews. Zero on desktop. */
@@ -100,7 +164,7 @@ body {
   max-width: 100%;
   overflow-wrap: anywhere;
   line-height: 1.7;
-  font-size: 0.95rem;
+  font-size: 1rem;
 }
 .md p {
   margin: 0.5rem 0;

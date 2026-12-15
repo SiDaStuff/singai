@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Bug, Check, ChevronRight, Cpu, Database, Gauge, Palette, Shield, User, X } from 'lucide-react'
 import { useAuth } from '../lib/auth'
 import { useTheme, type ThemeMode } from '../lib/theme'
@@ -7,6 +7,7 @@ import { useChatUi, setChatUi, type ChatUiPreferences } from '../lib/chatUi'
 import { LocalStoragePane } from './LocalStoragePane'
 import { UsageSection } from './UsageSection'
 import { PERSONALITY_OPTIONS } from '../lib/personalities'
+import { readAssistantSetup } from '../lib/assistantSetup'
 
 /** Common languages for the "assistant always replies in this language" setting. */
 const LANGUAGE_OPTIONS: { value: string; label: string }[] = [
@@ -77,11 +78,19 @@ function ToggleRow({ label, hint, checked, disabled, onChange, testId }: {
 export function SettingsModal({
   onClose,
   onLocalDataCleared,
+  onSaveRequired,
 }: {
   onClose: () => void
   onLocalDataCleared?: () => void | Promise<void>
+  onSaveRequired?: () => void
 }) {
   const { user, updateUsername, updateProfile } = useAuth()
+  const dialog = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    const previous = document.activeElement as HTMLElement | null
+    dialog.current?.querySelector('button')?.focus()
+    return () => previous?.focus()
+  }, [])
   const { mode, setMode } = useTheme()
   const [section, setSection] = useState<SectionId>('account')
 
@@ -135,7 +144,21 @@ export function SettingsModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex flex-col bg-surface-0"
+      ref={dialog}
+      role="dialog"
+      aria-modal="true"
+      aria-label="Settings"
+      className="safe-overlay fixed inset-0 z-50 flex flex-col bg-surface-0"
+      onKeyDown={(event) => {
+        if (event.nativeEvent.isComposing || event.defaultPrevented) return
+        if (event.key === 'Escape') onClose()
+        if (event.key !== 'Tab') return
+        const controls = Array.from(event.currentTarget.querySelectorAll<HTMLElement>('button:enabled, a[href], input:enabled, textarea:enabled, select:enabled, [tabindex="0"]')).filter((element) => element.getClientRects().length)
+        const first = controls[0]
+        const last = controls.at(-1)
+        if (event.shiftKey && event.target === first) { event.preventDefault(); last?.focus() }
+        else if (!event.shiftKey && event.target === last) { event.preventDefault(); first?.focus() }
+      }}
     >
       {/* Top bar */}
       <header className="flex shrink-0 items-center justify-between border-b border-surface-3 px-4 py-2">
@@ -190,6 +213,19 @@ export function SettingsModal({
           <div className="mx-auto max-w-2xl px-4 py-6 sm:px-6">
             {section === 'account' && (
               <section className="space-y-6">
+                {user?.role === 'guest' ? (
+                  <>
+                    <SectionHeading title="Your assistant" hint="Your setup and chats are kept in this browser." />
+                    <div className="rounded-2xl border border-surface-3 bg-surface-0 p-4">
+                      <div className="text-sm font-semibold text-ink-900">{readAssistantSetup().name}</div>
+                      <p className="mt-1 text-xs text-ink-500">An account secures your identity; chats stay in this browser.</p>
+                      <button type="button" onClick={() => { window.location.hash = '#/save' }} className="mt-3 rounded-lg bg-brand-600 px-3 py-2 text-sm font-medium text-white hover:bg-brand-500">
+                        Save my assistant
+                      </button>
+                    </div>
+                  </>
+                ) : (
+                <>
                 <SectionHeading title="Profile" hint="How your account appears to the assistant and other people." />
                 <div className="space-y-3">
                   <Field label="Email">
@@ -223,6 +259,8 @@ export function SettingsModal({
                     Role: <span className="capitalize text-ink-600">{user?.role}</span> · {user?.email_verified ? 'Email verified' : 'Email not verified'}
                   </div>
                 </div>
+                </>
+                )}
               </section>
             )}
 
@@ -276,7 +314,7 @@ export function SettingsModal({
                   <ToggleRow testId="set-typing-indicator" label="Show typing indicator" hint="Display a live indicator while generating." checked={chatUi.showTypingIndicator} onChange={(v) => setUi({ showTypingIndicator: v })} />
                   <ToggleRow testId="set-auto-thinking" label="Auto-open latest thinking" hint="Expand the newest thinking block automatically." checked={chatUi.autoOpenThinking} onChange={(v) => setUi({ autoOpenThinking: v })} />
                   <ToggleRow testId="set-collapse-long" label="Collapse long responses" hint="Shorten very long replies with a Show more control." checked={chatUi.collapseLongResponses} onChange={(v) => setUi({ collapseLongResponses: v })} />
-                  <ToggleRow testId="set-queue-busy" label="Queue messages while busy" hint="Save your next message to send when the current turn finishes." checked={chatUi.queueWhileBusy} onChange={(v) => setUi({ queueWhileBusy: v })} />
+                  <ToggleRow testId="set-queue-busy" label="Draft while generating" hint="Type your next message while Sing AI replies. Send it when the reply finishes." checked={chatUi.queueWhileBusy} onChange={(v) => setUi({ queueWhileBusy: v })} />
                   <ToggleRow testId="set-open-new" label="Open a new chat on start" hint="Begin with a fresh conversation instead of the last one." checked={chatUi.openNewChatOnStart} onChange={(v) => setUi({ openNewChatOnStart: v })} />
                 </div>
               </section>
@@ -325,7 +363,7 @@ export function SettingsModal({
 
                 <div>
                   <h4 className="mb-2 text-sm font-semibold text-ink-800">Local storage</h4>
-                  <LocalStoragePane accountId={user?.id != null ? String(user.id) : ''} onClearAll={onLocalDataCleared} />
+                  <LocalStoragePane accountId={user?.id != null ? String(user.id) : ''} onClearAll={onLocalDataCleared} onSaveRequired={onSaveRequired} />
                 </div>
               </section>
             )}

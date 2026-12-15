@@ -1,98 +1,82 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { act, render, screen } from '@testing-library/react'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { OnboardingFlow, ONBOARDING_STEP_SECONDS } from '../OnboardingFlow'
+import { OnboardingFlow } from '../OnboardingFlow'
 
-const completeOnboarding = vi.fn()
+const mocks = vi.hoisted(() => ({
+  createGuestSession: vi.fn(),
+  setSettings: vi.fn(),
+}))
 
 vi.mock('../../lib/auth', () => ({
-  useAuth: () => ({
-    user: {
-      id: 1,
-      email: 'new@test.dev',
-      username: 'newuser',
-      name: 'New User',
-      role: 'user',
-      personality: 'balanced',
-      personalization_enabled: true,
-    },
-    completeOnboarding,
-  }),
+  useAuth: () => ({ createGuestSession: mocks.createGuestSession }),
+}))
+
+vi.mock('../../lib/storage/settings', () => ({
+  setSettings: mocks.setSettings,
 }))
 
 beforeEach(() => {
-  // shouldAdvanceTime lets userEvent's internal setTimeout(0) bookkeeping tick
-  // under fake timers; without it the first click await deadlocks the test.
-  vi.useFakeTimers({ shouldAdvanceTime: true })
-  completeOnboarding.mockReset()
-  completeOnboarding.mockResolvedValue({})
+  localStorage.clear()
+  window.location.hash = ''
+  mocks.createGuestSession.mockReset().mockResolvedValue({ id: 42, role: 'guest' })
+  mocks.setSettings.mockReset().mockResolvedValue({})
 })
 
-afterEach(() => {
-  vi.useRealTimers()
-})
-
-/** Advance fake time inside act so React processes the interval updates. */
-function advance(ms: number) {
-  act(() => {
-    vi.advanceTimersByTime(ms)
-  })
-}
-
-describe('OnboardingFlow dwell gate', () => {
-  it('blocks advancing until the minimum dwell time has elapsed on every step', async () => {
-    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
+describe('OnboardingFlow', () => {
+  it('lets a demo prompt unlock progress, then builds and saves the selected assistant locally', async () => {
+    const user = userEvent.setup()
     render(<OnboardingFlow />)
 
-    // Step 1: even with the terms accepted, Continue stays disabled until 7s.
-    await user.click(screen.getByRole('checkbox'))
-    expect(screen.getByRole('button', { name: /Continue/i })).toBeDisabled()
-    expect(screen.getByTestId('onboarding-dwell')).toHaveTextContent('Read for')
+    expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '12')
+    const build = screen.getByRole('button', { name: /Build your assistant/i })
+    expect(build).toBeDisabled()
 
-    advance((ONBOARDING_STEP_SECONDS - 1) * 1000)
-    expect(screen.getByRole('button', { name: /Continue/i })).toBeDisabled()
+    await user.click(screen.getByRole('button', { name: 'What can you do?' }))
+    expect(build).toBeEnabled()
+    expect(await screen.findByText(/I can help you think through questions/)).toBeInTheDocument()
+    await user.click(build)
 
-    advance(1000)
-    expect(screen.getByRole('button', { name: /Continue/i })).toBeEnabled()
+    expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '25')
+    expect(screen.getByText('Setup 25% — your assistant is taking shape.')).toBeInTheDocument()
+    expect(screen.getByText('Most people choose Balanced')).toBeInTheDocument()
+    expect(screen.getByText('Clear, direct and helpful.')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: /Creative/i }))
+    expect(await screen.findByText(/series of small wins/)).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: /Continue/i }))
 
-    // Step 2: the timer restarts, so an immediate Continue is blocked again.
-    expect(screen.getByText('How Sing AI works')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /Continue/i })).toBeDisabled()
-    advance(ONBOARDING_STEP_SECONDS * 1000)
+    expect(screen.getByRole('textbox', { name: 'Assistant name' })).toHaveValue('Sing')
+    expect(screen.getByRole('button', { name: 'Work' })).toHaveAttribute('aria-pressed', 'true')
+    await user.clear(screen.getByRole('textbox', { name: 'Assistant name' }))
+    await user.type(screen.getByRole('textbox', { name: 'Assistant name' }), 'Nova')
+    await user.click(screen.getByRole('button', { name: 'Teal accent' }))
+    await user.click(screen.getByRole('button', { name: 'Study' }))
+    expect(document.documentElement.style.getPropertyValue('--color-brand-600')).toBe('#0f9f8f')
     await user.click(screen.getByRole('button', { name: /Continue/i }))
 
-    // Step 3 (personality): same gate.
-    expect(screen.getByText('Choose a personality')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /Continue/i })).toBeDisabled()
-    advance(ONBOARDING_STEP_SECONDS * 1000)
-    await user.click(screen.getByRole('button', { name: /Continue/i }))
+    expect(screen.getByRole('heading', { name: 'Meet Nova' })).toBeInTheDocument()
+    expect(screen.getByText('Creative')).toBeInTheDocument()
+    expect(screen.getByText('Study')).toBeInTheDocument()
+    expect(screen.getByText('Chats stay on this device')).toBeInTheDocument()
+    expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '100')
+    await user.click(screen.getByRole('button', { name: 'Start chatting' }))
 
-    // Step 4 (personalization): Finish setup is gated too, and only completes
-    // after the dwell has elapsed.
-    expect(screen.getByText('Personalization')).toBeInTheDocument()
-    const finish = screen.getByRole('button', { name: /Finish setup/i })
-    expect(finish).toBeDisabled()
-    await user.click(finish)
-    expect(completeOnboarding).not.toHaveBeenCalled()
-
-    advance(ONBOARDING_STEP_SECONDS * 1000)
-    await user.click(screen.getByRole('button', { name: /Finish setup/i }))
-    expect(completeOnboarding).toHaveBeenCalledWith('balanced', true)
+    await waitFor(() => expect(mocks.setSettings).toHaveBeenCalledWith('42', {
+      assistantName: 'Nova',
+      assistantPersonality: 'creative',
+      accentColor: '#0f9f8f',
+      useCase: 'Study',
+    }))
+    expect(mocks.createGuestSession).toHaveBeenCalledWith('creative')
+    expect(window.location.hash).toContain('Introduce%20yourself%2C%20Nova')
   })
 
-  it('restarts the dwell timer when going Back to a previous step', async () => {
-    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
+  it('provides a short scripted response for the demo suggestions', async () => {
+    const user = userEvent.setup()
     render(<OnboardingFlow />)
 
-    await user.click(screen.getByRole('checkbox'))
-    advance(ONBOARDING_STEP_SECONDS * 1000)
-    await user.click(screen.getByRole('button', { name: /Continue/i }))
-    expect(screen.getByText('How Sing AI works')).toBeInTheDocument()
-
-    // Going Back returns to step 1 with a fresh 7s gate.
-    await user.click(screen.getByRole('button', { name: /Back/i }))
-    expect(screen.getByRole('button', { name: /Continue/i })).toBeDisabled()
-    expect(screen.getByTestId('onboarding-dwell')).toHaveTextContent('Read for')
+    await user.click(screen.getByRole('button', { name: 'Explain quantum computing simply' }))
+    expect(await screen.findByText(/A regular bit is like a switch/)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /Build your assistant/i })).toBeEnabled()
   })
 })

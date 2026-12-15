@@ -19,8 +19,8 @@ export async function searchMessages(
   limit = 50,
 ): Promise<LocalSearchResult[]> {
   const db = await openDB()
-  const all = (await db.getAll('messages')) as LocalMessage[]
   const aid = String(accountId)
+  const all = (await db.getAll('messages', IDBKeyRange.bound(`${aid}:`, `${aid};`, false, true))) as LocalMessage[]
   const needle = q.toLowerCase()
   const out: LocalSearchResult[] = []
   for (const m of all) {
