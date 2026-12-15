@@ -2,6 +2,7 @@ import { ArrowUp, Bot, Camera, FileText, FolderOpen, Image, Mic, Paperclip, Plus
 import { useEffect, useRef, useState } from 'react'
 import type { LimitInfo, ModelInfo } from '../lib/api'
 import { useChatUi } from '../lib/chatUi'
+import { attachmentPrompts } from '../lib/suggestions'
 import { mimeForExtension } from '../lib/fileKinds'
 import { compressImage } from '../lib/imageCompression'
 import { CameraCaptureModal } from './CameraCaptureModal'
@@ -684,6 +685,13 @@ export function Composer({
                   {fileErr}
                 </span>
               )}
+            </div>
+          )}
+          {attachments.length > 0 && !text.trim() && !streaming && (
+            <div className="flex flex-wrap gap-2 px-3 pt-2" aria-label="Attachment suggestions">
+              {attachmentPrompts(attachments[0]).map((prompt) => (
+                <button key={prompt} type="button" onClick={() => { setText(prompt); taRef.current?.focus() }} className="rounded-lg border border-surface-3 px-2.5 py-1.5 text-xs text-ink-700 hover:bg-surface-2">{prompt}</button>
+              ))}
             </div>
           )}
           {recordErr && (

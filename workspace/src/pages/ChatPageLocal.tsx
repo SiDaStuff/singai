@@ -84,6 +84,8 @@ import { ContextIndicator, type ContextIndicatorData } from '../components/Conte
 import { toolPresentation } from '../lib/toolPresentation'
 import { VerificationBanner } from '../components/VerificationBanner'
 import { readAssistantSetup } from '../lib/assistantSetup'
+import { getSettings } from '../lib/storage/settings'
+import { suggestedPrompts } from '../lib/suggestions'
 
 /** Lifecycle kinds that are internal plumbing and never rendered in the transcript. */
 const HIDDEN_ACTIVITY_KINDS = new Set(['context', 'request', 'saving', 'capability'])
@@ -159,6 +161,7 @@ function chatTitle(text: string, attachments?: PendingAttachment[]) {
 export function ChatPageLocal() {
   const { user } = useAuth()
   const [assistantSetup] = useState(readAssistantSetup)
+  const [useCase, setUseCase] = useState('Work')
   const chatUi = useChatUi()
   const toast = useToast()
   const confirm = useConfirm()
@@ -419,6 +422,14 @@ export function ChatPageLocal() {
   // Identify the inference request, not the reusable assistant bubble, so late
   // events cannot mutate a continuation that extends the same message id.
   const streamTargetRef = useRef<string | null>(null)
+
+  useEffect(() => {
+    let cancelled = false
+    void getSettings(accountId).then((settings) => {
+      if (!cancelled) setUseCase(settings.useCase ?? 'Work')
+    }).catch(() => undefined)
+    return () => { cancelled = true }
+  }, [accountId])
 
   // Local chat restoration must not wait for API metadata.
   useEffect(() => {
@@ -2579,6 +2590,8 @@ export function ChatPageLocal() {
             {showEmpty ? (
               <LocalEmptyState
                 displayName={user?.username ?? (user?.email ? user.email.split('@')[0] : '')}
+                useCase={useCase}
+                projectName={activeProject?.name}
                 onExample={(prompt) => setDraftPrompt(prompt)}
               />
             ) : loadingMessages && messages.length === 0 ? (
@@ -2889,18 +2902,15 @@ function blankAssistant(id: string, convId: string): ViewMessage {
 }
 
 interface LocalEmptyStateProps {
+  useCase: string
+  projectName?: string
   displayName: string
   onExample: (prompt: string) => void
 }
 
-function LocalEmptyState({ displayName, onExample }: LocalEmptyStateProps) {
+function LocalEmptyState({ displayName, onExample, useCase, projectName }: LocalEmptyStateProps) {
   const firstName = displayName?.trim() || ''
-  const examples = [
-    'Explain a difficult idea simply',
-    'Help me write something',
-    'Brainstorm a few creative ideas',
-    'Analyze a file or image',
-  ]
+  const examples = suggestedPrompts(useCase, projectName)
   return (
     <div className="animate-fade-in flex min-h-full flex-col items-center justify-center px-6 py-6 text-center">
       <div className="mb-5 flex items-center justify-center">
