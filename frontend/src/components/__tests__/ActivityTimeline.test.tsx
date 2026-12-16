@@ -6,7 +6,7 @@ import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { ThemeProvider } from '../../lib/theme'
 import { SubagentDetailModal } from '../SubagentDetailModal'
-import { ActivityTimeline, TurnTimeline } from '../ActivityTimeline'
+import { ActivityTimeline, TurnTimeline, WorkingLine } from '../ActivityTimeline'
 import type { ActivityGroup, TurnSegment } from '../../lib/activity'
 
 const running: ActivityGroup[] = [
@@ -93,6 +93,42 @@ describe('ActivityTimeline (inline narrative)', () => {
     expect(screen.queryByText(/steps? · done/)).not.toBeInTheDocument()
     expect(screen.queryByText(/steps? done/)).not.toBeInTheDocument()
     expect(screen.queryByText('Hide steps')).not.toBeInTheDocument()
+  })
+
+  it('compacts consecutive edits into an expandable work summary and keeps tool details', async () => {
+    const user = userEvent.setup()
+    const edits: ActivityGroup[] = [{
+      label: 'Executing tools', done: true, entries: [
+        { id: 'edit-1', kind: 'tool', label: 'Editing src/a.ts', status: 'completed', startedAt: 1_000, endedAt: 61_000, output: 'Updated the first file' },
+        { id: 'edit-2', kind: 'tool', label: 'Creating src/b.ts', status: 'completed', startedAt: 61_000, endedAt: 121_000, output: 'Created the second file' },
+      ],
+    }]
+    renderTimeline(edits)
+    expect(screen.getByTestId('work-summary')).toHaveTextContent('Worked for 2m · updated 2 files')
+    expect(screen.getByText('src/a.ts, src/b.ts')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: /Worked for 2m/ }))
+    await user.click(screen.getByRole('button', { name: /Editing src[/]a[.]ts/ }))
+    await user.click(screen.getByRole('button', { name: /Creating src[/]b[.]ts/ }))
+    expect(screen.getByText('Updated the first file')).toBeInTheDocument()
+    expect(screen.getByText('Created the second file')).toBeInTheDocument()
+    expect(screen.getAllByTestId('activity-tool-icon')).toHaveLength(2)
+  })
+
+  it('compacts long completed tool lists automatically and shows a skeleton while waiting', () => {
+    const manyTools: ActivityGroup[] = [{
+      label: 'Executing tools', done: true, entries: [
+        { id: 'tool-1', kind: 'tool', label: 'Reading section 1', status: 'completed' },
+        { id: 'tool-2', kind: 'tool', label: 'Reading section 2', status: 'completed' },
+        { id: 'tool-3', kind: 'tool', label: 'Reading section 3', status: 'completed' },
+        { id: 'tool-4', kind: 'tool', label: 'Reading section 4', status: 'completed' },
+        { id: 'tool-5', kind: 'tool', label: 'Reading section 5', status: 'completed' },
+      ],
+    }]
+    const { unmount } = render(<ThemeProvider><ActivityTimeline groups={manyTools} /></ThemeProvider>)
+    expect(screen.getByTestId('work-summary')).toHaveTextContent('Worked · completed 5 steps')
+    unmount()
+    render(<ThemeProvider><WorkingLine since={Date.now()} /></ThemeProvider>)
+    expect(screen.getByTestId('working-row').querySelectorAll('.skeleton-shimmer')).toHaveLength(2)
   })
 
   it('is a plain inline list — no bordered box and no inner scroll region', () => {
@@ -207,6 +243,38 @@ describe('ActivityTimeline thinking row', () => {
 })
 
 describe('TurnTimeline (interleaved transcript)', () => {
+  it('folds settled thinking between tools while retaining failures, active work, and worker cards', async () => {
+    const user = userEvent.setup()
+    const steps: TurnSegment[] = [
+      { kind: 'activity', id: 'edit-1', label: 'Editing src/a.ts', status: 'completed', startedAt: 1_000, endedAt: 10_000 },
+      { kind: 'thinking', id: 'thought', text: 'Check the related module next.', status: 'completed', startedAt: 10_000, endedAt: 12_000 },
+      { kind: 'activity', id: 'edit-2', label: 'Editing src/b.ts', status: 'completed', startedAt: 12_000, endedAt: 20_000 },
+      { kind: 'activity', id: 'failure', label: 'Running checks', status: 'failed', detail: 'The build reported a missing import.' },
+      { kind: 'activity', id: 'worker', label: 'Review changes', status: 'completed', subagentCallId: 'review' },
+      { kind: 'activity', id: 'active', label: 'Reading src/c.ts', status: 'active' },
+    ]
+    render(<ThemeProvider><TurnTimeline segments={steps} streaming /></ThemeProvider>)
+    expect(screen.getByTestId('work-summary')).toHaveTextContent('updated 2 files')
+    expect(screen.queryByTestId('thinking-row')).not.toBeInTheDocument()
+    expect(screen.getByText('The build reported a missing import.')).toBeInTheDocument()
+    expect(screen.getByTestId('agent-task-card')).toHaveAttribute('data-status', 'completed')
+    expect(screen.getByText('Reading src/c.ts')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: /Worked for/ }))
+    expect(screen.getByTestId('thinking-topic')).toHaveTextContent('Check the related module next')
+  })
+
+  it('compacts consecutive file edits into an expandable work summary', async () => {
+    const user = userEvent.setup()
+    const edits: TurnSegment[] = [
+      { kind: 'activity', id: 'edit-1', label: 'Editing src/a.ts', status: 'completed', startedAt: 1_000, endedAt: 61_000 },
+      { kind: 'activity', id: 'edit-2', label: 'Editing src/b.ts', status: 'completed', startedAt: 61_000, endedAt: 121_000 },
+    ]
+    render(<ThemeProvider><TurnTimeline segments={edits} /></ThemeProvider>)
+    expect(screen.getByTestId('work-summary')).toHaveTextContent('Worked for 2m · updated 2 files')
+    await user.click(screen.getByRole('button', { name: /Worked for 2m/ }))
+    expect(screen.getByText('Editing src/a.ts')).toBeInTheDocument()
+    expect(screen.getByText('Editing src/b.ts')).toBeInTheDocument()
+  })
   it('keeps parallel worker statuses and separates detail navigation from result expansion', async () => {
     const user = userEvent.setup()
     const viewed: string[] = []

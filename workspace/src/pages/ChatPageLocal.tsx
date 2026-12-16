@@ -5,6 +5,7 @@ import { metaApi, ApiError, inferChat, transcribeAudio, feedbackApi, postToolRes
 import { Composer, type PendingAttachment } from '../components/Composer'
 import { MessageBubble } from '../components/MessageBubble'
 import { Sidebar } from '../components/Sidebar'
+import { CommandPalette } from '../components/CommandPalette'
 import { UpdateBanner } from '../components/UpdateBanner'
 import { registerBackHandler } from '../lib/androidBack'
 import { SettingsModal } from '../components/SettingsModal'
@@ -89,6 +90,7 @@ import { VerificationBanner } from '../components/VerificationBanner'
 import { readAssistantSetup } from '../lib/assistantSetup'
 import { getSettings } from '../lib/storage/settings'
 import { suggestedPrompts } from '../lib/suggestions'
+import { getAgentMode } from '../lib/agentMode'
 
 /** Lifecycle kinds that are internal plumbing and never rendered in the transcript. */
 const HIDDEN_ACTIVITY_KINDS = new Set(['context', 'request', 'saving', 'capability'])
@@ -170,6 +172,12 @@ export function ChatPageLocal() {
   const confirm = useConfirm()
   const accountId = String(user?.id ?? 'guest')
   const [sidebarOpen, setSidebarOpen] = useState(false)
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false)
+  useEffect(() => {
+    const openPalette = () => setCommandPaletteOpen(true)
+    window.addEventListener('sing:open-command-palette', openPalette)
+    return () => window.removeEventListener('sing:open-command-palette', openPalette)
+  }, [])
   const [conversations, setConversations] = useState<LocalConversation[]>([])
   const [activeId, setActiveId] = useState<string | null>(() => {
     try {
@@ -2279,7 +2287,7 @@ export function ChatPageLocal() {
         void saveTerminalAssistant({ pending: false, truncated: !!assistantContent.trim(), incompleteReason: 'incomplete', failed: true, errorMessage: msg, errorCode: err instanceof ApiError ? err.code : 'network_error' })
         setMessages((prev) => prev.map((m) => (m.id === assistantId ? { ...m, content: assistantContent, streaming: false, pending: false, failed: true, outputTruncated: !!assistantContent.trim(), incompleteReason: 'incomplete', errorMessage: msg, errorCode: err instanceof ApiError ? err.code : 'network_error' } : m)))
       },
-      { thinking_level: thinkingLevel, auto_variant: autoVariant, attachments: forwardedAttachments, omit_platform: opts?.onboardingIntro },
+      { thinking_level: thinkingLevel, auto_variant: autoVariant, attachments: forwardedAttachments, omit_platform: opts?.onboardingIntro, workspace_agent_mode: isDesktop() ? getAgentMode() : undefined },
     )
 
     stopRef.current = () => {
@@ -2952,6 +2960,16 @@ export function ChatPageLocal() {
           }
         />
 
+        <CommandPalette
+          open={commandPaletteOpen}
+          conversations={conversations}
+          onClose={() => setCommandPaletteOpen(false)}
+          onSelect={(id) => { setDraftPrompt(''); setActiveId(String(id)); setContinuityId(String(id)) }}
+          onNew={() => { setDraftPrompt(''); void newConversation() }}
+          onSettings={() => setShowSettings(true)}
+          onToggleFocus={() => setChatUi({ focusMode: !chatUi.focusMode })}
+          onOpenProject={isDesktop() ? () => setShowProject(true) : undefined}
+        />
         {showSettings && (
           <SettingsModal
             onClose={() => setShowSettings(false)}

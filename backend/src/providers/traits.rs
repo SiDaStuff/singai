@@ -32,9 +32,9 @@ pub struct ChatRequest {
     /// Ask the model to reason more ("think more") before answering. Legacy;
     /// prefer `reasoning_effort`.
     pub think_more: bool,
-    /// Provider reasoning effort. Supported: "low" | "medium" | "high" | "ultra".
-    /// "ultra" requests high reasoning plus model-owned verification in the
-    /// turn instructions. `None` leaves reasoning at the provider default.
+    /// Provider reasoning effort. Common values include "low", "medium",
+    /// "high", "xhigh", and "max"; adapters may pass through model-specific
+    /// values. `None` leaves reasoning at the provider default.
     pub reasoning_effort: Option<String>,
     /// The tools the model may call (JSON-schema descriptors). `None`/empty
     /// disables tool calling for this request.

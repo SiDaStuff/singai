@@ -164,6 +164,9 @@ function isAcceptedMime(mime: string): boolean {
 /** The "/" command menu: quick prompts or actions. Commands with `action` trigger
  *  immediate behavior via `onCommand`; others prefill the composer text. */
 const CMD_LIST: { id: string; label: string; hint: string; prompt?: string; action?: CommandAction['kind'] }[] = [
+  { id: '/explain', label: 'Explain this', hint: 'Explain the current conversation or attached files', prompt: 'Explain the current conversation context or attached files clearly and step by step.' },
+  { id: '/review', label: 'Review this', hint: 'Look for issues and suggest concrete improvements', prompt: 'Review the current conversation context, workspace project, and attached files for issues. Explain the most important findings and suggest concrete improvements.' },
+  { id: '/summarize', label: 'Summarize', hint: 'Pull out the key points and next steps', prompt: 'Summarize the current conversation context and attached files. Include the key points and useful next steps.' },
   {
     id: '/new',
     label: 'New chat',
@@ -208,6 +211,7 @@ export function Composer({
 }: ComposerProps) {
   const chatUi = useChatUi()
   const [text, setText] = useState(() => initialPrompt || draft?.text || '')
+  const [contextOpen, setContextOpen] = useState(false)
   const [offline, setOffline] = useState(() => !navigator.onLine)
   const mounted = useRef(true)
   useEffect(() => {
@@ -253,6 +257,7 @@ export function Composer({
   const [addMenuOpen, setAddMenuOpen] = useState(false)
   /** "/" command menu open state (typing '/' at the start opens it). */
   const [cmdOpen, setCmdOpen] = useState(false)
+  const [mentionOpen, setMentionOpen] = useState(false)
   const addMenuRef = useRef<HTMLDivElement>(null)
   useEffect(() => {
     if (!addMenuOpen) return
@@ -612,6 +617,10 @@ export function Composer({
       setCmdOpen(false)
       return
     }
+    if (e.key === 'Escape' && mentionOpen) {
+      setMentionOpen(false)
+      return
+    }
     if (e.key === 'Escape' && streaming) {
       e.preventDefault()
       onStop()
@@ -711,18 +720,45 @@ export function Composer({
               </button>
             </div>
           )}
+          {(projectFolder || attachments.length > 0 || showAgentMode) && (
+            <div className="px-3 pt-2">
+              <button type="button" aria-expanded={contextOpen} onClick={() => setContextOpen((value) => !value)} className="flex items-center gap-1.5 rounded-full border border-surface-3 bg-surface-2/60 px-2.5 py-1 text-[10px] font-medium text-ink-600 hover:bg-surface-2" data-testid="working-set-toggle">
+                <FolderOpen size={12} className="text-brand-500" /> Working set · {projectFolder ? projectFolder.name : 'this chat'}{attachments.length ? ` · ${attachments.length} file${attachments.length === 1 ? '' : 's'}` : ''}
+              </button>
+              {contextOpen && (
+                <div className="mt-2 rounded-xl border border-surface-3 bg-surface-0 p-3 text-[11px] text-ink-600" data-testid="working-set-details">
+                  <p className="font-medium text-ink-800">Context Sing can use</p>
+                  <ul className="mt-1.5 space-y-1">
+                    <li>Earlier messages in this conversation</li>
+                    <li>Model: {(models.find((item) => item.full_id === model)?.display_name ?? model) || 'Automatic'}</li>
+                    {projectFolder && <li>Workspace folder: <span className="break-all">{projectFolder.path}</span></li>}
+                    {attachments.map((attachment) => <li key={attachment.id ?? attachment.name}>Attached file: {attachment.name}</li>)}
+                    {showAgentMode && <li>Workspace tools follow the selected permission mode.</li>}
+                  </ul>
+                </div>
+              )}
+            </div>
+          )}
           <textarea
             ref={taRef}
             data-chat-input="true"
             rows={1}
             value={text}
-            onChange={(e) => { const value = e.target.value; setText(value); setCmdOpen(/^\/[a-z]*$/i.test(value)) }}
+            onChange={(e) => { const value = e.target.value; setText(value); setCmdOpen(/^\/[a-z]*$/i.test(value)); setMentionOpen(/^[#@][a-z]*$/i.test(value)) }}
             onKeyDown={onKeyDown}
             placeholder={firstMessage ? 'Message Sing AI to start your first chat…' : 'Message Sing AI…'}
             aria-label="Message Sing AI"
             disabled={disabled || (streaming && !chatUi.queueWhileBusy)}
             className="block max-h-[min(200px,35dvh)] w-full resize-none bg-transparent px-4 pb-1 pt-3 text-base text-ink-900 outline-none placeholder:text-ink-400 disabled:cursor-not-allowed"
           />
+          {mentionOpen && (
+            <div className="relative">
+              <div role="menu" aria-label="Add context" className="absolute bottom-full left-3 z-30 mb-1.5 w-[min(20rem,calc(100%-1.5rem))] rounded-xl border border-surface-3 bg-surface-0 p-1 shadow-lg">
+                {/^@/i.test(text) && <button type="button" role="menuitem" onClick={() => { setMentionOpen(false); setText(''); fileRef.current?.click() }} className="block w-full rounded-lg px-3 py-2 text-left hover:bg-surface-2"><span className="block text-xs font-medium text-ink-800">@file · Attach a file</span><span className="block text-[10px] text-ink-500">Choose a file to add it to this message’s context.</span></button>}
+                {projectFolder && /^#/i.test(text) && <button type="button" role="menuitem" onClick={() => { const remainder = text.replace(/^#project\s*/i, ''); setText(`Use the current workspace project to ${remainder}`.trimEnd()); setMentionOpen(false); taRef.current?.focus() }} className="block w-full rounded-lg px-3 py-2 text-left hover:bg-surface-2"><span className="block text-xs font-medium text-ink-800">#project · Use {projectFolder.name}</span><span className="block text-[10px] text-ink-500">This chat’s bound project folder will be available to Sing.</span></button>}
+              </div>
+            </div>
+          )}
           {cmdOpen && onCommand && CMD_LIST.some((command) => command.id.startsWith(text.toLowerCase())) && (
             <div className="relative">
               <div
@@ -1019,6 +1055,8 @@ export function Composer({
           <kbd className="rounded border border-surface-3 bg-surface-1 px-1 font-sans text-[10px]">Ctrl+Enter</kbd> send &nbsp;·&nbsp;
           <kbd className="rounded border border-surface-3 bg-surface-1 px-1 font-sans text-[10px]">Esc</kbd> stop &nbsp;·&nbsp;
           <span className="font-mono text-[10px]">/</span> commands
+          &nbsp;·&nbsp; <span className="font-mono text-[10px]">@</span> files
+          {showAgentMode && <> &nbsp;·&nbsp; <span className="font-mono text-[10px]">#</span> project</>}
         </p>
       </div>
     </div>
@@ -1097,6 +1135,7 @@ export function AgentModeSelect() {
   )
 }
 
+
 function ModelSelect({
   models,
   value,
@@ -1119,7 +1158,7 @@ function ModelSelect({
     { v: 'low', label: 'Low', hint: 'fast, minimal tools', dot: 'bg-ink-400' },
     { v: 'medium', label: 'Medium', hint: 'balanced', dot: 'bg-brand-400' },
     { v: 'high', label: 'High', hint: 'thorough', dot: 'bg-brand-500' },
-    { v: 'ultra', label: 'Ultra', hint: 'multi-stage', dot: 'bg-red-500' },
+    { v: 'ultra', label: 'Ultra', hint: 'deep workflow', dot: 'bg-red-500' },
   ]
 
   return (
@@ -1159,6 +1198,8 @@ function ModelSelect({
               {efforts.map((o) => {
                 const active = thinkingLevel === o.v
                 return (
+                  <div key={o.v}>
+                  {o.v === 'ultra' && <div className="mt-1 border-t border-surface-2 px-1.5 pb-1 pt-2 text-[10px] font-semibold uppercase tracking-wide text-ink-400">Workflow</div>}
                   <button
                     key={o.v}
                     type="button"
@@ -1175,6 +1216,7 @@ function ModelSelect({
                       {o.hint}
                     </span>
                   </button>
+                  </div>
                 )
               })}
             </div>

@@ -349,16 +349,19 @@ pub fn gate(mode: crate::agent_mode::AgentMode, command: &str) -> Decision {
     if !mode.allows_commands_at_all() {
         return Decision::Refuse("Plan mode is audit-only: commands are not executed.".to_string());
     }
+    // YOLO is the explicit no-checker mode: do not classify or refuse the
+    // command here. OS-level permissions, workspace scoping, PTY validation,
+    // and the command timeout still apply at their own boundaries.
+    if mode == crate::agent_mode::AgentMode::Yolo {
+        return Decision::Allow;
+    }
     let normalized_command = normalize(command);
     match classify(command) {
-        // Truly dangerous commands are ALWAYS refused — this is the non-negotiable
-        // hard floor and is never bypassed by the reviewer subagent or approval.
+        // Dangerous commands are refused in Ask/Auto; YOLO has already bypassed
+        // the command checker above.
         Risk::Dangerous => Decision::Refuse(format!(
             "this command is classified as destructive, secret-accessing, or unsafe and is blocked by the safety checker: {command}"
         )),
-        // Native enforcement must not depend on the model remembering a reviewer.
-        Risk::Safe if mode == crate::agent_mode::AgentMode::Yolo => Decision::Allow,
-        Risk::Elevated if mode == crate::agent_mode::AgentMode::Yolo => Decision::Allow,
         Risk::Safe if mode == crate::agent_mode::AgentMode::Auto
             && matches_safe_prefix(&normalized_command)
             && !command.contains(['&', '|', ';', '`', '$', '(', '>', '<', '\n', '\r']) => Decision::Allow,
@@ -509,7 +512,8 @@ mod tests {
             gate(AgentMode::Auto, "rm -rf /"),
             Decision::Refuse(_)
         ));
-        // YOLO allows safe + elevated, still refuses dangerous.
+        // YOLO skips command classification and approval, even for sudo and
+        // commands that Ask/Auto classify as dangerous.
         assert!(matches!(
             gate(AgentMode::Yolo, "cargo build"),
             Decision::Allow
@@ -519,8 +523,10 @@ mod tests {
             Decision::Allow
         ));
         assert!(matches!(
-            gate(AgentMode::Yolo, "rm -rf /"),
-            Decision::Refuse(_)
+            gate(AgentMode::Yolo, "sudo apt-get update"),
+            Decision::Allow
         ));
+        assert!(matches!(gate(AgentMode::Yolo, "rm -rf /"), Decision::Allow));
+        assert!(matches!(gate(AgentMode::Yolo, "cat .env"), Decision::Allow));
     }
 }

@@ -261,6 +261,13 @@ export function toolNarrative(id: string, args?: Record<string, unknown>): strin
     case 'create_file': return str('path') ? `Creating ${str('path')}` : 'Creating file'
     case 'delete_file': return str('path') ? `Deleting ${str('path')}` : 'Deleting file'
     case 'run_command': return str('command') ? `Running: ${truncate(str('command')!, 100)}` : 'Running command'
+    case 'start_terminal': return str('command') ? 'Opening terminal: ' + truncate(str('command')!, 80) : 'Opening terminal'
+    case 'ssh_connect': return str('host') ? 'Connecting to ' + (str('username') ?? 'user') + '@' + str('host') + ' over SSH' : 'Connecting over SSH'
+    case 'read_command': return 'Reading terminal output'
+    case 'write_command_input': return 'Sending a terminal command'
+    case 'write_terminal_text': return 'Typing text in terminal'
+    case 'press_terminal_key': return str('key') ? 'Pressing ' + str('key') + ' in terminal' : 'Pressing a terminal key'
+    case 'stop_command': return 'Stopping terminal session'
     case 'web_search': {
       const q = str('query')
       return q ? `Searching the web for "${truncate(q, 60)}"` : 'Searching the web'

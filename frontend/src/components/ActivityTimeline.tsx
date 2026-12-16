@@ -13,19 +13,20 @@
 // What is NEVER shown: "Preparing context", "Sending request", "Saving your
 // response", "Activating capabilities", or any other internal lifecycle step.
 //
-// When the turn completes the lines simply stop updating and stay as a quiet
-// record above the answer. There is no "N steps · done" summary line. Failures
-// keep their red row (an error must never disappear).
+// When the turn completes the lines stay as a quiet record above the answer.
+// Long completed tool runs fold into an expandable work summary; failures keep
+// their red row (an error must never disappear).
 //
 // Design goals: real status transitions only (never fabricated progress), real
 // elapsed times, never exposes chain-of-thought or prompts.
 
 import { useEffect, useState } from 'react'
 import { useChatUi } from '../lib/chatUi'
-import { Check, AlertTriangle, Ban, ChevronRight, Sparkles } from 'lucide-react'
+import { Check, AlertTriangle, Ban, ChevronRight, Sparkles, Search, Globe, Terminal, Calculator, Code2, FileText, Image, Bot, Wrench, Clock3, ShieldCheck } from 'lucide-react'
 import { thinkingTopic, type Activity, type ActivityGroup, type ActivityStatus, type TurnSegment } from '../lib/activity'
 import { SubagentTaskCard } from './SubagentTaskCard'
 import { Markdown } from './Markdown'
+import { SkeletonBar } from './ChatSkeleton'
 
 /** A per-kind status mark (activity semantics only). Uses an understated
  *  monochrome arc indicator when active (no colored pulse). */
@@ -76,6 +77,78 @@ function fmtElapsed(startedAt?: number, endedAt?: number): string {
   return rest === 0 ? `${m}m` : `${m}m ${rest}s`
 }
 
+function ToolIcon({ label }: { label: string }) {
+  const name = label.trim().toLowerCase()
+  const Icon = /^(searching the web|web search|research|brows|fetch)/.test(name) ? Globe
+    : /^(running:|running command|opening terminal|connecting .+ over ssh|reading terminal|sending .*terminal|typing .*terminal|pressing .*terminal|stopping terminal)/.test(name) ? Terminal
+    : /^(calculat|math|unit convert|convert)/.test(name) ? Calculator
+    : /^(generating image|editing image|image |inspect.*image|view.*image)/.test(name) ? Image
+    : /^(assigning|delegat|agent|worker|subagent)/.test(name) ? Bot
+    : /^(date|time|weather)/.test(name) ? Clock3
+    : /^(permission|security|credential|review.*command)/.test(name) ? ShieldCheck
+    : /^(editing|creating|deleting|writing|running code)/.test(name) ? Code2
+    : /^(reading|indexing|exploring|inspecting project)/.test(name) ? FileText
+    : /^(finding|searching|history|personal memory|conversation search)/.test(name) ? Search
+    : Wrench
+  return <Icon size={13} aria-hidden="true" data-testid="activity-tool-icon" className="shrink-0 text-brand-500/80" />
+}
+
+type CompletedActivity = Extract<TurnSegment, { kind: 'activity' }>
+type WorkEntry = Pick<Activity, 'id' | 'label' | 'detail' | 'output' | 'status' | 'startedAt' | 'endedAt' | 'text'> & { kind?: string }
+type DisplayTurnSegment = TurnSegment | { kind: 'work_summary'; id: string; activities: CompletedActivity[]; steps: WorkEntry[] }
+
+function isFileEdit(activity: { label: string }): boolean {
+  return /^(editing|creating|deleting)\s/i.test(activity.label)
+    && !/^(editing|creating|deleting)\s+(task plan|directory|image|agent|subagent)(\s|$)/i.test(activity.label)
+}
+
+/** Fold long completed tool runs while keeping every step available on demand. */
+function compactCompletedActivityRuns(segments: TurnSegment[]): DisplayTurnSegment[] {
+  const out: DisplayTurnSegment[] = []
+  for (let i = 0; i < segments.length;) {
+    const first = segments[i]
+    if (first.kind !== 'activity' || first.status !== 'completed' || first.subagentCallId) { out.push(first); i++; continue }
+    const run: CompletedActivity[] = []
+    const steps: WorkEntry[] = []
+    let j = i
+    while (j < segments.length) {
+      const item = segments[j]
+      if (item.kind === 'thinking' && item.status === 'completed') {
+        steps.push({ ...item, label: 'Thinking' }); j++; continue
+      }
+      if (item.kind !== 'activity' || item.status !== 'completed' || item.subagentCallId) break
+      run.push(item)
+      steps.push(item)
+      j++
+    }
+    const edits = run.filter(isFileEdit)
+    if (edits.length >= 2 || run.length >= 5) {
+      out.push({ kind: 'work_summary', id: `work-${run[0].id}`, activities: run, steps })
+      i = j
+    } else { out.push(...segments.slice(i, j)); i = j }
+  }
+  return out
+}
+
+function WorkSummary({ activities, steps = activities }: { activities: WorkEntry[]; steps?: WorkEntry[] }) {
+  const [open, setOpen] = useState(false)
+  const edits = activities.filter(isFileEdit)
+  const files = [...new Set(edits.map((entry) => entry.label.replace(/^(editing|creating|deleting)\s+/i, '')))]
+  const start = activities.reduce((value, entry) => Math.min(value, entry.startedAt || Infinity), Infinity)
+  const end = activities.reduce((value, entry) => Math.max(value, entry.endedAt || 0), 0)
+  const duration = Number.isFinite(start) && end >= start ? fmtElapsed(start, end) : ''
+  const summary = edits.length >= 2
+    ? `updated ${files.length} file${files.length === 1 ? '' : 's'}`
+    : `completed ${activities.length} steps`
+  return <li className="py-0.5 text-[12px] leading-relaxed" data-testid="work-summary">
+    <button type="button" aria-expanded={open} onClick={() => setOpen((value) => !value)} className="flex w-full items-center gap-2 rounded-md px-1 py-1 text-left text-ink-500 hover:bg-surface-2/70">
+      <span className="text-emerald-600"><Check size={13}/></span><span className="min-w-0 flex-1 truncate">{duration ? `Worked for ${duration} · ` : 'Worked · '}{summary}</span><ChevronRight size={12} className={`shrink-0 text-ink-400 transition-transform ${open ? 'rotate-90' : ''}`} />
+    </button>
+    {edits.length > 0 && <p className="ml-6 truncate text-[11px] text-ink-400">{files.slice(0, 3).join(', ')}{files.length > 3 ? ` +${files.length - 3} more` : ''}</p>}
+    {open && <ul className="ml-5 mt-1 space-y-1 border-l border-surface-3 pl-2">{steps.map((entry) => entry.kind === 'thinking' ? <ThinkingLine key={entry.id} activity={{ ...entry, kind: 'thinking' }} /> : <ActivityLine key={entry.id} label={entry.label} detail={entry.detail} output={entry.output} status={entry.status} startedAt={entry.startedAt} endedAt={entry.endedAt} />)}</ul>}
+  </li>
+}
+
 /** One inline activity line: status mark + label (+ optional detail + elapsed). */
 export function ActivityLine({ label, detail, output, status, startedAt, endedAt, onClick }: {
   label: string
@@ -91,7 +164,7 @@ export function ActivityLine({ label, detail, output, status, startedAt, endedAt
   const elapsed = fmtElapsed(startedAt, endedAt)
   const text = (
     <>
-      <span className="[overflow-wrap:anywhere]">{inspectable ? (open ? '▾ ' : '▸ ') : ''}{label}</span>
+      <span className="flex items-start gap-1.5 [overflow-wrap:anywhere]"><ToolIcon label={label}/><span className="min-w-0 flex-1">{inspectable ? (open ? '▾ ' : '▸ ') : ''}{label}</span></span>
       {detail ? <span title={detail} className="block [overflow-wrap:anywhere] text-[11px] text-ink-500">{detail}</span> : null}
     </>
   )
@@ -240,7 +313,7 @@ export function WorkingLine({ since }: { since?: number }) {
         <span className="mt-0.5 shrink-0 text-ink-400">
           <StatusMark status="active" />
         </span>
-        <span className="min-w-0 flex-1 text-ink-800">Working…</span>
+        <div className="min-w-0 flex-1 text-ink-800"><div>Working…</div><div className="mt-2 flex flex-col gap-1.5" aria-hidden="true"><SkeletonBar className="h-2.5 w-52 max-w-[85%]"/><SkeletonBar className="h-2.5 w-40 max-w-[70%]"/></div></div>
         {elapsed && (
           <span className="shrink-0 tabular-nums text-[10px] text-ink-400" data-testid="working-elapsed">
             {elapsed}
@@ -315,32 +388,34 @@ export function TurnTimeline({
   const ui = useChatUi()
   useTicker(streaming)
   const silent = useSilence(streaming, lastEventAt)
+  const displaySegments = compactCompletedActivityRuns(segments)
 
   // The index of the LAST thinking segment: that row auto-opens (when its text
   // exists), so the newest reasoning — including the live phase — is visible
   // without a click, while earlier phases remain collapsed.
-  const latestThinking = segments.reduce(
+  const latestThinking = displaySegments.reduce(
     (acc, s, i) => (s.kind === 'thinking' ? i : acc),
     -1,
   )
-  const latestActive = segments.reduce(
-    (acc, s, i) => (s.kind !== 'text' && (s.status === 'active' || s.status === 'queued') ? i : acc),
+  const latestActive = displaySegments.reduce(
+    (acc, s, i) => ('status' in s && (s.status === 'active' || s.status === 'queued') ? i : acc),
     -1,
   )
 
   if (segments.length === 0) {
     return streaming ? <WorkingLine since={lastEventAt?.()} /> : null
   }
-  const trailingIsNonText = segments[segments.length - 1]?.kind !== 'text'
+  const trailingIsNonText = displaySegments[displaySegments.length - 1]?.kind !== 'text'
   const showWorking = Boolean(streaming && latestActive === -1 && (silent || trailingIsNonText))
   return (
     <div data-testid="turn-timeline">
-      {segments.map((s, i) => {
+      {displaySegments.map((s, i) => {
+        if (s.kind === 'work_summary') return ui.focusMode ? null : <ul key={s.id} className="my-1"><WorkSummary activities={s.activities} steps={s.steps}/></ul>
         if (s.kind === 'text') {
           return (
             <div
               key={`text-${i}`}
-              className={`md text-ink-700 dark:text-ink-700 [overflow-wrap:anywhere] ${streaming && ui.showTypingIndicator && i === segments.length - 1 ? 'streaming-cursor' : ''}`}
+              className={`md text-ink-700 dark:text-ink-700 [overflow-wrap:anywhere] ${streaming && ui.showTypingIndicator && i === displaySegments.length - 1 ? 'streaming-cursor' : ''}`}
             >
               <Markdown content={s.text} />
             </div>
@@ -413,7 +488,18 @@ export function ActivityTimeline({
   // Flatten groups → entries (groups are only a grouping aid from the reducer).
   const ui = useChatUi()
   const entries = groups.flatMap((g) => g.entries)
-  const work = entries.filter((e) => !HIDDEN_KINDS.has(e.kind) && (!ui.focusMode || !['completed', 'cancelled'].includes(e.status)))
+  const filtered = entries.filter((e) => !HIDDEN_KINDS.has(e.kind) && (!ui.focusMode || !['completed', 'cancelled'].includes(e.status)))
+  const work: (Activity | { kind: 'work_summary'; id: string; activities: Activity[] })[] = []
+  for (let i = 0; i < filtered.length;) {
+    const first = filtered[i]
+    if (!['tool', 'local'].includes(first.kind) || first.status !== 'completed' || first.subagentCallId) { work.push(first); i++; continue }
+    const run: Activity[] = []
+    let j = i
+    while (j < filtered.length && ['tool', 'local'].includes(filtered[j].kind) && filtered[j].status === 'completed' && !filtered[j].subagentCallId) run.push(filtered[j++])
+    const edits = run.filter((entry) => isFileEdit(entry))
+    if (edits.length >= 2 || run.length >= 5) { work.push({ kind: 'work_summary', id: `work-${run[0].id}`, activities: run }); i = j }
+    else { work.push(first); i++ }
+  }
   useTicker(streaming)
   const silent = useSilence(streaming, lastEventAt)
   // Index of the last thinking entry within `work` (for the auto-open rule).
@@ -421,7 +507,7 @@ export function ActivityTimeline({
   let lastActive = -1
   work.forEach((e, i) => {
     if (e.kind === 'thinking') lastThinking = i
-    if (e.status === 'active' || e.status === 'queued') lastActive = i
+    if ('status' in e && (e.status === 'active' || e.status === 'queued')) lastActive = i
   })
 
   if (work.length === 0) {
@@ -435,6 +521,7 @@ export function ActivityTimeline({
     <>
       <ul className="mb-2 space-y-0.5" data-testid="activity-timeline">
         {work.map((e, i) => {
+          if (e.kind === 'work_summary') return <WorkSummary key={e.id} activities={e.activities}/>
           const effectiveStatus: ActivityStatus = e.status
           const effectiveEnd = effectiveStatus === 'completed' ? (e.endedAt ?? e.startedAt) : e.endedAt
           if (e.kind === 'subagent') return <SubagentTaskCard key={e.id} title={e.label} detail={e.detail} output={e.output} status={e.status} startedAt={e.startedAt} endedAt={e.endedAt} onClick={e.subagentCallId && onViewSubagent ? () => onViewSubagent(e.subagentCallId!) : undefined} />

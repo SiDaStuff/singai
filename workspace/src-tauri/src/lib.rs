@@ -182,6 +182,8 @@ pub fn run() {
             commands::run_command,
             commands::read_command,
             commands::write_command_input,
+            commands::write_terminal_text,
+            commands::press_terminal_key,
             commands::stop_command,
             commands::close_command_sessions,
             commands::check_command,

@@ -29,7 +29,7 @@ export interface DroppedFile {
 
 /** The agent permission mode (Codex-style): Plan is audit-only, Ask approves
  *  every action, Auto runs safe commands + file edits and verifies commands
- *  through the safety checker, Yolo auto-runs everything except destructive. */
+ *  through the safety checker, Yolo skips command checks and approvals. */
 export type AgentMode = 'plan' | 'ask' | 'auto' | 'yolo'
 
 export interface CommandResult {
@@ -160,6 +160,14 @@ export const workspaceApi = {
   async writeCommandInput(mode: AgentMode, owner: string, sessionId: string, input: string, approved = false, cursor = 0, waitMs = 1000): Promise<CommandGate> {
     const { invoke } = await import('@tauri-apps/api/core')
     return invoke('write_command_input', { mode, owner, sessionId, input, approved, cursor, waitMs })
+  },
+  async writeTerminalText(mode: AgentMode, owner: string, sessionId: string, text: string, approved = false, cursor = 0, waitMs = 1000): Promise<CommandGate> {
+    const { invoke } = await import('@tauri-apps/api/core')
+    return invoke('write_terminal_text', { mode, owner, sessionId, text, approved, cursor, waitMs })
+  },
+  async pressTerminalKey(mode: AgentMode, owner: string, sessionId: string, key: string, approved = false, cursor = 0, waitMs = 1000): Promise<CommandGate> {
+    const { invoke } = await import('@tauri-apps/api/core')
+    return invoke('press_terminal_key', { mode, owner, sessionId, key, approved, cursor, waitMs })
   },
   async stopCommand(owner: string, sessionId: string, cursor = 0): Promise<CommandSession> {
     const { invoke } = await import('@tauri-apps/api/core')

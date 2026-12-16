@@ -66,9 +66,8 @@ jobs:
             target: aarch64-unknown-linux-gnu
             bundles: deb,appimage
           # --- macOS (both Apple Silicon and Intel; native mac runners) ---
-          # Unsigned builds: users must right-click → Open on first launch (or
-          # `xattr -cr /Applications/Workspace.app`) unless the release adds
-          # Apple Developer ID signing + notarization secrets.
+          # CI artifacts use an ad-hoc signature. Published releases require
+          # Developer ID signing and Apple notarization below.
           - platform: macos-arm64
             runner: macos-15
             target: aarch64-apple-darwin
@@ -214,12 +213,57 @@ jobs:
         if: runner.os == 'Linux'
         run: npm run tauri -- build --ci --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} --config tauri.override.json
 
+      - name: Require notarization credentials for published macOS releases
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch || "$GITHUB_REF" == refs/tags/v* ]]; then
+            for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+              if [[ -z "${!name}" ]]; then echo "::error::Mac release is blocked: configure the $name repository secret for Developer ID signing and notarization."; exit 1; fi
+            done
+          elif [[ -z "$APPLE_CERTIFICATE" ]]; then
+            echo "::warning::No Apple Developer certificate; this CI build uses ad-hoc signing and may require manual approval in macOS Privacy & Security."
+          fi
+
       - name: Build production installers (macOS)
-        if: runner.os == 'MacOS'
-        run: npm run tauri -- build --ci --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} --config tauri.override.json
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          # An empty environment variable still overrides Tauri's config. Drop
+          # missing secrets so unsigned CI uses the configured ad-hoc identity
+          # instead of trying to import an empty certificate.
+          for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+            if [[ -z "${!name}" ]]; then unset "$name"; fi
+          done
+          npm run tauri -- build --ci --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} --config tauri.override.json
+
+      - name: Verify macOS signature and release notarization
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          APP="src-tauri/target/${{ matrix.target }}/release/bundle/macos/Workspace.app"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch || "$GITHUB_REF" == refs/tags/v* ]]; then
+            xcrun stapler validate "$APP"
+            spctl --assess --type execute --verbose=2 "$APP"
+          fi
 
       - name: Collect versioned macOS installers
-        if: runner.os == 'MacOS'
+        if: runner.os == 'macOS'
         shell: bash
         run: |
           mkdir -p "${{ runner.temp }}/dist"
@@ -333,7 +377,7 @@ jobs:
           compression-level: 0
 
       - name: Upload macOS installers
-        if: runner.os == 'MacOS'
+        if: runner.os == 'macOS'
         uses: actions/upload-artifact@v4
         with:
           name: workspace-${{ matrix.platform }}-installers

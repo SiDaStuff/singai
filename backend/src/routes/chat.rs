@@ -380,9 +380,9 @@ fn decode_attachments(
     Ok(out)
 }
 
-/// Map a user-facing thinking level to the provider reasoning effort to send.
-///  * low/medium/high → passed through as the effort param.
-///  * ultra → "high" effort PLUS the generator's self-check/refine loop.
+/// Normalize the user-facing effort level while preserving `ultra` as the
+/// workflow marker. The stream maps that marker to provider `max` and can fall
+/// back to `xhigh`, then `high`, only when the provider rejects the effort value.
 fn thinking_effort(level: Option<&str>) -> Option<String> {
     Some(match level.unwrap_or("medium") {
         "low" => "low".to_string(),
@@ -1083,6 +1083,7 @@ async fn stream_chat(
 
     let req = GenerateRequest {
         conversation_id,
+        workspace_agent_mode: None,
         model: internal_model,
         requested_model: body.model.clone(),
         auto_routed,
@@ -1165,6 +1166,9 @@ struct ContextMsg {
 
 #[derive(Deserialize)]
 struct InferChatReq {
+    /// Client-selected local command policy. Does not grant server capabilities.
+    #[serde(default)]
+    workspace_agent_mode: Option<crate::chat::stream::WorkspaceAgentMode>,
     conversation_id: String,
     model: String,
     content: String,
@@ -1346,6 +1350,7 @@ async fn infer_chat(
 
     let req = GenerateRequest {
         conversation_id: stateless_cid,
+        workspace_agent_mode: body.workspace_agent_mode,
         model: internal_model,
         requested_model: body.model.clone(),
         auto_routed,
@@ -1444,9 +1449,18 @@ async fn check_guest_inference_limit(db: &sqlx::SqlitePool, user_id: i64) -> Res
 
 #[cfg(test)]
 mod guest_limit_tests {
-    use super::check_guest_inference_limit;
+    use super::{check_guest_inference_limit, thinking_effort};
     use crate::{auth, config::Config, database};
     use std::sync::Arc;
+
+    #[test]
+    fn user_effort_levels_keep_ultra_as_workflow_marker() {
+        assert_eq!(thinking_effort(Some("low")).as_deref(), Some("low"));
+        assert_eq!(thinking_effort(Some("medium")).as_deref(), Some("medium"));
+        assert_eq!(thinking_effort(Some("high")).as_deref(), Some("high"));
+        assert_eq!(thinking_effort(Some("ultra")).as_deref(), Some("ultra"));
+        assert_eq!(thinking_effort(Some("xhigh")).as_deref(), Some("medium"));
+    }
 
     #[tokio::test]
     async fn anonymous_inference_is_limited_per_guest_session() {

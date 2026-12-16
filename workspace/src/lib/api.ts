@@ -1129,7 +1129,7 @@ export function inferChat(
   context: ContextMsg[],
   onEvent: (u: StreamUpdate) => void,
   onError: (e: Error) => void,
-  opts?: { thinking_level?: string; auto_variant?: string; attachments?: AttachmentInput[]; tools_enabled?: boolean; max_output_tokens?: number; omit_platform?: boolean },
+  opts?: { thinking_level?: string; auto_variant?: string; attachments?: AttachmentInput[]; tools_enabled?: boolean; max_output_tokens?: number; omit_platform?: boolean; workspace_agent_mode?: 'plan' | 'ask' | 'auto' | 'yolo' },
 ): () => void {
   // The endpoint appends `content`. Older context builders include it last too.
   // Remove only that exact trailing copy, never a similar earlier user message.
@@ -1145,6 +1145,7 @@ export function inferChat(
       context: prior,
       tools_enabled: opts?.tools_enabled,
       max_output_tokens: opts?.max_output_tokens,
+      workspace_agent_mode: opts?.workspace_agent_mode,
       attachments: opts?.attachments?.length ? opts.attachments : undefined,
       platform: opts?.omit_platform ? undefined : clientPlatform(),
     },

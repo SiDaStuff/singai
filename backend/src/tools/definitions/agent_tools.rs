@@ -1,6 +1,6 @@
 //! Desktop write/exec agent tools (Workspace / Tauri).
 //!
-//! These four tools execute client-side inside the Tauri desktop shell and are
+//! Project and terminal tools execute client-side inside the Tauri desktop shell and are
 //! gated there by the agent permission mode (Plan/Ask/Auto/Yolo) plus the Rust
 //! command safety checker. They are intercepted by `LOCAL_DATA_TOOLS` in
 //! `chat/stream.rs` and offered only on stateless turns carrying the desktop
@@ -17,8 +17,12 @@ pub const DESKTOP_AGENT_TOOLS: &[&str] = &[
     "edit_file",
     "delete_file",
     "run_command",
+    "start_terminal",
+    "ssh_connect",
     "read_command",
     "write_command_input",
+    "write_terminal_text",
+    "press_terminal_key",
     "stop_command",
     "make_dir",
 ];
@@ -84,7 +88,7 @@ pub fn register(reg: &mut ToolRegistry) {
         id: "run_command",
         display_name: "Run command",
         description:
-            "Run one shell command inside the opened desktop project (PowerShell on Windows, bash elsewhere), headless (no console window). The command ALWAYS runs under a hard wall-clock timeout and is auto-killed if it outlives it. Set `timeout_secs` to bound long-running builds (default 180s, max 3600s); set it large enough that a real build/test finishes but small enough that a hung command is killed promptly. Governed by the user's permission mode: in Ask mode every command asks first; in Auto mode a safety reviewer decides (safe build/test/status commands run automatically, risky ones ask, DANGEROUS ones are blocked). Prefer safe, read-only commands. Before running a build or test, inspect the project manifests and run from the correct package directory: this tool starts in the opened project root, not the directory of a previously read file. Use an explicit cd / Set-Location or the package manager's directory flag for nested packages. A failed command returns ok=false, exit_code, stdout and stderr; inspect those fields, correct recoverable directory/syntax/dependency/test problems, and continue the requested work rather than treating one failed attempt as completion. Use background=true only for an intentional long-running server or watcher; it does not verify a build or test.",
+            "Run one shell command inside the opened desktop project (PowerShell on Windows, bash elsewhere), headless (no console window). The command ALWAYS runs under a hard wall-clock timeout and is auto-killed if it outlives it. Set `timeout_secs` to bound long-running builds (default 180s, max 3600s). Ask mode requests approval; Auto mode uses command safety review and the native gate; YOLO mode skips command review, classification, and approval prompts, and runs directly with the user's OS permissions, including sudo when available. Plan mode never runs commands. Before a build or test, inspect project manifests and run from the correct package directory; this starts in the opened project root. A failed command returns ok=false, exit_code, stdout and stderr; inspect those fields and continue recoverable work. Use background=true only for an intentional long-running server or watcher.",
         params: vec![
             params::string("command", "the shell command to run inside the project root", true),
             params::string("shell", "informational hint: powershell | bash | cmd | auto (the platform default is used)", false),
@@ -92,6 +96,99 @@ pub fn register(reg: &mut ToolRegistry) {
             params::boolean("background", "run detached in the background and return immediately (for long dev servers / watchers); the result is delivered separately", false),
         ],
         timeout: std::time::Duration::from_secs(3700),
+        run: local_only_run,
+    });
+
+    reg.register(ToolExecution {
+        id: "start_terminal",
+        display_name: "Start interactive terminal",
+        description: "Start a bounded interactive PTY inside the opened Workspace project. Pass a command such as python -i, bash, or another process that reads from a terminal. The result returns session_id and initial output. Use read_command to fetch output, write_command_input to submit one shell line, write_terminal_text to type text without submitting it, press_terminal_key for supported keys, and stop_command when finished. Each input is permission-gated independently. For SSH, use ssh_connect so host and username are validated and the user's OpenSSH keys/agent are used. Never send passwords, private keys, or passphrases.",
+        params: vec![
+            params::string("command", "command to launch inside the interactive terminal", true),
+            params::integer("timeout_secs", "maximum session lifetime (default 1800, max 3600)", false, 1800),
+        ],
+        timeout: std::time::Duration::from_secs(3700),
+        run: local_only_run,
+    });
+
+    reg.register(ToolExecution {
+        id: "ssh_connect",
+        display_name: "Connect over SSH",
+        description: "Open an interactive SSH terminal to a host using the user's existing OpenSSH configuration, keys, and ssh-agent, with strict known-host checking. Provide a DNS hostname or IPv4 address, username, and optional port. Input follows the selected mode; YOLO connects and sends terminal input without command checks or approval prompts. Do not pass passwords, key contents, or passphrases. If the host key is unknown, stop and ask the user to verify and add it through their normal SSH setup. If the server asks for a password or key passphrase, stop and ask the user to configure key-based access or ssh-agent. After connecting, use read_command, write_command_input, write_terminal_text, and press_terminal_key to interact; stop_command closes the connection.",
+        params: vec![
+            params::string("host", "SSH host name or IPv4 address (no ssh options or shell syntax)", true),
+            params::string("username", "remote SSH username", true),
+            params::integer("port", "SSH port (default 22)", false, 22),
+            params::integer("timeout_secs", "maximum session lifetime in seconds (default 1800, max 3600)", false, 1800),
+        ],
+        timeout: std::time::Duration::from_secs(3700),
+        run: local_only_run,
+    });
+
+    reg.register(ToolExecution {
+        id: "read_command",
+        display_name: "Read terminal output",
+        description: "Read new output from an interactive PTY session. Pass the session_id returned by start_terminal or ssh_connect and the latest cursor. This does not send input.",
+        params: vec![
+            params::string("session_id", "opaque terminal session id", true),
+            params::integer("cursor", "last output cursor returned by this session (default 0)", false, 0),
+            params::integer("wait_ms", "wait for new output up to 10 seconds (default 1000)", false, 1000),
+        ],
+        timeout: std::time::Duration::from_secs(15),
+        run: local_only_run,
+    });
+
+    reg.register(ToolExecution {
+        id: "write_command_input",
+        display_name: "Submit terminal line",
+        description: "Type one plain-text line into a PTY session and press Enter. Use this for shell commands or simple prompts; input follows the selected mode; YOLO sends it directly without command checks or approval prompts. Do not send passwords, passphrases, or secret values.",
+        params: vec![
+            params::string("session_id", "opaque terminal session id", true),
+            params::string("input", "one line of terminal input, without newline or control characters", true),
+            params::integer("cursor", "latest output cursor (default 0)", false, 0),
+            params::integer("wait_ms", "wait for output after input, up to 10 seconds (default 1000)", false, 1000),
+        ],
+        timeout: std::time::Duration::from_secs(15),
+        run: local_only_run,
+    });
+
+    reg.register(ToolExecution {
+        id: "write_terminal_text",
+        display_name: "Type terminal text",
+        description: "Type plain text into the active program in a PTY, up to 16 KB. Line breaks and tabs are transmitted literally: in a full-screen editor they create text; at a shell prompt they may submit commands. Use this only after confirming that an editor or intended prompt is active. Input follows the selected mode and is visible to the assistant service. Never send credentials or passwords.",
+        params: vec![
+            params::string("session_id", "opaque terminal session id", true),
+            params::string("text", "plain text to type, up to 16 KB; may contain line breaks or tabs but no terminal control sequences", true),
+            params::integer("cursor", "latest output cursor (default 0)", false, 0),
+            params::integer("wait_ms", "wait for output after typing, up to 10 seconds (default 1000)", false, 1000),
+        ],
+        timeout: std::time::Duration::from_secs(15),
+        run: local_only_run,
+    });
+
+    reg.register(ToolExecution {
+        id: "press_terminal_key",
+        display_name: "Press terminal key",
+        description: "Send one supported terminal key to a PTY session. Supported keys: enter, tab, escape, backspace, ctrl-c, ctrl-d, ctrl-o, ctrl-x, up, down, left, right. Key presses follow the selected mode; YOLO sends them directly without command checks or approval prompts. Use ctrl-o then enter then ctrl-x to save and exit nano.",
+        params: vec![
+            params::string("session_id", "opaque terminal session id", true),
+            params::string("key", "one supported key name: enter, tab, escape, backspace, ctrl-c, ctrl-d, ctrl-o, ctrl-x, up, down, left, right", true),
+            params::integer("cursor", "latest output cursor (default 0)", false, 0),
+            params::integer("wait_ms", "wait for output after the key, up to 10 seconds (default 1000)", false, 1000),
+        ],
+        timeout: std::time::Duration::from_secs(15),
+        run: local_only_run,
+    });
+
+    reg.register(ToolExecution {
+        id: "stop_command",
+        display_name: "Stop terminal session",
+        description: "Stop a PTY session started by this account and conversation. This closes the process tree, including an active SSH connection.",
+        params: vec![
+            params::string("session_id", "opaque terminal session id", true),
+            params::integer("cursor", "latest output cursor (default 0)", false, 0),
+        ],
+        timeout: std::time::Duration::from_secs(15),
         run: local_only_run,
     });
 }

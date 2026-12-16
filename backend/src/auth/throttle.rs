@@ -63,7 +63,13 @@ impl LoginThrottle {
     pub fn record_failure(&self, key: &str) -> bool {
         let mut map = self.entries.lock().unwrap();
         let now = Instant::now();
-        prune(&mut map, now);
+        // Keep the normal insert path constant-time. Scanning the full map on
+        // every failed login makes a spray of distinct identities quadratic.
+        // Once the hard cap is reached, prune expired entries before deciding
+        // whether an eviction is needed.
+        if map.len() >= MAX_KEYS {
+            prune(&mut map, now);
+        }
 
         // Defensive cap: if we are at the key limit, evict the oldest entry before
         // inserting a new one so memory stays bounded under a spray of identities.

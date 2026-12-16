@@ -10,7 +10,7 @@
 //
 // It renders NOTHING when there is neither a task plan nor any artifact, so an
 // ordinary conversation stays clean.
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useChatUi } from '../lib/chatUi'
 import {
   ChevronDown,
@@ -22,6 +22,7 @@ import {
   FolderOpen,
   ListChecks,
   Pencil,
+  ExternalLink,
   Trash2,
   Download,
 } from 'lucide-react'
@@ -95,6 +96,12 @@ export function WorkspacePanel({
   const [tab, setTab] = useState<WorkspaceTab>(
     defaultTab ?? (hasTasks ? 'tasks' : 'artifacts'),
   )
+  const [docked, setDocked] = useState(false)
+  useEffect(() => {
+    const undock = () => setDocked(false)
+    window.addEventListener('sing:undock-workspace-panel', undock)
+    return () => window.removeEventListener('sing:undock-workspace-panel', undock)
+  }, [])
 
   const summary = useMemo(() => {
     const parts: string[] = []
@@ -121,11 +128,12 @@ export function WorkspacePanel({
 
   return (
     <section
-      className="shrink-0 border-t border-surface-2 bg-surface-0/95 backdrop-blur-sm"
+      className={`shrink-0 border-t border-surface-2 bg-surface-0/95 backdrop-blur-sm ${docked ? 'fixed right-2 top-2 z-40 bottom-[9.5rem] overflow-auto rounded-xl border shadow-2xl' : ''}`}
       aria-label="Workspace"
       data-testid="workspace-panel"
+      style={docked ? { resize: 'horizontal', minWidth: '18rem', maxWidth: 'min(80vw, 52rem)', width: 'min(28rem, 80vw)' } : undefined}
     >
-      <div className="mx-auto w-full max-w-3xl px-3 py-2 lg:px-4">
+      <div className={`mx-auto flex h-full w-full flex-col px-3 py-2 lg:px-4 ${docked ? 'max-w-none' : 'max-w-3xl'}`}>
         {/* Header: quiet summary + expand/collapse. */}
         <div className="flex items-center gap-2">
           <button
@@ -141,6 +149,9 @@ export function WorkspacePanel({
               size={14}
               className={`ml-auto shrink-0 text-ink-400 transition-transform ${expanded ? 'rotate-180' : ''}`}
             />
+          </button>
+          <button type="button" onClick={() => { if (!docked) window.dispatchEvent(new Event('sing:undock-review-panel')); setDocked((value) => !value) }} aria-label={docked ? 'Dock workspace below chat' : 'Open workspace side panel'} title={docked ? 'Dock below chat' : 'Open side panel'} className="rounded-md p-1.5 text-ink-400 hover:bg-surface-2 hover:text-ink-700" data-testid="workspace-dock-toggle">
+            <ExternalLink size={14} />
           </button>
         </div>
 
@@ -185,7 +196,7 @@ export function WorkspacePanel({
               </div>
             )}
 
-            <div className="mt-2 max-h-[30dvh] overflow-y-auto overscroll-contain">
+            <div className={`mt-2 min-h-0 flex-1 overflow-y-auto overscroll-contain ${docked ? '' : 'max-h-[30dvh]'}`}>
               {showTasks && plan && (
                 <TaskPanel
                   plan={plan}

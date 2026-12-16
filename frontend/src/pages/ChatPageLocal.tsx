@@ -4,6 +4,7 @@ import { metaApi, ApiError, inferChat, transcribeAudio, feedbackApi, postToolRes
 import { Composer, type PendingAttachment } from '../components/Composer'
 import { MessageBubble } from '../components/MessageBubble'
 import { Sidebar } from '../components/Sidebar'
+import { CommandPalette } from '../components/CommandPalette'
 import { SettingsModal } from '../components/SettingsModal'
 import { ImageLightbox } from '../components/ImageLightbox'
 import { SingAIMark } from '../components/SingAILogo'
@@ -148,6 +149,12 @@ export function ChatPageLocal() {
   const confirm = useConfirm()
   const accountId = String(user?.id ?? 'guest')
   const [sidebarOpen, setSidebarOpen] = useState(false)
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false)
+  useEffect(() => {
+    const openPalette = () => setCommandPaletteOpen(true)
+    window.addEventListener('sing:open-command-palette', openPalette)
+    return () => window.removeEventListener('sing:open-command-palette', openPalette)
+  }, [])
   const [conversations, setConversations] = useState<LocalConversation[]>([])
   const [activeId, setActiveId] = useState<string | null>(() => {
     try {
@@ -2685,6 +2692,15 @@ export function ChatPageLocal() {
           }
         />
 
+        <CommandPalette
+          open={commandPaletteOpen}
+          conversations={conversations}
+          onClose={() => setCommandPaletteOpen(false)}
+          onSelect={(id) => { setDraftPrompt(''); setActiveId(String(id)); setContinuityId(String(id)) }}
+          onNew={() => { setDraftPrompt(''); void newConversation() }}
+          onSettings={() => setShowSettings(true)}
+          onToggleFocus={() => setChatUi({ focusMode: !chatUi.focusMode })}
+        />
         {showSettings && (
           <SettingsModal
             onClose={() => setShowSettings(false)}

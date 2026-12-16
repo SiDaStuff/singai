@@ -4,6 +4,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from 'react'
@@ -58,8 +59,14 @@ function writeCachedUser(u: User | null): void {
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(() => readCachedUser())
   const [loading, setLoading] = useState<boolean>(() => readCachedUser() === null)
+  const currentUser = useRef<User | null>(readCachedUser())
 
   const commitUser = useCallback((u: User | null) => {
+    const previous = currentUser.current
+    if (previous && (!u || previous.id !== u.id) && typeof window !== 'undefined') {
+      window.dispatchEvent(new Event('singai:auth-owner-changed'))
+    }
+    currentUser.current = u
     writeCachedUser(u)
     setUser(u)
   }, [])

@@ -107,6 +107,25 @@ describe('workspace edit review, command response viewer, and thinking defaults'
     expect(reviewSpy).toHaveBeenCalledWith(sampleChange.run_id, 'revert', ['edit-1'])
   })
 
+  it('keeps file diffs and revert controls available inside compacted local-tool work', async () => {
+    const user = userEvent.setup()
+    const change = { ...sampleChange }
+    vi.spyOn(workspaceApi, 'listChanges').mockImplementation(async () => [{ ...change }])
+    const reviewSpy = vi.spyOn(workspaceApi, 'reviewEdits').mockImplementation(async (_run, action) => {
+      change.status = action === 'keep' ? 'kept' : 'reverted'
+    })
+    render(<ThemeProvider><ActivityTimeline groups={[{ label: 'Local tools', done: true, entries: [
+      { id: 'one', kind: 'local', label: 'Editing src/holdings.ts', changeId: 'edit-1', status: 'completed' },
+      { id: 'two', kind: 'local', label: 'Creating src/helper.ts', output: 'Created helper', status: 'completed' },
+    ] }]} /></ThemeProvider>)
+    expect(screen.getByTestId('work-summary')).toHaveTextContent('updated 2 files')
+    await user.click(screen.getByRole('button', { name: /Worked/ }))
+    await user.click(screen.getByRole('button', { name: /Editing src[/]holdings[.]ts/ }))
+    await waitFor(() => expect(screen.getByLabelText('Changes in src/holdings.ts')).toBeInTheDocument())
+    await user.click(screen.getByRole('button', { name: 'Revert edit' }))
+    expect(reviewSpy).toHaveBeenCalledWith(sampleChange.run_id, 'revert', ['edit-1'])
+  })
+
   it('renders the status bar with total lines changed for the chat run and supports Keep all and Revert all', async () => {
     const user = userEvent.setup()
     const list: FileChange[] = [
@@ -148,7 +167,7 @@ describe('workspace edit review, command response viewer, and thinking defaults'
       request_id: 'command-result', tool_id: 'run_command',
       args: { command: 'npm test', timeout_secs: 30 },
     })
-    expect(run).toHaveBeenCalledWith('auto', 'npm test', false, 30, false)
+    expect(run).toHaveBeenCalledWith('auto', 'npm test', false, 30, false, undefined)
     expect(result).toMatchObject({ ok: false, exit_code: 1, stdout: 'one test failed', stderr: 'missing package.json' })
   })
 

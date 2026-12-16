@@ -24,6 +24,33 @@ fn toolctx(db: &sqlx::SqlitePool, user_id: i64) -> ToolContext {
     ToolContext::new(db.clone(), Arc::new(cfg), user_id, 0)
 }
 
+#[test]
+fn workspace_terminal_tools_are_registered_and_client_routed() {
+    let registry = build_registry();
+    for id in crate::tools::definitions::agent_tools::DESKTOP_AGENT_TOOLS {
+        assert!(registry.schema(id).is_some(), "missing schema for {id}");
+        assert!(
+            crate::chat::stream::LOCAL_DATA_TOOLS.contains(id),
+            "{id} must route through the local Workspace bridge"
+        );
+    }
+    for id in [
+        "start_terminal",
+        "ssh_connect",
+        "read_command",
+        "write_command_input",
+        "write_terminal_text",
+        "press_terminal_key",
+        "stop_command",
+    ] {
+        assert!(
+            registry.schema(id).is_some(),
+            "missing terminal schema for {id}"
+        );
+        assert!(crate::chat::stream::LOCAL_DATA_TOOLS.contains(&id));
+    }
+}
+
 /// Validate args then run a tool; returns the result. Fails the test if validation
 /// rejects the representative args (the tool should accept them).
 async fn run(

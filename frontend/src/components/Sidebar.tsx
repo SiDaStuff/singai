@@ -93,13 +93,7 @@ export function Sidebar({
       if (document.querySelector('[aria-modal="true"]')) return
       event.preventDefault()
       setMenuOpen(false)
-      if (window.innerWidth < 1024 && !open) {
-        focusSearch.current = true
-        onOpen?.()
-      } else {
-        searchRef.current?.focus()
-        searchRef.current?.select()
-      }
+      window.dispatchEvent(new CustomEvent('sing:open-command-palette'))
     }
     window.addEventListener('keydown', shortcut)
     return () => window.removeEventListener('keydown', shortcut)

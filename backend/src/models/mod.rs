@@ -484,6 +484,14 @@ mod tests {
         .await
         .unwrap();
 
+        // Model defaults no longer imply access. Grant this fixture explicitly
+        // so this test exercises identifier parsing with the current access policy.
+        sqlx::query("INSERT INTO user_model_access (user_id, model_id) SELECT ?, id FROM models WHERE provider = 'groq' AND model_identifier = 'openai/gptoss'")
+            .bind(uid)
+            .execute(&db)
+            .await
+            .unwrap();
+
         // Resolved via the display name (what the frontend selector sends).
         let (internal, m) = resolve_user_model(&db, uid, "GPT-OSS").await.unwrap();
         assert_eq!(internal, "groq/openai/gptoss");

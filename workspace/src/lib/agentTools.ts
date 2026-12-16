@@ -8,7 +8,7 @@
 // `run_command`), which enforce the workspace scope, the .env/credential
 // refusal policy, and (for commands) the Rust-side safety checker.
 
-import { workspaceApi, type AgentMode, type CommandGate } from './workspaceBridge'
+import { workspaceApi, type AgentMode, type CommandGate, type CommandSession } from './workspaceBridge'
 import { getAgentMode } from './agentMode'
 import { beginEditRun, changeSummary, recordCommandRun, type CommandRunRecord } from './editReview'
 import { postToolResult, setLocalToolHandler, getLocalToolHandler } from './api'
@@ -19,6 +19,13 @@ export const AGENT_TOOLS = [
   'edit_file',
   'delete_file',
   'run_command',
+  'start_terminal',
+  'ssh_connect',
+  'read_command',
+  'write_command_input',
+  'write_terminal_text',
+  'press_terminal_key',
+  'stop_command',
   'make_dir',
 ] as const
 
@@ -32,10 +39,17 @@ export function isAgentTool(toolId: string): toolId is AgentToolId {
 let activityListener: ((activity: string) => void) | null = null
 let settleListener: ((label: string) => void) | null = null
 let currentRunId: string | null = null
+let currentTerminalOwner: string | null = null
+if (typeof window !== 'undefined') {
+  window.addEventListener('singai:auth-owner-changed', () => {
+    void workspaceApi.closeCommandSessions().catch(() => undefined)
+  })
+}
 let resultListener: ((result: { run_id: string; tool_call_id?: string; tool_id: string; args: Record<string, unknown>; result: Record<string, unknown> }) => void) | null = null
 export function setAgentResultListener(fn: typeof resultListener): void { resultListener = fn }
 export function beginAgentRun(accountId: string, conversationId: string): string {
   currentRunId = beginEditRun(accountId, conversationId)
+  currentTerminalOwner = accountId + ':' + conversationId
   return currentRunId
 }
 function emitResult(toolId: string, args: Record<string, unknown>, result: Record<string, unknown>, toolCallId?: string): void {
@@ -94,6 +108,13 @@ function toolLabel(toolId: string, args: Record<string, unknown>): string {
     case 'delete_file': return `Deleting ${String(args['path'] ?? 'path')}`
     case 'make_dir': return `Creating folder ${String(args['path'] ?? '')}`
     case 'run_command': return `Running: ${String(args['command'] ?? '').slice(0, 60)}`
+    case 'start_terminal': return `Opening terminal: ${String(args['command'] ?? '').slice(0, 50)}`
+    case 'ssh_connect': return `Connecting to ${String(args['username'] ?? '')}@${String(args['host'] ?? '')} over SSH`
+    case 'read_command': return 'Reading terminal output'
+    case 'write_command_input': return 'Typing a command in terminal'
+    case 'write_terminal_text': return 'Typing text in terminal'
+    case 'press_terminal_key': return `Pressing ${String(args['key'] ?? 'a key')} in terminal`
+    case 'stop_command': return 'Stopping terminal session'
     default: return 'Working on project'
   }
 }
@@ -102,6 +123,39 @@ function toolLabel(toolId: string, args: Record<string, unknown>): string {
 function editsAutoApproved(): boolean {
   const mode = getAgentMode()
   return mode === 'auto' || mode === 'yolo'
+}
+
+function sessionToResult(session: CommandSession): Record<string, unknown> {
+  return {
+    ok: session.running || session.exit_code === 0 || session.reason === 'Stopped by request',
+    interactive: true,
+    session_id: session.session_id,
+    pid: session.pid,
+    running: session.running,
+    exit_code: session.exit_code,
+    output: session.output
+      .replace(/\x1B(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1B\\))/g, '')
+      .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, ''),
+    cursor: session.cursor,
+    output_truncated: session.output_truncated,
+    timed_out: session.timed_out,
+    reason: session.reason,
+    risk: session.risk,
+    required_approval: session.required_approval,
+  }
+}
+
+async function runApprovedTerminalAction(
+  title: string,
+  run: (approved: boolean) => Promise<CommandGate>,
+): Promise<Record<string, unknown>> {
+  let gate = await run(false)
+  if (gate.kind === 'needsApproval') {
+    const approved = await requestApproval('command', title, 'risk: ' + gate.risk)
+    if (!approved) return { ok: false, error: 'the user declined terminal input', command: title, risk: gate.risk }
+    gate = await run(true)
+  }
+  return gateToResult(gate)
 }
 
 /** Render one CommandGate into the tool-result shape the model sees. */
@@ -121,20 +175,7 @@ function gateToResult(gate: CommandGate): Record<string, unknown> {
     return { ok: false, needs_approval: true, risk: gate.risk, command: gate.command, error: 'the command requires user approval and was not run' }
   }
   if (gate.kind === 'session') {
-    return {
-      ok: gate.running || gate.exit_code === 0,
-      interactive: true,
-      session_id: gate.session_id,
-      pid: gate.pid,
-      running: gate.running,
-      exit_code: gate.exit_code,
-      output: gate.output,
-      cursor: gate.cursor,
-      output_truncated: gate.output_truncated,
-      timed_out: gate.timed_out,
-      risk: gate.risk,
-      required_approval: gate.required_approval,
-    }
+    return sessionToResult(gate)
   }
   return {
     ok: gate.ok,
@@ -152,11 +193,17 @@ async function runAgentTool(
 ): Promise<Record<string, unknown>> {
   const mode: AgentMode = getAgentMode()
   const label = toolLabel(toolId, args)
-  const required = toolId === 'create_file' ? ['path', 'content'] : toolId === 'edit_file' ? ['path', 'search', 'replace'] : toolId === 'delete_file' ? ['path'] : toolId === 'make_dir' ? ['path'] : ['command']
-  const invalid = required.filter((key) => typeof args[key] !== 'string' || (key !== 'content' && key !== 'replace' && !(args[key] as string).trim()))
+  const required: Record<AgentToolId, string[]> = {
+    create_file: ['path', 'content'], edit_file: ['path', 'search', 'replace'], delete_file: ['path'],
+    run_command: ['command'], start_terminal: ['command'], ssh_connect: ['host', 'username'], read_command: ['session_id'],
+    write_command_input: ['session_id', 'input'], write_terminal_text: ['session_id', 'text'],
+    press_terminal_key: ['session_id', 'key'], stop_command: ['session_id'], make_dir: ['path'],
+  }
+  const invalid = required[toolId].filter((key) => typeof args[key] !== 'string' || !(args[key] as string).trim())
   if (invalid.length) return { ok: false, error: `Invalid ${toolId} arguments: ${invalid.join(', ')} must be supplied as strings. Retry with the complete declared JSON arguments; no action was taken.` }
   if (getAgentMode() === 'plan') return { ok: false, error: 'Plan mode is read-only; no action was taken.' }
   if (toolId !== 'run_command' && toolId !== 'make_dir' && !currentRunId) return { ok: false, error: 'No active edit-review run; no file was changed.' }
+  if (toolId !== 'run_command' && toolId !== 'make_dir' && !currentTerminalOwner) return { ok: false, error: 'No active terminal owner; no command was run.' }
   const reviewRun = currentRunId!
   notify(label)
   try {
@@ -221,6 +268,10 @@ async function runAgentTool(
         // build isn't killed early but a hung command can't run forever.
         const timeoutSecs = typeof args['timeout_secs'] === 'number' ? args['timeout_secs'] as number : undefined
         const background = args['background'] === true
+        const interactive = args['interactive'] === true
+        if (interactive && !currentTerminalOwner) return { ok: false, error: 'No active conversation is available to own this terminal session.' }
+        if (interactive && background) return { ok: false, error: 'Interactive terminals cannot run in the background.' }
+        const session = interactive ? { owner: currentTerminalOwner!, interactive: true, waitMs: 1000 } : undefined
         const startedAt = Date.now()
         const recordRun = (record: Omit<CommandRunRecord, 'id' | 'command' | 'startedAt' | 'endedAt'>) => recordCommandRun({
           id: `${currentRunId ?? ''}:${startedAt}`,
@@ -229,7 +280,7 @@ async function runAgentTool(
           endedAt: Date.now(),
           ...record,
         })
-        let gate = await workspaceApi.runCommand(mode, command, false, timeoutSecs, background)
+        let gate = await workspaceApi.runCommand(mode, command, false, timeoutSecs, background, session)
         if (gate.kind === 'needsApproval') {
           const approved = await requestApproval(
             'command',
@@ -241,7 +292,7 @@ async function runAgentTool(
             recordRun({ ok: false, outcome: 'declined', risk: gate.risk, error: declined.error })
             return declined
           }
-          gate = await workspaceApi.runCommand(mode, command, true, timeoutSecs, background)
+          gate = await workspaceApi.runCommand(mode, command, true, timeoutSecs, background, session)
         }
         const commandResult = gateToResult(gate)
         const outcome = gate.kind === 'ran'
@@ -259,6 +310,76 @@ async function runAgentTool(
           background_pid: typeof commandResult.pid === 'number' ? commandResult.pid : undefined,
         })
         return { ...commandResult, command, mutating: true, change_tracking: 'shell-created file changes are not tracked or revertible in this review panel; inspect the project diff before keeping changes' }
+      }
+      case 'start_terminal': {
+        const command = String(args['command'] ?? '').trim()
+        if (!command) return { ok: false, error: 'missing terminal command' }
+        if (!currentTerminalOwner) return { ok: false, error: 'No active conversation is available to own this terminal session.' }
+        const timeoutSecs = typeof args['timeout_secs'] === 'number' ? Math.min(3600, Math.max(1, args['timeout_secs'] as number)) : 1800
+        const session = { owner: currentTerminalOwner, interactive: true, waitMs: 1000 }
+        const title = 'Start interactive terminal: ' + command.slice(0, 100)
+        const result = await runApprovedTerminalAction(title, (approved) =>
+          workspaceApi.runCommand(mode, command, approved, timeoutSecs, false, session))
+        return { ...result, command, interactive: true, change_tracking: 'Terminal and remote changes are outside the local edit-review panel.' }
+      }
+      case 'ssh_connect': {
+        const host = String(args['host'] ?? '').trim()
+        const username = String(args['username'] ?? '').trim()
+        const port = typeof args['port'] === 'number' ? args['port'] as number : 22
+        if (!/^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$/.test(host) || host.includes('..')) {
+          return { ok: false, error: 'Use a DNS host name or IPv4 address only; SSH options and shell syntax are not accepted.' }
+        }
+        if (!/^[A-Za-z_][A-Za-z0-9_.-]{0,31}$/.test(username)) return { ok: false, error: 'The SSH username may contain only letters, numbers, underscores, dots, and hyphens, and must start with a letter or underscore.' }
+        if (!Number.isInteger(port) || port < 1 || port > 65535) return { ok: false, error: 'SSH port must be an integer from 1 to 65535.' }
+        if (!currentTerminalOwner) return { ok: false, error: 'No active conversation is available to own this terminal session.' }
+        const command = 'ssh -tt -o StrictHostKeyChecking=yes -p ' + port + ' ' + username + '@' + host
+        const timeoutSecs = typeof args['timeout_secs'] === 'number' ? Math.min(3600, Math.max(1, args['timeout_secs'] as number)) : 1800
+        const title = 'Connect to ' + username + '@' + host + ' over SSH'
+        const session = { owner: currentTerminalOwner, interactive: true, waitMs: 1500 }
+        let gate = await workspaceApi.runCommand(mode, command, false, timeoutSecs, false, session)
+        if (gate.kind === 'needsApproval') {
+          const approved = await requestApproval('command', title, 'SSH opens a network connection and an interactive remote shell. Terminal actions require separate approval.')
+          if (!approved) return { ok: false, error: 'the user declined the SSH connection', host, username }
+          gate = await workspaceApi.runCommand(mode, command, true, timeoutSecs, false, session)
+        }
+        return { ...gateToResult(gate), command, ssh_host: host, ssh_username: username, credentials: 'Uses configured OpenSSH keys/agent; never send passwords or private keys through chat.', change_tracking: 'Remote file changes are outside the local edit-review panel.' }
+      }
+      case 'read_command': {
+        const sessionId = String(args['session_id'])
+        const cursor = typeof args['cursor'] === 'number' ? args['cursor'] as number : 0
+        const waitMs = typeof args['wait_ms'] === 'number' ? args['wait_ms'] as number : 1000
+        return sessionToResult(await workspaceApi.readCommand(currentTerminalOwner!, sessionId, cursor, waitMs))
+      }
+      case 'write_command_input': {
+        const sessionId = String(args['session_id'])
+        const input = String(args['input'])
+        const cursor = typeof args['cursor'] === 'number' ? args['cursor'] as number : 0
+        const waitMs = typeof args['wait_ms'] === 'number' ? args['wait_ms'] as number : 1000
+        return runApprovedTerminalAction('Submit terminal line: ' + input.slice(0, 100), (approved) =>
+          workspaceApi.writeCommandInput(mode, currentTerminalOwner!, sessionId, input, approved, cursor, waitMs))
+      }
+      case 'write_terminal_text': {
+        const sessionId = String(args['session_id'])
+        const text = String(args['text'])
+        const cursor = typeof args['cursor'] === 'number' ? args['cursor'] as number : 0
+        const waitMs = typeof args['wait_ms'] === 'number' ? args['wait_ms'] as number : 1000
+        return runApprovedTerminalAction('Type ' + text.length + ' characters in terminal', (approved) =>
+          workspaceApi.writeTerminalText(mode, currentTerminalOwner!, sessionId, text, approved, cursor, waitMs))
+      }
+      case 'press_terminal_key': {
+        const sessionId = String(args['session_id'])
+        const key = String(args['key']).toLowerCase()
+        const allowedKeys = ['enter', 'tab', 'escape', 'backspace', 'ctrl-c', 'ctrl-d', 'ctrl-o', 'ctrl-x', 'up', 'down', 'left', 'right']
+        if (!allowedKeys.includes(key)) return { ok: false, error: 'Unsupported terminal key. Use one of the documented key names.' }
+        const cursor = typeof args['cursor'] === 'number' ? args['cursor'] as number : 0
+        const waitMs = typeof args['wait_ms'] === 'number' ? args['wait_ms'] as number : 1000
+        return runApprovedTerminalAction('Press terminal key ' + key, (approved) =>
+          workspaceApi.pressTerminalKey(mode, currentTerminalOwner!, sessionId, key, approved, cursor, waitMs))
+      }
+      case 'stop_command': {
+        const sessionId = String(args['session_id'])
+        const cursor = typeof args['cursor'] === 'number' ? args['cursor'] as number : 0
+        return sessionToResult(await workspaceApi.stopCommand(currentTerminalOwner!, sessionId, cursor))
       }
       default:
         return { ok: false, error: `unknown agent tool "${toolId}"` }

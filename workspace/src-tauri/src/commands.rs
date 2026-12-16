@@ -113,6 +113,7 @@ pub async fn read_dropped_file(path: String) -> Result<DroppedFile, String> {
 pub async fn open_folder(
     app: tauri::AppHandle,
     state: State<'_, WorkspaceState>,
+    sessions: State<'_, crate::terminal::TerminalSessions>,
 ) -> Result<Option<WorkspaceInfo>, String> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
@@ -141,6 +142,15 @@ pub async fn open_folder(
         let path = path?;
 
         let canonical = scope::set_root(&path)?;
+        if state
+            .root
+            .lock()
+            .ok()
+            .and_then(|root| root.clone())
+            .is_some_and(|old| old != canonical)
+        {
+            sessions.close_all();
+        }
         persist_workspace(&app, &state, &canonical);
         Ok(Some(workspace_info_from(&canonical)))
     }
@@ -149,7 +159,7 @@ pub async fn open_folder(
     // picker does not exist on Android/iOS.
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
-        let _ = (&app, &state);
+        let _ = (&app, &state, &sessions);
         Err("opening a project folder is not supported on this platform".to_string())
     }
 }
@@ -160,9 +170,19 @@ pub async fn open_folder(
 pub async fn set_workspace(
     app: tauri::AppHandle,
     state: State<'_, WorkspaceState>,
+    sessions: State<'_, crate::terminal::TerminalSessions>,
     path: String,
 ) -> Result<WorkspaceInfo, String> {
     let canonical = scope::set_root(std::path::Path::new(&path))?;
+    if state
+        .root
+        .lock()
+        .ok()
+        .and_then(|root| root.clone())
+        .is_some_and(|old| old != canonical)
+    {
+        sessions.close_all();
+    }
     persist_workspace(&app, &state, &canonical);
     Ok(workspace_info_from(&canonical))
 }
@@ -716,7 +736,12 @@ pub async fn run_command(
     wait_ms: Option<u64>,
 ) -> Result<CommandGate, String> {
     let m = AgentMode::parse(Some(&mode));
-    let risk = safety::classify(&command);
+    let risk = if m == AgentMode::Yolo {
+        // YOLO deliberately skips command classification as well as the gate.
+        crate::agent_mode::Risk::Safe
+    } else {
+        safety::classify(&command)
+    };
     // The model may set a per-command timeout (seconds) so a long build isn't
     // killed too early but a hung command can't run forever. Bounded to a sane
     // range; default 180s.
@@ -881,6 +906,107 @@ pub async fn write_command_input(
         })
         .await
         .map_err(|e| format!("Terminal input failed: {e}"))?
+        .map(CommandGate::Session)
+    }
+}
+
+/// Type printable text into a PTY without submitting it. This supports editor
+/// buffers while keeping terminal escape/control sequences behind explicit keys.
+#[tauri::command]
+pub async fn write_terminal_text(
+    sessions: State<'_, crate::terminal::TerminalSessions>,
+    owner: String,
+    session_id: String,
+    mode: String,
+    text: String,
+    approved: Option<bool>,
+    cursor: Option<u64>,
+    wait_ms: Option<u64>,
+) -> Result<CommandGate, String> {
+    crate::terminal::validate_terminal_text(&text)?;
+    let mode = AgentMode::parse(Some(&mode));
+    match crate::terminal::interactive_gate(mode, &text) {
+        Decision::Refuse(reason) => return Ok(CommandGate::Refused { reason }),
+        Decision::RequireApproval if !approved.unwrap_or(false) => {
+            return Ok(CommandGate::NeedsApproval {
+                risk: safety::classify(&text).risk_string(),
+                command: format!("Type {} characters in terminal", text.chars().count()),
+            })
+        }
+        _ => {}
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (sessions, owner, session_id, cursor, wait_ms);
+        Err("Interactive terminals are available only on desktop".into())
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let root = scope::root()?;
+        let sessions = sessions.inner().clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            sessions.write_text(
+                &owner,
+                &root,
+                &session_id,
+                &text,
+                cursor.unwrap_or(0),
+                wait_ms.unwrap_or(1000),
+            )
+        })
+        .await
+        .map_err(|e| format!("Terminal text input failed: {e}"))?
+        .map(CommandGate::Session)
+    }
+}
+
+/// Press one named key from the PTY's small allowlist. No arbitrary escape
+/// sequences or raw control bytes can be injected through this command.
+#[tauri::command]
+pub async fn press_terminal_key(
+    sessions: State<'_, crate::terminal::TerminalSessions>,
+    owner: String,
+    session_id: String,
+    mode: String,
+    key: String,
+    approved: Option<bool>,
+    cursor: Option<u64>,
+    wait_ms: Option<u64>,
+) -> Result<CommandGate, String> {
+    crate::terminal::terminal_key_bytes(&key)?;
+    let mode = AgentMode::parse(Some(&mode));
+    let action = format!("terminal key {key}");
+    match crate::terminal::interactive_gate(mode, &action) {
+        Decision::Refuse(reason) => return Ok(CommandGate::Refused { reason }),
+        Decision::RequireApproval if !approved.unwrap_or(false) => {
+            return Ok(CommandGate::NeedsApproval {
+                risk: safety::classify(&action).risk_string(),
+                command: action,
+            })
+        }
+        _ => {}
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (sessions, owner, session_id, cursor, wait_ms);
+        Err("Interactive terminals are available only on desktop".into())
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let root = scope::root()?;
+        let sessions = sessions.inner().clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            sessions.write_key(
+                &owner,
+                &root,
+                &session_id,
+                &key,
+                cursor.unwrap_or(0),
+                wait_ms.unwrap_or(1000),
+            )
+        })
+        .await
+        .map_err(|e| format!("Terminal key input failed: {e}"))?
         .map(CommandGate::Session)
     }
 }

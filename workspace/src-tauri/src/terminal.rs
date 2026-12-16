@@ -29,6 +29,38 @@ pub fn validate_input(input: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Text can be typed into full-screen programs such as nano. Newlines and tabs
+/// are allowed as text, but terminal control bytes and escape sequences are not;
+/// use the explicit terminal-key method for a small, supported set of keys.
+pub fn validate_terminal_text(input: &str) -> Result<(), String> {
+    if input.len() > 16 * 1024
+        || input
+            .chars()
+            .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\t'))
+    {
+        return Err("Terminal text must be at most 16 KB. Only line breaks and tabs are allowed as control characters; use press_terminal_key for terminal keys.".into());
+    }
+    Ok(())
+}
+
+pub fn terminal_key_bytes(key: &str) -> Result<&'static [u8], String> {
+    match key {
+        "enter" => Ok(b"\r"),
+        "tab" => Ok(b"\t"),
+        "escape" => Ok(b"\x1b"),
+        "backspace" => Ok(b"\x7f"),
+        "ctrl-c" => Ok(b"\x03"),
+        "ctrl-d" => Ok(b"\x04"),
+        "ctrl-o" => Ok(b"\x0f"),
+        "ctrl-x" => Ok(b"\x18"),
+        "up" => Ok(b"\x1b[A"),
+        "down" => Ok(b"\x1b[B"),
+        "right" => Ok(b"\x1b[C"),
+        "left" => Ok(b"\x1b[D"),
+        _ => Err("Unsupported terminal key. Use enter, tab, escape, backspace, ctrl-c, ctrl-d, ctrl-o, ctrl-x, or an arrow key.".into()),
+    }
+}
+
 pub fn interactive_gate(mode: crate::agent_mode::AgentMode, text: &str) -> crate::safety::Decision {
     use crate::agent_mode::AgentMode;
     use crate::safety::Decision;
@@ -279,6 +311,7 @@ mod desktop {
             };
             let output: SharedOutput = Arc::new((Mutex::new(Output::default()), Condvar::new()));
             let (tx, rx) = mpsc::sync_channel::<WriteJob>(1);
+            let query_writer = tx.clone();
             let session = Arc::new(Session {
                 id: uuid::Uuid::new_v4().to_string(),
                 owner,
@@ -313,7 +346,7 @@ mod desktop {
             // input write has a bounded acknowledgement wait; closing the PTY
             // releases the worker rather than pinning a Tauri runtime thread.
             let reader_output = output.clone();
-            std::thread::spawn(move || drain(reader, reader_output));
+            std::thread::spawn(move || drain(reader, reader_output, query_writer));
             std::thread::spawn(move || write_lines(writer, rx));
             let weak = Arc::downgrade(&session);
             std::thread::spawn(move || {
@@ -396,14 +429,55 @@ mod desktop {
             wait_ms: u64,
         ) -> Result<TerminalSnapshot, String> {
             super::validate_input(input)?;
+            let mut bytes = input.as_bytes().to_vec();
+            bytes.push(b'\r');
+            self.write_bytes(owner, root, id, bytes, cursor, wait_ms)
+        }
+        pub fn write_text(
+            &self,
+            owner: &str,
+            root: &Path,
+            id: &str,
+            input: &str,
+            cursor: u64,
+            wait_ms: u64,
+        ) -> Result<TerminalSnapshot, String> {
+            super::validate_terminal_text(input)?;
+            self.write_bytes(owner, root, id, input.as_bytes().to_vec(), cursor, wait_ms)
+        }
+        pub fn write_key(
+            &self,
+            owner: &str,
+            root: &Path,
+            id: &str,
+            key: &str,
+            cursor: u64,
+            wait_ms: u64,
+        ) -> Result<TerminalSnapshot, String> {
+            self.write_bytes(
+                owner,
+                root,
+                id,
+                super::terminal_key_bytes(key)?.to_vec(),
+                cursor,
+                wait_ms,
+            )
+        }
+        fn write_bytes(
+            &self,
+            owner: &str,
+            root: &Path,
+            id: &str,
+            bytes: Vec<u8>,
+            cursor: u64,
+            wait_ms: u64,
+        ) -> Result<TerminalSnapshot, String> {
             let session = self.get(owner, root, id)?;
             // Validate the cursor BEFORE sending input; an invalid cursor must
             // not turn a successful mutation into a retry-looking failure.
             if !session.snapshot(cursor, 0)?.running {
                 return Err("Command session has already exited".into());
             }
-            let mut bytes = input.as_bytes().to_vec();
-            bytes.push(b'\r');
             let (tx, rx) = mpsc::sync_channel(1);
             session
                 .writer
@@ -438,12 +512,25 @@ mod desktop {
         }
     }
 
-    fn drain(mut reader: Box<dyn Read + Send>, output: SharedOutput) {
+    fn drain(
+        mut reader: Box<dyn Read + Send>,
+        output: SharedOutput,
+        writer: mpsc::SyncSender<WriteJob>,
+    ) {
         let mut bytes = [0u8; 4096];
+        let mut query_tail = Vec::new();
         loop {
             match reader.read(&mut bytes) {
                 Ok(0) => break,
                 Ok(count) => {
+                    if has_cursor_position_query(&query_tail, &bytes[..count]) {
+                        let (ack, response) = mpsc::sync_channel(1);
+                        drop(response);
+                        let _ = writer.try_send((b"\x1b[1;1R".to_vec(), ack));
+                    }
+                    query_tail.clear();
+                    let tail_start = count.saturating_sub(3);
+                    query_tail.extend_from_slice(&bytes[tail_start..count]);
                     let (lock, ready) = &*output;
                     if let Ok(mut out) = lock.lock() {
                         out.append(&bytes[..count]);
@@ -459,6 +546,14 @@ mod desktop {
             out.eof = true;
             ready.notify_all();
         }
+    }
+
+    fn has_cursor_position_query(tail: &[u8], current: &[u8]) -> bool {
+        const QUERY: &[u8] = b"\x1b[6n";
+        let mut combined = Vec::with_capacity(tail.len() + current.len());
+        combined.extend_from_slice(tail);
+        combined.extend_from_slice(current);
+        combined.windows(QUERY.len()).any(|window| window == QUERY)
     }
     fn write_lines(mut writer: Box<dyn Write + Send>, input: mpsc::Receiver<WriteJob>) {
         while let Ok((bytes, response)) = input.recv() {
@@ -562,6 +657,12 @@ mod desktop {
             assert_eq!(out.page(0).0, "€");
         }
         #[test]
+        fn terminal_answers_split_cursor_position_queries() {
+            assert!(!has_cursor_position_query(b"\x1b[", b""));
+            assert!(has_cursor_position_query(b"\x1b[", b"6n"));
+            assert!(has_cursor_position_query(b"", b"\x1b[6n"));
+        }
+        #[test]
         fn session_ownership_checks_account_conversation_and_project() {
             let output: SharedOutput = Arc::new((Mutex::new(Output::default()), Condvar::new()));
             // Exercise the exact authorization predicate without opening a shell.
@@ -603,15 +704,31 @@ mod desktop {
                 assert!(sessions
                     .read("owner", Path::new("other-root"), &start.session_id, 0, 0)
                     .is_err());
-                let sent = sessions.write(
+                let typed = sessions.write_text(
                     "owner",
                     &root,
                     &start.session_id,
-                    "hello",
+                    "hel",
                     start.cursor,
                     1000,
                 )?;
-                let mut text = start.output + &sent.output;
+                let typed = sessions.write_text(
+                    "owner",
+                    &root,
+                    &start.session_id,
+                    "lo",
+                    typed.cursor,
+                    1000,
+                )?;
+                let sent = sessions.write_key(
+                    "owner",
+                    &root,
+                    &start.session_id,
+                    "enter",
+                    typed.cursor,
+                    1000,
+                )?;
+                let mut text = start.output + &typed.output + &sent.output;
                 let mut cursor = sent.cursor;
                 for _ in 0..10 {
                     let next = sessions.read("owner", &root, &start.session_id, cursor, 1000)?;
@@ -639,6 +756,25 @@ pub struct TerminalSessions;
 #[cfg(any(target_os = "android", target_os = "ios"))]
 impl TerminalSessions {
     pub fn close_all(&self) {}
+}
+
+#[cfg(test)]
+mod input_validation_tests {
+    use super::{terminal_key_bytes, validate_terminal_text};
+
+    #[test]
+    fn editor_text_allows_lines_and_tabs_but_not_escape_sequences() {
+        assert!(validate_terminal_text("first line\n\tsecond line").is_ok());
+        assert!(validate_terminal_text("password\x1b[A").is_err());
+        assert!(validate_terminal_text(&"x".repeat(16 * 1024 + 1)).is_err());
+    }
+
+    #[test]
+    fn terminal_keys_are_an_explicit_allowlist() {
+        assert_eq!(terminal_key_bytes("ctrl-o").unwrap(), b"\x0f");
+        assert_eq!(terminal_key_bytes("enter").unwrap(), b"\r");
+        assert!(terminal_key_bytes("arbitrary escape bytes").is_err());
+    }
 }
 
 #[cfg(test)]
@@ -686,8 +822,12 @@ mod tests {
             Decision::Allow
         ));
         assert!(matches!(
+            interactive_gate(AgentMode::Yolo, "sudo apt-get update"),
+            Decision::Allow
+        ));
+        assert!(matches!(
             interactive_gate(AgentMode::Yolo, "cat .env"),
-            Decision::Refuse(_)
+            Decision::Allow
         ));
     }
 }

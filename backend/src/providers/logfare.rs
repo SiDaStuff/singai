@@ -361,8 +361,8 @@ impl OpenAiCompatProvider {
                 }
             }
         }
-        // Send the requested reasoning effort. "ultra" uses high effort here (the
-        // extra self-check/refine loop lives in the chat generator).
+        // Preserve supported effort values. `ultra` is accepted as an internal
+        // alias for `max`; the chat loop handles explicit provider rejections.
         //
         // Thinking mode is deliberately LEFT TO THE PROVIDER DEFAULT (no explicit
         // `thinking` field is sent): every live observation on the configured
@@ -378,12 +378,11 @@ impl OpenAiCompatProvider {
                 None
             })
         {
-            let effort = match level {
-                "ultra" => "high",
-                other => other,
-            };
             if let Some(obj) = body.as_object_mut() {
-                obj.insert("reasoning_effort".to_string(), serde_json::json!(effort));
+                obj.insert(
+                    "reasoning_effort".to_string(),
+                    serde_json::json!(if level == "ultra" { "max" } else { level }),
+                );
             }
         }
         body
@@ -471,8 +470,8 @@ impl OpenAiCompatProvider {
                 None
             })
         {
-            let effort = if level == "ultra" { "high" } else { level };
-            body["reasoning"] = serde_json::json!({ "effort": effort });
+            body["reasoning"] =
+                serde_json::json!({ "effort": if level == "ultra" { "max" } else { level } });
         }
         body
     }
@@ -2536,7 +2535,7 @@ mod http_tests {
             ],
             max_output_tokens: Some(2048),
             think_more: false,
-            reasoning_effort: Some("ultra".into()),
+            reasoning_effort: Some("max".into()),
             tools: Some(vec![ToolSpec {
                 name: "calculator".into(),
                 description: "Compute".into(),
@@ -2555,7 +2554,7 @@ mod http_tests {
         assert_eq!(body["input"][4]["type"], "function_call_output");
         assert_eq!(body["input"][4]["output"], "4");
         assert_eq!(body["tools"][0]["name"], "calculator");
-        assert_eq!(body["reasoning"]["effort"], "high");
+        assert_eq!(body["reasoning"]["effort"], "max");
         assert_eq!(body["max_output_tokens"], 2048);
         assert_eq!(p.operation_url("chat"), "https://example.test/v1/responses");
         assert_eq!(
@@ -3475,7 +3474,8 @@ mod http_tests {
             ("low", "low"),
             ("medium", "medium"),
             ("high", "high"),
-            ("ultra", "high"), // ultra maps to provider "high"; extra passes live in the generator
+            ("ultra", "max"),
+            ("xhigh", "xhigh"),
         ] {
             let body = captured_body(Some(level), false).await;
             assert_eq!(
