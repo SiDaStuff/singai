@@ -356,11 +356,6 @@ export function SettingsModal({
                 <SectionHeading title="Assistant" hint="Name, purpose, color, and response style." />
 
                 <div className="space-y-5 rounded-2xl border border-surface-3 bg-surface-0 p-4">
-                  <label className="block">
-                    <span className="mb-2 block text-sm font-medium text-ink-700">Assistant name</span>
-                    <input aria-label="Assistant name" value={assistantSetup.name} maxLength={40} onChange={(event) => { setAssistantSetup((current) => ({ ...current, name: event.target.value })); setAssistantSetupSaved(false) }} onBlur={() => updateAssistantSetup({ name: assistantSetup.name })}
-                      className="w-full rounded-xl border border-surface-3 bg-surface-0 px-3.5 py-2.5 text-sm text-ink-900 outline-none focus:border-brand-500" />
-                  </label>
                   <fieldset>
                     <legend className="mb-2 text-sm font-medium text-ink-700">Accent color</legend>
                     <div className="flex gap-3">

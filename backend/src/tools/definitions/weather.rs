@@ -24,7 +24,7 @@ pub fn register(reg: &mut ToolRegistry) {
     reg.register(ToolExecution {
         id: "weather",
         display_name: "Weather",
-        description: "Current weather / forecast for a named location via Open-Meteo.",
+        description: "Get current weather or a short forecast for a location the user named. Ask for a location if none is available; never infer one from profile or network data. Use forecast_days 0 for current conditions. Do not use for historical weather.",
         params: p,
         timeout: std::time::Duration::from_secs(30),
         run: |ctx: &ToolContext, args: Value| {

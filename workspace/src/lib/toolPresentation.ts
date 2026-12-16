@@ -56,7 +56,13 @@ export function toolPresentation(tool: string, args: Record<string, unknown> = {
     if (envelope?.background === true) detail = `Started in background${number(envelope.pid) !== undefined ? ` · PID ${envelope.pid}` : ''}`
     else if (envelope) detail = `Exit code: ${number(envelope.exit_code) ?? 'not run'}`
     if (envelope) {
-      output = `$ ${string(args.command) ?? string(envelope.command) ?? ''}\n${detail ?? ''}\n\nSTDOUT\n${String(envelope.stdout ?? '')}\n\nSTDERR\n${String(envelope.stderr ?? envelope.error ?? '')}`
+      const stdout = String(envelope.stdout ?? '').trim()
+      const stderr = String(envelope.stderr ?? '').trim()
+      const error = string(envelope.error)
+      const diagnostics = [error, stderr && `stderr:\n${stderr}`, stdout && `stdout:\n${stdout}`].filter(Boolean).join('\n\n')
+      output = envelope.background === true
+        ? `Started in background${number(envelope.pid) !== undefined ? ` · PID ${envelope.pid}` : ''}`
+        : diagnostics || (envelope.ok === true ? stdout || 'Command completed successfully.' : 'Command failed without diagnostic output.')
     }
   }
   if (result !== undefined && output === undefined) output = typeof parsed === 'string' ? parsed : JSON.stringify(parsed, null, 2)

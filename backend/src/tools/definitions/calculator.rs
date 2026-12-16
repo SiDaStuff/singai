@@ -19,7 +19,7 @@ pub fn register(reg: &mut ToolRegistry) {
     reg.register(ToolExecution {
         id: "calculator",
         display_name: "Calculator",
-        description: "Perform safe arithmetic: + - * / ^ % and math functions.",
+        description: "Evaluate an exact arithmetic expression when calculation affects the answer. Pass the expression as text; supported operations include +, -, *, /, ^, %, parentheses, and common math functions. Do not use for prose or unsupported symbolic algebra; report the returned value accurately.",
         params: p,
         timeout: std::time::Duration::from_secs(10),
         run: |_ctx: &ToolContext, args: Value| {

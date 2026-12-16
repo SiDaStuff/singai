@@ -20,7 +20,7 @@ pub fn register(reg: &mut ToolRegistry) {
         id: "ask_user",
         display_name: "Ask the user",
         description:
-            "Request additional information from the user with optional choices or free text.",
+            "Ask the user only when a missing decision or fact blocks safe, correct work. First resolve details that are already available in the conversation or project. Ask one focused question; include concise, non-overlapping options when useful and set allow_free_text when the user may need another answer. The tool pauses for the user's reply; never invent or imply an answer.",
         params: p,
         timeout: std::time::Duration::from_secs(300),
         run: |_ctx: &ToolContext, args: Value| {

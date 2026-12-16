@@ -267,7 +267,7 @@ export function projectContextLines(): { role: 'user'; content: string } | null 
       '  - delete_file: remove a file. This ALWAYS asks the user for confirmation first.\n' +
       '  - run_command: run a shell command (PowerShell on Windows); set timeout_secs for long builds.\n' +
       '\n' +
-      'REPORTING: cite real file paths and line numbers when you explain findings. Results from earlier tool calls in this turn remain valid — refer back to them instead of re-reading.',
+      'ERROR HANDLING: correct calls using returned errors and hints. After an exact-text edit misses, reread the current file and reconstruct search from its contents; never retry unchanged. Reread after each successful edit before another exact-text edit. After a timeout or ambiguous write, inspect current state before acting again. REPORTING: cite real file paths and line numbers. Reuse earlier reads only until that file changes.',
   )
   return { role: 'user', content: lines.join('\n') }
 }

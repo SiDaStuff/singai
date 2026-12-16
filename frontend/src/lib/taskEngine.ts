@@ -215,6 +215,18 @@ export async function updateTask(
   const task = plan.tasks.find((t) => t.id === taskId)
   if (!task) return { ok: false, error: 'task not found' }
   const from = task.status
+  // Tool calls may be replayed after a retry or an SSE reconnect. Treat an
+  // already-applied transition as success so models do not get stuck retrying.
+  if (from === to && (to !== 'completed' || Boolean(opts.result?.trim()))) {
+    if (opts.result !== undefined && opts.result !== task.result) {
+      task.result = opts.result
+      task.updatedAt = Date.now()
+      plan.version += 1
+      plan.updatedAt = task.updatedAt
+      await tp.putTaskPlan(plan)
+    }
+    return { ok: true, plan }
+  }
   // A task cannot start before its dependencies complete (covers queued with deps).
   if (to === 'in_progress' && task.dependencies.length > 0 && !dependenciesMet(plan, taskId)) {
     return { ok: false, error: 'dependencies are not complete' }

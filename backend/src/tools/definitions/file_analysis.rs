@@ -23,7 +23,7 @@ pub fn register(reg: &mut ToolRegistry) {
     reg.register(ToolExecution {
         id: "file_analysis",
         display_name: "File analysis",
-        description: "Extract and analyze text in memory from the attached file (TXT, CSV, JSON, Markdown, source code).",
+        description: "Extract and analyze text from current-turn text attachments such as TXT, CSV, JSON, Markdown, and source code. Use for direct analysis of supported text files; for PDFs and office documents use search_attachments, and for images use inspect_image. This tool does not execute file contents or write files.",
         params: p,
         timeout: std::time::Duration::from_secs(60),
         run: |ctx: &ToolContext, args: Value| {

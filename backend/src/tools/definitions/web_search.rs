@@ -35,7 +35,7 @@ pub fn register(reg: &mut ToolRegistry) {
     reg.register(ToolExecution {
         id: "web_search",
         display_name: "Web search",
-        description: "Search the web with Tavily and return cited, structured results.",
+        description: "Search the web when a question needs current, external, or source-backed information. Use a focused query and cite returned sources in the answer. Do not use for stable facts you can answer reliably without browsing; never invent or alter result URLs or citations.",
         params: p,
         timeout: std::time::Duration::from_secs(30),
         run: |ctx: &ToolContext, args: Value| {

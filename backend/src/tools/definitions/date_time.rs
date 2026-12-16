@@ -26,7 +26,7 @@ pub fn register(reg: &mut ToolRegistry) {
     reg.register(ToolExecution {
         id: "date_time",
         display_name: "Date and time",
-        description: "Current date/time, timezone info, date differences and date arithmetic.",
+        description: "Use for the current date/time, timezone conversion, date differences, or date arithmetic. Provide the timezone when local time matters; otherwise use UTC. Do not estimate dates or time from model knowledge.",
         params: p,
         timeout: std::time::Duration::from_secs(10),
         run: |_ctx: &ToolContext, args: Value| {

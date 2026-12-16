@@ -13,15 +13,7 @@ pub fn register(reg: &mut ToolRegistry) {
         id: "delegate_to_agent",
         display_name: "Assign agent task",
         description:
-            "Assign a bounded task to a general-purpose worker under your direction. You are \
-             the coordinator: choose the task, supply relevant context, define file ownership \
-             and acceptance criteria, then inspect the returned evidence and integrate the result. \
-             Use concurrent calls for independent work on substantial requests and when the user \
-             asks for agents. Workers use the same permitted tools and project as you; avoid \
-             overlapping edits. There are no specialist variants to select. A worker cannot \
-             delegate, ask the user, or finish your turn. Its result returns to you in this call. \
-             Continue useful independent work in the same batch. On failure, narrow the assignment \
-             once or take it over yourself. Never claim findings or edits without evidence.",
+            "Assign one bounded, independent subtask to a worker when parallel work will materially help, or when the user explicitly asks for agents. Give its objective, relevant context, file ownership, constraints, and checkable acceptance criteria; workers do not see the full conversation. Avoid overlapping edits. Inspect returned evidence and integrate or verify the result yourself. Continue independent work while workers run. If delegation fails, retry only after narrowing a safe assignment; otherwise do the work yourself. Never report unverified worker claims as fact.",
         params: vec![
             params::string("task", "the assignment: objective, scope or owned files, constraints, acceptance criteria, and evidence to return", true),
             params::string("context", "relevant project facts, prior findings and decisions; the worker does not see the full conversation", false),

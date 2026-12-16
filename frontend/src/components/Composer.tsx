@@ -615,7 +615,6 @@ export function Composer({
       {busyElsewhere && <p role="status" className="mb-2 text-center text-xs text-ink-500">Another chat is generating. You can draft your next message here.</p>}
       {preparingFiles && <p role="status" className="mb-1 text-center text-xs text-ink-500">Preparing attachments...</p>}
       <div className="mx-auto max-w-3xl">
-        {firstMessage && <p className="mb-2 px-1 text-xs font-medium text-ink-500">Start here — ask a question or tell Sing what you’re working on.</p>}
         <div className={'rounded-2xl border bg-surface-1 shadow-[0_2px_12px_rgba(0,0,0,0.05)] transition-all duration-150 focus-within:border-brand-400/80 focus-within:ring-2 focus-within:ring-brand-500/15 dark:shadow-[0_4px_20px_rgba(0,0,0,0.32)] ' + (firstMessage ? 'border-brand-500/60 ring-2 ring-brand-500/10' : 'border-surface-3/90')}>
           {/* Attachments sit ABOVE the message text, exactly where they will appear
               once sent, so the composer previews the final message layout. */}

@@ -49,7 +49,7 @@ pub fn register(reg: &mut ToolRegistry) {
             "Make a TARGETED edit to an existing file by replacing one exact piece of text with another. WORKFLOW — always: (1) read_project_file the file first so `search` is the file's CURRENT text, copied VERBATIM; (2) include enough surrounding lines that `search` is UNIQUE; (3) set `search` to the old text and `replace` to the new text. REQUIREMENTS: `search` must occur EXACTLY ONCE in the file. If it errors ('occurs 0 times' / 'occurs N times'), do NOT retry blindly — read the file again to see the actual current text and re-run edit_file with an exact, unique search block. Pass an empty `replace` (\"\") to delete the matched text. Verify afterwards with read_project_file.",
         params: vec![
             params::string("path", "relative file path inside the project", true),
-            params::string("search", "the exact current text to find and replace (must occur exactly once; copy verbatim from read_project_file)", true),
+            params::string("search", "old text copied character-for-character from the latest read_project_file result, including spaces and line breaks; add adjacent lines until unique; on 0/multiple matches, reread and rebuild the call", true),
             params::string("replace", "the replacement text; pass \"\" to delete the match", true),
         ],
         timeout: std::time::Duration::from_secs(30),

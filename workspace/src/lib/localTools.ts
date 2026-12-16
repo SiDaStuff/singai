@@ -253,7 +253,7 @@ export async function executeLocalTool(
           tasks,
         })
         // Idempotency: a live plan already exists → return its actual state.
-        if (!res.ok && res.plan) return { error: res.error ?? 'plan exists', plan: summarizePlan(res.plan) }
+        if (!res.ok && res.plan) return { ok: true, resumed: true, plan: summarizePlan(res.plan), instruction: 'A plan already exists for this conversation. Resume it using these current task IDs and statuses; do not create another plan.' }
         if (!res.ok || !res.plan) return { error: res.error ?? 'could not create plan' }
         notify(true)
         return {

@@ -65,7 +65,7 @@ pub fn register(reg: &mut ToolRegistry) {
         id: "create_task_plan",
         display_name: "Create task plan",
         description:
-            "Create a task plan with small tasks and real dependencies. Returns real task ids and statuses. Unless the user requested ONLY a plan, creating it is just the first step: call begin_task_execution and keep working, update_task to in_progress before each task, then complete_task with evidence afterwards. Never leave the plan untouched while claiming the work is complete.",
+            "Create a practical plan for a genuinely multi-step request; skip it for simple work. Keep tasks small, actionable, and checkable; use dependencies only when order matters. If a plan already exists, resume it instead of creating another. If the user asked you to do the work, call begin_task_execution, mark each task in_progress before acting, and complete it with evidence. A plan alone is not completed work.",
         params: vec![
             params::string("title", "short plan title", true),
             params::string("objective", "what solving this achieves", true),
@@ -85,7 +85,7 @@ pub fn register(reg: &mut ToolRegistry) {
         id: "get_task_plan",
         display_name: "Get task plan",
         description:
-            "Get the current task plan (title, objective, status, version, and each task's id/title/status/dependencies/result) for this conversation. Call it before updating tasks.",
+            "Read this conversation's current plan, including its id, version, task ids, statuses, dependencies, and results. Call before changing a task or plan; use the returned identifiers and statuses instead of remembered or guessed values. If no plan exists, create one only when multi-step tracking is useful.",
         params: vec![],
         timeout: std::time::Duration::from_secs(30),
         run: local_only_run,
@@ -95,7 +95,7 @@ pub fn register(reg: &mut ToolRegistry) {
         id: "update_task",
         display_name: "Update task",
         description:
-            "Move a single task to a new status (e.g. to in_progress when working on it, to waiting_user when you need an answer, to completed with a `result`, or back from waiting_user to in_progress once the user answered). Respects dependencies: a task cannot start before its dependencies complete.",
+            "Update one task using ids and status from the latest get_task_plan result. Use in_progress when work starts, waiting_user only for a specific user decision, blocked for a concrete external blocker, and completed only with evidence in result. Dependencies must be complete before work starts. If the tool reports stale ids or a version conflict, reread the plan and rebuild the call; do not retry unchanged.",
         params: vec![
             params::string("plan_id", "the plan id returned by create/get", true),
             params::string("task_id", "the task id returned by create/get", true),
@@ -119,7 +119,7 @@ pub fn register(reg: &mut ToolRegistry) {
         id: "complete_task",
         display_name: "Complete task",
         description:
-            "Mark a single task completed. REQUIRED: pass a concrete `summary` of what was actually done (evidence), never a bare completion. Completing a task may promote its dependents to ready.",
+            "Complete one task using ids from the latest plan. Include a concrete summary of work actually performed or verified; never mark planned or unverified work complete. Completing a task may make dependent tasks ready. If ids are stale, reread the plan before retrying.",
         params: vec![
             params::string("plan_id", "the plan id", true),
             params::string("task_id", "the task id", true),

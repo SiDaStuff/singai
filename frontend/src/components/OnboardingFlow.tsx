@@ -71,7 +71,7 @@ function Progress({ value, label }: { value: number; label: string }) {
 }
 
 export function OnboardingFlow() {
-  const { createGuestSession, user } = useAuth()
+  const { createGuestSession } = useAuth()
   const [step, setStep] = useState(0)
   const [setup, setSetup] = useState<AssistantSetup>(readAssistantSetup)
   const [prompt, setPrompt] = useState<(typeof DEMO_PROMPTS)[number] | null>(null)
@@ -91,7 +91,7 @@ export function OnboardingFlow() {
     }
   }
 
-  async function startChat(quickStart = false) {
+  async function startChat() {
     if (busy) return
     setBusy(true)
     setError(null)
@@ -104,10 +104,7 @@ export function OnboardingFlow() {
         accentColor: setup.accentColor,
         useCase: setup.useCase,
       })
-      const assistantName = setup.name.trim() || 'Sing'
-      const displayName = user?.name?.trim()
-      const welcome = 'Introduce yourself as ' + assistantName + '. This assistant is for ' + setup.useCase.toLowerCase() + ', and your tone should be ' + setup.personality + '. Say hello' + (displayName ? ' to ' + displayName : '') + ' and offer one useful next step. Do not call me Guest.'
-      window.location.hash = quickStart ? '#/chat' : '#/chat?prompt=' + encodeURIComponent(welcome) + '&onboarding=1'
+      window.location.hash = '#/chat'
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Unable to start your chat')
       setBusy(false)
@@ -276,11 +273,6 @@ export function OnboardingFlow() {
           )}
         </section>
 
-        {step < 3 && (
-          <button type="button" disabled={busy} onClick={() => void startChat(true)} className="mt-5 w-full rounded-xl border border-surface-3 px-4 py-2.5 text-sm font-medium text-ink-700 hover:bg-surface-2 disabled:opacity-50">
-            {busy ? 'Getting your chat ready...' : 'Start chatting now'}
-          </button>
-        )}
 
         {error && <div className="mt-4"><RecoveryNotice message={error} onRetry={() => void startChat()} /></div>}
 
