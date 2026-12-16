@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { lazy, Suspense } from 'react'
 import { Menu, AlertTriangle } from 'lucide-react'
-import { metaApi, inferChat, transcribeAudio, feedbackApi, postToolResult, type LimitInfo, type ModelInfo, type ToolActivity, type AttachmentInput } from '../lib/api'
+import { metaApi, ApiError, inferChat, transcribeAudio, feedbackApi, postToolResult, type LimitInfo, type ModelInfo, type ToolActivity, type AttachmentInput } from '../lib/api'
 import { Composer, type PendingAttachment } from '../components/Composer'
 import { MessageBubble } from '../components/MessageBubble'
 import { Sidebar } from '../components/Sidebar'
@@ -25,7 +25,7 @@ import {
   projectContextLines,
 } from '../lib/projectTools'
 import { useAuth } from '../lib/auth'
-import { useChatUi, getChatUi } from '../lib/chatUi'
+import { useChatUi, getChatUi, setChatUi } from '../lib/chatUi'
 import { useToast } from '../lib/toast'
 import { useConfirm } from '../lib/confirm'
 import { errorMessage } from '../lib/mutation'
@@ -53,6 +53,9 @@ import { createLatestThrottle, createCoalescedPersist } from '../lib/streaming'
 import * as taskEngine from '../lib/taskEngine'
 import * as taskPlanStore from '../lib/storage/taskPlans'
 import type { TaskPlanRecord } from '../lib/storage/taskPlans'
+import { RecoveryNotice } from '../components/RecoveryNotice'
+import { ReturnNudge } from '../components/ReturnNudge'
+import { TranscriptHistory } from '../components/TranscriptHistory'
 import { WorkspacePanel } from '../components/WorkspacePanel'
 import { DevStatsPanel, type TurnStats } from '../components/DevStatsPanel'
 import { useDevMode } from '../lib/devMode'
@@ -160,7 +163,7 @@ function chatTitle(text: string, attachments?: PendingAttachment[]) {
 
 export function ChatPageLocal() {
   const { user } = useAuth()
-  const [assistantSetup] = useState(readAssistantSetup)
+  const [assistantSetup, setAssistantSetup] = useState(readAssistantSetup)
   const [useCase, setUseCase] = useState('Work')
   const chatUi = useChatUi()
   const toast = useToast()
@@ -180,6 +183,14 @@ export function ChatPageLocal() {
       return null
     }
   })
+  const [lastVisitedId, setLastVisitedId] = useState<string | null>(() => {
+    try { return localStorage.getItem(`singai:lastvisited:${accountId}`) || localStorage.getItem(`singai:localactive:${accountId}`) } catch { return null }
+  })
+  const [completionNotice, setCompletionNotice] = useState<{ conversationId: string; message: string } | null>(null)
+  const [historyRevision, setHistoryRevision] = useState(0)
+  const [deletedConversations, setDeletedConversations] = useState<LocalConversation[]>([])
+  const [lastDeleted, setLastDeleted] = useState<string | null>(null)
+  const [continuityId, setContinuityId] = useState(activeId)
   const [messages, setMessages] = useState<ViewMessage[]>([])
   const [firstVisible, setFirstVisible] = useState(0)
   const scrollAnchor = useRef<{ height: number; top: number } | null>(null)
@@ -400,6 +411,7 @@ export function ChatPageLocal() {
   }, [applySegments])
   /** Per-turn flush of partial assistant content (Stop/cancel durability). */
   const turnFlushRef = useRef<(() => void) | null>(null)
+  const turnFinalizationRef = useRef<Promise<void>>(Promise.resolve())
 
   const lastMsgContentLen = messages[messages.length - 1]?.content?.length ?? 0
   const scroll = useSmartScroll<HTMLDivElement>({
@@ -422,6 +434,7 @@ export function ChatPageLocal() {
   // Identify the inference request, not the reusable assistant bubble, so late
   // events cannot mutate a continuation that extends the same message id.
   const streamTargetRef = useRef<string | null>(null)
+  const onboardingPromptRef = useRef(false)
 
   useEffect(() => {
     let cancelled = false
@@ -430,6 +443,16 @@ export function ChatPageLocal() {
     }).catch(() => undefined)
     return () => { cancelled = true }
   }, [accountId])
+
+  useEffect(() => {
+    const syncAssistantSetup = () => {
+      const next = readAssistantSetup()
+      setAssistantSetup(next)
+      setUseCase(next.useCase)
+    }
+    window.addEventListener('singai:assistant-setup-updated', syncAssistantSetup)
+    return () => window.removeEventListener('singai:assistant-setup-updated', syncAssistantSetup)
+  }, [])
 
   // Local chat restoration must not wait for API metadata.
   useEffect(() => {
@@ -445,9 +468,11 @@ export function ChatPageLocal() {
     }).catch((e) => { if (!cancelled) setError(errorMessage(e)) })
     void (async () => {
       try {
-        const convs = await convStore.listConversations(accountId)
+        const allConvs = await convStore.listConversations(accountId, true)
+        const convs = allConvs.filter((conversation) => conversation.deletedAt === undefined)
         if (cancelled) return
         setConversations(convs)
+        setDeletedConversations(allConvs.filter((conversation) => conversation.deletedAt !== undefined))
         // Home-page / deep-link handoff: `#/?conv=<id>` opens that conversation,
         // `#/?prompt=<text>` pre-fills the composer for a new chat. Consumed once,
         // then the query is cleared so a refresh doesn't re-trigger it.
@@ -461,7 +486,10 @@ export function ChatPageLocal() {
         } else if (deepPrompt || (activeRef.current && !convs.some((conversation) => conversation.id === activeRef.current && !conversation.archived))) {
           setActiveId(null)
         }
-        if (deepPrompt) setDraftPrompt(deepPrompt)
+        if (deepPrompt) {
+          setDraftPrompt(deepPrompt)
+          onboardingPromptRef.current = q?.get('onboarding') === '1'
+        }
         if (q) window.history.replaceState(null, '', '#/')
       } catch (e) {
         if (!cancelled) setError(errorMessage(e))
@@ -490,7 +518,11 @@ export function ChatPageLocal() {
     try {
       const key = `singai:localactive:${accountId}`
       if (activeId === null) localStorage.removeItem(key)
-      else localStorage.setItem(key, activeId)
+      else {
+        localStorage.setItem(key, activeId)
+        localStorage.setItem(`singai:lastvisited:${accountId}`, activeId)
+        setLastVisitedId(activeId)
+      }
     } catch {}
     if (activeId === null) {
       setLoadingMessages(false)
@@ -546,7 +578,7 @@ export function ChatPageLocal() {
           // Restore the persisted turn trace (reasoning + activity rows) so a
           // reload shows the full working narrative, not just the final answer.
           const t = m.trace
-          const flags = { outputTruncated: m.generation?.truncated, incompleteReason: m.generation?.incompleteReason }
+          const flags = { failed: m.generation?.failed, errorMessage: m.generation?.errorMessage, errorCode: m.generation?.errorCode, isGuest: user?.role === 'guest', outputTruncated: m.generation?.truncated, incompleteReason: m.generation?.incompleteReason }
           if (!t) return { ...m, ...flags }
           return {
             ...m,
@@ -670,7 +702,7 @@ export function ChatPageLocal() {
       cancelled = true
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeId, accountId])
+  }, [activeId, accountId, historyRevision])
 
   // ---- LIVE context stats ------------------------------------------------
   // Recompute the context indicator as the conversation grows, edits, or compacts
@@ -691,14 +723,14 @@ export function ChatPageLocal() {
         const stored = await msgStore.listMessages(accountId, activeId)
         if (cancelled || activeRef.current !== activeId) return
         const reported = [...stored].reverse().find((m) => m.role === 'assistant' && m.inputTokens != null && m.model === model)
-        const est = { ...indicatorEstimate(build), ...(reported ? { used: reported.inputTokens!, exact: true } : {}) }
+        const est = { ...indicatorEstimate(build), ...(reported ? { used: reported.inputTokens!, exact: reported.usageSource === 'provider' } : {}) }
         setContextInfo({
           used: est.used,
           capacity: est.capacity,
           reservedOutput: est.reservedOutput,
           unknown: est.capacity === 0,
           summarized: !!build.summary,
-          approximate: !est.exact,
+          approximate: reported == null || reported.usageSource !== 'provider',
         })
       } catch {
         /* storage unavailable in private mode — leave the indicator as-is */
@@ -908,7 +940,9 @@ export function ChatPageLocal() {
   }
 
   const refreshList = async () => {
-    setConversations(await convStore.listConversations(accountId))
+    const records = await convStore.listConversations(accountId, true)
+    setConversations(records.filter((conversation) => conversation.deletedAt === undefined))
+    setDeletedConversations(records.filter((conversation) => conversation.deletedAt !== undefined))
   }
 
   /** Called after Settings → Clear local data wiped this account's IndexedDB
@@ -917,10 +951,16 @@ export function ChatPageLocal() {
   const handleLocalDataCleared = useCallback(async () => {
     try {
       localStorage.removeItem(`singai:localactive:${accountId}`)
+      localStorage.removeItem(`singai:lastvisited:${accountId}`)
+      localStorage.removeItem(`singai:lastseen:${accountId}`)
+      localStorage.removeItem(`singai:lastnudge:${accountId}`)
+      setLastVisitedId(null)
     } catch {
       /* storage unavailable */
     }
     setConversations([])
+    setDeletedConversations([])
+    setLastDeleted(null)
     drafts.current.clear()
     setNewChatId(newId())
     setDraftPrompt('')
@@ -952,9 +992,10 @@ export function ChatPageLocal() {
 
   const handleDeleted = async (id: string | number) => {
     const cid = String(id)
-    // Delete every conversation-scoped local record.
+    // Retain the full local record so Trash and Undo can recover it.
     if (turnConvRef.current === cid || preparing.current) throw new Error('Wait for generation to finish or stop it before deleting this chat.')
-    await convStore.deleteConversation(accountId, cid)
+    await convStore.setDeleted(accountId, cid, true)
+    setLastDeleted(cid)
     messageViewCache.invalidate(accountId, cid)
     drafts.current.delete(cid)
     if (activeRef.current === cid) {
@@ -967,6 +1008,34 @@ export function ChatPageLocal() {
       setEditingDoc(null)
     }
     await refreshList()
+  }
+
+  const restoreDeleted = async (id: string | number) => {
+    const cid = String(id)
+    await convStore.setDeleted(accountId, cid, false)
+    await refreshList()
+    setLastDeleted(null)
+    setActiveId(cid)
+    toast.success('Conversation restored')
+  }
+
+  const restoreTranscript = async (id: string) => {
+    const cid = activeRef.current
+    if (!cid || streaming || preparing.current || turnConvRef.current) return
+    preparing.current = true
+    setPreparingChat(true)
+    try {
+      await turnFinalizationRef.current
+      if (activeRef.current !== cid) return
+      await msgStore.restoreMessageVersion(accountId, cid, id)
+      messageViewCache.invalidate(accountId, cid)
+      liveMessagesRef.current = null
+      setHistoryRevision((value) => value + 1)
+      toast.success('Messages restored')
+    } finally {
+      preparing.current = false
+      setPreparingChat(false)
+    }
   }
 
   const handleRenamed = async (id: string | number, title: string) => {
@@ -995,8 +1064,11 @@ export function ChatPageLocal() {
     if (preparing.current || turnConvRef.current || streaming || !navigator.onLine) return false
     preparing.current = true
     setPreparingChat(true)
+    setContinuityId(null)
+    setCompletionNotice(null)
     setPendingSubmission({ conversationId: activeRef.current ?? newChatId, text: content.trim() || attachments?.[0]?.name || 'your attachment' })
     try {
+      await turnFinalizationRef.current
       return await startMessage(content, level, variant, attachments)
     } catch (error) {
       toast.error(errorMessage(error))
@@ -1033,7 +1105,9 @@ export function ChatPageLocal() {
     }
     lastEffortRef.current = level
     if (variant) lastVariantRef.current = variant
-    return await sendIn(convId, text, { thinkingLevel: level, autoVariant: variant, attachments: combined })
+    const onboardingIntro = onboardingPromptRef.current
+    onboardingPromptRef.current = false
+    return await sendIn(convId, text, { thinkingLevel: level, autoVariant: variant, attachments: combined, onboardingIntro })
   }
 
   // Persist whatever content was actively streaming when the user navigates away
@@ -1061,6 +1135,7 @@ export function ChatPageLocal() {
       thinkingLevel?: string
       autoVariant?: string
       attachments?: PendingAttachment[]
+      onboardingIntro?: boolean
       /** Continue an existing partial response: reuse ITS assistant message id and
        *  pre-seed the accumulated content so this turn EXTENDS the same bubble. */
       continuePartial?: { assistantId: string; priorContent: string }
@@ -1164,6 +1239,7 @@ export function ChatPageLocal() {
     // than once, correlated by a turn-scoped id. Declared early (before context
     // prep) so it can timestamp submit→context-prep too.
     const turnId = assistantId
+    const turnStartedAt = Date.now()
     const trace = devMode
       ? {
           submitMs: performance.now(),
@@ -1462,6 +1538,8 @@ export function ChatPageLocal() {
         })
         persist.dispose()
       })().catch((error) => toast.error(`Could not save the response locally: ${errorMessage(error)}`))
+      turnFinalizationRef.current = terminalSave
+      void terminalSave.then(() => metaApi.limits()).then(setLimits).catch(() => undefined)
       return terminalSave
     }
     // Page hiding flushes an in-flight snapshot; Stop uses the terminal saver.
@@ -1878,13 +1956,11 @@ export function ChatPageLocal() {
           settleCurrentActivity('failed')
           settleActivity('req', 'failed')
           const msg = u.message || 'The assistant could not complete this response. Please try again.'
-          setError(msg)
-          toast.error(msg)
-          void saveTerminalAssistant({ pending: false, truncated: !!assistantContent.trim(), incompleteReason: 'incomplete' })
+          void saveTerminalAssistant({ pending: false, truncated: !!assistantContent.trim(), incompleteReason: 'incomplete', failed: true, errorMessage: msg, errorCode: u.status })
           setMessages((prev) =>
             prev.map((m) =>
               m.id === assistantId
-                ? { ...m, content: assistantContent, streaming: false, pending: false, failed: true, outputTruncated: !!assistantContent.trim(), incompleteReason: 'incomplete', errorMessage: msg }
+                ? { ...m, content: assistantContent, streaming: false, pending: false, failed: true, outputTruncated: !!assistantContent.trim(), incompleteReason: 'incomplete', errorMessage: msg, errorCode: u.status }
                 : m,
             ),
           )
@@ -1996,9 +2072,8 @@ export function ChatPageLocal() {
             settleCurrentActivity('failed')
             settleActivity('req', 'failed')
             turnFlushRef.current = null
-            void saveTerminalAssistant({ pending: false, truncated: !!assistantContent.trim(), incompleteReason: 'incomplete' })
-            setMessages((prev) => prev.map((m) => (m.id === assistantId ? { ...m, content: assistantContent, streaming: false, pending: false, failed: true, outputTruncated: !!assistantContent.trim(), incompleteReason: 'incomplete', errorMessage: u.reason } : m)))
-            if (u.reason) { setError(u.reason); toast.error(u.reason) }
+            void saveTerminalAssistant({ pending: false, truncated: !!assistantContent.trim(), incompleteReason: 'incomplete', failed: true, errorMessage: u.reason, errorCode: u.status })
+            setMessages((prev) => prev.map((m) => (m.id === assistantId ? { ...m, content: assistantContent, streaming: false, pending: false, failed: true, outputTruncated: !!assistantContent.trim(), incompleteReason: 'incomplete', errorMessage: u.reason, errorCode: u.status } : m)))
             return
           }
           // `done.content` contains only this inference request's output.
@@ -2012,7 +2087,7 @@ export function ChatPageLocal() {
           // nor task state may veto the endpoint's clean stop or rewrite its text.
           const deliveredText = finalContent
           if (u.input_tokens != null) {
-            setContextInfo((prev) => prev ? { ...prev, used: u.input_tokens!, approximate: false } : prev)
+            setContextInfo((prev) => prev ? { ...prev, used: u.input_tokens!, approximate: u.input_usage_source !== 'provider' } : prev)
           }
           const interruptedReason = interruptionReason(u.finish_reason)
           if (trace) {
@@ -2030,7 +2105,7 @@ export function ChatPageLocal() {
           // Stop the throttler; the final UI update below is the canonical end state.
           uiThrottle.stop()
           turnFlushRef.current = null
-          void (async () => {
+          turnFinalizationRef.current = (async () => {
             const now = Date.now()
             // Flush the EXACT final content (coalesced, single in-flight). Skip a
             // redundant write when the newest snapshot already equals it.
@@ -2044,6 +2119,7 @@ export function ChatPageLocal() {
               })
               if (trace) trace.flushMs += performance.now() - t1
             }
+            let terminalSaved = false
             // Persist the terminal generation flags (pending:false + truncation)
             // AFTER the final content flush, so the LAST write for this row is the
             // finished turn — a refresh then reconciles it as FINISHED (or truncated
@@ -2059,6 +2135,7 @@ export function ChatPageLocal() {
                 model,
                 inputTokens: u.input_tokens,
                 outputTokens: u.output_tokens,
+                usageSource: u.input_usage_source,
                 createdAt: assistantCreatedAt,
                 generation: {
                   pending: false,
@@ -2069,8 +2146,9 @@ export function ChatPageLocal() {
                 // so a reload shows how the answer was produced, not just the answer.
                 trace: buildTrace(),
               })
-            } catch {
-              /* best-effort: the streaming writes already persisted the content */
+              terminalSaved = true
+            } catch (error) {
+              toast.error(`Could not save the completed response: ${errorMessage(error)}`)
             }
             // Update local conversation title/metadata.
             await convStore.updateConversation(accountId, convId, (conversation) => {
@@ -2078,6 +2156,11 @@ export function ChatPageLocal() {
               conversation.updatedAt = now
             })
             await refreshList()
+            void metaApi.limits().then(setLimits).catch(() => undefined)
+            if (terminalSaved && !interruptedReason && activeRef.current === convId && activityOwnerRef.current === assistantId && !turnConvRef.current) {
+              const updatedFiles = (await docStore.listConversationDocuments(accountId, convId)).filter((doc) => doc.updatedAt >= turnStartedAt)
+              if (activeRef.current === convId && activityOwnerRef.current === assistantId && !preparing.current && !turnConvRef.current && (deliveredText.trim() || updatedFiles.length)) setCompletionNotice({ conversationId: convId, message: updatedFiles.length ? `Response ready · ${updatedFiles.length} file${updatedFiles.length === 1 ? '' : 's'} updated` : 'Response ready' })
+            }
             // (Streamlined UI: the "Saving response" stage was removed — nothing to
             // settle; persistence is silent.)
             // An execution can make progress and still stop with actionable work.
@@ -2192,13 +2275,11 @@ export function ChatPageLocal() {
         // A genuine stream error → clear all actives to failed (no stale spinners).
         settleCurrentActivity('failed')
         settleActivity('req', 'failed')
-        void saveTerminalAssistant({ pending: false, truncated: !!assistantContent.trim(), incompleteReason: 'incomplete' })
         const msg = errorMessage(err)
-        setError(msg)
-        toast.error(msg)
-        setMessages((prev) => prev.map((m) => (m.id === assistantId ? { ...m, content: assistantContent, streaming: false, pending: false, failed: true, outputTruncated: !!assistantContent.trim(), incompleteReason: 'incomplete', errorMessage: msg } : m)))
+        void saveTerminalAssistant({ pending: false, truncated: !!assistantContent.trim(), incompleteReason: 'incomplete', failed: true, errorMessage: msg, errorCode: err instanceof ApiError ? err.code : 'network_error' })
+        setMessages((prev) => prev.map((m) => (m.id === assistantId ? { ...m, content: assistantContent, streaming: false, pending: false, failed: true, outputTruncated: !!assistantContent.trim(), incompleteReason: 'incomplete', errorMessage: msg, errorCode: err instanceof ApiError ? err.code : 'network_error' } : m)))
       },
-      { thinking_level: thinkingLevel, auto_variant: autoVariant, attachments: forwardedAttachments },
+      { thinking_level: thinkingLevel, auto_variant: autoVariant, attachments: forwardedAttachments, omit_platform: opts?.onboardingIntro },
     )
 
     stopRef.current = () => {
@@ -2219,8 +2300,7 @@ export function ChatPageLocal() {
       setStreamingConv(null)
       if (!preparation.signal.aborted) {
         const message = errorMessage(error)
-        setError(message)
-        toast.error(message)
+        setMessages((prev) => prev.map((m) => String(m.id) === assistantId ? { ...m, errorMessage: message, errorCode: error instanceof ApiError ? error.code : undefined } : m))
       }
       setMessages((prev) => prev.map((m) => String(m.id) === assistantId
         ? { ...m, streaming: false, pending: false, failed: !preparation.signal.aborted } : m))
@@ -2442,12 +2522,14 @@ export function ChatPageLocal() {
     setPreparingChat(true)
     try {
       if (messages.slice(index + 1).some((message) => message.role === 'user')) {
-        const accepted = await confirm('This will replace the reply and permanently remove all later messages in this chat.', {
-          title: 'Replace later messages?', confirmText: 'Replace messages', danger: true,
+        const accepted = await confirm('This will replace later messages. A saved version will let you restore them from Previous replies.', {
+          title: 'Save a version and replace?', confirmText: 'Replace messages',
         })
         if (!accepted) return false
       }
       if (activeRef.current !== activeId || !navigator.onLine || turnConvRef.current) return false
+      await turnFinalizationRef.current
+      if (activeRef.current !== activeId) return false
       await msgStore.deleteMessagesAfter(accountId, activeId, mid, newContent)
       messageViewCache.invalidate(accountId, activeId)
       if (activeRef.current !== activeId) return false
@@ -2515,6 +2597,12 @@ export function ChatPageLocal() {
     [accountId, activeId, model, toast],
   )
 
+  useEffect(() => {
+    if (!completionNotice) return
+    const timer = window.setTimeout(() => setCompletionNotice(null), 4000)
+    return () => window.clearTimeout(timer)
+  }, [completionNotice])
+
   const showEmpty = activeId === null
 
   // sendIn owns the complete bridge chain for its captured conversation.
@@ -2544,6 +2632,8 @@ export function ChatPageLocal() {
           onSelect={(id) => { setDraftPrompt(''); setActiveId(String(id)) }}
           onNew={() => void newConversation()}
           onDeleted={handleDeleted}
+        deletedConversations={deletedConversations}
+        onRestore={restoreDeleted}
           onRenamed={handleRenamed}
           onPin={handlePinned}
           onArchive={handleArchived}
@@ -2565,13 +2655,24 @@ export function ChatPageLocal() {
         </header>
 
         <VerificationBanner />
+        <ReturnNudge accountId={accountId} busy={streaming || preparingChat} onContinue={(id) => { setDraftPrompt(''); setActiveId(id); setContinuityId(id) }} />
+        <div className="mx-auto flex w-full max-w-3xl justify-end px-4 pt-1">
+          <button type="button" aria-pressed={chatUi.focusMode} onClick={() => setChatUi({ focusMode: !chatUi.focusMode })} className="rounded-lg px-2 py-1 text-xs text-ink-500 hover:bg-surface-2">Focus view</button>
+        </div>
+
+        {continuityId === activeId && activeId && conversations.some((conversation) => conversation.id === activeId) && (
+          <div className="mx-auto flex w-full max-w-3xl items-center gap-3 px-4 py-2 text-xs text-ink-500" data-testid="session-continuity">
+            <span className="min-w-0 flex-1 truncate">
+              Continuing: {conversations.find((conversation) => conversation.id === activeId)?.title}
+              {taskPlan && ` · ${taskPlan.tasks.filter((task) => !['completed', 'cancelled'].includes(task.status)).length} tasks remaining`}
+            </span>
+            <button type="button" aria-label="Dismiss session context" onClick={() => setContinuityId(null)} className="rounded px-2 py-1 hover:bg-surface-2">Dismiss</button>
+          </div>
+        )}
 
         {error && (
           <div className="mx-auto mt-3 w-full max-w-3xl px-6">
-            <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-2 text-sm text-red-600 dark:text-red-400">
-              {error}
-              <button aria-label="Dismiss error" onClick={() => setError(null)} className="float-right font-medium">×</button>
-            </div>
+            <RecoveryNotice message={error} guest={user?.role === 'guest'} onDismiss={() => setError(null)} onRetry={() => { setError(null); void Promise.all([metaApi.models().then(setModels), metaApi.limits().then(setLimits)]).catch((error) => setError(errorMessage(error))) }} />
           </div>
         )}
 
@@ -2590,6 +2691,8 @@ export function ChatPageLocal() {
             {showEmpty ? (
               <LocalEmptyState
                 displayName={user?.username ?? (user?.email ? user.email.split('@')[0] : '')}
+                resumeConversation={conversations.find((conversation) => conversation.id === lastVisitedId && !conversation.archived)}
+                onResume={(id) => setActiveId(id)}
                 useCase={useCase}
                 projectName={activeProject?.name}
                 onExample={(prompt) => setDraftPrompt(prompt)}
@@ -2610,7 +2713,7 @@ export function ChatPageLocal() {
                 {messages.slice(firstVisible).map((m) => (
                   <MessageBubble
                     key={m.id}
-                    message={m}
+                    message={{ ...m, isGuest: user?.role === 'guest' }}
                     mediaAccountId={accountId}
                     streaming={m.streaming}
                     activityGroups={
@@ -2678,6 +2781,20 @@ export function ChatPageLocal() {
         {/* Unified Workspace: tasks + artifacts in one clean, collapsible strip.
             Renders nothing when the conversation has neither, keeping an ordinary
             chat clean. */}
+        {completionNotice && completionNotice.conversationId === activeId && (
+          <div role="status" aria-live="polite" className="mx-auto w-full max-w-3xl px-4 py-1.5 text-xs text-ink-500" data-testid="response-ready">
+            <span aria-hidden="true" className="mr-1 text-emerald-600">✓</span>{completionNotice.message}
+          </div>
+        )}
+
+        {lastDeleted && deletedConversations.some((conversation) => conversation.id === lastDeleted) && (
+          <div role="status" className="mx-auto flex w-full max-w-3xl items-center justify-between px-4 py-2 text-xs text-ink-700">
+            <span>Conversation moved to Trash.</span>
+            <button type="button" className="rounded border border-surface-3 px-3 py-1.5 hover:bg-surface-2" onClick={() => void restoreDeleted(lastDeleted).catch((error) => toast.error(errorMessage(error)))}>Undo delete</button>
+          </div>
+        )}
+        {activeId && <TranscriptHistory key={`history:${activeId}`} accountId={accountId} conversationId={activeId} revision={historyRevision} busy={streaming || preparingChat} onRestore={restoreTranscript} />}
+
         {pendingSubmission && pendingSubmission.conversationId === (activeId ?? newChatId) && (
           <div role="status" aria-live="polite" className="mx-auto w-full max-w-3xl px-4 py-2 text-sm text-ink-700" data-testid="send-acknowledgment">
             <span className="thinking-shimmer-text">Sending</span> · <span className="break-words">{pendingSubmission.text.slice(0, 160)}</span>
@@ -2752,7 +2869,16 @@ export function ChatPageLocal() {
               >
                 Save my assistant
               </button>
+              <a href="#/login" className="rounded-full px-3 py-1.5 text-xs font-medium text-ink-700 hover:bg-surface-2">Sign in</a>
             </div>
+          </div>
+        )}
+
+        {user?.role === 'guest' && limits?.credits_remaining != null && (
+          <div className="mx-auto flex w-full max-w-3xl flex-wrap items-center gap-3 px-4 py-2 text-xs text-ink-500" data-testid="guest-credits">
+            <span>{(limits.credits_remaining / 1_000_000).toLocaleString(undefined, { maximumFractionDigits: 3 })} guest credits available · 5 one-time starter credits</span>
+            <a href="#/register" className="rounded border border-surface-3 px-3 py-1.5 text-ink-700 hover:bg-surface-2">Create account</a>
+            <a href="#/login" className="rounded px-3 py-1.5 text-ink-700 hover:bg-surface-2">Sign in</a>
           </div>
         )}
 
@@ -2806,6 +2932,7 @@ export function ChatPageLocal() {
           busyElsewhere={streaming && streamingConv !== activeId}
           limits={limits}
           initialPrompt={draftPrompt}
+          firstMessage={showEmpty && !draftPrompt}
           projectFolder={isDesktop() ? activeProject : undefined}
           onPickProjectFolder={isDesktop() ? () => void handlePickProjectFolder() : undefined}
           onClearProjectFolder={isDesktop() ? () => void handleClearProjectFolder() : undefined}
@@ -2902,13 +3029,15 @@ function blankAssistant(id: string, convId: string): ViewMessage {
 }
 
 interface LocalEmptyStateProps {
+  resumeConversation?: LocalConversation
+  onResume: (id: string) => void
   useCase: string
   projectName?: string
   displayName: string
   onExample: (prompt: string) => void
 }
 
-function LocalEmptyState({ displayName, onExample, useCase, projectName }: LocalEmptyStateProps) {
+function LocalEmptyState({ displayName, onExample, useCase, projectName, resumeConversation, onResume }: LocalEmptyStateProps) {
   const firstName = displayName?.trim() || ''
   const examples = suggestedPrompts(useCase, projectName)
   return (
@@ -2918,6 +3047,11 @@ function LocalEmptyState({ displayName, onExample, useCase, projectName }: Local
       </div>
       <h1 className="max-w-full text-2xl font-semibold tracking-tight text-ink-900 [overflow-wrap:anywhere] sm:text-3xl">Welcome{firstName ? `, ${firstName}` : ''}</h1>
       <p className="mt-2 max-w-md text-[0.95rem] text-ink-500">What would you like to work on?</p>
+      {resumeConversation && (
+        <button type="button" onClick={() => onResume(resumeConversation.id)} className="mt-5 max-w-full truncate rounded-xl border border-brand-500/30 bg-brand-500/5 px-4 py-2.5 text-sm text-ink-800" aria-label={`Resume conversation: ${resumeConversation.title}`}>
+          Resume: {resumeConversation.title}
+        </button>
+      )}
       <div className="mt-7 grid w-full max-w-xl grid-cols-1 gap-2.5 sm:grid-cols-2">
         {examples.map((example) => (
           <button

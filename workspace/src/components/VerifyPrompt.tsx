@@ -1,3 +1,4 @@
+import { RecoveryNotice } from './RecoveryNotice'
 import { useState } from 'react'
 import { Mail, RefreshCw } from 'lucide-react'
 import { useAuth } from '../lib/auth'
@@ -58,7 +59,7 @@ export function VerifyPrompt() {
           </p>
 
           <div className="mt-6 space-y-3">
-            {error && <div role="alert" className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-sm text-red-600">{error}</div>}
+            {error && <RecoveryNotice message={error} onDismiss={() => setError(null)} />}
             <button onClick={() => void send()} disabled={busy} className="w-full rounded-xl bg-brand-600 py-2.5 font-medium text-white transition-colors hover:bg-brand-500 disabled:opacity-60">
               {sent ? 'Link sent — check your inbox' : busy ? 'Sending…' : 'Resend verification link'}
             </button>

@@ -24,7 +24,7 @@
   # Analytics beacon (drop if CF Analytics is off); cdn.jsdelivr.net for Pyodide
   # (the in-browser Python runtime — loaded lazily, first call only).
   # wasm-unsafe-eval is required by Pyodide's WebAssembly execution.
-  Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://static.cloudflareinsights.com https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://alpha.singdevelopments.com; connect-src 'self' https://alpha.singdevelopments.com https://cdn.jsdelivr.net; font-src 'self' data:; frame-src 'self' blob: data:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'
+  Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'sha256-OWDCsL3gg7LNGqcwvI+Jr2MHze66KiIVxI1tVuBkNls=' https://static.cloudflareinsights.com https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://alpha.singdevelopments.com; connect-src 'self' https://alpha.singdevelopments.com https://cdn.jsdelivr.net; font-src 'self' data:; frame-src 'self' blob: data:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'
   Strict-Transport-Security: max-age=31536000; includeSubDomains
 
 /index.html

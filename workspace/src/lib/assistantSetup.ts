@@ -49,4 +49,5 @@ export function persistAssistantSetup(setup: AssistantSetup): void {
   localStorage.setItem(ASSISTANT_SETUP_KEY, JSON.stringify(setup))
   localStorage.setItem('sing-ai-accent', setup.accentColor)
   applyBrandAccent(setup.accentColor)
+  window.dispatchEvent(new Event('singai:assistant-setup-updated'))
 }

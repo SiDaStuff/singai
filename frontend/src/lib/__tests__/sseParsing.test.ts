@@ -158,13 +158,14 @@ describe('SSE frame parsing — exact text reconstruction', () => {
   })
 
   it('preserves provider token counters including explicit zero', async () => {
-    mockStream('event: done\ndata: {"status":"success","input_tokens":1234,"output_tokens":0}\n\n', () => Infinity)
-    const events: { input_tokens?: number; output_tokens?: number }[] = []
+    mockStream('event: done\ndata: {"status":"success","input_tokens":1234,"output_tokens":0,"input_usage_source":"provider"}\n\n', () => Infinity)
+    const events: { input_tokens?: number; output_tokens?: number; input_usage_source?: string }[] = []
     inferChat('c', 'auto', 'hi', [], (u) => { if (u.type === 'done') events.push(u) }, () => {})
     await flush()
     expect(events).toHaveLength(1)
     expect(events[0].input_tokens).toBe(1234)
     expect(events[0].output_tokens).toBe(0)
+    expect(events[0].input_usage_source).toBe('provider')
   })
 
   it('surfaces a terminal error event with its message (never a silent failure)', async () => {
@@ -182,4 +183,13 @@ describe('SSE frame parsing — exact text reconstruction', () => {
     expect(err!.status).toBe('provider_error')
     expect(err!.message).toContain('connection reset')
   })
+})
+
+
+it('preserves the server error code for HTTP stream failures', async () => {
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 403, json: async () => ({ error: { code: 'guest_feature_unavailable', message: 'Guest chat supports text messages.' } }) }))
+  const onError = vi.fn()
+  inferChat('c', 'auto', 'hi', [], vi.fn(), onError)
+  await flush()
+  expect(onError).toHaveBeenCalledWith(expect.objectContaining({ code: 'guest_feature_unavailable', status: 403 }))
 })

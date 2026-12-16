@@ -46,6 +46,8 @@ interface ComposerProps {
   disabled?: boolean
   /** A prompt chosen from the empty-state examples; pre-fills the composer. */
   initialPrompt?: string
+  /** Highlights the input when the user is starting their first turn in a chat. */
+  firstMessage?: boolean
   draft?: { text: string }
   preparingChat?: boolean
   /** A previously-attached image from this session (browser memory only) that the
@@ -200,6 +202,7 @@ export function Composer({
   onTranscribe,
   onCommand,
   initialPrompt,
+  firstMessage,
   draft,
   preparingChat,
 }: ComposerProps) {
@@ -637,7 +640,8 @@ export function Composer({
       {busyElsewhere && <p role="status" className="mb-2 text-center text-xs text-ink-500">Another chat is generating. You can draft your next message here.</p>}
       {preparingFiles && <p role="status" className="mb-1 text-center text-xs text-ink-500">Preparing attachments...</p>}
       <div className="mx-auto max-w-3xl">
-        <div className="rounded-2xl border border-surface-3/90 bg-surface-1 shadow-[0_2px_12px_rgba(0,0,0,0.05)] transition-all duration-150 focus-within:border-brand-400/80 focus-within:ring-2 focus-within:ring-brand-500/15 dark:shadow-[0_4px_20px_rgba(0,0,0,0.32)]">
+        {firstMessage && <p className="mb-2 px-1 text-xs font-medium text-ink-500">Start here — ask a question or tell Sing what you’re working on.</p>}
+        <div className={'rounded-2xl border bg-surface-1 shadow-[0_2px_12px_rgba(0,0,0,0.05)] transition-all duration-150 focus-within:border-brand-400/80 focus-within:ring-2 focus-within:ring-brand-500/15 dark:shadow-[0_4px_20px_rgba(0,0,0,0.32)] ' + (firstMessage ? 'border-brand-500/60 ring-2 ring-brand-500/10' : 'border-surface-3/90')}>
           {/* Attachments sit ABOVE the message text, exactly where they will appear
               once sent, so the composer previews the final message layout. */}
           {(attachments.length > 0 || fileErr) && (
@@ -714,7 +718,7 @@ export function Composer({
             value={text}
             onChange={(e) => { const value = e.target.value; setText(value); setCmdOpen(/^\/[a-z]*$/i.test(value)) }}
             onKeyDown={onKeyDown}
-            placeholder="Message Sing AI…"
+            placeholder={firstMessage ? 'Message Sing AI to start your first chat…' : 'Message Sing AI…'}
             aria-label="Message Sing AI"
             disabled={disabled || (streaming && !chatUi.queueWhileBusy)}
             className="block max-h-[min(200px,35dvh)] w-full resize-none bg-transparent px-4 pb-1 pt-3 text-base text-ink-900 outline-none placeholder:text-ink-400 disabled:cursor-not-allowed"

@@ -42,6 +42,8 @@ interface SidebarProps {
   activeId: number | string | null
   onSelect: (id: number | string) => void
   onNew: () => void
+  deletedConversations?: SidebarConversation[]
+  onRestore?: (id: number | string) => void | Promise<void>
   onDeleted: (id: number | string) => void
   onRenamed: (id: number | string, title: string) => void
   onPin?: (id: number | string, pinned: boolean) => void
@@ -61,6 +63,8 @@ export function Sidebar({
   onSelect,
   onNew,
   onDeleted,
+  deletedConversations = [],
+  onRestore,
   onRenamed,
   onPin,
   onArchive,
@@ -76,6 +80,7 @@ export function Sidebar({
   const confirm = useConfirm()
   const [query, setQuery] = useState('')
   const [archiveView, setArchiveView] = useState(false)
+  const [trashView, setTrashView] = useState(false)
   const searchRef = useRef<HTMLInputElement>(null)
   const drawerRef = useRef<HTMLElement>(null)
   const accountRef = useRef<HTMLButtonElement>(null)
@@ -169,7 +174,7 @@ export function Sidebar({
   }
 
   const remove = async (id: number | string) => {
-    const ok = await confirm('Delete this conversation? This cannot be undone.', {
+    const ok = await confirm(onRestore ? 'Move this conversation to Trash? You can restore it later.' : 'Delete this conversation? This cannot be undone.', {
       title: 'Delete conversation',
       danger: true,
       confirmText: 'Delete',
@@ -179,7 +184,7 @@ export function Sidebar({
     deleteBusy.current = true
     try {
       await onDeleted(id)
-      toast.success('Conversation deleted')
+      toast.success(onRestore ? 'Conversation moved to Trash' : 'Conversation deleted')
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e))
     } finally {
@@ -232,6 +237,7 @@ export function Sidebar({
             onClick={() => {
               setQuery('')
               setArchiveView(false)
+              setTrashView(false)
               if (open) onClose()
               onNew()
             }}
@@ -268,7 +274,23 @@ export function Sidebar({
             </button>
           </div>
         )}
-        <nav aria-label="Conversations" className="min-h-0 flex-1 overflow-y-auto px-2 py-1">
+        {onRestore && (
+          <div className="px-4 py-1">
+            <button type="button" onClick={() => setTrashView((value) => !value)} aria-pressed={trashView} className="rounded-lg px-2 py-1.5 text-xs text-ink-700 hover:bg-surface-2">{trashView ? 'Back to conversations' : `Trash (${deletedConversations.length})`}</button>
+          </div>
+        )}
+        {trashView && (
+          <div className="min-h-0 flex-1 overflow-y-auto px-4 py-2" aria-label="Deleted conversations">
+            {deletedConversations.length === 0 && <p className="py-3 text-sm text-ink-500">Trash is empty.</p>}
+            {deletedConversations.map((conversation) => (
+              <div key={conversation.id} className="flex items-center gap-2 py-2 text-sm">
+                <span className="min-w-0 flex-1 truncate">{conversation.title}</span>
+                <button type="button" aria-label={`Restore ${conversation.title}`} onClick={() => void mutate(async () => { await onRestore?.(conversation.id); setTrashView(false) })} className="rounded border border-surface-3 px-2 py-1.5 text-xs text-ink-700 hover:bg-surface-2">Restore</button>
+              </div>
+            ))}
+          </div>
+        )}
+        <nav hidden={trashView} aria-label="Conversations" className="min-h-0 flex-1 overflow-y-auto px-2 py-1">
           {loading && conversations.length === 0 ? (
             <SidebarSkeleton />
           ) : filtered.length === 0 ? (

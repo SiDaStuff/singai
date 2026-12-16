@@ -4,6 +4,7 @@
 import 'fake-indexeddb/auto'
 import { describe, it, expect, vi } from 'vitest'
 import { fireEvent, render, screen } from '@testing-library/react'
+import { DEFAULT_CHAT_UI, setChatUi } from '../../lib/chatUi'
 import { WorkspacePanel } from '../WorkspacePanel'
 import type { TaskPlanRecord } from '../../lib/storage/taskPlans'
 import type { LocalDocument } from '../../lib/storage/documents'
@@ -124,4 +125,25 @@ describe('WorkspacePanel', () => {
     expect(screen.getByText('Build the landing page')).toBeInTheDocument()
     expect(screen.queryByText(/No files built/)).not.toBeInTheDocument()
   })
+})
+
+it('keeps real progress and the current task visible in Artifacts and when collapsed', () => {
+  renderPanel({ defaultTab: 'artifacts' })
+  expect(screen.getByTestId('workspace-progress')).toHaveTextContent('1 of 2 complete')
+  expect(screen.getByTestId('workspace-progress')).toHaveTextContent('Now: Design')
+  fireEvent.click(screen.getByRole('button', { name: /Workspace/ }))
+  expect(screen.getByRole('progressbar', { name: 'Task completion' })).toHaveAttribute('aria-valuenow', '1')
+  expect(screen.queryByRole('tablist')).toBeNull()
+})
+
+
+it('starts compact in focus view and still lets the user expand the panel', () => {
+  setChatUi({ focusMode: true })
+  try {
+    renderPanel({ defaultTab: 'tasks' })
+    expect(screen.queryByRole('tablist')).toBeNull()
+    expect(screen.getByRole('progressbar', { name: 'Task completion' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /Workspace/ }))
+    expect(screen.getByRole('tablist')).toBeInTheDocument()
+  } finally { setChatUi(DEFAULT_CHAT_UI) }
 })

@@ -1,15 +1,11 @@
+import { GoogleMark } from '../components/GoogleMark'
+import { RecoveryNotice } from '../components/RecoveryNotice'
+import { googleErrorFromHash } from '../lib/googleErrors'
 import { useState } from 'react'
 import { AuthShell, Field, inputClass, useSubmit } from '../components/AuthShell'
 import { useAuth } from '../lib/auth'
 import { startGoogleAuth } from '../lib/googleAuth'
 
-function googleErrorFromHash(): string | null {
-  const code = new URLSearchParams(window.location.hash.split('?')[1] ?? '').get('google_error')
-  if (!code) return null
-  return code === 'access_denied'
-    ? 'Google sign-in was cancelled. Please try again.'
-    : 'Google sign-in could not be completed. Please try again.'
-}
 
 export function LoginPage({ onDone }: { onDone: () => void }) {
   const { login, refresh } = useAuth()
@@ -54,16 +50,17 @@ export function LoginPage({ onDone }: { onDone: () => void }) {
     >
       <form onSubmit={submit} className="space-y-4">
         {(error || googleError) && (
-          <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-sm text-red-600 dark:text-red-400">
-            {googleError || error}
-          </div>
+          <RecoveryNotice message={googleError || error || undefined}>
+            <a href="#/support">Get help</a>
+          </RecoveryNotice>
         )}
         <button
           type="button"
           disabled={busy || googleBusy}
           onClick={() => { void signInWithGoogle() }}
-          className="w-full rounded-xl border border-surface-3 bg-surface-0 py-2.5 font-medium text-ink-800 transition-colors hover:bg-surface-2 disabled:cursor-not-allowed disabled:opacity-50"
+          className="inline-flex w-full items-center justify-center gap-3 rounded-xl border border-surface-3 bg-surface-0 py-2.5 font-medium text-ink-800 transition-colors hover:bg-surface-2 disabled:cursor-not-allowed disabled:opacity-50"
         >
+          <GoogleMark />
           {googleBusy ? 'Connecting to Google…' : 'Continue with Google'}
         </button>
         <div className="flex items-center gap-3 text-xs text-ink-400">
@@ -100,7 +97,7 @@ export function LoginPage({ onDone }: { onDone: () => void }) {
         </div>
         <button
           type="submit"
-          disabled={busy}
+          disabled={busy || googleBusy}
           className="w-full rounded-xl bg-brand-600 py-2.5 font-medium text-white transition-colors hover:bg-brand-500 disabled:opacity-60"
         >
           {busy ? 'Signing in…' : 'Sign in'}

@@ -171,7 +171,7 @@ describe('MessageBubble — sent-message controls', () => {  it('renders copy an
     const editor = screen.getByTestId('edit-textarea')
     await userEvent.clear(editor)
     await userEvent.type(editor, 'Revised request')
-    await userEvent.click(screen.getByRole('button', { name: 'Save' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Save and regenerate' }))
     expect(onEditMessage).toHaveBeenCalledWith(1, 1, 'Revised request')
   })
 })

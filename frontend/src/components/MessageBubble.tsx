@@ -1,3 +1,4 @@
+import { RecoveryNotice } from './RecoveryNotice'
 import { AlertTriangle, BrainCircuit, Check, Copy, FileText, Pencil, RefreshCw, ThumbsDown, ThumbsUp } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { useCopy } from '../lib/useCopy'
@@ -43,6 +44,8 @@ interface BubbleMessage {
   pending?: boolean
   failed?: boolean
   /** A specific, user-facing failure reason (e.g. a provider error message). */
+  isGuest?: boolean
+  errorCode?: string
   errorMessage?: string
   /** The turn finished normally but produced no user-facing content (a distinct
    *  recoverable terminal, not a blank success and not a hard failure). */
@@ -233,7 +236,7 @@ function MessageBubbleInner({ message, mediaAccountId, streaming, activityGroups
                   disabled={saving || !draft.trim() || !onEditMessage}
                   className="rounded-lg bg-brand-600 px-3 py-1 text-xs font-medium text-white hover:bg-brand-500 disabled:opacity-50"
                 >
-                  {saving ? 'Saving…' : 'Save'}
+                  {saving ? 'Saving…' : 'Save and regenerate'}
                 </button>
               </div>
             </div>
@@ -307,68 +310,16 @@ function MessageBubbleInner({ message, mediaAccountId, streaming, activityGroups
   // A distinct, recoverable terminal: the model finished its turn without writing
   // any user-facing text, and no tool work was produced. Show a targeted message
   // rather than a blank success bubble. (Hard generation errors use `failed`.)
-  if (message.emptyResponse) {
+  if (message.failed || message.emptyResponse) {
     return (
       <div className={`animate-fade-in flex ${rowGap} px-2`}>
         {assistantAvatar}
-        <div className="min-w-0 max-w-[85%]">
-          <div className="flex items-center gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-sm text-amber-700 dark:text-amber-400">
-            <AlertTriangle size={15} className="shrink-0" />
-            <span>{message.errorMessage || 'The assistant finished without generating a response. Please try again.'}</span>
-          </div>
-          <div className="mt-1 flex items-center gap-1.5">
-            {canRegenerate && onRegenerate && (
-              <button
-                onClick={onRegenerate}
-                className="inline-flex items-center gap-1 rounded p-1 text-[12px] text-ink-400 hover:bg-surface-2 hover:text-ink-500"
-                title="Regenerate response"
-              >
-                <RefreshCw size={13} /> Try again
-              </button>
-            )}
-          </div>
-        </div>
-      </div>
-    )
-  }
-
-  // ----- Assistant failure state -----
-  if (message.failed) {
-    return (
-      <div className={`animate-fade-in flex ${rowGap} px-2`}>
-        {assistantAvatar}
-        <div className="min-w-0 max-w-[85%]">
-          <div className="flex items-center gap-2 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-sm text-red-600 dark:text-red-400">
-            <AlertTriangle size={15} className="shrink-0" />
-            {message.content ? (
-              <span>
-                Generation was interrupted. {message.content && <span className="block">{message.content}</span>}
-              </span>
-            ) : message.errorMessage ? (
-              <span>{message.errorMessage}</span>
-            ) : (
-              <span>Sorry, something went wrong while generating a response. Please try again.</span>
-            )}
-          </div>
-          <div className="mt-1 flex flex-wrap items-center gap-1.5">
-            <button
-              onClick={copy}
-              disabled={!message.content}
-              className="inline-flex items-center gap-1 rounded p-1 text-[12px] text-ink-400 hover:bg-surface-2 hover:text-ink-500"
-              title="Copy response"
-            >
-              {copied ? <Check size={13} /> : <Copy size={13} />} <span aria-live="polite">{label}</span>
-            </button>
-            {canRegenerate && onRegenerate && (
-              <button
-                onClick={onRegenerate}
-                className="inline-flex items-center gap-1 rounded p-1 text-[12px] text-ink-400 hover:bg-surface-2 hover:text-ink-500"
-                title="Regenerate response"
-              >
-                <RefreshCw size={13} /> Try again
-              </button>
-            )}
-          </div>
+        <div className="min-w-0 w-full max-w-3xl space-y-3">
+          {message.content && <div className={`md text-ink-700 [overflow-wrap:anywhere] ${textSize}`}><Markdown content={message.content} /></div>}
+          <RecoveryNotice message={message.errorMessage || (message.emptyResponse ? 'The assistant finished without generating a response. Please try again.' : undefined)} code={message.errorCode} guest={message.isGuest} onRetry={canRegenerate && onRegenerate ? onRegenerate : undefined}>
+            {message.content && <button type="button" onClick={copy} className="rounded-lg border border-surface-3 px-3 py-1.5 text-xs hover:bg-surface-2" title="Copy response"><span aria-live="polite">{label}</span></button>}
+            <a href="#/support">Get help</a>
+          </RecoveryNotice>
         </div>
       </div>
     )

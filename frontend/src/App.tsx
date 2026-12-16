@@ -61,6 +61,7 @@ function Screens() {
 
   // New visitors try the assistant before reaching account creation.
   if (!user) {
+    if (route === 'register') return <RegisterPage onDone={() => (window.location.hash = '#/verify')} />
     if (route === 'login') return <LoginPage onDone={() => (window.location.hash = '#/')} />
     return <OnboardingFlow />
   }

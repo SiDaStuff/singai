@@ -1,3 +1,6 @@
+import { GoogleMark } from '../components/GoogleMark'
+import { RecoveryNotice } from '../components/RecoveryNotice'
+import { googleErrorFromHash } from '../lib/googleErrors'
 import { useState } from 'react'
 import { Eye, EyeOff } from 'lucide-react'
 import { AuthShell, Field, inputClass, useSubmit } from '../components/AuthShell'
@@ -5,13 +8,6 @@ import { useAuth } from '../lib/auth'
 import { readAssistantSetup } from '../lib/assistantSetup'
 import { startGoogleAuth } from '../lib/googleAuth'
 
-function googleErrorFromHash(): string | null {
-  const code = new URLSearchParams(window.location.hash.split('?')[1] ?? '').get('google_error')
-  if (!code) return null
-  return code === 'access_denied'
-    ? 'Google sign-in was cancelled. You can try again or use email.'
-    : 'Google sign-in could not be completed. Please try again.'
-}
 
 export function RegisterPage({ onDone }: { onDone: () => void }) {
   const { user, register, completeOnboarding, refresh } = useAuth()
@@ -25,6 +21,8 @@ export function RegisterPage({ onDone }: { onDone: () => void }) {
   const [completed, setCompleted] = useState(false)
   const valid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim()) && password.length >= 8 && password.length <= 128 && accepted
   const { busy, error, submit } = useSubmit(async () => {
+    if (!accepted) throw new Error('Accept the Terms of Service and Privacy Policy before creating an account with Google or email.')
+    if (googleBusy) return
     if (!accountCreated) {
       await register(email.trim(), password)
       setAccountCreated(true)
@@ -48,6 +46,8 @@ export function RegisterPage({ onDone }: { onDone: () => void }) {
     }, 420)
   })
   const signUpWithGoogle = async () => {
+    if (busy || googleBusy) return
+    if (!accepted) { setGoogleError('Accept the Terms of Service and Privacy Policy before continuing with Google.'); return }
     setGoogleBusy(true)
     setGoogleError(null)
     try {
@@ -88,13 +88,16 @@ export function RegisterPage({ onDone }: { onDone: () => void }) {
           <p className="mt-2 text-xs font-medium text-ink-500">{completed ? 'Setup 100% — you built this.' : 'Setup 90% — account is the last step.'}</p>
         </div>
         {(error || googleError) && (
-          <div role="alert" className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-sm text-red-600 dark:text-red-400">
-            {googleError || error}
-          </div>
+          <RecoveryNotice message={googleError || error || undefined}>
+            <a href="#/support">Get help</a>
+          </RecoveryNotice>
         )}
+        <p id="signup-consent-help" className="text-sm leading-relaxed text-ink-700">To create an account with Google or email, first accept the Terms of Service and Privacy Policy below.</p>
         <label className="flex cursor-pointer items-start gap-2 rounded-xl border border-surface-3 bg-surface-0 p-3 text-xs leading-relaxed text-ink-600">
           <input
             type="checkbox"
+            required
+            aria-describedby="signup-consent-help"
             checked={accepted}
             onChange={(event) => setAccepted(event.target.checked)}
             className="mt-0.5"
@@ -109,11 +112,14 @@ export function RegisterPage({ onDone }: { onDone: () => void }) {
         <button
           type="button"
           disabled={busy || googleBusy || !accepted}
+          aria-describedby="signup-consent-help"
           onClick={() => { void signUpWithGoogle() }}
-          className="w-full rounded-xl border border-surface-3 bg-surface-0 py-2.5 font-medium text-ink-800 transition-colors hover:bg-surface-2 disabled:cursor-not-allowed disabled:opacity-50"
+          className="inline-flex w-full items-center justify-center gap-3 rounded-xl border border-surface-3 bg-surface-0 py-2.5 font-medium text-ink-800 transition-colors hover:bg-surface-2 disabled:cursor-not-allowed disabled:opacity-50"
         >
+          <GoogleMark />
           {googleBusy ? 'Connecting to Google…' : 'Continue with Google'}
         </button>
+        {!accepted && <p className="-mt-2 text-center text-xs text-ink-400" data-testid="google-terms-hint">Agree to the Terms to continue.</p>}
         <div className="flex items-center gap-3 text-xs text-ink-400">
           <span className="h-px flex-1 bg-surface-3" />
           or use email
@@ -161,7 +167,7 @@ export function RegisterPage({ onDone }: { onDone: () => void }) {
         </Field>
         <button
           type="submit"
-          disabled={busy || !valid}
+          disabled={busy || googleBusy || !valid} aria-describedby="signup-consent-help"
           className="w-full rounded-xl bg-brand-600 py-2.5 font-medium text-white transition-colors hover:bg-brand-500 disabled:cursor-not-allowed disabled:opacity-50"
         >
           {busy ? 'Creating account…' : 'Create account'}

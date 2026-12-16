@@ -1176,7 +1176,7 @@ async fn google_oauth_start_requires_consent_and_binds_desktop_guest_flow() {
 
     let response = srv
         .client
-        .post(endpoint)
+        .post(&endpoint)
         .header("Origin", "tauri://localhost")
         .bearer_auth(&token)
         .json(&serde_json::json!({
@@ -1191,6 +1191,24 @@ async fn google_oauth_start_requires_consent_and_binds_desktop_guest_flow() {
     let body: serde_json::Value = response.json().await.unwrap();
     assert_eq!(body["desktop"], true);
     assert!(body["poll_secret"].as_str().is_some());
+
+    let workspace_dev = srv
+        .client
+        .post(&endpoint)
+        .header("Origin", "http://127.0.0.1:1420")
+        .bearer_auth(&token)
+        .json(&serde_json::json!({
+            "intent": "signup",
+            "terms_accepted": true,
+            "personality": "friendly"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(workspace_dev.status(), StatusCode::OK);
+    let workspace_body: serde_json::Value = workspace_dev.json().await.unwrap();
+    assert_eq!(workspace_body["desktop"], true);
+    assert!(workspace_body["poll_secret"].as_str().is_some());
 
     let flow_id = body["flow_id"].as_str().unwrap();
     let authorization_url = url::Url::parse(body["authorization_url"].as_str().unwrap()).unwrap();
@@ -5500,4 +5518,469 @@ async fn new_account_can_use_auto_without_grants() {
         status.is_success() || status == reqwest::StatusCode::OK,
         "auto turn should start successfully, got {status}: {body}"
     );
+}
+
+#[tokio::test]
+async fn guest_starter_credits_are_real_once_only_and_survive_signup() {
+    let srv = TestServer::new().await;
+    let svc = auth::service::AuthService::new(
+        srv.state.db.clone(),
+        srv.state.config.clone(),
+        srv.state.email.clone(),
+    );
+    let (guest, token) = svc.create_guest("balanced").await.unwrap();
+    let unit = usage::wallet::MICRO_CREDITS_PER_CREDIT;
+    assert_eq!(
+        usage::wallet::available(&srv.state.db, guest.id)
+            .await
+            .unwrap(),
+        5 * unit
+    );
+    usage::wallet::reserve(
+        &srv.state.db,
+        guest.id,
+        "trial-turn",
+        "trial-reservation",
+        unit,
+    )
+    .await
+    .unwrap();
+    usage::wallet::settle(&srv.state.db, guest.id, "trial-reservation", unit)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let (status, limits) = srv
+            .json(reqwest::Method::GET, "/api/limits", Some(&token), None)
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(limits["credits_remaining"], 4 * unit);
+        assert_eq!(limits["guest_starter_credits"], 5 * unit);
+    }
+    assert_eq!(
+        usage::wallet::grant_monthly_allowance(&srv.state.db, guest.id, auth::now_unix())
+            .await
+            .unwrap(),
+        0
+    );
+    let (status, _) = srv.json(reqwest::Method::POST, "/api/auth/claim-guest", Some(&token), Some(serde_json::json!({ "email": "guest-credit-test@example.com", "password": "correct-horse-battery9", "terms_accepted": false }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        svc.user_for_session_by_id(guest.id).await.unwrap().role,
+        "guest"
+    );
+    let (status, result) = srv.json(reqwest::Method::POST, "/api/auth/claim-guest", Some(&token), Some(serde_json::json!({ "email": "guest-credit-test@example.com", "password": "correct-horse-battery9", "terms_accepted": true }))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(result["user"]["id"], guest.id);
+    assert_eq!(result["user"]["role"], "user");
+    usage::wallet::initialize_guest_account(&srv.state.db, guest.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        usage::wallet::available(&srv.state.db, guest.id)
+            .await
+            .unwrap(),
+        4 * unit
+    );
+    let consent: Option<i64> =
+        sqlx::query_scalar("SELECT terms_accepted_at FROM users WHERE id = ?")
+            .bind(guest.id)
+            .fetch_one(&srv.state.db)
+            .await
+            .unwrap();
+    assert!(consent.is_some());
+}
+
+#[tokio::test]
+async fn exhausted_guest_credits_do_not_refill_and_return_a_clear_reason() {
+    let srv = TestServer::new().await;
+    let svc = auth::service::AuthService::new(
+        srv.state.db.clone(),
+        srv.state.config.clone(),
+        srv.state.email.clone(),
+    );
+    let (guest, token) = svc.create_guest("balanced").await.unwrap();
+    let amount = usage::wallet::GUEST_STARTER_CREDITS;
+    usage::wallet::reserve(
+        &srv.state.db,
+        guest.id,
+        "spent-turn",
+        "spent-reservation",
+        amount,
+    )
+    .await
+    .unwrap();
+    usage::wallet::settle(&srv.state.db, guest.id, "spent-reservation", amount)
+        .await
+        .unwrap();
+    let (_, limits) = srv
+        .json(reqwest::Method::GET, "/api/limits", Some(&token), None)
+        .await;
+    assert_eq!(limits["credits_remaining"], 0);
+    let response = srv
+        .client
+        .post(format!("{}/api/chat/infer", srv.base))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({ "conversation_id": "exhausted-guest", "model": "auto", "content": "Hello", "context": [] }))
+        .send()
+        .await
+        .unwrap();
+    assert!(matches!(
+        response.status(),
+        StatusCode::OK | StatusCode::PAYMENT_REQUIRED
+    ));
+    let stream = response.text().await.unwrap();
+    assert!(stream.contains("insufficient_credits"), "{stream}");
+    assert!(stream.contains("5 one-time credits"), "{stream}");
+    assert!(
+        !stream.contains("resets"),
+        "guest trials must not promise a monthly reset"
+    );
+    assert_eq!(
+        usage::wallet::available(&srv.state.db, guest.id)
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn google_unknown_login_and_guest_conflicts_preserve_the_guest_session() {
+    let srv = TestServer::new().await;
+    let svc = auth::service::AuthService::new(
+        srv.state.db.clone(),
+        srv.state.config.clone(),
+        srv.state.email.clone(),
+    );
+    let (guest, token) = svc.create_guest("balanced").await.unwrap();
+    let unknown = svc
+        .authenticate_google(auth::service::GoogleAuthRequest {
+            subject: "unknown-subject",
+            email: "unknown@example.test",
+            display_name: None,
+            guest_user_id: None,
+            intent: "login",
+            terms_accepted: false,
+            personality: "balanced",
+            personalization_enabled: true,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(unknown.code, "google_account_not_found");
+    assert_eq!(svc.user_for_session(&token).await.unwrap().id, guest.id);
+    svc.register(
+        "existing-google-test",
+        "existing@example.test",
+        "correct-horse-battery9",
+    )
+    .await
+    .unwrap();
+    let conflict = svc
+        .authenticate_google(auth::service::GoogleAuthRequest {
+            subject: "existing-subject",
+            email: "existing@example.test",
+            display_name: None,
+            guest_user_id: Some(guest.id),
+            intent: "signup",
+            terms_accepted: true,
+            personality: "balanced",
+            personalization_enabled: true,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(conflict.code, "google_account_exists");
+    assert_eq!(svc.user_for_session(&token).await.unwrap().role, "guest");
+    assert_eq!(
+        usage::wallet::available(&srv.state.db, guest.id)
+            .await
+            .unwrap(),
+        usage::wallet::GUEST_STARTER_CREDITS
+    );
+}
+
+#[tokio::test]
+async fn google_callback_failure_redirects_to_an_actionable_public_page() {
+    let srv = TestServer::with_config(|config| {
+        config.app_base_url = "https://app.example.test".into();
+        config.google_oauth = GoogleOAuthConfig {
+            client_id: Some("test-client".into()),
+            client_secret: Some("test-secret".into()),
+            redirect_uri: Some("http://localhost/api/auth/google/callback".into()),
+        };
+    })
+    .await;
+    let (_, flow) = srv
+        .json(
+            reqwest::Method::POST,
+            "/api/auth/google/start",
+            None,
+            Some(serde_json::json!({
+                "intent": "signup", "terms_accepted": true, "personality": "balanced"
+            })),
+        )
+        .await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let response = client
+        .get(format!("{}/api/auth/google/callback", srv.base))
+        .query(&[
+            ("state", flow["flow_id"].as_str().unwrap()),
+            ("error", "access_denied"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(
+        response.headers()["location"],
+        "https://app.example.test/#/register?google_error=access%5Fdenied"
+    );
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let invalid = client
+        .get(format!(
+            "{}/api/auth/google/callback?state=missing",
+            srv.base
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert!(invalid.headers()["location"]
+        .to_str()
+        .unwrap()
+        .contains("/#/login?google_error=invalid%5Fstate"));
+}
+
+#[tokio::test]
+async fn guests_cannot_receive_a_recurring_monthly_allowance() {
+    let srv = TestServer::new().await;
+    let svc = auth::service::AuthService::new(
+        srv.state.db.clone(),
+        srv.state.config.clone(),
+        srv.state.email.clone(),
+    );
+    let (guest, _) = svc.create_guest("balanced").await.unwrap();
+    usage::wallet::set_monthly_allowance(&srv.state.db, guest.id, 100_000_000, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        usage::wallet::grant_monthly_allowance(&srv.state.db, guest.id, auth::now_unix())
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        usage::wallet::initialize_new_account(&srv.state.db, guest.id, auth::now_unix())
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        usage::wallet::available(&srv.state.db, guest.id)
+            .await
+            .unwrap(),
+        usage::wallet::GUEST_STARTER_CREDITS
+    );
+}
+
+#[tokio::test]
+async fn guest_retention_cleans_expired_identities_but_preserves_active_and_claimed_accounts() {
+    let srv = TestServer::new().await;
+    let svc = auth::service::AuthService::new(
+        srv.state.db.clone(),
+        srv.state.config.clone(),
+        srv.state.email.clone(),
+    );
+    let (expired, token) = svc.create_guest("balanced").await.unwrap();
+    let (active, _) = svc.create_guest("balanced").await.unwrap();
+    let (claimed, _) = svc.create_guest("balanced").await.unwrap();
+    svc.claim_guest(
+        claimed.id,
+        "retained@example.test",
+        "correct-horse-battery9",
+    )
+    .await
+    .unwrap();
+    let now = auth::now_unix();
+    let retention = 30 * 86400;
+    sqlx::query("UPDATE users SET created_at = ? WHERE id IN (?, ?, ?)")
+        .bind(now - retention - 1)
+        .bind(expired.id)
+        .bind(active.id)
+        .bind(claimed.id)
+        .execute(&srv.state.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE sessions SET expires_at = ? WHERE user_id IN (?, ?)")
+        .bind(now)
+        .bind(expired.id)
+        .bind(claimed.id)
+        .execute(&srv.state.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        auth::service::cleanup_expired_guests(&srv.state.db, now, retention)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(svc.user_for_session(&token).await.is_err());
+    let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE id IN (?, ?)")
+        .bind(active.id)
+        .bind(claimed.id)
+        .fetch_one(&srv.state.db)
+        .await
+        .unwrap();
+    assert_eq!(remaining, 2);
+    for table in ["sessions", "user_limits", "credit_lots", "credit_ledger"] {
+        let count: i64 =
+            sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table} WHERE user_id = ?"))
+                .bind(expired.id)
+                .fetch_one(&srv.state.db)
+                .await
+                .unwrap();
+        assert_eq!(count, 0, "{table}");
+    }
+    assert_eq!(
+        auth::service::cleanup_expired_guests(&srv.state.db, now, retention)
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn new_signup_receives_only_the_configured_direct_model_grant() {
+    let srv = TestServer::new().await;
+    let _token = srv.register_and_login("leastmodels").await;
+    let user_id: i64 =
+        sqlx::query_scalar("SELECT id FROM users WHERE email='userleastmodels@test.dev'")
+            .fetch_one(&srv.state.db)
+            .await
+            .unwrap();
+    let grants: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM user_model_access WHERE user_id=?")
+        .bind(user_id)
+        .fetch_one(&srv.state.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        grants, 1,
+        "signup should grant exactly its configured default model"
+    );
+    let direct = sing_ai_backend::models::models_for_user(&srv.state.db, user_id)
+        .await
+        .unwrap();
+    assert_eq!(direct.len(), 1);
+    assert_eq!(
+        format!("{}/{}", direct[0].provider, direct[0].model_identifier),
+        "logfare/auto"
+    );
+}
+
+#[tokio::test]
+async fn admin_can_remove_all_direct_models_from_an_account() {
+    let srv = TestServer::new().await;
+    let admin_token = srv.register_and_login("bulkmodeladmin").await;
+    let admin_id: i64 =
+        sqlx::query_scalar("SELECT id FROM users WHERE email='userbulkmodeladmin@test.dev'")
+            .fetch_one(&srv.state.db)
+            .await
+            .unwrap();
+    sqlx::query("UPDATE users SET role='admin' WHERE id=?")
+        .bind(admin_id)
+        .execute(&srv.state.db)
+        .await
+        .unwrap();
+    let _target_token = srv.register_and_login("bulkmodeltarget").await;
+    let target_id: i64 =
+        sqlx::query_scalar("SELECT id FROM users WHERE email='userbulkmodeltarget@test.dev'")
+            .fetch_one(&srv.state.db)
+            .await
+            .unwrap();
+    let extra_id: i64 = sqlx::query_scalar("SELECT id FROM models WHERE id NOT IN (SELECT model_id FROM user_model_access WHERE user_id=?) LIMIT 1")
+        .bind(target_id).fetch_one(&srv.state.db).await.unwrap();
+    sqlx::query("INSERT INTO user_model_access (user_id,model_id) VALUES (?,?)")
+        .bind(target_id)
+        .bind(extra_id)
+        .execute(&srv.state.db)
+        .await
+        .unwrap();
+    let (status, _) = srv
+        .json(
+            reqwest::Method::DELETE,
+            &format!("/api/admin/users/{target_id}/models"),
+            Some(&admin_token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM user_model_access WHERE user_id=?")
+        .bind(target_id)
+        .fetch_one(&srv.state.db)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+    assert!(
+        sing_ai_backend::models::models_for_user(&srv.state.db, target_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let default_id: i64 = sqlx::query_scalar(
+        "SELECT id FROM models WHERE provider='logfare' AND model_identifier='auto'",
+    )
+    .fetch_one(&srv.state.db)
+    .await
+    .unwrap();
+    assert!(
+        !sing_ai_backend::models::user_has_model(&srv.state.db, target_id, default_id)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn guest_admin_tab_reports_usage_and_is_admin_only() {
+    let srv = TestServer::new().await;
+    let admin_token = srv.register_and_login("gueststatadmin").await;
+    let admin_id: i64 =
+        sqlx::query_scalar("SELECT id FROM users WHERE email='usergueststatadmin@test.dev'")
+            .fetch_one(&srv.state.db)
+            .await
+            .unwrap();
+    sqlx::query("UPDATE users SET role='admin' WHERE id=?")
+        .bind(admin_id)
+        .execute(&srv.state.db)
+        .await
+        .unwrap();
+    let guest_service = auth::service::AuthService::new(
+        srv.state.db.clone(),
+        srv.state.config.clone(),
+        srv.state.email.clone(),
+    );
+    let (guest, guest_token) = guest_service.create_guest("balanced").await.unwrap();
+    let (status, body) = srv
+        .json(
+            reqwest::Method::GET,
+            "/api/admin/guests",
+            Some(&admin_token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["total"], 1);
+    assert_eq!(body["active_sessions"], 1);
+    assert_eq!(body["guests"][0]["id"], guest.id);
+    assert_eq!(body["guests"][0]["active"], true);
+    assert!(body["guests"][0].get("email").is_none());
+    let (status, _) = srv
+        .json(
+            reqwest::Method::GET,
+            "/api/admin/guests",
+            Some(&guest_token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
 }

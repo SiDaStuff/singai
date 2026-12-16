@@ -112,13 +112,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [commitUser, user])
 
   const register = useCallback(async (email: string, password: string) => {
-    if (user?.role !== 'guest') {
-      throw new Error('Start with your assistant before creating an account.')
-    }
-    const u = await authApi.claimGuest(email, password)
+    if (user && user.role !== 'guest') throw new Error('You already have an account. Sign in to continue.')
+    // Direct signup also starts an isolated guest identity, preserving one owner
+    // through account creation. No existing profile is silently moved or merged.
+    if (!user) commitUser(await authApi.createGuest('balanced'))
+    const u = await authApi.claimGuest(email, password, true)
     commitUser(u)
     return u
-  }, [commitUser, user?.role])
+  }, [commitUser, user])
 
   const updateUsername = useCallback(async (username: string) => {
     const u = await authApi.updateUsername(username)

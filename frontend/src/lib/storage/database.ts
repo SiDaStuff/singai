@@ -4,7 +4,7 @@
 import { openDB as idbOpenDB, type IDBPDatabase } from 'idb'
 
 export const DB_NAME = 'sing-ai-local'
-export const SCHEMA_VERSION = 5
+export const SCHEMA_VERSION = 6
 
 let dbPromise: Promise<IDBPDatabase> | null = null
 
@@ -13,6 +13,10 @@ export function openDB(): Promise<IDBPDatabase> {
   if (!dbPromise) {
     dbPromise = idbOpenDB(DB_NAME, SCHEMA_VERSION, {
       upgrade(db) {
+        if (!db.objectStoreNames.contains('messageVersions')) {
+          const versions = db.createObjectStore('messageVersions')
+          versions.createIndex('byConversation', 'conversationId', { unique: false })
+        }
         if (!db.objectStoreNames.contains('conversations')) {
           db.createObjectStore('conversations')
         }

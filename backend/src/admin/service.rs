@@ -59,7 +59,7 @@ impl AdminService {
                 let like = format!("%{}%", q.trim());
                 sqlx::query_as::<_, (i64, String, String, String, String, String, Option<i64>, i64, i64)>(
                     "SELECT id, email, username, COALESCE(name, username), role, status, email_verified_at, created_at, updated_at
-                     FROM users WHERE email LIKE ? OR username LIKE ? OR COALESCE(name, '') LIKE ?
+                     FROM users WHERE role != 'guest' AND (email LIKE ? OR username LIKE ? OR COALESCE(name, '') LIKE ?)
                      ORDER BY created_at DESC LIMIT 500",
                 )
                 .bind(&like)
@@ -71,7 +71,7 @@ impl AdminService {
             }
             _ => sqlx::query_as::<_, (i64, String, String, String, String, String, Option<i64>, i64, i64)>(
                 "SELECT id, email, username, COALESCE(name, username), role, status, email_verified_at, created_at, updated_at
-                     FROM users ORDER BY created_at DESC LIMIT 500",
+                     FROM users WHERE role != 'guest' ORDER BY created_at DESC LIMIT 500",
             )
             .fetch_all(&self.db)
             .await
@@ -326,6 +326,54 @@ impl AdminService {
         Ok(())
     }
 
+    pub async fn revoke_all_models(&self, admin_id: i64, user_id: i64) -> Result<u64, ApiError> {
+        let result = sqlx::query("DELETE FROM user_model_access WHERE user_id = ?")
+            .bind(user_id)
+            .execute(&self.db)
+            .await
+            .map_err(|_| ApiError::internal())?;
+        audit::log(
+            &self.db,
+            admin_id,
+            "models.revoked_all",
+            Some(user_id),
+            Some(&serde_json::json!({ "removed": result.rows_affected() })),
+        )
+        .await?;
+        Ok(result.rows_affected())
+    }
+
+    pub async fn guest_stats(&self) -> Result<serde_json::Value, ApiError> {
+        let (total, active_24h, expired, requests_24h): (i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT COUNT(*),
+             COALESCE(SUM(CASE WHEN EXISTS (SELECT 1 FROM sessions s WHERE s.user_id=u.id AND s.expires_at > ?) THEN 1 ELSE 0 END),0),
+             COALESCE(SUM(CASE WHEN u.created_at < ? AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.user_id=u.id AND s.expires_at > ?) THEN 1 ELSE 0 END),0),
+             (SELECT COUNT(*) FROM guest_inference_events e JOIN users gu ON gu.id=e.user_id WHERE gu.role='guest' AND e.created_at >= ?)
+             FROM users u WHERE u.role='guest'"
+        )
+        .bind(now_unix())
+        .bind(now_unix() - 30 * 86400)
+        .bind(now_unix())
+        .bind(now_unix() - 86400)
+            .fetch_one(&self.db).await.map_err(|_| ApiError::internal())?;
+        let guests: Vec<(i64, String, i64, i64, i64)> = sqlx::query_as(
+            "SELECT u.id,u.status,u.created_at,
+             (SELECT COUNT(*) FROM guest_inference_events e WHERE e.user_id=u.id AND e.created_at >= ?),
+             EXISTS (SELECT 1 FROM sessions s WHERE s.user_id=u.id AND s.expires_at > ?)
+             FROM users u WHERE u.role='guest' ORDER BY u.created_at DESC LIMIT 500"
+        )
+        .bind(now_unix() - 86400)
+        .bind(now_unix())
+        .fetch_all(&self.db).await.map_err(|_| ApiError::internal())?;
+        Ok(serde_json::json!({
+            "total": total, "active_sessions": active_24h,
+            "cleanup_eligible": expired, "requests_24h": requests_24h,
+            "guests": guests.into_iter().map(|(id,status,created_at,requests_24h,active)|
+                serde_json::json!({"id":id,"status":status,"created_at":created_at,"requests_24h":requests_24h,"active":active != 0})
+            ).collect::<Vec<_>>()
+        }))
+    }
+
     pub async fn user_models(&self, user_id: i64) -> Result<Vec<crate::models::Model>, ApiError> {
         // All granted models (any enable state), with full catalog fields.
         let rows = sqlx::query_as::<_, crate::models::ModelRow>(&format!(
@@ -354,7 +402,7 @@ impl AdminService {
         // Backfill grant to all users.
         sqlx::query(
             "INSERT OR IGNORE INTO user_model_access (user_id, model_id, granted_by, created_at)
-                     SELECT u.id, ?, ?, ? FROM users u",
+                     SELECT u.id, ?, ?, ? FROM users u WHERE u.role != 'guest'",
         )
         .bind(model_id)
         .bind(admin_id)
@@ -589,6 +637,8 @@ impl AdminService {
             .execute(&self.db)
             .await
             .map_err(|_| ApiError::internal())?;
+            sqlx::query("INSERT OR IGNORE INTO user_model_access (user_id, model_id, created_at) SELECT id, ?, ? FROM users WHERE role != 'guest'")
+                .bind(model_id).bind(now_unix()).execute(&self.db).await.map_err(|_| ApiError::internal())?;
         }
         audit::log(
             &self.db,

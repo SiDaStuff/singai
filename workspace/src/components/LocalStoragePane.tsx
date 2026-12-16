@@ -104,6 +104,12 @@ export function LocalStoragePane({
           for (const m of manifest.messages ?? []) {
             await putMessage(aid, { ...m, accountId: aid })
           }
+          const { openDB } = await import('../lib/storage/database')
+          const { pk } = await import('../lib/storage/interface')
+          const db = await openDB()
+          for (const version of manifest.messageVersions ?? []) {
+            await db.put('messageVersions', { ...version, accountId: aid, messages: version.messages.map((message) => ({ ...message, accountId: aid })) }, pk(aid, version.id))
+          }
           await load()
           toast.success('Import complete')
         } catch (e) {
@@ -156,7 +162,7 @@ export function LocalStoragePane({
         </div>
       )}
       <p className="mb-3 text-xs text-ink-400">
-        Your conversations and images are saved in this browser. The current turn is sent to generate a response.
+        Your conversations and images are saved in this browser. Export a backup here before clearing browser data. The current turn is sent to generate a response.
       </p>
       <div className="flex flex-wrap gap-2">
         <button type="button" onClick={() => void exportData()} disabled={busy} className="rounded-lg bg-brand-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-brand-500 disabled:opacity-50">

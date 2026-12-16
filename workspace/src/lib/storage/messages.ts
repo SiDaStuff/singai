@@ -1,8 +1,8 @@
 // Local messages store (IndexedDB, account-partitioned). Messages belong to a
 // local conversation and are keyed `accountId:messageId`.
 
-import type { LocalMessage } from './interface'
-import { pk } from './interface'
+import type { LocalMessage, MessageVersion } from './interface'
+import { pk, newId } from './interface'
 import { openDB } from './database'
 
 function key(accountId: string | number, id: string): string {
@@ -101,13 +101,18 @@ export async function deleteMessagesAfter(
   editedContent?: string,
 ): Promise<void> {
   const db = await openDB()
-  const tx = db.transaction(['messages', 'summaries'], 'readwrite')
+  const tx = db.transaction(['messages', 'summaries', 'messageVersions'], 'readwrite')
   const store = tx.objectStore('messages')
   const rows = (await store.index('byConversation').getAll(conversationId) as LocalMessage[])
     .filter((message) => message.accountId === String(accountId))
     .sort(compareMessages)
   const idx = rows.findIndex((message) => message.id === messageId)
   if (idx === -1) throw new Error('The original message is no longer available.')
+  const versionId = newId()
+  await tx.objectStore('messageVersions').put({
+    id: versionId, accountId: String(accountId), conversationId, createdAt: Date.now(),
+    label: editedContent === undefined ? 'Before regeneration' : 'Before editing', messages: rows,
+  } satisfies MessageVersion, key(accountId, versionId))
   if (editedContent !== undefined) {
     await store.put({ ...rows[idx], content: editedContent }, key(accountId, messageId))
   }
@@ -135,4 +140,42 @@ export async function replaceMessageContent(
     await tx.objectStore('summaries').delete(pk(accountId, m.conversationId))
     await tx.done
   }
+}
+
+export async function listMessageVersions(accountId: string | number, conversationId: string): Promise<MessageVersion[]> {
+  const db = await openDB()
+  const versions = await db.getAllFromIndex('messageVersions', 'byConversation', conversationId) as MessageVersion[]
+  return versions.filter((version) => version.accountId === String(accountId)).sort((a, b) => b.createdAt - a.createdAt)
+}
+
+/** Restore text history atomically and preserve the current history as another version.
+ * Tools/files are never replayed or rolled back by transcript restoration. */
+export async function restoreMessageVersion(accountId: string | number, conversationId: string, versionId: string): Promise<void> {
+  const db = await openDB()
+  const aid = String(accountId)
+  const tx = db.transaction(['conversations', 'messages', 'messageVersions', 'summaries', 'pendingQuestions'], 'readwrite')
+  const version = await tx.objectStore('messageVersions').get(key(aid, versionId)) as MessageVersion | undefined
+  const conversation = await tx.objectStore('conversations').get(key(aid, conversationId))
+  if (!version || version.accountId !== aid || version.conversationId !== conversationId || version.messages.some((message) => message.accountId !== aid || message.conversationId !== conversationId) || !conversation || conversation.deletedAt !== undefined) {
+    throw new Error('This saved version is no longer available.')
+  }
+  const store = tx.objectStore('messages')
+  const current = (await store.index('byConversation').getAll(conversationId) as LocalMessage[]).filter((message) => message.accountId === aid).sort(compareMessages)
+  const snapshotId = newId()
+  await tx.objectStore('messageVersions').put({ id: snapshotId, accountId: aid, conversationId, createdAt: Date.now(), label: 'Before restoring', messages: current } satisfies MessageVersion, key(aid, snapshotId))
+  for (const message of current) await store.delete(key(aid, message.id))
+  for (const message of version.messages) {
+    const pending = message.generation?.pending
+    await store.put({ ...message, accountId: aid, conversationId,
+      generation: message.generation ? { ...message.generation, pending: false, ...(pending ? { truncated: true, incompleteReason: 'incomplete' } : {}) } : undefined,
+    }, key(aid, message.id))
+  }
+  await tx.objectStore('summaries').delete(pk(aid, conversationId))
+  const questions = tx.objectStore('pendingQuestions')
+  let cursor = await questions.openCursor(IDBKeyRange.bound(`${aid}:`, `${aid};`, false, true))
+  while (cursor) {
+    if (cursor.value.conversationId === conversationId) await cursor.delete()
+    cursor = await cursor.continue()
+  }
+  await tx.done
 }

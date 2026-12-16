@@ -57,7 +57,7 @@ describe('OnboardingFlow', () => {
     expect(screen.getByRole('heading', { name: 'Meet Nova' })).toBeInTheDocument()
     expect(screen.getByText('Creative')).toBeInTheDocument()
     expect(screen.getByText('Study')).toBeInTheDocument()
-    expect(screen.getByText('Chats stay on this device')).toBeInTheDocument()
+    expect(screen.getByText(/Chats and settings stay in this browser/)).toBeInTheDocument()
     expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '100')
     await user.click(screen.getByRole('button', { name: 'Start chatting' }))
 
@@ -68,7 +68,9 @@ describe('OnboardingFlow', () => {
       useCase: 'Study',
     }))
     expect(mocks.createGuestSession).toHaveBeenCalledWith('creative')
-    expect(window.location.hash).toContain('Introduce%20yourself%2C%20Nova')
+    expect(window.location.hash).toContain('Introduce%20yourself%20as%20Nova')
+    expect(window.location.hash).toContain('onboarding=1')
+    expect(window.location.hash).toContain('Do%20not%20call%20me%20Guest')
   })
 
   it('provides a short scripted response for the demo suggestions', async () => {
@@ -79,4 +81,13 @@ describe('OnboardingFlow', () => {
     expect(await screen.findByText(/A regular bit is like a switch/)).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /Build your assistant/i })).toBeEnabled()
   })
+})
+
+
+it('opens a real empty chat directly with the default settings', async () => {
+  render(<OnboardingFlow />)
+  await userEvent.click(screen.getByRole('button', { name: 'Start chatting now' }))
+  await waitFor(() => expect(window.location.hash).toBe('#/chat'))
+  expect(mocks.createGuestSession).toHaveBeenCalledWith('balanced')
+  expect(mocks.setSettings).toHaveBeenCalledWith('42', expect.objectContaining({ useCase: 'Work' }))
 })

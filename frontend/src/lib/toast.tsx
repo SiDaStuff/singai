@@ -79,14 +79,14 @@ export function ToastProvider({ children }: { children: ReactNode }) {
               t.kind === 'success'
                 ? 'border-green-500/30 bg-surface-1 text-ink-900'
                 : t.kind === 'error'
-                  ? 'border-red-500/40 bg-surface-1 text-ink-900'
+                  ? 'border-surface-3 bg-surface-1 text-ink-900'
                   : 'border-brand-500/30 bg-surface-1 text-ink-900'
             }`}
           >
             {t.kind === 'success' ? (
               <CheckCircle2 size={18} className="mt-0.5 shrink-0 text-green-500" />
             ) : t.kind === 'error' ? (
-              <AlertCircle size={18} className="mt-0.5 shrink-0 text-red-500" />
+              <AlertCircle size={18} className="mt-0.5 shrink-0 text-ink-500" />
             ) : (
               <CheckCircle2 size={18} className="mt-0.5 shrink-0 text-brand-500" />
             )}

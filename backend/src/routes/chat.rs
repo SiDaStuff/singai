@@ -706,16 +706,28 @@ async fn get_my_usage(
 struct LimitsDto {
     max_concurrent_generations: i64,
     unlimited: bool,
+    credits_remaining: i64,
+    guest_starter_credits: Option<i64>,
 }
 
 async fn get_my_limits(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
 ) -> Result<Json<LimitsDto>, ApiError> {
+    if user.role == "guest" {
+        crate::usage::wallet::initialize_guest_account(&state.db, user.id)
+            .await
+            .map_err(|_| ApiError::internal())?;
+    }
     let limits = crate::usage::get_limits(&state.db, user.id).await?;
     Ok(Json(LimitsDto {
         max_concurrent_generations: limits.max_concurrent_generations,
         unlimited: limits.unlimited,
+        credits_remaining: crate::usage::wallet::available(&state.db, user.id)
+            .await
+            .map_err(|_| ApiError::internal())?,
+        guest_starter_credits: (user.role == "guest")
+            .then_some(crate::usage::wallet::GUEST_STARTER_CREDITS),
     }))
 }
 
@@ -1082,7 +1094,7 @@ async fn stream_chat(
         failover_provider,
         platform: body.platform.clone(),
         tools_enabled: user.role != "guest" && verification_sensitive_features_allowed(&user),
-        max_output_tokens: None,
+        max_output_tokens: (user.role == "guest").then_some(2048),
     };
 
     let generator = Generator::new(
@@ -1190,12 +1202,14 @@ async fn infer_chat(
     Json(body): Json<InferChatReq>,
 ) -> Result<Response, ApiError> {
     if user.role == "guest" {
-        check_guest_inference_limit(&state.db, user.id).await?;
         if !body.attachments.is_empty() {
-            return Err(ApiError::forbidden(
-                "Guest chat supports text messages only.",
-            ));
+            return Err(ApiError::new(axum::http::StatusCode::FORBIDDEN, "guest_feature_unavailable",
+                "Guest chat supports text messages. Create an account to use attachments, or send your question without the file."));
         }
+    }
+
+    if user.role == "guest" {
+        check_guest_inference_limit(&state.db, user.id).await?;
     }
 
     // Validate context (roles + bounded size) BEFORE allocating.
@@ -1345,9 +1359,11 @@ async fn infer_chat(
         tools_enabled: body.tools_enabled
             && user.role != "guest"
             && verification_sensitive_features_allowed(&user),
-        max_output_tokens: body
-            .max_output_tokens
-            .map(|tokens| tokens.clamp(1, if user.role == "guest" { 2048 } else { 16384 })),
+        max_output_tokens: if user.role == "guest" {
+            Some(body.max_output_tokens.unwrap_or(2048).clamp(1, 2048))
+        } else {
+            body.max_output_tokens.map(|tokens| tokens.clamp(1, 16384))
+        },
     };
     let generator = Generator::new(
         state.db.clone(),
@@ -1420,9 +1436,8 @@ async fn check_guest_inference_limit(db: &sqlx::SqlitePool, user_id: i64) -> Res
     .map_err(|_| ApiError::internal())?;
 
     if inserted.rows_affected() == 0 {
-        return Err(ApiError::too_many_requests(
-            "Guest chat is temporarily rate-limited. Create an account to keep chatting.",
-        ));
+        return Err(ApiError::new(axum::http::StatusCode::TOO_MANY_REQUESTS, "guest_rate_limited",
+            "Guest chat has reached its temporary request limit. Wait and try again, or create an account. Your remaining credits are unchanged by this limit."));
     }
     Ok(())
 }
@@ -1450,6 +1465,6 @@ mod guest_limit_tests {
             .await
             .unwrap_err();
         assert_eq!(error.status, axum::http::StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(error.code, "rate_limited");
+        assert_eq!(error.code, "guest_rate_limited");
     }
 }

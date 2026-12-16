@@ -8,6 +8,8 @@ export interface LocalConversation {
   /** Owner account id (stored on the record so list filtering is robust). */
   accountId: string
   title: string
+  /** Recoverable deletion; retained locally until data is explicitly cleared. */
+  deletedAt?: number
   pinned: boolean
   archived: boolean
   createdAt: number
@@ -40,6 +42,7 @@ export interface LocalMessage {
   provider?: string
   inputTokens?: number
   outputTokens?: number
+  usageSource?: 'provider' | 'estimated'
   createdAt: number
   /** Uploaded/generated images associated with this message (attachment ids). */
   attachmentIds?: string[]
@@ -53,6 +56,9 @@ export interface LocalMessage {
    * UI-only outputTruncated/incompleteReason, persisted so it survives reload).
    */
   generation?: {
+    failed?: boolean
+    errorMessage?: string
+    errorCode?: string
     pending?: boolean
     truncated?: boolean
     incompleteReason?: 'length' | 'incomplete' | 'thinking_only'
@@ -184,6 +190,16 @@ export interface LocalSummary {
   content: string
 }
 
+/** Transcript versions preserve messages before an edit or regeneration. */
+export interface MessageVersion {
+  id: string
+  accountId: string
+  conversationId: string
+  createdAt: number
+  label: string
+  messages: LocalMessage[]
+}
+
 /** A lightweight export of everything local for backup/recovery. */
 export interface LocalBackupManifest {
   schemaVersion: number
@@ -192,6 +208,7 @@ export interface LocalBackupManifest {
   conversations: LocalConversation[]
   messages: LocalMessage[]
   memories: LocalMemory[]
+  messageVersions?: MessageVersion[]
   settings: LocalSettings | null
   /** Optional attachment Blobs (kept out of the JSON-only fields). */
   _attachments?: unknown[]

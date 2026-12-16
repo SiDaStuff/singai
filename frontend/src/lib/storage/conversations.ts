@@ -26,11 +26,12 @@ export async function getConversation(
 
 export async function listConversations(
   accountId: string | number,
+  includeDeleted = false,
 ): Promise<LocalConversation[]> {
   const db = await openDB()
   const aid = String(accountId)
   const all = (await db.getAll('conversations', IDBKeyRange.bound(`${aid}:`, `${aid};`, false, true))) as LocalConversation[]
-  return all.filter((c) => c.accountId === aid).sort((a, b) => b.updatedAt - a.updatedAt)
+  return all.filter((c) => c.accountId === aid && (includeDeleted || c.deletedAt === undefined)).sort((a, b) => b.updatedAt - a.updatedAt)
 }
 
 export async function deleteConversation(
@@ -38,12 +39,12 @@ export async function deleteConversation(
   id: string,
 ): Promise<void> {
   const db = await openDB()
-  const tx = db.transaction(['conversations', 'messages', 'attachments', 'documents', 'taskPlans', 'pendingQuestions', 'summaries'], 'readwrite')
+  const tx = db.transaction(['conversations', 'messages', 'attachments', 'documents', 'taskPlans', 'pendingQuestions', 'summaries', 'messageVersions'], 'readwrite')
   const aid = String(accountId)
   const prefix = `${aid}:`
   await tx.objectStore('conversations').delete(key(aid, id))
   await tx.objectStore('summaries').delete(key(aid, id))
-  for (const name of ['messages', 'attachments', 'documents']) {
+  for (const name of ['messages', 'attachments', 'documents', 'messageVersions']) {
     const store = tx.objectStore(name)
     const keys = await store.index('byConversation').getAllKeys(id)
     for (const primaryKey of keys) {
@@ -65,7 +66,7 @@ export async function deleteConversation(
 export async function clearConversations(accountId: string | number): Promise<void> {
   const db = await openDB()
   const prefix = `${accountId}:`
-  for (const store of ['conversations', 'messages', 'attachments'] as const) {
+  for (const store of ['conversations', 'messages', 'attachments', 'messageVersions'] as const) {
     const keys = await db.getAllKeys(store)
     const tx = db.transaction(store, 'readwrite')
     for (const k of keys) {
@@ -117,4 +118,12 @@ export async function setArchived(
   archived: boolean,
 ): Promise<void> {
   await updateConversation(accountId, id, (conversation) => { conversation.archived = archived })
+}
+
+/** Hide a conversation without destroying its messages, media, or task records. */
+export async function setDeleted(accountId: string | number, id: string, deleted: boolean): Promise<void> {
+  await updateConversation(accountId, id, (conversation) => {
+    if (deleted) conversation.deletedAt = Date.now()
+    else delete conversation.deletedAt
+  })
 }

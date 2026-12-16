@@ -218,12 +218,16 @@ pub struct ProviderHttpError {
 }
 
 impl std::fmt::Display for ProviderHttpError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.message) }
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
 }
 impl std::error::Error for ProviderHttpError {}
 
 pub fn retryable_provider_error(error: &anyhow::Error) -> bool {
-    error.downcast_ref::<ProviderHttpError>().is_none_or(|http| http.status == 429 || http.status >= 500)
+    error
+        .downcast_ref::<ProviderHttpError>()
+        .is_none_or(|http| http.status == 429 || http.status >= 500)
 }
 
 /// A provider's availability signal.

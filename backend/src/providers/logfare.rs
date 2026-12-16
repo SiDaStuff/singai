@@ -1896,7 +1896,10 @@ impl OpenAiCompatProvider {
                 }
             }
         };
-        anyhow::Error::new(crate::providers::traits::ProviderHttpError { status: status.as_u16(), message: reason })
+        anyhow::Error::new(crate::providers::traits::ProviderHttpError {
+            status: status.as_u16(),
+            message: reason,
+        })
     }
 
     fn http_error(&self, status: StatusCode, body: &str) -> anyhow::Error {
@@ -2491,12 +2494,20 @@ mod http_tests {
         let mut request = sample_request();
         request.max_output_tokens = Some(2048);
         assert_eq!(p.body(&request, true)["max_tokens"], 2048);
-        for status in [StatusCode::BAD_REQUEST, StatusCode::UNAUTHORIZED, StatusCode::PAYLOAD_TOO_LARGE] {
+        for status in [
+            StatusCode::BAD_REQUEST,
+            StatusCode::UNAUTHORIZED,
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ] {
             let error = p.http_error(status, "invalid request");
             assert!(!crate::providers::traits::retryable_provider_error(&error));
         }
-        assert!(crate::providers::traits::retryable_provider_error(&p.http_error(StatusCode::TOO_MANY_REQUESTS, "busy")));
-        assert!(crate::providers::traits::retryable_provider_error(&p.http_error(StatusCode::SERVICE_UNAVAILABLE, "busy")));
+        assert!(crate::providers::traits::retryable_provider_error(
+            &p.http_error(StatusCode::TOO_MANY_REQUESTS, "busy")
+        ));
+        assert!(crate::providers::traits::retryable_provider_error(
+            &p.http_error(StatusCode::SERVICE_UNAVAILABLE, "busy")
+        ));
     }
 
     #[test]
@@ -3106,11 +3117,21 @@ mod http_tests {
             ([("content-type", "text/event-stream")], Body::from_stream(chunks))
         }));
         let base = start_server(app).await;
-        let events = provider(&base).stream(sample_request(), watch::channel(false).1)
-            .await.unwrap().collect::<Vec<_>>().await;
-        assert!(events.iter().any(|e| matches!(e, Ok(StreamEvent::Done {
-            input_tokens: Some(1234), output_tokens: Some(8), finish_reason: FinishReason::Stop, ..
-        }))));
+        let events = provider(&base)
+            .stream(sample_request(), watch::channel(false).1)
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Ok(StreamEvent::Done {
+                input_tokens: Some(1234),
+                output_tokens: Some(8),
+                finish_reason: FinishReason::Stop,
+                ..
+            })
+        )));
     }
 
     #[tokio::test]

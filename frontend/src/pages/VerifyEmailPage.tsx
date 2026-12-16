@@ -1,8 +1,9 @@
+import { RecoveryNotice } from '../components/RecoveryNotice'
 import { useEffect, useState } from 'react'
 import { AuthShell } from '../components/AuthShell'
 import { authApi } from '../lib/api'
 import { useAuth } from '../lib/auth'
-import { CheckCircle2, XCircle } from 'lucide-react'
+import { CheckCircle2 } from 'lucide-react'
 
 type State =
   | { kind: 'working' }
@@ -81,13 +82,7 @@ export function VerifyEmailPage() {
 
       {state.kind === 'error' && (
         <div className="space-y-3">
-          <div className="flex items-start gap-3 rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm text-ink-800">
-            <XCircle size={18} className="mt-0.5 shrink-0 text-red-600" />
-            <div>
-              <p className="font-medium text-red-700">We couldn't verify that link</p>
-              <p className="mt-1 text-sm">{state.message}</p>
-            </div>
-          </div>
+          <RecoveryNotice message={state.message} />
           <a
             href="#/login"
             className="block rounded-xl bg-brand-600 py-2.5 text-center font-medium text-white transition-colors hover:bg-brand-500"

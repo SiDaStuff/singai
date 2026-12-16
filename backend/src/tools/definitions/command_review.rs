@@ -20,7 +20,7 @@ use crate::subagent::Role;
 use crate::tools::errors::ToolError;
 use crate::tools::registry::{ToolContext, ToolExecution, ToolRegistry};
 
-/// Ask the reviewer subagent for a verdict and coerce a stable ALLOW|ASK|BLOCK.
+/// Ask the reviewer subagent for a verdict and keep its reason for the caller.
 /// Returns None on any provider/network hiccup so callers can fall back safely.
 pub async fn review_command(ctx: &ToolContext, command: &str) -> Option<CommandSafetyVerdict> {
     let subagents = ctx.subagents.clone()?;
@@ -40,25 +40,63 @@ pub async fn review_command(ctx: &ToolContext, command: &str) -> Option<CommandS
         .await;
 
     let output = result.get("output").and_then(Value::as_str)?;
-    let up = output.trim().to_ascii_uppercase();
-    if up.starts_with("BLOCK") {
-        Some(CommandSafetyVerdict::Block)
-    } else if up.starts_with("ASK") {
-        Some(CommandSafetyVerdict::Ask)
-    } else if up.starts_with("ALLOW") {
-        Some(CommandSafetyVerdict::Allow)
-    } else {
-        // The reviewer produced something unexpected — be conservative.
-        Some(CommandSafetyVerdict::Ask)
-    }
+    Some(parse_review_output(output))
 }
 
-/// A structured command-safety verdict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CommandSafetyVerdict {
+pub enum CommandSafetyDecision {
     Allow,
     Ask,
     Block,
+}
+
+/// The review decision and the reason that must be shown to the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandSafetyVerdict {
+    pub decision: CommandSafetyDecision,
+    pub reason: String,
+}
+
+fn parse_review_output(output: &str) -> CommandSafetyVerdict {
+    let line = output.lines().next().unwrap_or("").trim();
+    let token = line
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(|c: char| !c.is_ascii_alphabetic())
+        .to_ascii_uppercase();
+    let decision = match token.as_str() {
+        "ALLOW" => CommandSafetyDecision::Allow,
+        "ASK" => CommandSafetyDecision::Ask,
+        "BLOCK" => CommandSafetyDecision::Block,
+        _ => {
+            return CommandSafetyVerdict {
+                decision: CommandSafetyDecision::Ask,
+                reason: "The reviewer did not return a clear verdict. Review the command before continuing.".to_string(),
+            };
+        }
+    };
+    let tail = line.get(token.len()..).unwrap_or_default();
+    let reason = tail
+        .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '—' | '–' | '-' | '|' | ':'))
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(320)
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let reason = if reason.is_empty() {
+        match decision {
+            CommandSafetyDecision::Allow => "The reviewer allowed this command but did not provide a reason.",
+            CommandSafetyDecision::Ask => "The reviewer requests approval but did not provide a reason.",
+            CommandSafetyDecision::Block => "The reviewer blocked this command but did not provide a reason. Inspect it and try a narrower, read-only alternative.",
+        }
+        .to_string()
+    } else {
+        reason
+    };
+    CommandSafetyVerdict { decision, reason }
 }
 
 pub fn register(reg: &mut ToolRegistry) {
@@ -68,9 +106,10 @@ pub fn register(reg: &mut ToolRegistry) {
         description:
             "Before running a shell command in Auto mode, call this to get a fast verdict from a \
              dedicated command-safety reviewer subagent (no tools, reads only the command). Result: \
-             a verdict of allow | ask | block. Act accordingly: allow → run it; ask → surface a \
-             user approval prompt and only proceed if approved; block → do NOT run it and tell the \
-             user why. This keeps Auto mode working unattended on safe commands without running \
+             a verdict of allow | ask | block plus a reason. Act accordingly: allow → run it; ask → \
+             surface a user approval prompt and only proceed if approved; block → do NOT run it and \
+             pass its reason to the user. If no reason is returned, say so and offer a narrower, \
+             read-only alternative. This keeps Auto mode working unattended on safe commands without running \
              unknown or risky ones. Use it once per distinct command, not in a loop.",
         params: vec![
             params::string("command", "the exact shell command to review, exactly as it would be run", true),
@@ -84,9 +123,14 @@ pub fn register(reg: &mut ToolRegistry) {
                     return Err(ToolError::validation("missing 'command'"));
                 }
                 match review_command(ctx, &command).await {
-                    Some(CommandSafetyVerdict::Allow) => Ok(json!({ "ok": true, "verdict": "allow" })),
-                    Some(CommandSafetyVerdict::Ask) => Ok(json!({ "ok": true, "verdict": "ask" })),
-                    Some(CommandSafetyVerdict::Block) => Ok(json!({ "ok": true, "verdict": "block" })),
+                    Some(verdict) => {
+                        let label = match verdict.decision {
+                            CommandSafetyDecision::Allow => "allow",
+                            CommandSafetyDecision::Ask => "ask",
+                            CommandSafetyDecision::Block => "block",
+                        };
+                        Ok(json!({ "ok": true, "verdict": label, "reason": verdict.reason }))
+                    }
                     None => Err(ToolError::unavailable(
                         "command-safety reviewer is not available right now; show the user the command for approval.",
                     )),
@@ -94,4 +138,31 @@ pub fn register(reg: &mut ToolRegistry) {
             })
         },
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_review_output, CommandSafetyDecision};
+
+    #[test]
+    fn parsed_block_keeps_the_reviewer_reason() {
+        let verdict = parse_review_output("BLOCK — this command deletes project files");
+        assert_eq!(verdict.decision, CommandSafetyDecision::Block);
+        assert_eq!(verdict.reason, "this command deletes project files");
+    }
+
+    #[test]
+    fn block_without_reason_gets_a_clear_fallback() {
+        let verdict = parse_review_output("BLOCK");
+        assert_eq!(verdict.decision, CommandSafetyDecision::Block);
+        assert!(verdict.reason.contains("did not provide a reason"));
+        assert!(verdict.reason.contains("read-only alternative"));
+    }
+
+    #[test]
+    fn unclear_output_requires_review_instead_of_being_allowed() {
+        let verdict = parse_review_output("I am not sure");
+        assert_eq!(verdict.decision, CommandSafetyDecision::Ask);
+        assert!(verdict.reason.contains("clear verdict"));
+    }
 }

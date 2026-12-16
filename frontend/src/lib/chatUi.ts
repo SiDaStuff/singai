@@ -36,6 +36,9 @@ export interface ChatUiPreferences {
   reduceMotion: boolean
   /** Show followed-up replies queued while the previous turn is still running. */
   queueWhileBusy: boolean
+  focusMode: boolean
+  compactWorkspace: boolean
+  continuationNudges: boolean
 }
 
 const KEY = 'singai:chatui'
@@ -55,6 +58,9 @@ export const DEFAULT_CHAT_UI: ChatUiPreferences = {
   openNewChatOnStart: false,
   reduceMotion: false,
   queueWhileBusy: true,
+  focusMode: false,
+  compactWorkspace: false,
+  continuationNudges: true,
 }
 
 const EVENT = 'singai:chatui'

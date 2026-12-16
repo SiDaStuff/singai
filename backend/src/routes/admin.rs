@@ -18,6 +18,7 @@ pub fn router() -> Router<AppState> {
     Router::new()
         // analytics
         .route("/api/admin/stats", get(stats))
+        .route("/api/admin/guests", get(guest_stats))
         // users
         .route("/api/admin/users", get(list_users))
         .route("/api/admin/users/:id", get(get_user))
@@ -37,7 +38,9 @@ pub fn router() -> Router<AppState> {
         .route("/api/admin/models/:id/default", patch(set_model_default))
         .route(
             "/api/admin/users/:id/models",
-            get(user_models).post(grant_model_post),
+            get(user_models)
+                .post(grant_model_post)
+                .delete(revoke_all_models),
         )
         .route(
             "/api/admin/users/:id/models/:model_id",
@@ -241,6 +244,14 @@ async fn list_users(
     Ok(Json(rows.into_iter().map(Into::into).collect()))
 }
 
+async fn guest_stats(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_admin(&user)?;
+    Ok(Json(AdminService::new(state.db).guest_stats().await?))
+}
+
 async fn get_user(
     State(state): State<AppState>,
     Path(id): Path<i64>,
@@ -353,6 +364,18 @@ async fn revoke_model(
     require_admin(&user)?;
     let svc = AdminService::new(state.db);
     svc.revoke_model(user.id, id, model_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn revoke_all_models(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    AuthUser(user): AuthUser,
+) -> Result<StatusCode, ApiError> {
+    require_admin(&user)?;
+    let svc = AdminService::new(state.db);
+    svc.user_by_id(id).await?;
+    svc.revoke_all_models(user.id, id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

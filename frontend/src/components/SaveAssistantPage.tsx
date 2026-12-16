@@ -18,13 +18,13 @@ export function SaveAssistantPage() {
         </div>
         <h1 className="mt-5 text-2xl font-semibold text-ink-900">Save your assistant.</h1>
         <p className="mt-3 text-sm leading-relaxed text-ink-600">
-          You’ve built {name} and it’s working. Your chats and settings live only in this browser. An account secures your identity but does not back up local data, so export a copy before clearing browser storage.
+          You’ve built {name} and it’s working. Right now your chats and settings live only in this browser — create an account to secure your identity, and export a backup any time from Settings.
         </p>
         <div className="mt-6 rounded-2xl border border-surface-3 bg-surface-0 p-4">
-          <div className="h-2 overflow-hidden rounded-full bg-surface-3" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={90} aria-label="Setup 90% — account is the last step">
-            <div className="h-full rounded-full bg-brand-600" style={{ width: '90%', transition: 'width 400ms ease-out' }} />
+          <div className="h-2 overflow-hidden rounded-full bg-surface-3" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={100} aria-label="Setup complete — one optional step left">
+            <div className="h-full rounded-full bg-brand-600" style={{ width: '100%', transition: 'width 400ms ease-out' }} />
           </div>
-          <p className="mt-2 text-xs font-medium text-ink-500">Setup 90% — account is the last step.</p>
+          <p className="mt-2 text-xs font-medium text-ink-500">Setup complete — one optional step left.</p>
         </div>
         <div className="mt-7 flex flex-col gap-3">
           <button
@@ -34,6 +34,7 @@ export function SaveAssistantPage() {
           >
             Create account
           </button>
+          <a href="#/login" className="w-full rounded-xl border border-surface-3 px-4 py-3 text-center text-sm font-semibold text-ink-700 hover:bg-surface-2">Sign in to an existing account</a>
           <button
             type="button"
             onClick={() => { window.location.hash = '#/chat' }}

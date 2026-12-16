@@ -407,7 +407,8 @@ pub async fn grant_monthly_allowance(
     now: i64,
 ) -> Result<i64, WalletError> {
     let row: Option<(i64, i64, Option<String>)> = sqlx::query_as(
-        "SELECT monthly_amount, enabled, last_period_key FROM credit_allowances WHERE user_id = ?",
+        "SELECT monthly_amount, enabled, last_period_key FROM credit_allowances
+         WHERE user_id = ? AND EXISTS (SELECT 1 FROM users WHERE id = credit_allowances.user_id AND role != 'guest')",
     )
     .bind(user_id)
     .fetch_optional(db)
@@ -1556,6 +1557,32 @@ pub async fn warning_threshold_pct(db: &SqlitePool) -> i64 {
 // Account initialization
 // ---------------------------------------------------------------------------
 
+/// A one-time guest grant; retries never replenish a spent trial.
+pub const GUEST_STARTER_CREDITS: i64 = 5 * MICRO_CREDITS_PER_CREDIT;
+
+pub async fn initialize_guest_account(db: &SqlitePool, user_id: i64) -> Result<(), WalletError> {
+    let role: String = sqlx::query_scalar("SELECT role FROM users WHERE id = ?")
+        .bind(user_id)
+        .fetch_one(db)
+        .await?;
+    if role != "guest" {
+        return Ok(());
+    }
+    set_monthly_allowance(db, user_id, 0, false).await?;
+    add_credit(
+        db,
+        user_id,
+        GUEST_STARTER_CREDITS,
+        "guest_trial",
+        None,
+        None,
+        Some("5 guest starter credits"),
+        Some(&format!("guest-trial:{user_id}")),
+    )
+    .await?;
+    Ok(())
+}
+
 /// Apply the default monthly allowance to a NEW account.
 ///
 /// Idempotent per (user, period): a second call in the same period grants
@@ -1565,6 +1592,14 @@ pub async fn initialize_new_account(
     user_id: i64,
     now: i64,
 ) -> Result<i64, WalletError> {
+    let role: String = sqlx::query_scalar("SELECT role FROM users WHERE id = ?")
+        .bind(user_id)
+        .fetch_one(db)
+        .await?;
+    if role == "guest" {
+        initialize_guest_account(db, user_id).await?;
+        return Ok(0);
+    }
     let amount = default_monthly_allowance(db).await;
     if amount <= 0 {
         return Ok(0);
@@ -1607,7 +1642,7 @@ pub async fn initialization_preview(db: &SqlitePool, now: i64) -> Result<i64, Wa
     }
     let count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM users u
-         WHERE NOT EXISTS (
+         WHERE u.role != 'guest' AND NOT EXISTS (
              SELECT 1 FROM credit_initializations ci
              WHERE ci.user_id = u.id AND ci.period_key = ?
          )",
@@ -1635,7 +1670,7 @@ pub async fn initialize_existing_accounts(
     let period = period_key(now);
     let users: Vec<i64> = sqlx::query_scalar(
         "SELECT u.id FROM users u
-         WHERE NOT EXISTS (
+         WHERE u.role != 'guest' AND NOT EXISTS (
              SELECT 1 FROM credit_initializations ci
              WHERE ci.user_id = u.id AND ci.period_key = ?
          )",

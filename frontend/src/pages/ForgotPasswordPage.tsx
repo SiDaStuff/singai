@@ -1,3 +1,4 @@
+import { RecoveryNotice } from '../components/RecoveryNotice'
 import { useState } from 'react'
 import { AuthShell, Field, inputClass, useSubmit } from '../components/AuthShell'
 import { authApi } from '../lib/api'
@@ -48,11 +49,7 @@ export function ForgotPasswordPage() {
         </div>
       ) : (
         <form onSubmit={submit} className="space-y-4">
-          {error && (
-            <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-sm text-red-600 dark:text-red-400">
-              {error}
-            </div>
-          )}
+          {error && <RecoveryNotice message={error}><a href="#/login">Back to sign in</a><a href="#/support">Get help</a></RecoveryNotice>}
           <Field label="Email">
             <input
               type="email"

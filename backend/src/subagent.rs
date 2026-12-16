@@ -151,7 +151,8 @@ impl Role {
                  ALLOW|ASK|BLOCK â€” <one short reason>\n\
                  Rules:\n\
                  - ALLOW: ordinary dev commands with no lasting system effect (build, test, lint, \
-                 format, run the project locally, git status/diff/log, list/read files, npm/cargo/pip \
+                 format, run the project locally, git status/diff/show/log, read-only file comparisons \
+                 (diff or Compare-Object), list/read files, npm/cargo/pip \
                  run scripts).\n\
                  - ASK: commands that mutates state the user may care about (git push/commit with \
                  force, npm install -g, deleting a file/dir, killing processes, writing outside the \

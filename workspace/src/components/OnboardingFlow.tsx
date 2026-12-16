@@ -4,6 +4,7 @@ import { useAuth } from '../lib/auth'
 import { setSettings } from '../lib/storage/settings'
 import { readAssistantSetup, persistAssistantSetup, ACCENT_COLORS, USE_CASES, type AssistantSetup } from '../lib/assistantSetup'
 import { PERSONALITY_OPTIONS } from '../lib/personalities'
+import { RecoveryNotice } from './RecoveryNotice'
 import { SingAIMark } from './SingAILogo'
 
 const DEMO_PROMPTS = [
@@ -28,6 +29,29 @@ const PERSONALITY_REPLIES: Record<string, string> = {
 
 const PROGRESS = [12, 25, 60, 100]
 
+function useTypingReveal(text: string, active: boolean) {
+  const [visible, setVisible] = useState('')
+  const [typing, setTyping] = useState(false)
+
+  useEffect(() => {
+    setVisible('')
+    if (!active || !text) { setTyping(false); return }
+    setTyping(true)
+    let index = 0
+    let timer: number | undefined
+    const start = window.setTimeout(() => {
+      timer = window.setInterval(() => {
+        index = Math.min(text.length, index + Math.max(2, Math.ceil(text.length / 95)))
+        setVisible(text.slice(0, index))
+        if (index >= text.length) { window.clearInterval(timer); setTyping(false) }
+      }, 18)
+    }, 220)
+    return () => { window.clearTimeout(start); if (timer !== undefined) window.clearInterval(timer) }
+  }, [active, text])
+
+  return { visible, typing }
+}
+
 function Progress({ value, label }: { value: number; label: string }) {
   return (
     <div className="mt-6">
@@ -47,31 +71,14 @@ function Progress({ value, label }: { value: number; label: string }) {
 }
 
 export function OnboardingFlow() {
-  const { createGuestSession } = useAuth()
+  const { createGuestSession, user } = useAuth()
   const [step, setStep] = useState(0)
   const [setup, setSetup] = useState<AssistantSetup>(readAssistantSetup)
   const [prompt, setPrompt] = useState<(typeof DEMO_PROMPTS)[number] | null>(null)
-  const [answerVisible, setAnswerVisible] = useState(false)
-  const [previewTyping, setPreviewTyping] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
-
-  useEffect(() => {
-    if (!prompt) {
-      setAnswerVisible(false)
-      return
-    }
-    setAnswerVisible(false)
-    const timer = window.setTimeout(() => setAnswerVisible(true), 420)
-    return () => window.clearTimeout(timer)
-  }, [prompt])
-
-  useEffect(() => {
-    if (step !== 1) return
-    setPreviewTyping(true)
-    const timer = window.setTimeout(() => setPreviewTyping(false), 320)
-    return () => window.clearTimeout(timer)
-  }, [setup.personality, step])
+  const demo = useTypingReveal(prompt ? DEMO_ANSWERS[prompt] : '', Boolean(prompt))
+  const preview = useTypingReveal(PERSONALITY_REPLIES[setup.personality] ?? PERSONALITY_REPLIES.balanced, step === 1)
 
   function updateSetup(patch: Partial<AssistantSetup>) {
     const next = { ...setup, ...patch }
@@ -84,7 +91,7 @@ export function OnboardingFlow() {
     }
   }
 
-  async function startChat() {
+  async function startChat(quickStart = false) {
     if (busy) return
     setBusy(true)
     setError(null)
@@ -97,8 +104,10 @@ export function OnboardingFlow() {
         accentColor: setup.accentColor,
         useCase: setup.useCase,
       })
-      const welcome = `Introduce yourself, ${setup.name.trim() || 'Sing'}`
-      window.location.hash = `#/chat?prompt=${encodeURIComponent(welcome)}`
+      const assistantName = setup.name.trim() || 'Sing'
+      const displayName = user?.name?.trim()
+      const welcome = 'Introduce yourself as ' + assistantName + '. This assistant is for ' + setup.useCase.toLowerCase() + ', and your tone should be ' + setup.personality + '. Say hello' + (displayName ? ' to ' + displayName : '') + ' and offer one useful next step. Do not call me Guest.'
+      window.location.hash = quickStart ? '#/chat' : '#/chat?prompt=' + encodeURIComponent(welcome) + '&onboarding=1'
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Unable to start your chat')
       setBusy(false)
@@ -122,15 +131,16 @@ export function OnboardingFlow() {
             <div className="text-base font-semibold text-ink-900">Sing AI</div>
             <div className="text-xs text-ink-400">Your assistant, built your way</div>
           </div>
+          <a href="#/login" className="ml-auto rounded-xl border border-surface-3 px-4 py-2 text-sm font-medium text-ink-700 hover:bg-surface-2">Sign in</a>
         </header>
 
         <Progress value={progress} label={progressLabel} />
 
-        <section className="mt-7 min-h-[22rem]">
+        <section className="mt-7">
           {step === 0 && (
             <div>
               <h1 className="text-2xl font-semibold tracking-tight text-ink-900">Meet your new thinking partner.</h1>
-              <p className="mt-2 text-sm leading-relaxed text-ink-500">Ask anything, make a plan, or get unstuck — no account needed to try it.</p>
+              <p className="mt-2 text-sm leading-relaxed text-ink-500">Ask anything, make a plan, or get unstuck. Start with 5 guest credits; no account needed to try it.</p>
               <div className="mt-6 rounded-2xl border border-surface-3 bg-surface-0 p-4">
                 <div className="mb-3 text-xs font-semibold uppercase tracking-wide text-ink-400">Try a quick question</div>
                 <div className="flex flex-wrap gap-2">
@@ -153,8 +163,8 @@ export function OnboardingFlow() {
                 {prompt && (
                   <div className="mt-4 space-y-3">
                     <div className="ml-auto max-w-[88%] rounded-2xl rounded-br-sm bg-brand-600 px-4 py-3 text-sm text-white">{prompt}</div>
-                    <div className="max-w-[92%] rounded-2xl rounded-bl-sm bg-surface-2 px-4 py-3 text-sm leading-relaxed text-ink-700" aria-live="polite">
-                      {answerVisible ? DEMO_ANSWERS[prompt] : <span className="animate-pulse">Sing is thinking…</span>}
+                    <div className="max-w-[92%] rounded-2xl rounded-bl-sm bg-surface-2 px-4 py-3 text-sm leading-relaxed text-ink-700" aria-live="polite" data-testid="onboarding-demo-reply">
+                      {demo.visible}{demo.typing && <span aria-label="Sing is typing" className="ml-0.5 inline-block h-4 w-1 animate-pulse rounded-full bg-brand-500 align-middle" />}
                     </div>
                   </div>
                 )}
@@ -167,7 +177,8 @@ export function OnboardingFlow() {
               <h1 className="text-2xl font-semibold text-ink-900">Choose your assistant’s personality</h1>
               <p className="mt-2 text-sm text-ink-500">Here’s how your assistant might respond to: “I have a big exam tomorrow, help!”</p>
               <div className="mt-4 min-h-28 rounded-2xl rounded-bl-sm border border-surface-3 bg-surface-0 p-4 text-sm leading-relaxed text-ink-700" aria-live="polite">
-                {previewTyping ? <span className="animate-pulse">Your assistant is thinking…</span> : PERSONALITY_REPLIES[setup.personality]}
+                <div className="mb-2 text-[11px] font-semibold text-ink-400">{setup.name.trim() || 'Sing'} · {PERSONALITY_OPTIONS.find((option) => option.value === setup.personality)?.label ?? 'Balanced'}</div>
+                {preview.visible}{preview.typing && <span aria-label="Sing is typing" className="ml-0.5 inline-block h-4 w-1 animate-pulse rounded-full bg-brand-500 align-middle" />}
               </div>
               <div className="mt-4 grid gap-2 sm:grid-cols-2">
                 {PERSONALITY_OPTIONS.map((option) => (
@@ -259,27 +270,29 @@ export function OnboardingFlow() {
                 <div className="flex justify-between gap-4"><span className="text-ink-500">Name</span><strong className="text-ink-900">{setup.name.trim() || 'Sing'}</strong></div>
                 <div className="flex justify-between gap-4"><span className="text-ink-500">Personality</span><strong className="text-ink-900">{PERSONALITY_OPTIONS.find((option) => option.value === setup.personality)?.label}</strong></div>
                 <div className="flex justify-between gap-4"><span className="text-ink-500">Use case</span><strong className="text-ink-900">{setup.useCase}</strong></div>
-                <div className="flex items-center justify-between gap-4 border-t border-surface-2 pt-3">
-                  <span className="text-ink-500">Privacy</span>
-                  <span className="inline-flex items-center gap-1 font-medium text-emerald-600"><ShieldCheck size={15} /> Chats stay on this device</span>
-                </div>
               </div>
-              <p className="mt-4 text-xs leading-relaxed text-ink-400">Your assistant’s settings and chats stay in this browser. An account secures your identity but does not back up local data.</p>
+              <p className="mt-4 text-xs leading-relaxed text-ink-500"><ShieldCheck size={14} className="mr-1 inline text-emerald-600" />Chats and settings stay in this browser. Create an account to secure your identity; export a backup any time from Settings.</p>
             </div>
           )}
         </section>
 
-        {error && <div role="alert" className="mt-4 rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-2 text-sm text-red-600">{error}</div>}
+        {step < 3 && (
+          <button type="button" disabled={busy} onClick={() => void startChat(true)} className="mt-5 w-full rounded-xl border border-surface-3 px-4 py-2.5 text-sm font-medium text-ink-700 hover:bg-surface-2 disabled:opacity-50">
+            {busy ? 'Getting your chat ready...' : 'Start chatting now'}
+          </button>
+        )}
+
+        {error && <div className="mt-4"><RecoveryNotice message={error} onRetry={() => void startChat()} /></div>}
 
         <footer className="mt-7 flex items-center justify-between">
-          <button
+          {step > 0 && <button
             type="button"
             onClick={() => setStep((current) => Math.max(0, current - 1))}
             disabled={step === 0 || busy}
             className="inline-flex items-center gap-1 rounded-xl px-3 py-2 text-sm text-ink-600 hover:bg-surface-2 disabled:opacity-40"
           >
             <ChevronLeft size={16} /> Back
-          </button>
+          </button>}
           {step < 3 ? (
             <button
               type="button"
@@ -301,9 +314,7 @@ export function OnboardingFlow() {
           )}
         </footer>
         {step === 3 && (
-          <p className="mt-4 text-center text-xs text-ink-400">
-            Create an account to secure your identity — {setup.name.trim() || 'Sing'}, your settings and chats stay in this browser. Takes 20 seconds.
-          </p>
+          <p className="mt-4 text-center text-xs text-ink-400">An account secures your identity. You can create one any time.</p>
         )}
       </main>
     </div>

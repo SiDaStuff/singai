@@ -21,6 +21,7 @@
 // elapsed times, never exposes chain-of-thought or prompts.
 
 import { useEffect, useState } from 'react'
+import { useChatUi } from '../lib/chatUi'
 import { Check, AlertTriangle, Ban, ChevronRight, Sparkles } from 'lucide-react'
 import { thinkingTopic, type Activity, type ActivityGroup, type ActivityStatus, type TurnSegment } from '../lib/activity'
 import { SubagentTaskCard } from './SubagentTaskCard'
@@ -311,6 +312,7 @@ export function TurnTimeline({
    *  expands automatically. */
   autoOpenThinking?: boolean
 }) {
+  const ui = useChatUi()
   useTicker(streaming)
   const silent = useSilence(streaming, lastEventAt)
 
@@ -338,12 +340,13 @@ export function TurnTimeline({
           return (
             <div
               key={`text-${i}`}
-              className={`md text-ink-700 dark:text-ink-700 [overflow-wrap:anywhere] ${streaming && i === segments.length - 1 ? 'streaming-cursor' : ''}`}
+              className={`md text-ink-700 dark:text-ink-700 [overflow-wrap:anywhere] ${streaming && ui.showTypingIndicator && i === segments.length - 1 ? 'streaming-cursor' : ''}`}
             >
               <Markdown content={s.text} />
             </div>
           )
         }
+        if (ui.focusMode && (s.status === 'completed' || s.status === 'cancelled')) return null
         const effectiveStatus: ActivityStatus = s.status
         if (s.kind === 'thinking') {
           return (
@@ -408,8 +411,9 @@ export function ActivityTimeline({
   autoOpenThinking?: boolean
 }) {
   // Flatten groups → entries (groups are only a grouping aid from the reducer).
+  const ui = useChatUi()
   const entries = groups.flatMap((g) => g.entries)
-  const work = entries.filter((e) => !HIDDEN_KINDS.has(e.kind))
+  const work = entries.filter((e) => !HIDDEN_KINDS.has(e.kind) && (!ui.focusMode || !['completed', 'cancelled'].includes(e.status)))
   useTicker(streaming)
   const silent = useSilence(streaming, lastEventAt)
   // Index of the last thinking entry within `work` (for the auto-open rule).

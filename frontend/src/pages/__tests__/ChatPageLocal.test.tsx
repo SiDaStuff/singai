@@ -4,7 +4,7 @@
 
 import 'fake-indexeddb/auto'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { act, render, screen, waitFor } from '@testing-library/react'
+import { act, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { ThemeProvider } from '../../lib/theme'
 import { ToastProvider } from '../../lib/toast'
@@ -158,6 +158,7 @@ describe('ChatPageLocal — local-first lifecycle', () => {
       expect(assistant.generation?.truncated).toBe(false)
       expect(assistant.generation?.incompleteReason).toBeUndefined()
     })
+    await screen.findByTestId('response-ready')
     expect(inferCalls).toHaveLength(1)
     expect(screen.queryByText(/answer was interrupted/i)).not.toBeInTheDocument()
   })
@@ -170,7 +171,7 @@ describe('ChatPageLocal — local-first lifecycle', () => {
     await user.keyboard('{Enter}')
 
     // The user message appears.
-    await waitFor(() => expect(screen.getByText('Hello local')).toBeInTheDocument())
+    await waitFor(() => expect(screen.getByText('Hello local', { selector: 'div[dir="auto"]' })).toBeInTheDocument())
     // inferChat was called with the local conversation id + empty prior context.
     await waitFor(() => expect(inferCalls.length).toBe(1))
     expect(inferCalls[0].content).toBe('Hello local')
@@ -988,7 +989,7 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
     expect(screen.queryByText(/answer was interrupted and is incomplete/i)).not.toBeInTheDocument()
   })
 
-  it('editing an earlier user message reverts the thread to it and regenerates', async () => {
+  it.each(['success', 'error'])('editing an earlier message preserves a restorable version after %s', async (outcome) => {
     const user = userEvent.setup()
     renderPage()
     const textarea = screen.getByPlaceholderText(/Message Sing AI/)
@@ -1024,6 +1025,15 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
     // and a new inference fires to regenerate from the edit.
     await waitFor(() => expect(inferCalls.length).toBe(3))
     await waitFor(() => expect(screen.queryByText('Second question')).not.toBeInTheDocument())
+    act(() => {
+      if (outcome === 'error') latest!.onError(new Error('Regeneration interrupted'))
+      else latest!.onEvent({ type: 'done', status: 'success', content: 'Revised answer' })
+    })
+    await waitFor(() => expect(screen.queryByTitle(/Stop generating/i)).toBeNull())
+    await user.click(await screen.findByText(/Previous replies/))
+    await user.click(await screen.findByRole('button', { name: /Restore Before editing/ }))
+    await screen.findByText('Second question')
+    expect(inferCalls).toHaveLength(3)
   })
 
   it('regenerating sends the last user turn exactly once (no duplicated prompt)', async () => {
@@ -1388,5 +1398,43 @@ describe('ChatPageLocal — Auto mode resolved-model secrecy', () => {
     latest!.onEvent({ type: 'done', status: 'success', content: 'hi', finish_reason: 'stop' })
     await waitFor(() => expect(screen.queryByTitle(/Stop generating/i)).toBeNull())
     expect(screen.queryByTestId('auto-resolved-model')).not.toBeInTheDocument()
+  })
+})
+
+
+it('resumes the last conversation from a new chat and recovers a deleted conversation', async () => {
+  await conv.putConversation('7', { accountId: '7', id: 'recover', title: 'Recoverable', archived: false, pinned: false, createdAt: 1, updatedAt: 1 })
+  await msgs.putMessage('7', { accountId: '7', conversationId: 'recover', id: 'original', role: 'user', content: 'Retained question', createdAt: 1 })
+  localStorage.setItem('singai:localactive:7', 'recover')
+  window.history.replaceState(null, '', '#/')
+  renderPage()
+  await screen.findByText('Retained question')
+  expect(screen.getByTestId('session-continuity')).toHaveTextContent('Recoverable')
+  await userEvent.click(screen.getByRole('button', { name: 'New chat' }))
+  await userEvent.click(screen.getByRole('button', { name: 'Resume conversation: Recoverable' }))
+  await screen.findByText('Retained question')
+  await userEvent.click(screen.getByTitle('Delete'))
+  await userEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Delete', exact: true }))
+  await screen.findByRole('button', { name: 'Undo delete' })
+  expect(await conv.listConversations('7')).toHaveLength(0)
+  expect(await msgs.listMessages('7', 'recover')).toHaveLength(1)
+  await userEvent.click(screen.getByRole('button', { name: 'Undo delete' }))
+  await screen.findByText('Retained question')
+  expect(await conv.listConversations('7')).toHaveLength(1)
+  expect(inferCalls).toHaveLength(0)
+})
+
+
+it('shows one recovery card and persists its reason without duplicate toast or page errors', async () => {
+  renderPage()
+  await userEvent.type(screen.getByLabelText('Message Sing AI'), 'Please respond{Enter}')
+  await waitFor(() => expect(latest).not.toBeNull())
+  act(() => latest!.onEvent({ type: 'error', status: 'tools_unavailable', message: 'Tools are unavailable for this request.' }))
+  expect(await screen.findAllByTestId('recovery-notice')).toHaveLength(1)
+  expect(screen.queryByRole('alert')).toBeNull()
+  await waitFor(async () => {
+    const [conversation] = await conv.listConversations('7')
+    const messages = await msgs.listMessages('7', conversation.id)
+    expect(messages.find((message) => message.role === 'assistant')?.generation).toMatchObject({ failed: true, errorCode: 'tools_unavailable', errorMessage: 'Tools are unavailable for this request.' })
   })
 })

@@ -7,7 +7,8 @@ import { useChatUi, setChatUi, type ChatUiPreferences } from '../lib/chatUi'
 import { LocalStoragePane } from './LocalStoragePane'
 import { UsageSection } from './UsageSection'
 import { PERSONALITY_OPTIONS } from '../lib/personalities'
-import { readAssistantSetup } from '../lib/assistantSetup'
+import { readAssistantSetup, persistAssistantSetup, ACCENT_COLORS, USE_CASES, type AssistantSetup } from '../lib/assistantSetup'
+import { setSettings } from '../lib/storage/settings'
 import { McpSettings } from './McpSettings'
 import { isDesktop } from '../lib/workspaceBridge'
 
@@ -108,6 +109,10 @@ export function SettingsModal({
 
   const [prefsBusy, setPrefsBusy] = useState(false)
   const [prefsError, setPrefsError] = useState<string | null>(null)
+  const [assistantSetup, setAssistantSetup] = useState<AssistantSetup>(readAssistantSetup)
+  const [assistantSetupError, setAssistantSetupError] = useState<string | null>(null)
+  const [assistantSetupSaved, setAssistantSetupSaved] = useState(false)
+  const assistantSettingsQueue = useRef<Promise<void>>(Promise.resolve())
 
   const devMode = useDevMode()
   const chatUi = useChatUi()
@@ -140,6 +145,29 @@ export function SettingsModal({
     try { await updateProfile(patch) }
     catch (err) { setPrefsError(err instanceof Error ? err.message : 'Unable to save preference') }
     finally { setPrefsBusy(false) }
+  }
+
+  function updateAssistantSetup(patch: Partial<AssistantSetup>) {
+    const next = { ...assistantSetup, ...patch }
+    setAssistantSetup(next)
+    setAssistantSetupError(null)
+    setAssistantSetupSaved(false)
+    try {
+      persistAssistantSetup(next)
+    } catch (err) {
+      setAssistantSetupError(err instanceof Error ? err.message : 'Unable to save assistant settings in this browser.')
+      return
+    }
+    const save = assistantSettingsQueue.current.then(() => setSettings(String(user?.id ?? 'guest'), {
+      assistantName: next.name.trim() || 'Sing',
+      assistantPersonality: next.personality,
+      accentColor: next.accentColor,
+      useCase: next.useCase,
+    }))
+    assistantSettingsQueue.current = save.then(() => undefined, () => undefined)
+    void save.then(() => setAssistantSetupSaved(true)).catch((err) => {
+      setAssistantSetupError(err instanceof Error ? err.message : 'Unable to save assistant settings.')
+    })
   }
 
   function setUi(patch: Partial<ChatUiPreferences>) { setChatUi(patch) }
@@ -303,6 +331,8 @@ export function SettingsModal({
                 <div>
                   <h4 className="mb-1 text-sm font-semibold text-ink-800">Comfort</h4>
                   <div className="divide-y divide-surface-2">
+                    <ToggleRow testId="set-focus" label="Focus view" hint="Hide completed activity and collapse Workspace. Errors and live work remain visible." checked={chatUi.focusMode} onChange={(v) => setUi({ focusMode: v })} />
+                    <ToggleRow testId="set-compact-workspace" label="Compact Workspace" hint="Start with tasks and files collapsed; expand them when needed." checked={chatUi.compactWorkspace} onChange={(v) => setUi({ compactWorkspace: v })} />
                     <ToggleRow testId="set-compact" label="Compact messages" hint="Tighter spacing between messages." checked={chatUi.compactMode} onChange={(v) => setUi({ compactMode: v })} />
                     <ToggleRow testId="set-show-avatar" label="Assistant avatar" hint="Show the Sing AI mark next to responses." checked={chatUi.showAvatar} onChange={(v) => setUi({ showAvatar: v })} />
                     <ToggleRow testId="set-reduce-motion" label="Reduce motion" hint="Turn off pulses and transitions." checked={chatUi.reduceMotion} onChange={(v) => setUi({ reduceMotion: v })} />
@@ -321,6 +351,7 @@ export function SettingsModal({
                   <ToggleRow testId="set-auto-thinking" label="Auto-open latest thinking" hint="Expand the newest thinking block automatically." checked={chatUi.autoOpenThinking} onChange={(v) => setUi({ autoOpenThinking: v })} />
                   <ToggleRow testId="set-collapse-long" label="Collapse long responses" hint="Shorten very long replies with a Show more control." checked={chatUi.collapseLongResponses} onChange={(v) => setUi({ collapseLongResponses: v })} />
                   <ToggleRow testId="set-queue-busy" label="Draft while generating" hint="Type your next message while Sing AI replies. Send it when the reply finishes." checked={chatUi.queueWhileBusy} onChange={(v) => setUi({ queueWhileBusy: v })} />
+                  <ToggleRow testId="set-continuation-nudges" label="Continue suggestions" hint="Offer unfinished work when you return during morning, lunch, or evening. At most once a day, on this device." checked={chatUi.continuationNudges} onChange={(v) => setUi({ continuationNudges: v })} />
                   <ToggleRow testId="set-open-new" label="Open a new chat on start" hint="Begin with a fresh conversation instead of the last one." checked={chatUi.openNewChatOnStart} onChange={(v) => setUi({ openNewChatOnStart: v })} />
                 </div>
               </section>
@@ -328,14 +359,42 @@ export function SettingsModal({
 
             {section === 'assistant' && (
               <section className="space-y-6">
-                <SectionHeading title="Assistant" hint="How Sing AI behaves and responds." />
+                <SectionHeading title="Assistant" hint="Name, purpose, color, and response style." />
+
+                <div className="space-y-5 rounded-2xl border border-surface-3 bg-surface-0 p-4">
+                  <label className="block">
+                    <span className="mb-2 block text-sm font-medium text-ink-700">Assistant name</span>
+                    <input aria-label="Assistant name" value={assistantSetup.name} maxLength={40} onChange={(event) => { setAssistantSetup((current) => ({ ...current, name: event.target.value })); setAssistantSetupSaved(false) }} onBlur={() => updateAssistantSetup({ name: assistantSetup.name })}
+                      className="w-full rounded-xl border border-surface-3 bg-surface-0 px-3.5 py-2.5 text-sm text-ink-900 outline-none focus:border-brand-500" />
+                  </label>
+                  <fieldset>
+                    <legend className="mb-2 text-sm font-medium text-ink-700">Accent color</legend>
+                    <div className="flex gap-3">
+                      {ACCENT_COLORS.map((color) => <button key={color.value} type="button" aria-label={color.name + ' accent'} aria-pressed={assistantSetup.accentColor === color.value} onClick={() => updateAssistantSetup({ accentColor: color.value })}
+                        className={'flex h-10 w-10 items-center justify-center rounded-full border-2 ' + (assistantSetup.accentColor === color.value ? 'border-ink-900' : 'border-transparent')} style={{ backgroundColor: color.value }}>
+                        {assistantSetup.accentColor === color.value && <Check size={18} className="text-white" />}
+                      </button>)}
+                    </div>
+                  </fieldset>
+                  <fieldset>
+                    <legend className="mb-2 text-sm font-medium text-ink-700">What will you use it for?</legend>
+                    <div className="flex flex-wrap gap-2">
+                      {USE_CASES.map((useCase) => <button key={useCase} type="button" aria-pressed={assistantSetup.useCase === useCase} onClick={() => updateAssistantSetup({ useCase })}
+                        className={'rounded-full border px-3.5 py-2 text-sm ' + (assistantSetup.useCase === useCase ? 'border-brand-500 bg-brand-500/10 text-brand-700' : 'border-surface-3 text-ink-600 hover:border-brand-400')}>
+                        {useCase}
+                      </button>)}
+                    </div>
+                  </fieldset>
+                  {assistantSetupSaved && <p role="status" className="text-xs text-emerald-600">Assistant settings saved.</p>}
+                  {assistantSetupError && <p role="alert" className="text-xs text-red-600">{assistantSetupError}</p>}
+                </div>
 
                 <div>
                   <h4 className="mb-2 text-sm font-semibold text-ink-800">Personality</h4>
                   <div className="space-y-1">
                     {PERSONALITY_OPTIONS.map((o) => (
                       <label key={o.value} className="flex cursor-pointer items-start gap-2 rounded-lg px-2 py-1.5 hover:bg-surface-2">
-                        <input type="radio" name="personality" className="mt-1" checked={(user?.personality ?? 'balanced') === o.value} disabled={prefsBusy} onChange={() => void savePreference({ personality: o.value })} />
+                        <input type="radio" name="personality" className="mt-1" checked={(user?.personality ?? assistantSetup.personality) === o.value} disabled={prefsBusy} onChange={() => { updateAssistantSetup({ personality: o.value }); void savePreference({ personality: o.value }) }} />
                         <span>
                           <span className="block text-sm text-ink-800">{o.label}</span>
                           <span className="block text-xs text-ink-400">{o.hint}</span>

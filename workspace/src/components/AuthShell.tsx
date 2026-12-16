@@ -83,7 +83,6 @@ export function useSubmit(cb: () => Promise<void>, opts?: { successMessage?: str
     } catch (err) {
       const message = errorMessage(err)
       setError(message)
-      toast.error(message)
     } finally {
       setBusy(false)
     }

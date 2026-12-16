@@ -7,6 +7,7 @@ import {
   formatDateTime,
   formatRelativeTime,
   type AdminEndpoint,
+  type AdminGuestStats,
   type AdminLimits,
   type AdminModel,
   type AdminStats,
@@ -30,7 +31,7 @@ import { errorMessage, useMutation } from '../lib/mutation'
 import { useToast } from '../lib/toast'
 import { useConfirm } from '../lib/confirm'
 
-type Tab = 'overview' | 'users' | 'models' | 'endpoints' | 'usage' | 'tools' | 'auto' | 'audit' | 'support' | 'downloads'
+type Tab = 'overview' | 'users' | 'guests' | 'models' | 'endpoints' | 'usage' | 'tools' | 'auto' | 'audit' | 'support' | 'downloads'
 
 export function AdminPage() {
   const { user } = useAuth()
@@ -69,6 +70,7 @@ export function AdminPage() {
             [
               ['overview', 'Overview'],
               ['users', 'Users'],
+              ['guests', 'Guests'],
               ['models', 'Models'],
               ['endpoints', 'Endpoints'],
               ['usage', 'Usage'],
@@ -94,6 +96,7 @@ export function AdminPage() {
       <main className="mx-auto max-w-5xl px-6 py-6">
         {tab === 'overview' && <OverviewTab />}
         {tab === 'users' && <UsersTab />}
+        {tab === 'guests' && <GuestsTab />}
         {tab === 'models' && <ModelsTab />}
         {tab === 'endpoints' && <EndpointsTab />}
         {tab === 'usage' && <UsageTab />}
@@ -187,6 +190,34 @@ function BarList({ title, data }: { title: string; data: [string, number][] }) {
       </div>
     </div>
   )
+}
+
+function GuestsTab() {
+  const [data, setData] = useState<AdminGuestStats | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const confirm = useConfirm()
+  const toast = useToast()
+  const refresh = () => adminApi.guestStats().then(setData).catch((e) => setError(errorMessage(e)))
+  useEffect(() => { void refresh() }, []) // eslint-disable-line react-hooks/exhaustive-deps
+
+  const removeGuest = async (id: number) => {
+    const ok = await confirm(`Remove guest session ${id}? This deletes its server-side limits, credits, and session. Browser-local chats remain on that device.`, { title: 'Remove guest session', danger: true, confirmText: 'Remove guest' })
+    if (!ok) return
+    try { await adminApi.remove(id); toast.success('Guest session removed'); refresh() }
+    catch (e) { toast.error(errorMessage(e)) }
+  }
+
+  if (error) return <div role="alert" className="text-sm text-red-500">{error}</div>
+  if (!data) return <div role="status" className="text-sm text-ink-400">Loading guest stats…</div>
+  const cards = [
+    ['Guest accounts', data.total], ['Active sessions', data.active_sessions],
+    ['Cleanup eligible', data.cleanup_eligible], ['Requests (24h)', data.requests_24h],
+  ] as const
+  return <div className="space-y-4">
+    <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">{cards.map(([label, value]) => <div key={label} className="rounded-xl border border-surface-2 bg-surface-1 p-4"><div className="text-2xl font-semibold text-ink-900">{value}</div><div className="mt-1 text-xs text-ink-400">{label}</div></div>)}</div>
+    <p className="text-xs text-ink-400">Guest identities are automatically removed after 30 days when their sessions have expired. Only usage counts are shown here.</p>
+    <div className="overflow-x-auto rounded-xl border border-surface-2"><table className="w-full text-left text-sm"><thead className="border-b border-surface-2 bg-surface-1 text-xs uppercase tracking-wide text-ink-400"><tr><th className="px-3 py-2">Guest ID</th><th className="px-3 py-2">Session</th><th className="px-3 py-2">Created</th><th className="px-3 py-2">Requests (24h)</th><th className="px-3 py-2" /></tr></thead><tbody>{data.guests.map((guest) => <tr key={guest.id} className="border-b border-surface-2 last:border-0"><td className="px-3 py-2 font-mono text-xs text-ink-700">{guest.id}</td><td className="px-3 py-2">{guest.active ? 'Active' : 'Expired'}</td><td className="px-3 py-2 text-xs text-ink-400">{formatRelativeTime(guest.created_at)}</td><td className="px-3 py-2">{guest.requests_24h}</td><td className="px-3 py-2 text-right"><button onClick={() => void removeGuest(guest.id)} className="rounded-lg border border-red-500/30 px-2 py-1 text-xs text-red-500 hover:bg-red-500/10">Remove</button></td></tr>)}</tbody></table>{data.guests.length === 0 && <div className="p-4 text-sm text-ink-400">No guest accounts to display.</div>}</div>
+  </div>
 }
 
 // --------------------------------------------------------------------- Users
@@ -313,6 +344,10 @@ function UserDetail({
     (modelId: number) => adminApi.revokeModel(user.id, modelId),
     { successMessage: 'Model access revoked', onSuccess: () => void refreshModels() },
   )
+  const [runRevokeAll, revokingAll] = useMutation(
+    () => adminApi.revokeAllModels(user.id),
+    { successMessage: 'All direct model access removed', onSuccess: () => { setModels([]); void refreshModels() } },
+  )
 
   // --- role / status ---
   const [runRole, roleBusy] = useMutation(
@@ -372,7 +407,7 @@ function UserDetail({
     )
   }
 
-  const anyBusy = granting || revoking || roleBusy || suspending || reactivating || deleting || limitsBusy
+  const anyBusy = granting || revoking || revokingAll || roleBusy || suspending || reactivating || deleting || limitsBusy
 
   return (
     <div className="rounded-xl border border-surface-2 bg-surface-1 p-5">
@@ -469,7 +504,8 @@ function UserDetail({
         )}
 
         <div>
-          <div className="text-xs font-medium uppercase tracking-wide text-ink-400">Model access</div>
+          <div className="flex flex-wrap items-center justify-between gap-2"><div className="text-xs font-medium uppercase tracking-wide text-ink-400">Model access</div><button type="button" onClick={() => { void (async () => { const ok = await confirm('Remove every directly assigned model from this account? Auto mode will continue to use the globally configured Auto list.', { title: 'Remove all models', danger: true, confirmText: 'Remove all models' }); if (ok) void runRevokeAll() })() }} disabled={revokingAll || models.length === 0} className="rounded-lg border border-red-500/30 px-3 py-1.5 text-xs font-medium text-red-500 hover:bg-red-500/10 disabled:opacity-50">{revokingAll ? 'Removing…' : 'Remove all models'}</button></div>
+          <p className="mt-1 text-xs text-ink-400">Removes direct model grants. Auto routing remains controlled by the global Auto allowlist.</p>
           <div className="mt-2 flex flex-wrap gap-2">
             {models.map((m) => (
               <span key={m.id} className="inline-flex items-center gap-1.5 rounded-lg bg-surface-2 px-2.5 py-1 text-sm text-ink-700">

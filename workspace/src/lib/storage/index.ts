@@ -32,7 +32,7 @@ export interface LocalStorageReport {
 /** Compute per-account usage. `navigator.storage.estimate` covers the browser
  *  approximation; we sum our own records for the breakdown. */
 export async function storageReport(accountId: string | number): Promise<LocalStorageReport> {
-  const conversations = await conv.listConversations(accountId)
+  const conversations = await conv.listConversations(accountId, true)
   const messages = await listAllMessages(accountId)
   let uploadBytes = 0
   let generatedBytes = 0
@@ -45,7 +45,9 @@ export async function storageReport(accountId: string | number): Promise<LocalSt
     else generatedBytes += a.size
   }
   const memoryBytes = await mem.memoryUsageBytes(accountId)
-  const totalBytes = uploadBytes + generatedBytes + memoryBytes + estimateTextBytes(messages)
+  const versions = ((await db.getAll('messageVersions')) as import('./interface').MessageVersion[]).filter((version) => version.accountId === String(accountId))
+  const versionBytes = versions.reduce((total, version) => total + estimateTextBytes(version.messages), 0)
+  const totalBytes = versionBytes + uploadBytes + generatedBytes + memoryBytes + estimateTextBytes(messages)
   return {
     accountId,
     conversationCount: conversations.length,
@@ -72,7 +74,7 @@ async function listAllMessages(accountId: string | number): Promise<LocalMessage
 /** Export an account's local data into a structured, importable archive. */
 export async function exportLocalData(accountId: string | number): Promise<LocalBackupManifest> {
   const db = await openDB()
-  const conversations = await conv.listConversations(accountId)
+  const conversations = await conv.listConversations(accountId, true)
   const messages = await listAllMessages(accountId)
   const memories = await mem.listMemories(accountId)
   let settingsRecord: LocalSettings | null = null
@@ -88,6 +90,7 @@ export async function exportLocalData(accountId: string | number): Promise<Local
     conversations,
     messages,
     memories,
+    messageVersions: ((await db.getAll('messageVersions')) as import('./interface').MessageVersion[]).filter((version) => version.accountId === String(accountId)),
     settings: settingsRecord,
   }
   // Attachments are Blobs and can't live in a JSON string; export them separately.

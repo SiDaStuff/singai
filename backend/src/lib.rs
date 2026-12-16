@@ -87,6 +87,7 @@ pub async fn run() -> anyhow::Result<()> {
     // Captured before `state` is moved into the router below: the probe
     // scheduler needs its own handles.
     let probe_db = state.db.clone();
+    let guest_cleanup_db = state.db.clone();
     let probe_config = state.config.clone();
 
     let app = Router::new()
@@ -127,6 +128,28 @@ pub async fn run() -> anyhow::Result<()> {
         tracing::info!(secs = interval.as_secs(), "auto probe scheduler enabled");
         auto_probe::spawn_scheduler(probe_db, probe_config.clone(), interval);
     }
+
+    // Anonymous identities are server-side abuse-control records only. Remove
+    // abandoned guests hourly; claimed accounts are protected by their role.
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(3600));
+        loop {
+            ticker.tick().await;
+            match auth::service::cleanup_expired_guests(
+                &guest_cleanup_db,
+                auth::now_unix(),
+                30 * 24 * 3600,
+            )
+            .await
+            {
+                Ok(deleted) if deleted > 0 => {
+                    tracing::info!(deleted, "expired guest identities removed")
+                }
+                Ok(_) => {}
+                Err(error) => tracing::warn!(%error, "guest identity cleanup failed"),
+            }
+        }
+    });
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, app)

@@ -65,6 +65,9 @@ export interface ModelInfo {
 }
 
 export interface LimitInfo {
+  /** Server-authoritative microcredits (one credit = 1,000,000). */
+  credits_remaining?: number
+  guest_starter_credits?: number | null
   max_concurrent_generations: number
   unlimited: boolean
 }
@@ -288,10 +291,10 @@ export const authApi = {
     adoptSessionToken(r.token)
     return r.user
   },
-  async claimGuest(email: string, password: string): Promise<User> {
+  async claimGuest(email: string, password: string, termsAccepted: boolean): Promise<User> {
     const r = await request<{ user: User }>('/auth/claim-guest', {
       method: 'POST',
-      body: JSON.stringify({ email, password }),
+      body: JSON.stringify({ email, password, terms_accepted: termsAccepted }),
     })
     return r.user
   },
@@ -534,6 +537,14 @@ export interface AdminStats {
   recent_activity: [string, string, number][]
 }
 
+export interface AdminGuestStats {
+  total: number
+  active_sessions: number
+  cleanup_eligible: number
+  requests_24h: number
+  guests: { id: number; status: string; created_at: number; requests_24h: number; active: boolean }[]
+}
+
 export interface AdminLimits {
   user_id: number
   max_concurrent_generations: number
@@ -708,6 +719,9 @@ export const adminApi = {
   async stats(): Promise<AdminStats> {
     return request('/admin/stats')
   },
+  async guestStats(): Promise<AdminGuestStats> {
+    return request('/admin/guests')
+  },
   async users(q?: string): Promise<AdminUserRow[]> {
     const qs = q ? `?q=${encodeURIComponent(q)}` : ''
     return request(`/admin/users${qs}`)
@@ -805,6 +819,9 @@ export const adminApi = {
   },
   async revokeModel(userId: number, model_id: number): Promise<void> {
     await request(`/admin/users/${userId}/models/${model_id}`, { method: 'DELETE' })
+  },
+  async revokeAllModels(userId: number): Promise<void> {
+    await request(`/admin/users/${userId}/models`, { method: 'DELETE' })
   },
   async getLimits(userId: number): Promise<AdminLimits> {
     return request(`/admin/users/${userId}/limits`)
@@ -995,6 +1012,8 @@ export interface StreamUpdate {
   /** Provider-reported counters for the last inference pass. */
   input_tokens?: number
   output_tokens?: number
+  /** Source for the final prompt usage count: provider or estimated fallback. */
+  input_usage_source?: 'provider' | 'estimated'
   /** Tool activity event payload (name + lifecycle status). */
   tool?: ToolActivity
   /** A generated/edited image (data URL or url) produced by an image tool. */
@@ -1110,7 +1129,7 @@ export function inferChat(
   context: ContextMsg[],
   onEvent: (u: StreamUpdate) => void,
   onError: (e: Error) => void,
-  opts?: { thinking_level?: string; auto_variant?: string; attachments?: AttachmentInput[]; tools_enabled?: boolean; max_output_tokens?: number },
+  opts?: { thinking_level?: string; auto_variant?: string; attachments?: AttachmentInput[]; tools_enabled?: boolean; max_output_tokens?: number; omit_platform?: boolean },
 ): () => void {
   // The endpoint appends `content`. Older context builders include it last too.
   // Remove only that exact trailing copy, never a similar earlier user message.
@@ -1127,7 +1146,7 @@ export function inferChat(
       tools_enabled: opts?.tools_enabled,
       max_output_tokens: opts?.max_output_tokens,
       attachments: opts?.attachments?.length ? opts.attachments : undefined,
-      platform: clientPlatform(),
+      platform: opts?.omit_platform ? undefined : clientPlatform(),
     },
     onEvent,
     onError,
@@ -1225,15 +1244,17 @@ function streamSse(
         })
 
         if (!res.ok) {
+          let code = 'stream'
           let message = `Stream failed (${res.status})`
           try {
             const b = await res.json()
+            code = b?.error?.code ?? code
             message = b?.error?.message ?? message
           } catch {
             /* ignore */
           }
           if (res.status === 401) { clearSessionToken(); unauthorizedHandler?.() }
-          throw new ApiError(res.status, 'stream', message)
+          throw new ApiError(res.status, code, message)
         }
 
         sawContent = true
@@ -1565,7 +1586,7 @@ function handleFrame(frame: string, onEvent: (u: StreamUpdate) => void, dispatch
     try {
       const parsed = JSON.parse(payload)
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || typeof parsed.status !== 'string') throw new Error('Invalid completion event')
-      onEvent({ type: 'done', status: parsed.status, message_id: parsed.message_id, content: parsed.content, finish_reason: parsed.finish_reason, reasoning_tokens: parsed.reasoning_tokens ?? undefined, input_tokens: parsed.input_tokens ?? undefined, output_tokens: parsed.output_tokens ?? undefined, reason: parsed.reason ?? undefined })
+      onEvent({ type: 'done', status: parsed.status, message_id: parsed.message_id, content: parsed.content, finish_reason: parsed.finish_reason, reasoning_tokens: parsed.reasoning_tokens ?? undefined, input_tokens: parsed.input_tokens ?? undefined, output_tokens: parsed.output_tokens ?? undefined, input_usage_source: parsed.input_usage_source === 'provider' ? 'provider' : parsed.input_usage_source === 'estimated' ? 'estimated' : undefined, reason: parsed.reason ?? undefined })
     } catch {
       onEvent({ type: 'error', status: 'stream_error', message: 'The completion event was invalid. Your partial answer is preserved.' })
     }

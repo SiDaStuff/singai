@@ -57,6 +57,8 @@ struct GuestReq {
 struct ClaimGuestReq {
     email: String,
     password: String,
+    #[serde(default)]
+    terms_accepted: bool,
 }
 
 #[derive(Deserialize)]
@@ -194,6 +196,10 @@ fn is_desktop_origin(origin: Option<&str>) -> bool {
             || origin == "tauri://localhost"
             || origin == "https://tauri.localhost"
             || origin.ends_with(".tauri.localhost")
+            // Exact loopback origins used by the Workspace Tauri dev webview.
+            // Keep these narrow so the regular browser app is never treated as desktop.
+            || origin == "http://localhost:1420"
+            || origin == "http://127.0.0.1:1420"
     })
 }
 
@@ -282,12 +288,25 @@ async fn claim_guest(
     AuthUser(user): AuthUser,
     Json(body): Json<ClaimGuestReq>,
 ) -> Result<Json<AuthResponse>, crate::errors::ApiError> {
+    if !body.terms_accepted {
+        return Err(crate::errors::ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "consent_required",
+            "Accept the Terms of Service and Privacy Policy before creating an account.",
+        ));
+    }
     let auth = AuthService::new(state.db.clone(), state.config.clone(), state.email.clone());
     let claimed = auth
         .claim_guest(user.id, &body.email, &body.password)
         .await?;
+    auth.complete_onboarding(
+        claimed.id,
+        &claimed.personality,
+        claimed.personalization_enabled,
+    )
+    .await?;
     Ok(Json(AuthResponse {
-        user: claimed.into(),
+        user: auth.user_for_session_by_id(claimed.id).await?.into(),
         token: None,
     }))
 }
@@ -557,7 +576,7 @@ async fn google_callback(
     if let Ok(cookie) = session_cookie(&token, is_secure(&state)).parse() {
         response.headers_mut().insert(header::SET_COOKIE, cookie);
     }
-    response
+    no_store(response)
 }
 
 async fn exchange_and_authenticate_google(
@@ -603,8 +622,10 @@ async fn exchange_and_authenticate_google(
             crate::errors::ApiError::unauthorized("Google sign-in could not be completed")
         })?;
     if !token_response.status().is_success() {
-        return Err(crate::errors::ApiError::unauthorized(
-            "Google sign-in could not be completed",
+        return Err(crate::errors::ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "google_exchange_failed",
+            "Google could not complete sign-in. Try again or use email.",
         ));
     }
     let token_response: GoogleTokenResponse = token_response.json().await.map_err(|_| {
@@ -717,7 +738,7 @@ fn google_callback_error(
     intent: Option<&str>,
     code: &str,
 ) -> Response {
-    if client_type == Some("web") {
+    if client_type != Some("desktop") {
         let error = percent_encoding::utf8_percent_encode(code, percent_encoding::NON_ALPHANUMERIC);
         let route = if intent == Some("signup") {
             "register"
@@ -742,7 +763,7 @@ fn google_callback_error(
         (
             StatusCode::BAD_REQUEST,
             "Sign-in could not be completed",
-            "Return to Sing AI and try again.",
+            google_failure_message(code),
         )
     };
     no_store((
@@ -767,7 +788,10 @@ fn no_store(mut response: Response) -> Response {
 fn google_failure_message(code: &str) -> &'static str {
     match code {
         "access_denied" => "Google sign-in was cancelled. Return to Sing AI to try again.",
-        "conflict" => "This Google account could not be connected to the current Sing AI account.",
+        "conflict" | "google_account_exists" => "This Google email already has an account. Sign in instead; guest chats stay with the guest profile.",
+        "not_found" | "google_account_not_found" => "No Sing AI account exists for this Google email. Create an account first.",
+        "expired_flow" | "invalid_state" => "This Google sign-in attempt expired. Start again from Sing AI.",
+        "google_exchange_failed" => "Google could not complete sign-in. Try again or use email.",
         "forbidden" => "This account cannot sign in to Sing AI.",
         _ => "Google sign-in could not be completed. Return to Sing AI and try again.",
     }
@@ -803,11 +827,19 @@ async fn google_poll(
     .fetch_optional(&state.db)
     .await
     .map_err(|_| crate::errors::ApiError::internal())?
-    .ok_or_else(|| crate::errors::ApiError::unauthorized("Google sign-in flow expired"))?;
+    .ok_or_else(|| {
+        crate::errors::ApiError::new(
+            StatusCode::GONE,
+            "expired_flow",
+            "Google sign-in flow expired. Start again from Sing AI.",
+        )
+    })?;
     if row.3 <= crate::auth::now_unix() {
         delete_google_flow(&state, &state_hash).await;
-        return Err(crate::errors::ApiError::unauthorized(
-            "Google sign-in flow expired",
+        return Err(crate::errors::ApiError::new(
+            StatusCode::GONE,
+            "expired_flow",
+            "Google sign-in flow expired. Start again from Sing AI.",
         ));
     }
     if row.0 == "pending" || row.0 == "processing" {

@@ -116,7 +116,7 @@ const BASE_SYSTEM_PROMPT: &str = concat!(
     "Skip planning for a single simple step.\n",
     "\n",
     "## Shell commands (desktop)\n",
-    "The command runtime enforces approvals and safety. Use only tools present in this session. If review_command_safety is offered, consult it before run_command and honor its verdict; otherwise submit the command to run_command's integrated gate. Never bypass a refusal. An absent optional reviewer alone is not a reason to skip checks.\n",
+    "The command runtime enforces approvals and safety. Use only tools present in this session. If review_command_safety is offered, consult it before run_command and honor its verdict; otherwise submit the command to run_command's integrated gate. Never bypass a refusal. For BLOCK, explain the returned reason; if none is supplied, say that clearly and offer a narrower read-only alternative. Do not repeat a blocked command. An absent optional reviewer alone is not a reason to skip checks.\n",
     "\n",
     "## Subagents\n",
     "Use delegate_to_agent ONLY when you have ≥2 independent subtasks that benefit from parallel work.\n",
@@ -903,6 +903,7 @@ fn run_tool_loop(
         let mut supersede_text: Option<String> = None;
         let mut input_tokens: Option<i64> = None;
         let mut output_tokens: Option<i64> = None;
+        let mut input_usage_source = crate::usage::accounting::UsageSource::Estimated;
         // Provider-reported reasoning (thinking) tokens for the LAST pass that
         // reported them. Surfaced on the terminal `done` event so the UI/dev stats
         // can show whether High effort actually produced reasoning, without ever
@@ -921,6 +922,7 @@ fn run_tool_loop(
         // the terminal `error` event so the UI can explain what went wrong instead
         // of showing a generic failure.
         let mut provider_error_message: Option<String> = None;
+        let mut provider_error_code = "provider_error";
         // No application-level call or pass limit may end a chat turn. Keep
         // accounting, permissions and billing, but let the endpoint choose finality.
         let mut budget = TurnBudget::unlimited();
@@ -1420,7 +1422,7 @@ fn run_tool_loop(
                     // then stop.
                     yield Ok(Event::default().event("error").data(
                         serde_json::json!({
-                            "status": "provider_error",
+                            "status": provider_error_code,
                             "message": sanitize_provider_error(&e.to_string()),
                         })
                         .to_string(),
@@ -1494,7 +1496,8 @@ fn run_tool_loop(
                     Ok(StreamEvent::ToolCall(call)) => {
                         if !model_supports_tools {
                             provider_failed = true;
-                            provider_error_message = Some("The provider requested a tool on a tool-free request.".to_string());
+                            provider_error_code = "tools_unavailable";
+                            provider_error_message = Some("This response tried to use a tool, but tools are unavailable for this request. Try a text-only question or check your account access.".to_string());
                             break;
                         }
                         calls_this_pass.push(call);
@@ -1543,11 +1546,39 @@ fn run_tool_loop(
                 } else {
                     crate::usage::accounting::PassKind::ToolFollowUp
                 };
-                let resolved = crate::usage::accounting::resolve_usage(
+                let mut resolved = crate::usage::accounting::resolve_usage(
                     pass_reported,
                     pass_prompt_chars,
                     pass_output_chars,
                 );
+                let input_count_was_reported = done_tokens
+                    .map(|(reported_input, _)| reported_input.is_some())
+                    .unwrap_or(resolved.source == crate::usage::accounting::UsageSource::Provider);
+                // Some compatible endpoints send only one side of usage. Keep
+                // that reported counter and estimate only the missing side, with
+                // the pass labeled estimated so callers do not mistake it for exact.
+                if let Some((reported_input, reported_output)) = done_tokens {
+                    if reported_input.is_none() {
+                        resolved.input_tokens = crate::usage::accounting::estimate_tokens_from_chars(pass_prompt_chars);
+                        resolved.cached_input_tokens = 0;
+                        resolved.source = crate::usage::accounting::UsageSource::Estimated;
+                    }
+                    if reported_output.is_none() {
+                        resolved.output_tokens = crate::usage::accounting::estimate_tokens_from_chars(pass_output_chars);
+                        resolved.reasoning_tokens = 0;
+                        resolved.source = crate::usage::accounting::UsageSource::Estimated;
+                    }
+                }
+                input_usage_source = if input_count_was_reported {
+                    crate::usage::accounting::UsageSource::Provider
+                } else {
+                    crate::usage::accounting::UsageSource::Estimated
+                };
+                // The UI context indicator describes the final prompt sent, not
+                // an estimate from the local tokenizer. Preserve the exact provider
+                // value when available; label fallback estimates explicitly.
+                input_tokens = Some(resolved.input_tokens as i64);
+                output_tokens = Some(resolved.output_tokens as i64);
                 let pass_credits = usage_recorder.record(kind, resolved).await;
                 turn_micro_credits += pass_credits;
 
@@ -1598,8 +1629,8 @@ fn run_tool_loop(
             }
 
             if let Some((it, ot)) = done_tokens {
-                input_tokens = it;
-                output_tokens = ot;
+                if it.is_some() { input_tokens = it; }
+                if ot.is_some() { output_tokens = ot; }
             }
 
             // (Removed) model-generated "what am I doing" live-title:
@@ -1677,7 +1708,7 @@ fn run_tool_loop(
                     .await;
                     yield Ok(Event::default().event("error").data(
                         serde_json::json!({
-                            "status": "provider_error",
+                            "status": provider_error_code,
                             "message": provider_error_message.clone().unwrap_or_else(|| "The model provider failed. Your partial response is preserved.".to_string()),
                             "message_id": assistant_msg_id,
                             "content": accumulated,
@@ -1709,7 +1740,7 @@ fn run_tool_loop(
                 ).await;
                 yield Ok(Event::default().event("error").data(
                     serde_json::json!({
-                        "status": "provider_error",
+                        "status": provider_error_code,
                         "message": provider_error_message.clone().unwrap_or_else(|| {
                             "The model provider failed while generating a response. Please try again.".to_string()
                         }),
@@ -1788,7 +1819,7 @@ fn run_tool_loop(
                 let _ = usage::settle_generation(&db, user_id, &request_id, Outcome::Failed).await;
                 yield Ok(Event::default().event("error").data(
                     serde_json::json!({
-                        "status": "provider_error",
+                        "status": provider_error_code,
                         "message": "The model is still starting up and did not respond in time. Please try again in a moment.",
                     })
                     .to_string(),
@@ -2504,6 +2535,7 @@ fn run_tool_loop(
             "reasoning_tokens": reasoning_tokens,
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
+            "input_usage_source": input_usage_source.as_str(),
             // Model-weighted usage summary for this turn. `credits` is a decimal
             // convenience value; `micro_credits` is the exact stored integer.
             "usage": {
@@ -2587,6 +2619,17 @@ async fn insufficient_credit_message(
     available: i64,
     required: i64,
 ) -> String {
+    let guest = sqlx::query_scalar::<_, String>("SELECT role FROM users WHERE id = ?")
+        .bind(user_id)
+        .fetch_optional(db)
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|role| role == "guest");
+    if guest {
+        return format!("Your guest balance has {:.3} credits available, but this response needs {:.3} credits reserved before it can start. Guest sessions receive 5 one-time credits. Create an account to access account features, or try a shorter text question.",
+            crate::usage::accounting::micro_credits_to_credits(available), crate::usage::accounting::micro_credits_to_credits(required));
+    }
     let now = crate::auth::now_unix();
     let reset_at = crate::usage::wallet::period_end(now);
     let reset = format_reset_date(reset_at);
@@ -3377,6 +3420,17 @@ mod tests {
         assert!(text.contains("A short final answer"));
         assert!(text.contains("\"finish_reason\":\"stop\""));
         assert!(!text.contains("Continuing the work"));
+    }
+
+    #[tokio::test]
+    async fn tool_free_response_explains_restriction_without_executing_the_tool() {
+        let (text, requests) = responses_turn_with_limits(vec![vec![response_complete(serde_json::json!([
+            { "id": "calc", "type": "function_call", "call_id": "calculate", "name": "calculator", "arguments": "{\"expression\":\"2+2\"}" }
+        ]))]], false, Some(256), None).await;
+        assert_eq!(requests.len(), 1);
+        assert!(text.contains("tools_unavailable"), "{text}");
+        assert!(!text.contains("tool-free request"));
+        assert!(!text.contains("event: tool"));
     }
 
     #[tokio::test]

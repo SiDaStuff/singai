@@ -11,6 +11,7 @@
 // It renders NOTHING when there is neither a task plan nor any artifact, so an
 // ordinary conversation stays clean.
 import { useMemo, useState } from 'react'
+import { useChatUi } from '../lib/chatUi'
 import {
   ChevronDown,
   Clapperboard,
@@ -86,7 +87,11 @@ export function WorkspacePanel({
   const hasArtifacts = artifacts.length > 0
   // Render nothing when there's nothing to show — keep an ordinary chat clean.
   const visible = hasTasks || hasArtifacts
-  const [expanded, setExpanded] = useState(true)
+  const ui = useChatUi()
+  const preference = `${ui.focusMode}:${ui.compactWorkspace}`
+  const defaultExpanded = !ui.focusMode && !ui.compactWorkspace && (typeof window === 'undefined' || window.innerWidth >= 640)
+  const [expansion, setExpansion] = useState({ preference, open: defaultExpanded })
+  const expanded = expansion.preference === preference ? expansion.open : defaultExpanded
   const [tab, setTab] = useState<WorkspaceTab>(
     defaultTab ?? (hasTasks ? 'tasks' : 'artifacts'),
   )
@@ -100,6 +105,11 @@ export function WorkspacePanel({
     if (hasArtifacts) parts.push(`${artifacts.length} file${artifacts.length === 1 ? '' : 's'}`)
     return parts.join(' · ')
   }, [hasTasks, plan, hasArtifacts, artifacts.length])
+
+  const completed = plan?.tasks.filter((task) => task.status === 'completed').length ?? 0
+  const current = plan?.tasks.find((task) => task.status === 'in_progress')
+    ?? plan?.tasks.find((task) => task.status === 'reviewing')
+    ?? plan?.tasks.find((task) => task.status === 'waiting_user')
 
   if (!visible) return null
 
@@ -120,7 +130,7 @@ export function WorkspacePanel({
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() => setExpanded((e) => !e)}
+            onClick={() => setExpansion({ preference, open: !expanded })}
             className="flex min-w-0 flex-1 items-center gap-2 rounded-md px-1 py-1 text-left hover:bg-surface-2"
             aria-expanded={expanded}
           >
@@ -133,6 +143,18 @@ export function WorkspacePanel({
             />
           </button>
         </div>
+
+        {plan && plan.tasks.length > 0 && (
+          <div className="mt-1 px-1" data-testid="workspace-progress">
+            <div className="flex items-center justify-between gap-3 text-xs text-ink-500">
+              <span>{completed} of {plan.tasks.length} complete</span>
+              {current && <span className="min-w-0 truncate">{current.status === 'waiting_user' ? 'Waiting on you' : 'Now'}: {current.title}</span>}
+            </div>
+            <div role="progressbar" aria-label="Task completion" aria-valuemin={0} aria-valuemax={plan.tasks.length} aria-valuenow={completed} className="mt-1 h-1 overflow-hidden rounded-full bg-surface-2">
+              <div className="h-full rounded-full bg-brand-500 transition-[width]" style={{ width: `${completed / plan.tasks.length * 100}%` }} />
+            </div>
+          </div>
+        )}
 
         {expanded && (
           <>
@@ -163,7 +185,7 @@ export function WorkspacePanel({
               </div>
             )}
 
-            <div className="mt-2">
+            <div className="mt-2 max-h-[30dvh] overflow-y-auto overscroll-contain">
               {showTasks && plan && (
                 <TaskPanel
                   plan={plan}

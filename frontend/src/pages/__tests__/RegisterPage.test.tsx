@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { render, screen, waitFor } from '@testing-library/react'
+import { render, screen, waitFor, fireEvent } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { RegisterPage } from '../RegisterPage'
 import { ThemeProvider } from '../../lib/theme'
@@ -36,6 +36,7 @@ function renderPage() {
 }
 
 beforeEach(() => {
+  window.history.replaceState(null, '', '#/register')
   localStorage.clear()
   sessionStorage.clear()
   mocks.register.mockReset().mockResolvedValue({ id: 1, role: 'user' })
@@ -88,4 +89,23 @@ describe('RegisterPage', () => {
     await user.click(google)
     await waitFor(() => expect(mocks.startGoogleAuth).toHaveBeenCalledWith('signup', true, 'balanced'))
   })
+})
+
+
+it('shows a Google callback conflict with an actionable sign-in link', () => {
+  window.history.replaceState(null, '', '#/register?google_error=google_account_exists')
+  renderPage()
+  expect(screen.getByTestId('recovery-notice')).toHaveTextContent('already have an account')
+  expect(screen.getByRole('link', { name: 'Sign in', exact: true })).toHaveAttribute('href', '#/login')
+})
+
+it('explains the consent requirement and blocks even a programmatic email submission without it', async () => {
+  renderPage()
+  expect(screen.getByText(/To create an account with Google or email/)).toBeInTheDocument()
+  expect(screen.getByRole('checkbox')).toBeRequired()
+  expect(screen.getByRole('button', { name: 'Continue with Google' }).querySelector('svg')).not.toBeNull()
+  fireEvent.submit(document.querySelector('form')!)
+  await screen.findByTestId('recovery-notice')
+  expect(mocks.register).not.toHaveBeenCalled()
+  expect(mocks.startGoogleAuth).not.toHaveBeenCalled()
 })

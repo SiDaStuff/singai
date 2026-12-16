@@ -321,13 +321,14 @@ impl AuthService {
         .await
         .map_err(|_| ApiError::internal())?;
 
-        self.grant_default_model_access(&mut tx, user_id, "auto")
+        let default_model = self.default_model().await?;
+        self.grant_default_model_access(&mut tx, user_id, &default_model)
             .await?;
         tx.commit().await.map_err(|_| ApiError::internal())?;
 
-        if let Err(e) = crate::usage::wallet::initialize_new_account(&self.db, user_id, now).await {
-            tracing::warn!(error = %e, user_id, "could not initialize guest chat allowance");
-        }
+        crate::usage::wallet::initialize_guest_account(&self.db, user_id)
+            .await
+            .map_err(|_| ApiError::internal())?;
 
         let token = self.create_session(user_id).await?.raw;
         let user = self.user_by_id(user_id).await?;
@@ -398,6 +399,8 @@ impl AuthService {
             Err(_) => return Err(ApiError::internal()),
         }
 
+        sqlx::query("DELETE FROM credit_allowances WHERE user_id = ? AND monthly_amount = 0 AND enabled = 0")
+            .bind(user_id).execute(&self.db).await.map_err(|_| ApiError::internal())?;
         if let Err(e) = self.send_verification(user_id).await {
             tracing::warn!(error = %e, user_id, "could not send initial verification email");
         }
@@ -415,23 +418,26 @@ impl AuthService {
         Ok(override_val.unwrap_or_else(|| self.config.trial.default_model.clone()))
     }
 
-    /// Grant new-account access to ALL enabled models — of every type (chat,
-    /// image generation/edit/variation, vision, …) — so Auto works out of the box
-    /// and "the account has no access to the auto models" can never happen. The
-    /// admin-approved Auto list and the model catalog are the authority; every
-    /// user gets every enabled model automatically. (Admins can still revoke a
-    /// specific grant per user afterwards if desired.)
+    /// Grant only the configured default model. Auto routing has its own
+    /// administrator-controlled allowlist and does not require user grants.
     async fn grant_default_model_access(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         user_id: i64,
-        _model_id_str: &str,
+        model_id_str: &str,
     ) -> Result<(), ApiError> {
+        let Some((provider, identifier)) = model_id_str.split_once('/') else {
+            return Err(ApiError::bad_request(
+                "default model must be provider/model",
+            ));
+        };
         sqlx::query(
             "INSERT OR IGNORE INTO user_model_access (user_id, model_id)
-             SELECT ?, m.id FROM models m WHERE m.enabled = 1",
+             SELECT ?, m.id FROM models m WHERE m.enabled = 1 AND m.provider = ? AND m.model_identifier = ?",
         )
         .bind(user_id)
+        .bind(provider)
+        .bind(identifier)
         .execute(&mut **tx)
         .await
         .map_err(|_| ApiError::internal())?;
@@ -510,9 +516,8 @@ impl AuthService {
 
         if let Some(user_id) = linked_user_id {
             if guest_user_id.is_some_and(|guest_id| guest_id != user_id) {
-                return Err(ApiError::conflict(
-                    "this Google account is already connected to another Sing AI account",
-                ));
+                return Err(ApiError::new(axum::http::StatusCode::CONFLICT, "google_account_exists",
+                    "This Google account already has a Sing AI account. Sign in instead; guest chats stay with this guest profile."));
             }
             let user = self.user_by_id(user_id).await?;
             if user.status == "suspended" {
@@ -539,9 +544,8 @@ impl AuthService {
                     .await
                     .map_err(|_| ApiError::internal())?;
             if existing_email.is_some() {
-                return Err(ApiError::conflict(
-                    "an account with this Google email already exists; sign in to that account",
-                ));
+                return Err(ApiError::new(axum::http::StatusCode::CONFLICT, "google_account_exists",
+                    "An account with this Google email already exists. Sign in instead; guest chats stay with this guest profile."));
             }
 
             let password_hash = password::hash_password(&tokens::generate_token())
@@ -585,6 +589,8 @@ impl AuthService {
                     "this guest session has already been claimed",
                 ));
             }
+            sqlx::query("DELETE FROM credit_allowances WHERE user_id = ? AND monthly_amount = 0 AND enabled = 0")
+                .bind(guest_id).execute(&self.db).await.map_err(|_| ApiError::internal())?;
             return self.user_by_id(guest_id).await;
         }
 
@@ -636,8 +642,10 @@ impl AuthService {
         }
 
         if intent == "login" {
-            return Err(ApiError::unauthorized(
-                "no account is connected to this Google account; create an account first",
+            return Err(ApiError::new(
+                axum::http::StatusCode::NOT_FOUND,
+                "google_account_not_found",
+                "No Sing AI account exists for this Google email. Create an account first.",
             ));
         }
 
@@ -693,7 +701,8 @@ impl AuthService {
         .execute(&mut *tx)
         .await
         .map_err(|_| ApiError::internal())?;
-        self.grant_default_model_access(&mut tx, user_id, &self.config.trial.default_model)
+        let default_model = self.default_model().await?;
+        self.grant_default_model_access(&mut tx, user_id, &default_model)
             .await?;
         tx.commit().await.map_err(|_| ApiError::internal())?;
 
@@ -1131,6 +1140,31 @@ impl AuthService {
     pub fn session_ttl_seconds(&self) -> i64 {
         self.config.session_ttl.whole_seconds()
     }
+}
+
+/// Remove abandoned anonymous identities after their session window has ended.
+/// Guest chat content lives in the browser, so deleting the server identity
+/// releases its wallet, limits, sessions, and rate-limit rows via FK cascades.
+/// Claimed guests have role `user` and are never eligible for this cleanup.
+pub async fn cleanup_expired_guests(
+    db: &sqlx::SqlitePool,
+    now: i64,
+    retention_seconds: i64,
+) -> Result<u64, sqlx::Error> {
+    let cutoff = now.saturating_sub(retention_seconds.max(86_400));
+    let result = sqlx::query(
+        "DELETE FROM users
+         WHERE role = 'guest' AND created_at < ?
+           AND NOT EXISTS (
+               SELECT 1 FROM sessions s
+               WHERE s.user_id = users.id AND s.expires_at > ?
+           )",
+    )
+    .bind(cutoff)
+    .bind(now)
+    .execute(db)
+    .await?;
+    Ok(result.rows_affected())
 }
 
 /// Internal carrier for a newly created session.

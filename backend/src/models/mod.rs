@@ -166,10 +166,8 @@ pub async fn find_model(
 
 /// Check whether a user has been granted access to a model id.
 ///
-/// The administrator's DEFAULT model(s) are always accessible to every account:
-/// a default is a platform-wide baseline, not a per-user grant. This keeps every
-/// user working even when an admin adds/changes the default without backfilling
-/// grants (the reported "users lost access to the default model" bug).
+/// Direct model access is explicit per user. The default model is granted at
+/// account creation and when an administrator changes the platform default.
 pub async fn user_has_model(
     db: &SqlitePool,
     user_id: i64,
@@ -183,24 +181,13 @@ pub async fn user_has_model(
     .fetch_one(db)
     .await
     .map_err(|_| ApiError::internal())?;
-    if cnt > 0 {
-        return Ok(true);
-    }
-    let is_default: i64 =
-        sqlx::query_scalar("SELECT COALESCE(is_default, 0) FROM models WHERE id = ?")
-            .bind(model_id)
-            .fetch_optional(db)
-            .await
-            .map_err(|_| ApiError::internal())?
-            .unwrap_or(0);
-    Ok(is_default != 0)
+    Ok(cnt > 0)
 }
 
 /// List the models a user may actually use, joined with their catalog row.
 /// Ordered by admin-set `sort_order`, then provider/identifier.
 ///
-/// Includes every granted model PLUS the administrator's default model(s), which
-/// are always available to all accounts (see [`user_has_model`]).
+/// Includes only models explicitly granted to this user.
 pub async fn models_for_user(db: &SqlitePool, user_id: i64) -> Result<Vec<Model>, ApiError> {
     // Models the account may PICK DIRECTLY: the default model plus any model an
     // admin explicitly granted. The Auto-approved list is intentionally NOT here:
@@ -211,9 +198,8 @@ pub async fn models_for_user(db: &SqlitePool, user_id: i64) -> Result<Vec<Model>
         "SELECT m.{MODEL_COLS}
              FROM models m
              WHERE m.enabled = 1
-               AND (m.is_default = 1
-                    OR EXISTS (SELECT 1 FROM user_model_access uma
-                               WHERE uma.user_id = ? AND uma.model_id = m.id))
+               AND EXISTS (SELECT 1 FROM user_model_access uma
+                           WHERE uma.user_id = ? AND uma.model_id = m.id)
              ORDER BY m.sort_order, m.provider, m.model_identifier"
     ))
     .bind(user_id)
@@ -428,11 +414,10 @@ pub fn user_model_id(m: &Model) -> String {
 mod tests {
     use super::*;
 
-    /// The administrator's DEFAULT model is always accessible to every account,
-    /// even without an explicit per-user grant. This is the "users lost access to
-    /// the default model" regression.
+    /// Marking a model as the platform default does not bypass an explicit
+    /// per-user grant. Account creation/backfill adds that grant intentionally.
     #[tokio::test]
-    async fn default_model_is_available_without_an_explicit_grant() {
+    async fn default_model_still_requires_an_explicit_user_grant() {
         let db = crate::database::init("sqlite::memory:").await.unwrap();
         crate::database::run_migrations(&db).await.unwrap();
         let uid = sqlx::query_scalar::<_, i64>(
@@ -458,15 +443,21 @@ mod tests {
                 .await
                 .unwrap();
 
-        assert!(
-            user_has_model(&db, uid, mid).await.unwrap(),
-            "the admin default model must be accessible without a grant"
-        );
+        assert!(!user_has_model(&db, uid, mid).await.unwrap());
         let listed = models_for_user(&db, uid).await.unwrap();
-        assert!(
-            listed.iter().any(|m| m.id == mid),
-            "the admin default model must appear in the user's model list"
-        );
+        assert!(!listed.iter().any(|m| m.id == mid));
+        sqlx::query("INSERT INTO user_model_access (user_id, model_id) VALUES (?, ?)")
+            .bind(uid)
+            .bind(mid)
+            .execute(&db)
+            .await
+            .unwrap();
+        assert!(user_has_model(&db, uid, mid).await.unwrap());
+        assert!(models_for_user(&db, uid)
+            .await
+            .unwrap()
+            .iter()
+            .any(|m| m.id == mid));
     }
 
     /// A model whose UPSTREAM identifier contains slashes (e.g. `openai/gpt-oss`
