@@ -382,7 +382,7 @@ export async function executeLocalTool(
           queued: byStatus.queued.map((t) => ({ id: t.id, title: t.title })),
           already_completed: byStatus.completed.map((t) => ({ id: t.id, title: t.title })),
           instruction:
-            'Begin executing. You are now under an execution CONTRACT: complete every in-scope task (update_task to in_progress, perform the work, then complete_task with concrete evidence) before producing your final answer. Do NOT finish mid-plan except when every in-scope task is terminal (completed/blocked/waiting_user with a concrete question) or you deliver a genuinely substantive summary of what was and was not done and why. A bare "I will activate / computing statistics now" line followed by a stop is BROKEN — keep working through the remaining tasks or report a concrete blocker; never just stop silently.',
+            'Execution contract active for this scope. Complete feasible tasks: set each to in_progress before work and call complete_task with evidence after verification. Mark blocked or waiting_user only with a concrete blocker or question. Before finishing, complete remaining feasible work and accurately report anything unresolved.',
         }
       }
       case 'create_document': {
