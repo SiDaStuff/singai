@@ -1,9 +1,7 @@
 # Sing AI — Cloudflare Pages response headers.
 #
 # The Pages host serves the SPA only; the API lives on alpha.singdevelopments.com
-# (nginx). The API origin is NOT in connect-src here — the Vite build bakes
-# VITE_API_BASE_URL into the bundle at build time, and only that origin
-# (plus the pages origin) is needed.
+# (nginx). Keep connect-src aligned with VITE_API_BASE_URL.
 #
 # Long-lived immutable caching for hashed build assets; index.html must never be
 # cached so deploys appear immediately.
@@ -25,7 +23,12 @@
   # (the in-browser Python runtime — loaded lazily, first call only).
   # wasm-unsafe-eval is required by Pyodide's WebAssembly execution.
   Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'sha256-OWDCsL3gg7LNGqcwvI+Jr2MHze66KiIVxI1tVuBkNls=' https://static.cloudflareinsights.com https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://alpha.singdevelopments.com; connect-src 'self' https://alpha.singdevelopments.com https://cdn.jsdelivr.net; font-src 'self' data:; frame-src 'self' blob: data:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'
-  Strict-Transport-Security: max-age=31536000; includeSubDomains
+  # Stage Trusted Types without breaking sandboxed previews or Pyodide.
+  Content-Security-Policy-Report-Only: trusted-types singai-preview; require-trusted-types-for 'script'
+  Strict-Transport-Security: max-age=63072000; includeSubDomains; preload
 
 /index.html
   Cache-Control: no-store, must-revalidate
+
+/agent-skills/sing-ai/SKILL.md
+  Content-Type: application/agent-skills+md; charset=utf-8

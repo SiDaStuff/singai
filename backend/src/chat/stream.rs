@@ -373,7 +373,7 @@ pub const LOCAL_DATA_TOOLS: &[&str] = &[
     "project_find",
     // In-browser Python via Pyodide: executed client-side (WebAssembly). First
     // call loads Pyodide, so give it a longer await budget.
-    "run_python_browser",
+    "run_python",
     "get_project_info",
     // Desktop (Workspace/Tauri) agent write/exec tools: file create/edit/delete
     // and shell commands, gated client-side by the agent permission mode
@@ -1107,10 +1107,7 @@ fn run_tool_loop(
                         || id == "inspect_image")
                         && !has_turn_image)
                 })
-                // run_python_browser is a web-only tool: the desktop app executes
-                // Python/PowerShell natively via run_command, and offering the
-                // browser interpreter there just burns a turn on a dead end.
-                .filter(|(id, _)| !(*id == "run_python_browser" && has_desktop_project))
+                // run_python executes in the local Pyodide bridge on both web and workspace.
                 .collect()
         } else {
             Vec::new()
@@ -2256,7 +2253,7 @@ fn run_tool_loop(
                         // Binary/PDF/image files are skipped; the model sees them via
                         // the manifest and the dedicated view/image tools instead.
                         let mut args = args;
-                        if call.name == "run_python_browser" {
+                        if call.name == "run_python" {
                             let mut attachments_map = serde_json::Map::new();
                             for a in turn_attachments.iter() {
                                 let Some(text) = attachment_text(a) else { continue };

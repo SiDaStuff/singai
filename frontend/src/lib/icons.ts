@@ -3,6 +3,7 @@
 // Export the union of both apps' icons so native-only components keep their
 // icons without adding native UI to the web. Unused exports are tree-shaken.
 export { default as ArrowLeft } from 'lucide-react/dist/esm/icons/arrow-left.mjs'
+export { default as ArrowRight } from 'lucide-react/dist/esm/icons/arrow-right.mjs'
 export { default as ArrowUp } from 'lucide-react/dist/esm/icons/arrow-up.mjs'
 export { default as ArrowUpRight } from 'lucide-react/dist/esm/icons/arrow-up-right.mjs'
 export { default as GitBranch } from 'lucide-react/dist/esm/icons/git-branch.mjs'
@@ -24,6 +25,7 @@ export { default as ChevronLeft } from 'lucide-react/dist/esm/icons/chevron-left
 export { default as ChevronRight } from 'lucide-react/dist/esm/icons/chevron-right.mjs'
 export { default as ChevronUp } from 'lucide-react/dist/esm/icons/chevron-up.mjs'
 export { default as Circle } from 'lucide-react/dist/esm/icons/circle.mjs'
+export { default as CircleHelp } from 'lucide-react/dist/esm/icons/circle-help.mjs'
 export { default as Clapperboard } from 'lucide-react/dist/esm/icons/clapperboard.mjs'
 export { default as Copy } from 'lucide-react/dist/esm/icons/copy.mjs'
 export { default as Cpu } from 'lucide-react/dist/esm/icons/cpu.mjs'

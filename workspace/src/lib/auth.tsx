@@ -8,7 +8,9 @@ import {
   useState,
   type ReactNode,
 } from 'react'
-import { authApi, ApiError, clearSessionToken, setUnauthorizedHandler, type User } from './api'
+import type { User } from './api'
+import { ApiError, clearSessionToken, setUnauthorizedHandler } from './apiCore'
+import { authSessionApi } from './authSession'
 
 type AuthState = {
   user: User | null
@@ -73,7 +75,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const refresh = useCallback(async () => {
     try {
-      const u = await authApi.me()
+      const u = await authSessionApi.me()
       commitUser(u)
       return u
     } catch (e) {
@@ -106,14 +108,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [commitUser])
 
   const login = useCallback(async (email: string, password: string) => {
-    const u = await authApi.login(email, password)
+    const u = await (await import('./api')).authApi.login(email, password)
     commitUser(u)
     return u
   }, [commitUser])
 
   const createGuestSession = useCallback(async (personality: string) => {
     if (user?.role === 'guest') return user
-    const u = await authApi.createGuest(personality)
+    const u = await (await import('./api')).authApi.createGuest(personality)
     commitUser(u)
     return u
   }, [commitUser, user])
@@ -122,14 +124,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     if (user && user.role !== 'guest') throw new Error('You already have an account. Sign in to continue.')
     // Direct signup also starts an isolated guest identity, preserving one owner
     // through account creation. No existing profile is silently moved or merged.
-    if (!user) commitUser(await authApi.createGuest('balanced'))
-    const u = await authApi.claimGuest(email, password, true)
+    if (!user) commitUser(await (await import('./api')).authApi.createGuest('balanced'))
+    const u = await (await import('./api')).authApi.claimGuest(email, password, true)
     commitUser(u)
     return u
   }, [commitUser, user])
 
   const updateUsername = useCallback(async (username: string) => {
-    const u = await authApi.updateUsername(username)
+    const u = await (await import('./api')).authApi.updateUsername(username)
     commitUser(u)
     return u
   }, [commitUser])
@@ -141,7 +143,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       personalization_enabled?: boolean
       preferred_language?: string
     }) => {
-      const u = await authApi.updateProfile(patch)
+      const u = await (await import('./api')).authApi.updateProfile(patch)
       commitUser(u)
       return u
     },
@@ -150,7 +152,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const completeOnboarding = useCallback(
     async (personality: string, personalizationEnabled: boolean) => {
-      const u = await authApi.completeOnboarding(personality, personalizationEnabled)
+      const u = await (await import('./api')).authApi.completeOnboarding(personality, personalizationEnabled)
       commitUser(u)
       return u
     },
@@ -159,7 +161,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const logout = useCallback(async () => {
     try {
-      await authApi.logout()
+      await (await import('./api')).authApi.logout()
     } catch {
       // A cross-site logout may already be 401/no session; still clear locally.
     } finally {
@@ -172,7 +174,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     // The email lives in the user object; resend to it.
     const email = readCachedUser()?.email
     if (!email) return
-    await authApi.resendVerification(email)
+    await (await import('./api')).authApi.resendVerification(email)
   }, [])
 
   const markVerified = useCallback(async () => {

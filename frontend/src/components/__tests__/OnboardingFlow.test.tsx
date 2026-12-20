@@ -24,6 +24,15 @@ beforeEach(() => {
 })
 
 describe('OnboardingFlow', () => {
+  it('keeps start actions disabled while checking a returning session', async () => {
+    render(<OnboardingFlow authLoading />)
+
+    const start = screen.getByRole('button', { name: /Checking your session/i })
+    expect(start).toBeDisabled()
+    await userEvent.click(start)
+    expect(mocks.createGuestSession).not.toHaveBeenCalled()
+  })
+
   it('lets a demo prompt unlock progress, then builds and saves the selected assistant locally', async () => {
     const user = userEvent.setup()
     render(<OnboardingFlow />)

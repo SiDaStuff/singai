@@ -70,7 +70,7 @@ function Progress({ value, label }: { value: number; label: string }) {
   )
 }
 
-export function OnboardingFlow() {
+export function OnboardingFlow({ authLoading = false }: { authLoading?: boolean }) {
   const { createGuestSession, user } = useAuth()
   const [step, setStep] = useState(0)
   const [setup, setSetup] = useState<AssistantSetup>(readAssistantSetup)
@@ -92,7 +92,7 @@ export function OnboardingFlow() {
   }
 
   async function startChat(quickStart = false) {
-    if (busy) return
+    if (busy || authLoading) return
     setBusy(true)
     setError(null)
     try {
@@ -277,8 +277,8 @@ export function OnboardingFlow() {
         </section>
 
         {step < 3 && (
-          <button type="button" disabled={busy} onClick={() => void startChat(true)} className="mt-5 w-full rounded-xl border border-surface-3 px-4 py-2.5 text-sm font-medium text-ink-700 hover:bg-surface-2 disabled:opacity-50">
-            {busy ? 'Getting your chat ready...' : 'Start chatting now'}
+          <button type="button" disabled={busy || authLoading} onClick={() => void startChat(true)} className="mt-5 w-full rounded-xl border border-surface-3 px-4 py-2.5 text-sm font-medium text-ink-700 hover:bg-surface-2 disabled:opacity-50">
+            {authLoading ? 'Checking your session...' : busy ? 'Getting your chat ready...' : 'Start chatting now'}
           </button>
         )}
 
@@ -306,10 +306,10 @@ export function OnboardingFlow() {
             <button
               type="button"
               onClick={() => void startChat()}
-              disabled={busy}
+              disabled={busy || authLoading}
               className="inline-flex items-center gap-2 rounded-xl bg-brand-600 px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-brand-500 disabled:opacity-60"
             >
-              {busy ? 'Getting your chat ready…' : 'Start chatting'} <ChevronRight size={16} />
+              {authLoading ? 'Checking your session…' : busy ? 'Getting your chat ready…' : 'Start chatting'} <ChevronRight size={16} />
             </button>
           )}
         </footer>

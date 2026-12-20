@@ -1,5 +1,5 @@
 import { RecoveryNotice } from './RecoveryNotice'
-import { AlertTriangle, BrainCircuit, Check, Copy, FileText, GitBranch, Pencil, RefreshCw, RotateCcw, ThumbsDown, ThumbsUp } from 'lucide-react'
+import { AlertTriangle, BrainCircuit, Check, Copy, ExternalLink, FileText, GitBranch, Pencil, RefreshCw, RotateCcw, ThumbsDown, ThumbsUp, Trash2 } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { useCopy } from '../lib/useCopy'
 import { Markdown } from './Markdown'
@@ -102,8 +102,16 @@ interface MessageBubbleProps {
   onContinue?: () => void
   /** Submit an answer to a paused `ask_user` question. */
   onAskUserAnswer?: (pendingId: string, answer: string) => void
+  /** Keep the legacy inline renderer available for isolated consumers/tests. */
+  showPendingQuestion?: boolean
   /** Open the full-screen image viewer for the assistant's output image at index. */
   onOpenLightbox?: (index: number) => void
+  /** Open a stored user attachment. */
+  onOpenAttachment?: (mediaId: string) => void
+  /** Remove a stored user attachment from this message. */
+  onRemoveAttachment?: (messageId: number | string, mediaId: string) => void
+  /** Reuse a stored image in the composer. */
+  onReuseAttachment?: (mediaId: string) => void
   /** Rate this assistant response (like/dislike → admin analytics). */
   onFeedback?: (rating: 'like' | 'dislike') => void
   /** The message's current rating, if the user gave one. */
@@ -132,7 +140,7 @@ function CollapsibleText({ text }: { text: string }) {
   )
 }
 
-function MessageBubbleInner({ message, mediaAccountId, streaming, activityGroups, turnSegments, lastEventAt, onViewSubagent, onRegenerate, canRegenerate, onFork, onRevert, onThinkMore, onEditMessage, onContinue, onAskUserAnswer, onOpenLightbox, onFeedback, feedback }: MessageBubbleProps) {
+function MessageBubbleInner({ message, mediaAccountId, streaming, activityGroups, turnSegments, lastEventAt, onViewSubagent, onRegenerate, canRegenerate, onFork, onRevert, onThinkMore, onEditMessage, onContinue, onAskUserAnswer, showPendingQuestion = true, onOpenLightbox, onOpenAttachment, onRemoveAttachment, onReuseAttachment, onFeedback, feedback }: MessageBubbleProps) {
   const { copied, copy, label } = useCopy(message.content)
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState('')
@@ -141,7 +149,7 @@ function MessageBubbleInner({ message, mediaAccountId, streaming, activityGroups
   const ui = useChatUi()
   const uploadedIds = useMemo(() => message.attachments?.flatMap((file) =>
     file.mime.startsWith('image/') && file.mediaId ? [file.mediaId] : [],
-  ), [message.attachments])
+  ) ?? [], [message.attachments])
   const isUser = message.role === 'user'
   const storedImages = useStoredImages(mediaAccountId, isUser ? uploadedIds : message.outputMediaIds, isUser ? message.images : message.outputImages)
   // Normalized send-time for the (optional) timestamp row.
@@ -174,29 +182,37 @@ function MessageBubbleInner({ message, mediaAccountId, streaming, activityGroups
           {imageCount > 0 && (
             <div ref={storedImages.ref} className="flex min-h-8 max-w-full flex-wrap justify-end gap-1.5">
               {storedImages.images.map((src, i) => src ? (
-                <a key={`${i}`} href={src} target="_blank" rel="noopener noreferrer">
-                  <img
-                    src={src}
-                    alt="Attached"
-                    loading="lazy"
-                    className="h-36 w-36 rounded-xl object-cover border border-white/20 shadow-sm"
-                  />
-                </a>
+                <div key={`${i}`} className="group/attachment relative">
+                  <button
+                    type="button"
+                    onClick={() => uploadedIds[i] && onOpenAttachment?.(uploadedIds[i])}
+                    className="block rounded-xl focus:outline-none focus:ring-2 focus:ring-brand-400"
+                    aria-label={`Open attached image ${i + 1}`}
+                  >
+                    <img src={src} alt="Attached" loading="lazy" className="h-36 w-36 rounded-xl border border-white/20 object-cover shadow-sm" />
+                  </button>
+                  {uploadedIds[i] && (onReuseAttachment || onRemoveAttachment) && (
+                    <div className="absolute bottom-1 left-1 right-1 flex gap-1 opacity-0 transition group-hover/attachment:opacity-100 focus-within:opacity-100">
+                      {onReuseAttachment && <button type="button" onClick={() => onReuseAttachment(uploadedIds[i])} className="inline-flex flex-1 items-center justify-center gap-1 rounded-md bg-black/65 px-1.5 py-1 text-[10px] font-medium text-white" title="Edit this image"><Pencil size={11} />Edit</button>}
+                      {onRemoveAttachment && <button type="button" onClick={() => onRemoveAttachment(message.id, uploadedIds[i])} className="inline-flex items-center justify-center rounded-md bg-black/65 px-1.5 py-1 text-white" title="Remove attachment" aria-label="Remove attachment"><Trash2 size={11} /></button>}
+                    </div>
+                  )}
+                </div>
               ) : <span key={i} className="text-xs text-ink-500">Image unavailable</span>)}
             </div>
           )}
           {files.length > 0 && (
             <div className="flex flex-wrap justify-end gap-1.5" data-testid="user-attachments">
               {files.map((a, i) => (
-                <span
-                  key={`${a.name}-${i}`}
-                  className="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-surface-3 bg-surface-1 px-2 py-1 text-[11px] text-ink-700"
-                  title={`${a.name} (${formatBytes(a.size)})`}
-                >
-                  <FileText size={12} className="shrink-0 text-brand-500" />
-                  <span className="max-w-52 truncate">{a.name}</span>
-                  <span className="shrink-0 text-[10px] text-ink-400">{formatBytes(a.size)}</span>
-                </span>
+                <div key={`${a.name}-${i}`} className="inline-flex max-w-full items-center gap-1 rounded-lg border border-surface-3 bg-surface-1 px-1.5 py-1 text-[11px] text-ink-700" title={`${a.name} (${formatBytes(a.size)})`}>
+                  <button type="button" onClick={() => a.mediaId && onOpenAttachment?.(a.mediaId)} className="inline-flex min-w-0 items-center gap-1.5 rounded-md px-0.5 py-0.5 text-left hover:text-brand-700 focus:outline-none focus:ring-2 focus:ring-brand-400" aria-label={`Open ${a.name}`}>
+                    <FileText size={12} className="shrink-0 text-brand-500" />
+                    <span className="max-w-52 truncate">{a.name}</span>
+                    <span className="shrink-0 text-[10px] text-ink-400">{formatBytes(a.size)}</span>
+                    <ExternalLink size={11} className="shrink-0 text-ink-400" />
+                  </button>
+                  {a.mediaId && onRemoveAttachment && <button type="button" onClick={() => onRemoveAttachment(message.id, a.mediaId!)} className="rounded p-1 text-ink-400 hover:bg-surface-2 hover:text-red-600" title={`Remove ${a.name}`} aria-label={`Remove ${a.name}`}><Trash2 size={12} /></button>}
+                </div>
               ))}
             </div>
           )}
@@ -448,7 +464,7 @@ function MessageBubbleInner({ message, mediaAccountId, streaming, activityGroups
             )}
           </div>
         )}
-        {message.pendingQuestion && (
+        {showPendingQuestion && message.pendingQuestion && (
           <div className="mt-2 max-w-sm rounded-xl border border-brand-500/25 bg-surface-1 p-3">
             <div className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-brand-600">Question</div>
             <p className="text-sm text-ink-800">{message.pendingQuestion.question}</p>

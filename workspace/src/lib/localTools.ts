@@ -21,7 +21,7 @@ import {
 const MAX_RESULTS = 25
 const MAX_PREVIEW_CHARS = 200
 
-// Lazy Pyodide loader for the `run_python_browser` tool. Pyodide runs Python in
+// Lazy Pyodide loader for the `run_python` tool. Pyodide runs Python in
 // the browser via WebAssembly; it loads once from its CDN (no bundling, no
 // server, no network access for the executed code) and is reused across calls.
 // The global API is untyped, so we keep the minimal surface we use.
@@ -827,17 +827,7 @@ export async function executeLocalTool(
         const artifactEdited = checkArtifact(doc.kind, doc.content)
         return { ok: true, name: doc.name, new_size: doc.content.length, artifact_check: artifactEdited.warning }
       }
-      case 'run_python_browser': {
-        // Disabled on the desktop app: Python and PowerShell are available natively
-        // via run_command, so a sandboxed in-browser interpreter adds no value.
-        return {
-          error:
-            'run_python_browser is not available on the desktop app — ' +
-            'use run_command to call Python or PowerShell directly instead: ' +
-            'e.g. run_command(["python", "-c", "print(1+1)"]) or run_command(["powershell", "-Command", "1+1"]).',
-        }
-      }
-      case '__run_python_browser_dead': {
+      case 'run_python': {
         const code = String(args['code'] ?? '')
         if (!code.trim()) return { error: 'code is required' }
         if (code.length > 20_000) return { error: 'code is too large' }

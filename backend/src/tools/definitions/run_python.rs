@@ -1,4 +1,4 @@
-//! `run_python_browser` — run a short Python snippet in the BROWSER via
+//! `run_python` — run a short Python snippet in the BROWSER via
 //! Pyodide (WebAssembly). The code never leaves the user's machine — it executes
 //! in the webview with no network access — so it is private and needs no server
 //! sandbox. Loads Pyodide lazily from its CDN on first use.
@@ -34,8 +34,8 @@ pub fn register(reg: &mut ToolRegistry) {
         })),
     });
     reg.register(ToolExecution {
-        id: "run_python_browser",
-        display_name: "Run Python (in browser)",
+        id: "run_python",
+        display_name: "Run Python",
         description:
             "Run a short Python 3 snippet IN THE BROWSER via Pyodide (WebAssembly). The code runs \
              locally on the user's device with no network access and is never sent to a server, so \
@@ -53,7 +53,7 @@ pub fn register(reg: &mut ToolRegistry) {
         run: |_ctx: &ToolContext, _args: Value| {
             Box::pin(async move {
                 Err(ToolError::unavailable(
-                    "run_python_browser is a browser-side tool. It runs via the local tool bridge in the web/desktop app, not on the server.",
+                    "run_python is a browser-side tool. It runs via the local tool bridge in the web/desktop app, not on the server.",
                 ))
             })
         },

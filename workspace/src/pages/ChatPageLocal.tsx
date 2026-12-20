@@ -3,6 +3,7 @@ import { lazy, Suspense } from 'react'
 import { Menu, AlertTriangle } from 'lucide-react'
 import { metaApi, ApiError, inferChat, transcribeAudio, feedbackApi, postToolResult, type LimitInfo, type ModelInfo, type ToolActivity, type AttachmentInput } from '../lib/api'
 import { Composer, type PendingAttachment } from '../components/Composer'
+import { AskUserPanel } from '../components/AskUserPanel'
 import { MessageBubble } from '../components/MessageBubble'
 import { Sidebar } from '../components/Sidebar'
 import { CommandPalette } from '../components/CommandPalette'
@@ -157,6 +158,16 @@ interface ViewMessage extends LocalMessage {
 
 const HISTORY_BATCH = 80
 
+function hasEmbeddableAttachment(attachments?: PendingAttachment[]) {
+  const supportedExtensions = /\.(pdf|docx?|xlsx?|pptx?|odt|ods|odp|rtf|epub|txt|csv|tsv|md|markdown|json|jsonl|ndjson|xml|yaml|yml|toml|ini|cfg|conf|log|html?|css|js|jsx|ts|tsx|py|rs|go|java|c|h|cpp|cs|rb|php|kt|swift|scala|lua|r|pl|sql|sh|ps1|bat)$/i
+  return (attachments ?? []).some((attachment) => {
+    const mime = attachment.mime.toLowerCase()
+    return mime.startsWith('text/')
+      || ['application/pdf', 'application/json', 'application/xml', 'application/javascript', 'application/toml', 'application/rtf', 'application/msword', 'application/vnd.ms-excel', 'application/vnd.ms-powerpoint', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'application/vnd.openxmlformats-officedocument.presentationml.presentation', 'application/vnd.oasis.opendocument.text', 'application/vnd.oasis.opendocument.spreadsheet', 'application/vnd.oasis.opendocument.presentation', 'application/epub+zip'].includes(mime)
+      || supportedExtensions.test(attachment.name)
+  })
+}
+
 function chatTitle(text: string, attachments?: PendingAttachment[]) {
   const label = text === '[attachment]' ? attachments?.[0]?.name ?? text : text
   return Array.from(label.trim().replace(/\s+/g, ' ')).slice(0, 60).join('') || 'New conversation'
@@ -244,6 +255,8 @@ export function ChatPageLocal() {
   const taskPlanRefresh = useRef<number>(0)
   /** Full-screen image lightbox state, when a viewer is open. */
   const [lightbox, setLightbox] = useState<{ images: string[]; index: number } | null>(null)
+  const [reusableImage, setReusableImage] = useState<{ src: string; name: string; mime: string } | undefined>()
+  const [attachmentEmbedding, setAttachmentEmbedding] = useState(false)
   /** An image the user chose to edit/use-as-reference; forwarded on the next send. */
   const pendingImageRef = useRef<{ name: string; mime: string; dataUrl: string } | null>(null)
   /** Latest context-usage estimate for the subtle indicator (Part 5). */
@@ -1085,6 +1098,7 @@ export function ChatPageLocal() {
     setContinuityId(null)
     setCompletionNotice(null)
     setPendingSubmission({ conversationId: activeRef.current ?? newChatId, text: content.trim() || attachments?.[0]?.name || 'your attachment' })
+    setAttachmentEmbedding(hasEmbeddableAttachment(attachments))
     try {
       await turnFinalizationRef.current
       return await startMessage(content, level, variant, attachments)
@@ -1095,6 +1109,7 @@ export function ChatPageLocal() {
       preparing.current = false
       setPreparingChat(false)
       setPendingSubmission(null)
+      setAttachmentEmbedding(false)
     }
   }
 
@@ -2671,6 +2686,49 @@ export function ChatPageLocal() {
   const editMessage = (convId: string | number, messageId: string | number, content: string) =>
     String(convId) === activeId ? replayTurn(String(messageId), content) : Promise.resolve(false)
 
+
+  const openAttachment = async (mediaId: string) => {
+    const attachment = await attStore.getAttachment(accountId, mediaId)
+    if (!attachment) { toast.error('This attachment is no longer available.'); return }
+    const url = URL.createObjectURL(attachment.blob)
+    const opened = window.open(url, '_blank', 'noopener,noreferrer')
+    if (!opened) {
+      const link = document.createElement('a')
+      link.href = url
+      link.download = attachment.name || 'sing-ai-file'
+      document.body.appendChild(link)
+      link.click()
+      link.remove()
+    }
+    window.setTimeout(() => URL.revokeObjectURL(url), 60_000)
+  }
+
+  const reuseAttachment = async (mediaId: string) => {
+    const attachment = await attStore.getAttachment(accountId, mediaId)
+    if (!attachment) { toast.error('This image is no longer available.'); return }
+    if (!(attachment.isImage ?? attachment.mime.startsWith('image/'))) return
+    const src = await attStore.blobToDataUrl(attachment)
+    setReusableImage({ src, name: attachment.name, mime: attachment.mime })
+    toast.success('Image added to the composer.')
+  }
+
+  const removeAttachment = async (messageId: string | number, mediaId: string) => {
+    const message = await msgStore.getMessage(accountId, String(messageId))
+    if (!message || message.role !== 'user') return
+    const nextAttachments = (message.attachments ?? []).filter((file) => file.mediaId !== mediaId)
+    const nextIds = (message.attachmentIds ?? []).filter((id) => id !== mediaId)
+    await msgStore.putMessage(accountId, {
+      ...message,
+      attachments: nextAttachments.length ? nextAttachments : undefined,
+      attachmentIds: nextIds.length ? nextIds : undefined,
+    })
+    await attStore.deleteAttachment(accountId, mediaId)
+    setMessages((prev) => prev.map((item) => item.id === messageId
+      ? { ...item, attachments: nextAttachments.length ? nextAttachments : undefined, attachmentIds: nextIds.length ? nextIds : undefined, images: undefined }
+      : item))
+    toast.success('Attachment removed from the message.')
+  }
+
   const openLightbox = (assistantId: string, index: number) => {
     const msg = messages.find((m) => m.id === assistantId)
     const imgs = msg?.outputImages ?? []
@@ -2718,6 +2776,7 @@ export function ChatPageLocal() {
   }, [completionNotice])
 
   const showEmpty = activeId === null
+  const activePendingQuestion = [...messages].reverse().find((message) => message.pendingQuestion)?.pendingQuestion
 
   // sendIn owns the complete bridge chain for its captured conversation.
   // Re-registering here on activeId changes overwrote the project/agent handlers
@@ -2856,9 +2915,13 @@ export function ChatPageLocal() {
                         ? (pendingId, answer) => void handleAskUserAnswer(pendingId, m.pendingQuestion!.conversationId, answer)
                         : undefined
                     }
+                    showPendingQuestion={false}
                     onThinkMore={m.role === 'assistant' && !streaming ? () => regenerate(m.id, 'high') : undefined}
                     onEditMessage={streaming ? undefined : editMessage}
                     onOpenLightbox={(i) => openLightbox(m.id, i)}
+                    onOpenAttachment={openAttachment}
+                    onRemoveAttachment={removeAttachment}
+                    onReuseAttachment={m.role === 'user' ? reuseAttachment : undefined}
                     onFeedback={m.role === 'assistant' && !streaming ? (r) => handleFeedback(String(m.id), r) : undefined}
                     feedback={m.feedback}
                     onViewSubagent={(callId) => {
@@ -2909,6 +2972,13 @@ export function ChatPageLocal() {
           <div role="status" aria-live="polite" className="mx-auto flex w-full max-w-3xl items-center justify-between gap-3 px-4 py-1.5 text-xs text-ink-500" data-testid="revert-undo">
             <span>Earlier transcript saved. Project files and artifacts were left as they are.</span>
             <button type="button" disabled={streaming || preparingChat} className="shrink-0 rounded border border-surface-3 px-2.5 py-1 text-ink-700 hover:bg-surface-2 disabled:opacity-50" onClick={() => void restoreTranscript(lastRevert.versionId).then(() => setLastRevert(null)).catch((error) => toast.error(errorMessage(error)))}>Undo</button>
+          </div>
+        )}
+
+        {attachmentEmbedding && (
+          <div role="status" aria-live="polite" className="mx-auto flex w-full max-w-3xl items-center gap-2 px-4 py-1.5 text-xs text-brand-700 dark:text-brand-300" data-testid="attachment-embedding-status">
+            <span className="h-2 w-2 animate-pulse rounded-full bg-brand-500" aria-hidden="true" />
+            <span>Indexing supported documents with the configured embedding model…</span>
           </div>
         )}
 
@@ -3000,6 +3070,31 @@ export function ChatPageLocal() {
           />
         )}
 
+        {activePendingQuestion && (
+          <AskUserPanel
+            question={activePendingQuestion}
+            onAnswer={(answer) => void handleAskUserAnswer(activePendingQuestion.pendingId, activePendingQuestion.conversationId, answer)}
+          />
+        )}
+
+        {/* Workspace sits directly above the input so files and tasks stay
+            within reach without taking space below the composer. */}
+        <WorkspacePanel
+          plan={taskPlan}
+          onCancelPlan={(id) => void handleCancelPlan(id)}
+          onClearPlan={(id) => void handleClearPlan(id)}
+          artifacts={documents}
+          onPreview={(d) => setPreviewingDoc(d)}
+          onEdit={(d) => setEditingDoc({ name: d.name, content: d.content })}
+          onDownload={downloadDocument}
+          onDelete={(name) => void deleteDoc(name)}
+          editing={editingDoc}
+          onEditingContent={(name, content) => setEditingDoc({ name, content })}
+          onSaveEditing={() => void saveEditedDoc()}
+          onCancelEditing={() => setEditingDoc(null)}
+          defaultTab={taskPlan ? 'tasks' : 'artifacts'}
+        />
+
         <Composer
           key={draftId}
           draft={drafts.current.get(draftId)}
@@ -3029,6 +3124,7 @@ export function ChatPageLocal() {
             return sendMessage(c, t, v, a)
           }}
           onStop={stop}
+          reusableImage={reusableImage}
           streaming={streaming && streamingConv === activeId}
           busyElsewhere={streaming && streamingConv !== activeId}
           limits={limits}
@@ -3051,24 +3147,6 @@ export function ChatPageLocal() {
                   )
               : undefined
           }
-        />
-
-        {/* Workspace sits directly below the chat input so files and tasks stay
-            within reach without taking space above the composer. */}
-        <WorkspacePanel
-          plan={taskPlan}
-          onCancelPlan={(id) => void handleCancelPlan(id)}
-          onClearPlan={(id) => void handleClearPlan(id)}
-          artifacts={documents}
-          onPreview={(d) => setPreviewingDoc(d)}
-          onEdit={(d) => setEditingDoc({ name: d.name, content: d.content })}
-          onDownload={downloadDocument}
-          onDelete={(name) => void deleteDoc(name)}
-          editing={editingDoc}
-          onEditingContent={(name, content) => setEditingDoc({ name, content })}
-          onSaveEditing={() => void saveEditedDoc()}
-          onCancelEditing={() => setEditingDoc(null)}
-          defaultTab={taskPlan ? 'tasks' : 'artifacts'}
         />
 
         <CommandPalette

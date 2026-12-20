@@ -55,7 +55,7 @@ pub const GROUP_TOOLS: &[(&str, &[&str])] = &[
             // the web/desktop app via the local tool bridge. Exposed here so the
             // model can actually see and call it (it was registered but not in
             // any group, so it never appeared).
-            "run_python_browser",
+            "run_python",
         ],
     ),
     (
@@ -145,7 +145,7 @@ fn tool_gloss(id: &str) -> &str {
         "inspect_image" => "inspect/analyze an image",
         "file_analysis" => "analyze an attached file",
         "python_sandbox" => "run Python",
-        "run_python_browser" => "run Python in the browser",
+        "run_python" => "run Python",
         "personal_memory" => "save/read personal memory",
         "conversation_search" => "search past conversations",
         "historical_message_retrieval" => "retrieve past messages",

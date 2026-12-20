@@ -19,7 +19,7 @@ pub mod end_turn;
 pub mod mcp;
 pub mod memory;
 pub mod project_tools;
-pub mod run_python_browser;
+pub mod run_python;
 pub mod search_attachments;
 pub mod task_management;
 pub mod unit_converter;
@@ -66,7 +66,7 @@ pub fn build_registry() -> ToolRegistry {
     agent_tools::register(&mut reg);
     delegate_to_agent::register(&mut reg);
     command_review::register(&mut reg);
-    run_python_browser::register(&mut reg);
+    run_python::register(&mut reg);
     search_attachments::register(&mut reg);
     view_attachment::register(&mut reg);
     file_analysis::register(&mut reg);

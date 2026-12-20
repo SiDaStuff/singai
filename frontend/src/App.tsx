@@ -4,6 +4,7 @@ import { ThemeProvider } from './lib/theme'
 import { ToastProvider } from './lib/toast'
 import { ConfirmProvider } from './lib/confirm'
 import { VerifyPrompt } from './components/VerifyPrompt'
+import { OnboardingFlow } from './components/OnboardingFlow'
 
 // Load only the selected screen, not admin, onboarding, both chat engines and
 // their Markdown/math dependencies before auth can even start.
@@ -19,7 +20,7 @@ const SupportPage = lazy(() => import('./pages/SupportPage').then((m) => ({ defa
 const ForgotPasswordPage = lazy(() => import('./pages/ForgotPasswordPage').then((m) => ({ default: m.ForgotPasswordPage })))
 const ResetPasswordPage = lazy(() => import('./pages/ResetPasswordPage').then((m) => ({ default: m.ResetPasswordPage })))
 const VerifyEmailPage = lazy(() => import('./pages/VerifyEmailPage').then((m) => ({ default: m.VerifyEmailPage })))
-const OnboardingFlow = lazy(() => import('./components/OnboardingFlow').then((m) => ({ default: m.OnboardingFlow })))
+
 const SaveAssistantPage = lazy(() => import('./components/SaveAssistantPage').then((m) => ({ default: m.SaveAssistantPage })))
 const AccountDonePage = lazy(() => import('./components/AccountDonePage').then((m) => ({ default: m.AccountDonePage })))
 
@@ -44,8 +45,6 @@ function Screens() {
   // chat screen and start restoring a conversation before the route effect runs.
   const route = hash.split('?')[0].split('/')[1] || 'chat'
 
-  if (loading) return <LoadingScreen />
-
   // Public legal pages don't require auth.
   if (route === 'terms') return <TermsPage />
   if (route === 'privacy') return <PrivacyPage />
@@ -58,6 +57,16 @@ function Screens() {
   if (route === 'reset-password') return <ResetPasswordPage />
   // Email verification is public too (the token itself is the credential).
   if (route === 'verify-email') return <VerifyEmailPage />
+
+  // Render the public first-run screen while checking for an existing session.
+  // Its start actions stay disabled until auth settles, so a returning user never
+  // accidentally starts a guest session while the cookie check is in flight.
+  if (loading) {
+    if (!user && (route === 'chat' || route === 'starting')) {
+      return <OnboardingFlow authLoading />
+    }
+    return <LoadingScreen />
+  }
 
   // New visitors try the assistant before reaching account creation.
   if (!user) {

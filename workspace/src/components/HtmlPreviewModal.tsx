@@ -11,10 +11,31 @@
 // inject a tiny bootstrap BEFORE the document's own scripts that installs
 // in-memory storage shims and a cookie shim, so ordinary pages run normally
 // while remaining unable to reach anything real.
-import { useMemo, useState } from 'react'
+import { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { X, Trash2, ExternalLink, Play } from 'lucide-react'
 import type { DocumentKind } from '../lib/storage/documents'
 import { Markdown } from './Markdown'
+
+interface PreviewPolicy {
+  createHTML(value: string): unknown
+}
+
+interface PreviewTrustedTypes {
+  createPolicy(name: string, rules: { createHTML(value: string): string }): PreviewPolicy
+}
+
+let previewPolicy: PreviewPolicy | undefined
+
+function trustedPreviewHtml(markup: string): string {
+  const trustedTypes = typeof window === 'undefined'
+    ? undefined
+    : (window as Window & { trustedTypes?: PreviewTrustedTypes }).trustedTypes
+  if (!trustedTypes) return markup
+  previewPolicy ??= trustedTypes.createPolicy('singai-preview', { createHTML: (value: string) => value })
+  // Keep the TrustedHTML object intact at runtime; React's DOM types expose
+  // iframe.srcdoc as a string even on browsers enforcing Trusted Types.
+  return previewPolicy.createHTML(markup) as unknown as string
+}
 
 /** Bootstrap injected at the very top of the previewed document.
  *
@@ -117,6 +138,10 @@ export function HtmlPreviewModal({
       + escapeHtml(text)
       + '</pre>'
   }, [kind, content, javascript])
+  const previewFrame = useRef<HTMLIFrameElement>(null)
+  useLayoutEffect(() => {
+    if (previewFrame.current) previewFrame.current.srcdoc = trustedPreviewHtml(srcDoc)
+  }, [kind, runCount, srcDoc])
 
   /** Open a local blob wrapper in a top-level tab without uploading anything.
    *
@@ -185,7 +210,7 @@ export function HtmlPreviewModal({
             // of them can reach host data from an opaque origin.
             sandbox="allow-scripts allow-forms allow-modals allow-popups allow-downloads allow-pointer-lock"
             referrerPolicy="no-referrer"
-            srcDoc={srcDoc}
+            ref={previewFrame}
             className="block h-full w-full border-0"
             data-testid="preview-frame"
             key={javascript ? runCount : kind}

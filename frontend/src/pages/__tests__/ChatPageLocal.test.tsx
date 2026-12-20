@@ -1313,6 +1313,10 @@ describe('ChatPageLocal — persistent document workspace (open/edit/delete)', (
     const user = userEvent.setup()
     await createDocViaBridge(user)
 
+    const panel = screen.getByTestId('documents-panel')
+    const composer = screen.getByLabelText('Message Sing AI')
+    expect(panel.compareDocumentPosition(composer) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+
     // The workspace row names the file; Preview/Edit/Delete are available.
     expect(screen.getByText('report.html')).toBeInTheDocument()
     const preview = screen.getByTestId('preview-report.html')

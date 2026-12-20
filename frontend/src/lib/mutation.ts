@@ -1,6 +1,6 @@
 import { useCallback, useRef, useState } from 'react'
 import { useToast } from './toast'
-import { ApiError } from './api'
+import { ApiError } from './apiCore'
 
 /** Extract a safe, user-displayable message from any thrown value. */
 export function errorMessage(e: unknown): string {

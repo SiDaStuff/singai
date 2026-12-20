@@ -1,3 +1,16 @@
+import {
+  BASE,
+  CREDENTIALS,
+  ApiError,
+  adoptSessionToken,
+  authHeaders,
+  clearSessionToken,
+  jsonAuthHeaders,
+  request,
+  notifyUnauthorized,
+} from './apiCore'
+export { ApiError, adoptSessionToken, clearSessionToken, setUnauthorizedHandler } from './apiCore'
+
 // API client for Sing AI.
 //
 // Functions here talk to the backend. Session auth is carried by an HttpOnly
@@ -72,66 +85,6 @@ export interface LimitInfo {
   unlimited: boolean
 }
 
-export class ApiError extends Error {
-  status: number
-  code: string
-  constructor(status: number, code: string, message: string) {
-    super(message)
-    this.status = status
-    this.code = code
-  }
-}
-
-// Base for API requests.
-//   * Dev: leave `VITE_API_BASE_URL` unset → same-origin `/api` (Vite proxies to :8080).
-//   * Prod: `VITE_API_BASE_URL` overrides; if it is unset in a production build
-//     we fall back to the real API origin so the deployed site never calls
-//     same-origin `/api` (which 404s on Cloudflare Pages — there is no backend
-//     there). This mirrors the desktop app's fallback.
-//
-// Vite only injects `VITE_`-prefixed variables, so this can never leak a
-// non-prefixed secret into the client bundle.
-const API_ORIGIN: string = (
-  (import.meta.env.VITE_API_BASE_URL as string | undefined) ??
-  (import.meta.env.DEV ? '' : 'https://alpha.singdevelopments.com')
-).replace(/\/+$/, '')
-const BASE = `${API_ORIGIN}/api`
-
-// Desktop/webview shell session token. The backend returns an explicit `token`
-// ONLY to a trusted desktop origin (which cannot receive the HttpOnly cookie
-// across a cross-site fetch); the browser web app never sees it and stays
-// HttpOnly-cookie-only. When present, it is sent as `Authorization: Bearer` on
-// every request so the desktop shell stays authenticated across origins.
-let sessionToken: string | null =
-  (typeof localStorage !== 'undefined' ? localStorage.getItem('singai:desktop:token') : null) ||
-  null
-
-/** Adopt a desktop token from a login/register/me response, if the backend sent one. */
-export function adoptSessionToken(token?: string | null): void {
-  sessionToken = token || null
-  if (typeof localStorage !== 'undefined') {
-    if (token) localStorage.setItem('singai:desktop:token', token)
-    else localStorage.removeItem('singai:desktop:token')
-  }
-}
-
-/** Drop the desktop token (logout). */
-export function clearSessionToken(): void {
-  sessionToken = null
-  if (typeof localStorage !== 'undefined') localStorage.removeItem('singai:desktop:token')
-}
-
-function authHeaders(): Record<string, string> {
-  return sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}
-}
-
-/** JSON + Bearer headers for raw `fetch()` calls that bypass `request()`. */
-function jsonAuthHeaders(): Record<string, string> {
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' }
-  if (sessionToken) headers.Authorization = `Bearer ${sessionToken}`
-  return headers
-}
-
 /** The client's operating system ("windows" | "macos" | "linux"), sent with each
  *  chat request so the model knows the real environment (never assumes Linux). */
 export function clientPlatform(): string {
@@ -146,68 +99,6 @@ export function clientPlatform(): string {
     /* fall through */
   }
   return 'windows'
-}
-
-// The production web app is served from a different origin than the API
-// (e.g. singai.singdevelopments.com → alpha.singdevelopments.com). They are
-// same-SITE (shared registrable domain), so `credentials: 'include'` lets the
-// SameSite=Lax session cookie ride along on the cross-origin XHR; same-origin
-// requests behave identically. The backend's CORS must allow-credentials the
-// site origin (see SING_ALLOWED_ORIGINS).
-const CREDENTIALS: RequestCredentials =
-  (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) ||
-  (API_ORIGIN && typeof window !== 'undefined' && API_ORIGIN !== window.location.origin)
-    ? 'include'
-    : 'same-origin'
-
-/** Called when a request gets a definitive 401 (session expired/invalid). The
- *  AuthProvider registers a handler that logs the user out cleanly, so the UI
- *  returns to the login screen instead of erroring on every action. */
-let unauthorizedHandler: (() => void) | null = null
-export function setUnauthorizedHandler(fn: (() => void) | null): void {
-  unauthorizedHandler = fn
-}
-
-async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
-  const headers = new Headers(options.headers)
-  if (options.body && !headers.has('Content-Type')) {
-    headers.set('Content-Type', 'application/json')
-  }
-  const tokenAuth = authHeaders()
-  if (tokenAuth.Authorization) headers.set('Authorization', tokenAuth.Authorization)
-  const res = await fetch(`${BASE}${path}`, { ...options, headers, credentials: CREDENTIALS })
-  if (!res.ok) {
-    let code = 'error'
-    let message = `Request failed (${res.status})`
-    try {
-      const body = await res.json()
-      code = body?.error?.code ?? code
-      message = body?.error?.message ?? message
-    } catch {
-      /* non-JSON error body */
-    }
-    // A definitive 401 revokes a stale token AND logs the user out cleanly, so the
-    // app returns to the login screen instead of 401ing on every action.
-    if (res.status === 401) {
-      if (sessionToken) clearSessionToken()
-      // Don't fire logout for the auth endpoints themselves (bad credentials on
-      // login/register, or the normal anonymous-startup 401 on /auth/me).
-      if (
-        !path.startsWith('/auth/login') &&
-        !path.startsWith('/auth/register') &&
-        !path.startsWith('/auth/me')
-      ) {
-        unauthorizedHandler?.()
-      }
-    }
-    throw new ApiError(res.status, code, message)
-  }
-  if (res.status === 204) return undefined as T
-  // A 2xx response may legitimately have an empty body (e.g. mutations returning
-  // "200 OK" with no payload). Only parse JSON when there is a body.
-  const text = await res.text()
-  if (!text) return undefined as T
-  return JSON.parse(text) as T
 }
 
 // ----------------------------------------------------------------------
@@ -266,9 +157,10 @@ export interface GoogleAuthPoll {
 }
 
 export const authApi = {
-  async me(): Promise<User> {
-    const r = await request<{ user: User; token?: string | null }>('/auth/me')
-    // The backend returns `token: null` for /auth/me (it only issues a token at
+  async me(): Promise<User | null> {
+    const r = await request<{ user: User; token?: string | null } | undefined>('/auth/session')
+    if (!r) { clearSessionToken(); return null }
+    // The backend returns `token: null` for /auth/session (it only issues a token at
     // login/register). Adopt it ONLY when present — otherwise we would WIPE the
     // stored desktop Bearer token on every startup/refresh, so the session
     // "expires" after a few seconds and every request then 401s.
@@ -1234,8 +1126,7 @@ function streamSse(
         // flows carry auth this way; the browser web app also works via the
         // HttpOnly cookie through `credentials: include`). Without it, a
         // cross-site stream request is unauthenticated.
-        const headers: Record<string, string> = { 'Content-Type': 'application/json' }
-        if (sessionToken) headers.Authorization = `Bearer ${sessionToken}`
+        const headers = jsonAuthHeaders()
         const res = await fetch(`${BASE}${path}`, {
           method: 'POST',
           credentials: CREDENTIALS,
@@ -1254,7 +1145,7 @@ function streamSse(
           } catch {
             /* ignore */
           }
-          if (res.status === 401) { clearSessionToken(); unauthorizedHandler?.() }
+          if (res.status === 401) { notifyUnauthorized() }
           throw new ApiError(res.status, code, message)
         }
 
@@ -1425,7 +1316,7 @@ export async function postToolResult(requestId: string, result: unknown): Promis
         method: 'POST', credentials: CREDENTIALS, headers: jsonAuthHeaders(), body, signal: controller.signal,
       })
       if (res.ok || res.status === 204) { localToolDeliveryFailures.delete(requestId); return true }
-      if (res.status === 401) { clearSessionToken(); unauthorizedHandler?.() }
+      if (res.status === 401) { notifyUnauthorized() }
       if (res.status < 500 && res.status !== 429) break
     } catch { /* A lost acknowledgement may be retried with the SAME request id. */ }
     finally { clearTimeout(timer) }

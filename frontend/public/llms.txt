@@ -2,11 +2,11 @@
 
 > One assistant, many capabilities. A private, multi-model chat app by Sing Developments. Ask questions, analyze files, write and debug code, generate images, and run multi-step tasks — all in one place.
 
-- [Home / About](https://singai.singdevelopments.com/#/home)
-- [Sign in](https://singai.singdevelopments.com/#/login)
-- [Create account](https://singai.singdevelopments.com/#/register)
-- [Terms of Service](https://singai.singdevelopments.com/#/terms)
-- [Privacy Policy](https://singai.singdevelopments.com/#/privacy)
+- [Home / About](https://ai.singdevelopments.com/#/home)
+- [Sign in](https://ai.singdevelopments.com/#/login)
+- [Create account](https://ai.singdevelopments.com/#/register)
+- [Terms of Service](https://ai.singdevelopments.com/#/terms)
+- [Privacy Policy](https://ai.singdevelopments.com/#/privacy)
 
 ## Capabilities
 
@@ -18,4 +18,4 @@
 
 - This is a client-side application; most content is rendered by JavaScript, not present in the initial HTML.
 - APIs live at alpha.singdevelopments.com and require authentication for account features.
-- See https://singai.singdevelopments.com/.well-known/ard.json for machine-readable agent resources.
+- See https://ai.singdevelopments.com/.well-known/ard.json for machine-readable agent resources.

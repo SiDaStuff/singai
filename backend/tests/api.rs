@@ -288,6 +288,34 @@ async fn unauthenticated_me_is_401() {
 }
 
 #[tokio::test]
+async fn unauthenticated_session_is_no_content() {
+    let srv = TestServer::new().await;
+    let (status, body) = srv
+        .json(reqwest::Method::GET, "/api/auth/session", None, None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(body.is_null());
+    let response = srv.client.get(format!("{}/api/auth/session", srv.base)).send().await.unwrap();
+    assert_eq!(response.headers()["cache-control"], "no-store");
+}
+
+#[tokio::test]
+async fn authenticated_session_returns_the_current_user() {
+    let srv = TestServer::new().await;
+    let token = srv.register_and_login("session").await;
+    let (status, body) = srv
+        .json(
+            reqwest::Method::GET,
+            "/api/auth/session",
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["user"]["email"], "usersession@test.dev");
+}
+
+#[tokio::test]
 async fn duplicate_registration_is_conflict() {
     let srv = TestServer::new().await;
     srv.register_and_login("dup").await;

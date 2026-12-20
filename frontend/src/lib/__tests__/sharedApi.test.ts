@@ -170,7 +170,7 @@ for (const [name, api] of [['web', web], ['workspace', workspace]] as const) {
       expect(JSON.parse(fetch.mock.calls[0][1].body).result.error).toContain('too large')
     })
 
-    it('preserves the desktop bearer token when /auth/me returns no replacement', async () => {
+    it('preserves the desktop bearer token when /auth/session returns no replacement', async () => {
       api.adoptSessionToken('fixture-token')
       const fetch = vi.fn()
         .mockResolvedValueOnce(new Response(JSON.stringify({ user: { id: 7 }, token: null })))
@@ -180,6 +180,11 @@ for (const [name, api] of [['web', web], ['workspace', workspace]] as const) {
       await api.convApi.list()
       const headers = new Headers(fetch.mock.calls[1][1].headers)
       expect(headers.get('Authorization')).toBe('Bearer fixture-token')
+    })
+
+    it('treats an empty session response as signed out', async () => {
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(null, { status: 204 })))
+      await expect(api.authApi.me()).resolves.toBeNull()
     })
 
     it('clears local bearer credentials even when logout cannot reach the server', async () => {

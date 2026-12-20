@@ -31,6 +31,9 @@ pub fn router() -> Router<AppState> {
             post(request_password_reset),
         )
         .route("/api/auth/reset-password", post(reset_password))
+        // The SPA uses this quiet session probe on initial load so an anonymous
+        // visitor receives 204 instead of a console-visible 401 from /auth/me.
+        .route("/api/auth/session", get(session))
         .route("/api/auth/me", get(me))
         .route("/api/auth/me", delete(delete_own_account))
         .route("/api/auth/username", patch(update_username))
@@ -978,6 +981,17 @@ async fn me(AuthUser(user): AuthUser) -> Result<Json<AuthResponse>, crate::error
         user: user.into(),
         token: None,
     }))
+}
+
+async fn session(OptionalUser(user): OptionalUser) -> Response {
+    no_store(match user {
+        Some(user) => Json(AuthResponse {
+            user: user.into(),
+            token: None,
+        })
+        .into_response(),
+        None => StatusCode::NO_CONTENT.into_response(),
+    })
 }
 
 async fn update_username(

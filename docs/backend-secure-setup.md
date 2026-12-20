@@ -65,7 +65,7 @@ Create the root-only env file:
 sudo mkdir -p /etc/sing-ai
 # /etc/sing-ai/env.cfg  (chmod 600, owned by root)
 SING_DATA_DIR=/var/lib/sing-ai
-SING_ALLOWED_ORIGINS=https://singai.singdevelopments.com
+SING_ALLOWED_ORIGINS=https://ai.singdevelopments.com
 SING_CREDENTIAL_MASTER_KEY=<64 hex chars — the 32-byte encryption key>
 SING_SMTP_ENABLED=true
 SING_SMTP_HOST=smtp.example.com

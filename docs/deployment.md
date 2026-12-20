@@ -54,7 +54,7 @@ Create a **root-only** env file loaded by systemd (`EnvironmentFile`):
 ```
 # /etc/sing-ai/env.cfg   (chown root:root, chmod 600)
 SING_DATA_DIR=/var/lib/sing-ai
-SING_ALLOWED_ORIGINS=https://singai.singdevelopments.com
+SING_ALLOWED_ORIGINS=https://ai.singdevelopments.com
 SING_CREDENTIAL_MASTER_KEY=<64 hex chars, 32 bytes>
 SING_SMTP_ENABLED=true
 SING_SMTP_HOST=smtp.example.com
@@ -176,3 +176,24 @@ Verify the exact Ubuntu version with `lsb_release -a`. The instructions above
 use systemd, nginx, and `sqlite3` — standard packages on modern Ubuntu. If the
 VM runs an older release, adjust (`apt` vs newer package names) accordingly.
 Confirm `uname -m` is `aarch64` before building.
+
+## Audit update deployment order
+
+Deploy the backend with `GET /api/auth/session` before deploying the updated web
+bundle or distributing Workspace. The endpoint returns 204 for anonymous users
+and 200 for authenticated users, with `Cache-Control: no-store`. `/api/auth/me`
+continues to require authentication.
+
+Cloudflare Pages must publish the generated `dist/_headers` file. The web CSP is
+now supplied by that HTTP header, rather than a duplicate HTML meta tag. Trusted
+Types is report-only until artifact and Pyodide compatibility is complete; the
+existing enforcing CSP remains active. The HSTS header includes a two-year
+max-age, includeSubDomains, and preload eligibility; this does not submit the
+host to a browser preload list.
+
+The Lighthouse cache, legacy-JavaScript, and limited-availability warnings for
+`static.cloudflareinsights.com/beacon.min.js` belong to Cloudflare Web Analytics.
+Disable automatic Web Analytics injection for this Pages site if removing those
+warnings is preferred over collecting analytics; application source cannot
+change the third-party script or its cache lifetime. Re-run mobile and desktop
+Lighthouse on the deployed site after updating it.

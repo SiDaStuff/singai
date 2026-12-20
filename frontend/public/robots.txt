@@ -5,4 +5,4 @@
 User-agent: *
 Allow: /
 
-Sitemap: https://singai.singdevelopments.com/sitemap.xml
+Sitemap: https://ai.singdevelopments.com/sitemap.xml

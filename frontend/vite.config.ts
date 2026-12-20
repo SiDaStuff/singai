@@ -3,13 +3,14 @@ import tailwindcss from '@tailwindcss/vite'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { defineConfig } from 'vitest/config'
+import { inlineEntryCss } from '../workspace/scripts/inline-entry-css.mjs'
 
 // Sing AI frontend build configuration.
 // In development, API requests are proxied to the local Axum backend.
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
 export default defineConfig({
-  plugins: [react(), tailwindcss()],
+  plugins: [react(), tailwindcss(), inlineEntryCss()],
   // Desktop regression tests import workspace modules; keep hooks and the test
   // renderer on one React instance despite the desktop's separate dependencies.
   resolve: {

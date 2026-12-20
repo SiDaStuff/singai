@@ -16,7 +16,7 @@ compatibility_date = "2026-11-01"
 pages_build_output_dir = "dist"
 
 [env.production]
-# Deployed at https://singai.singdevelopments.com
+# Deployed at https://ai.singdevelopments.com
 # VITE_ variables are public by design; no secrets are ever set here.
 [env.production.vars]
 VITE_API_BASE_URL = "https://alpha.singdevelopments.com"

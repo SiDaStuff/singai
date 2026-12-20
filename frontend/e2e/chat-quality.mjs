@@ -27,7 +27,7 @@ try {
     })
     const answer = 'A **useful answer** with [a link](https://example.org) and café 🪴.\n\n```js\nconst value = 123\n```\n\n' + '長'.repeat(1300)
     const endpoints = {
-      '/api/auth/me': { user: { username: 'Tester', id: 22, email_verified: true, onboarding_completed: true, email: 'example@test.local' } },
+      '/api/auth/session': { user: { username: 'Tester', id: 22, email_verified: true, onboarding_completed: true, email: 'example@test.local' } },
       '/api/models': [{ id: 1, full_id: 'auto', display_name: 'Auto', input_modalities: ['text', 'image'] }],
       '/api/limits': { unlimited: true, max_concurrent_generations: 1 },
     }
