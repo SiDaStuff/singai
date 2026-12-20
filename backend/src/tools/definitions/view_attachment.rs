@@ -60,13 +60,18 @@ pub fn register(reg: &mut ToolRegistry) {
                         "data_url": format!("data:{};base64,{}", a.mime, b64),
                     }));
                 }
-                // Text-ish: return as UTF-8 (lossy) up to a bounded size.
-                let text = String::from_utf8_lossy(&a.bytes);
+                // Extract supported text, PDF, and Office formats with the same
+                // bounded parser used by indexing and direct file analysis.
+                let Some(text) = crate::embedding::extract_text(&a.mime, &a.name, &a.bytes) else {
+                    return Err(ToolError::validation(format!(
+                        "Could not extract readable text from {}. It may be an unsupported format, scanned image, or empty document.", a.name
+                    )));
+                };
                 const MAX: usize = 60_000;
                 let (body, truncated) = if text.chars().count() > MAX {
                     (text.chars().take(MAX).collect::<String>(), true)
                 } else {
-                    (text.to_string(), false)
+                    (text, false)
                 };
                 Ok(json!({
                     "ok": true,
