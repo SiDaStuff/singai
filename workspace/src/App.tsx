@@ -5,13 +5,13 @@ import { ToastProvider } from './lib/toast'
 import { ConfirmProvider } from './lib/confirm'
 import { VerifyPrompt } from './components/VerifyPrompt'
 import { OnboardingFlow } from './components/OnboardingFlow'
+import { HomePage } from './pages/HomePage'
 
 // Load only the selected screen, not admin, onboarding, both chat engines and
 // their Markdown/math dependencies before auth can even start.
 const LoginPage = lazy(() => import('./pages/LoginPage').then((m) => ({ default: m.LoginPage })))
 const RegisterPage = lazy(() => import('./pages/RegisterPage').then((m) => ({ default: m.RegisterPage })))
 const ChatPageLocal = lazy(() => import('./pages/ChatPageLocal').then((m) => ({ default: m.ChatPageLocal })))
-const HomePage = lazy(() => import('./pages/HomePage').then((m) => ({ default: m.HomePage })))
 const AdminPage = lazy(() => import('./pages/AdminPage').then((m) => ({ default: m.AdminPage })))
 const TermsPage = lazy(() => import('./pages/TermsPage').then((m) => ({ default: m.TermsPage })))
 const PrivacyPage = lazy(() => import('./pages/PrivacyPage').then((m) => ({ default: m.PrivacyPage })))
