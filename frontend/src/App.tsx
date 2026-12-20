@@ -72,7 +72,8 @@ function Screens() {
   if (!user) {
     if (route === 'register') return <RegisterPage onDone={() => (window.location.hash = '#/verify')} />
     if (route === 'login') return <LoginPage onDone={() => (window.location.hash = '#/')} />
-    return <OnboardingFlow />
+    if (route === 'starting') return <OnboardingFlow />
+    return <HomePage />
   }
 
   if (user.role === 'guest') {

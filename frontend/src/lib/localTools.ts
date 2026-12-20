@@ -871,8 +871,14 @@ except BaseException:
           const stdoutGlobal = py.globals.get('_SO')
           const stderrGlobal = py.globals.get('_SE')
           const pngsGlobal = py.globals.get('_PNGS')
-          const stdout = stdoutGlobal ? String(stdoutGlobal.callmethod('getvalue')) : ''
-          let stderr = stderrGlobal ? String(stderrGlobal.callmethod('getvalue')) : ''
+          const readPythonValue = (value: unknown) => {
+            if (value && typeof value === 'object' && 'callmethod' in value && typeof (value as { callmethod?: unknown }).callmethod === 'function') {
+              return String((value as PyGlobalsValue).callmethod('getvalue'))
+            }
+            return value == null ? '' : String(value)
+          }
+          const stdout = readPythonValue(stdoutGlobal)
+          let stderr = readPythonValue(stderrGlobal)
           // Collect any PNGs the script rendered via singai_render_png() into the
           // `images` result field - the SSE loop already emits these as `image`
           // events and MessageBubble renders them inline. Bound total size so the
@@ -880,7 +886,15 @@ except BaseException:
           const images: { b64_json: string; mime: string }[] = []
           let imagesBytes = 0
           const MAX_IMAGE_BYTES = 96 * 1024
-          if (pngsGlobal && typeof pngsGlobal.callmethod === 'function') {
+          if (Array.isArray(pngsGlobal)) {
+            for (const item of pngsGlobal.slice(0, 4)) {
+              const b64 = String(item)
+              if (b64 && imagesBytes + b64.length <= MAX_IMAGE_BYTES) {
+                images.push({ b64_json: b64, mime: 'image/png' })
+                imagesBytes += b64.length
+              }
+            }
+          } else if (pngsGlobal && typeof pngsGlobal === 'object' && 'callmethod' in pngsGlobal && typeof (pngsGlobal as PyGlobalsValue).callmethod === 'function') {
             const len = Number(pngsGlobal.callmethod('__len__')?.toString?.() ?? 0)
             for (let i = 0; i < len && i < 4; i++) {
               const item = pngsGlobal.callmethod('__getitem__', i)

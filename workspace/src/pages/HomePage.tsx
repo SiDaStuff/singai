@@ -7,7 +7,7 @@ import { SingAIMark } from '../components/SingAILogo'
 export function HomePage() {
   return (
     <div className="min-h-full bg-surface-0">
-      <header className="border-b border-surface-2 px-6 py-4">
+      <header className="border-b border-surface-2/70 px-6 py-4 backdrop-blur-xl">
         <div className="mx-auto flex max-w-3xl items-center gap-3">
           <SingAIMark size={26} variant="idle" />
           <div className="flex-1">
@@ -27,13 +27,15 @@ export function HomePage() {
           </div>
         </div>
       </header>
-      <main className="mx-auto max-w-3xl px-6 py-10">
-        <div className="flex flex-col items-center text-center">
-          <SingAIMark size={64} variant="hover" />
-          <h1 className="mt-5 text-3xl font-semibold tracking-tight text-ink-900">Sing AI</h1>
-          <p className="mt-3 max-w-xl text-[0.95rem] leading-relaxed text-ink-500">
-            One assistant, many capabilities. Ask questions, analyze files, write and
-            debug code, generate images, and run multi-step tasks — all in one place.
+      <main className="mx-auto max-w-6xl px-6 py-10 sm:py-16">
+        <div className="relative overflow-hidden rounded-[2rem] border border-surface-2 bg-gradient-to-br from-surface-1 via-surface-0 to-brand-500/10 px-6 py-12 text-center shadow-sm sm:px-12 sm:py-20">
+          <div className="pointer-events-none absolute -right-16 -top-24 h-72 w-72 rounded-full bg-brand-500/10 blur-3xl" />
+          <div className="relative flex flex-col items-center">
+          <SingAIMark size={68} variant="hover" />
+          <p className="mt-7 text-xs font-semibold uppercase tracking-[0.24em] text-brand-600">A clearer way to get things done</p>
+          <h1 className="mt-3 text-4xl font-semibold tracking-tight text-ink-900 sm:text-6xl">Meet your AI workspace.</h1>
+          <p className="mt-5 max-w-2xl text-base leading-relaxed text-ink-500 sm:text-lg">
+            Think, write, build, and explore with one assistant that brings your models, tools, and files together.
           </p>
           <div className="mt-7 flex flex-wrap items-center justify-center gap-3">
             <a
@@ -49,9 +51,10 @@ export function HomePage() {
               Create account
             </a>
           </div>
+          </div>
         </div>
 
-        <section className="mt-12 grid grid-cols-1 gap-3 sm:grid-cols-3">
+        <section className="mt-8 grid grid-cols-1 gap-3 sm:grid-cols-3">
           <div className="rounded-xl border border-surface-2 bg-surface-1 p-5">
             <div className="text-sm font-semibold text-ink-900">Automatic model routing</div>
             <p className="mt-1.5 text-[13px] leading-relaxed text-ink-500">

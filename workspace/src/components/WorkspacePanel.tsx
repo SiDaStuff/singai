@@ -151,7 +151,7 @@ export function WorkspacePanel({
               className={`ml-auto shrink-0 text-ink-400 transition-transform ${expanded ? 'rotate-180' : ''}`}
             />
           </button>
-          <button type="button" onClick={() => { if (!docked) window.dispatchEvent(new Event('sing:undock-review-panel')); setDocked((value) => !value) }} aria-label={docked ? 'Dock workspace below chat' : 'Open workspace side panel'} title={docked ? 'Dock below chat' : 'Open side panel'} className="rounded-md p-1.5 text-ink-400 hover:bg-surface-2 hover:text-ink-700" data-testid="workspace-dock-toggle">
+          <button type="button" onClick={() => { if (!docked) { window.dispatchEvent(new Event('sing:undock-review-panel')); setExpansion({ preference, open: true }) }; setDocked((value) => !value) }} aria-label={docked ? 'Dock workspace below chat' : 'Open workspace side panel'} title={docked ? 'Dock below chat' : 'Open side panel'} className="rounded-md p-1.5 text-ink-400 hover:bg-surface-2 hover:text-ink-700" data-testid="workspace-dock-toggle">
             <ExternalLink size={14} />
           </button>
           {docked && <button type="button" onClick={() => setDocked(false)} aria-label="Close workspace side panel" title="Close side panel" className="rounded-md p-1.5 text-ink-400 hover:bg-surface-2 hover:text-ink-700"><X size={14} /></button>}
