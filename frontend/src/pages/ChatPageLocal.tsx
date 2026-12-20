@@ -10,7 +10,7 @@ import { ImageLightbox } from '../components/ImageLightbox'
 import { SingAIMark } from '../components/SingAILogo'
 import { MessageListSkeleton } from '../components/ChatSkeleton'
 import { useAuth } from '../lib/auth'
-import { useChatUi, getChatUi, setChatUi } from '../lib/chatUi'
+import { useChatUi, getChatUi } from '../lib/chatUi'
 import { useToast } from '../lib/toast'
 import { useConfirm } from '../lib/confirm'
 import { errorMessage } from '../lib/mutation'
@@ -35,7 +35,6 @@ import * as taskPlanStore from '../lib/storage/taskPlans'
 import type { TaskPlanRecord } from '../lib/storage/taskPlans'
 import { RecoveryNotice } from '../components/RecoveryNotice'
 import { ReturnNudge } from '../components/ReturnNudge'
-import { TranscriptHistory } from '../components/TranscriptHistory'
 import { WorkspacePanel } from '../components/WorkspacePanel'
 import { DevStatsPanel, type TurnStats } from '../components/DevStatsPanel'
 import { useDevMode } from '../lib/devMode'
@@ -173,6 +172,7 @@ export function ChatPageLocal() {
   })
   const [completionNotice, setCompletionNotice] = useState<{ conversationId: string; message: string } | null>(null)
   const [historyRevision, setHistoryRevision] = useState(0)
+  const [lastRevert, setLastRevert] = useState<{ conversationId: string; versionId: string } | null>(null)
   const [deletedConversations, setDeletedConversations] = useState<LocalConversation[]>([])
   const [lastDeleted, setLastDeleted] = useState<string | null>(null)
   const [continuityId, setContinuityId] = useState(activeId)
@@ -200,6 +200,16 @@ export function ChatPageLocal() {
    *  correct state per chat: switching to another chat must not leave its input
    *  stuck in the generating state. */
   const [streamingConv, setStreamingConv] = useState<string | null>(null)
+  const [unreadIds, setUnreadIds] = useState<string[]>([])
+  const completedTurnConv = useRef<string | null>(null)
+  useEffect(() => { if (streamingConv) completedTurnConv.current = streamingConv }, [streamingConv])
+  useEffect(() => { if (!activeId) return; setUnreadIds((ids) => ids.filter((id) => id !== activeId)) }, [activeId])
+  useEffect(() => {
+    if (streaming) return
+    const id = completedTurnConv.current
+    if (id && id !== activeRef.current) setUnreadIds((ids) => ids.includes(id) ? ids : [...ids, id])
+    completedTurnConv.current = null
+  }, [streaming])
   const [showSettings, setShowSettings] = useState(false)
   const [error, setError] = useState<string | null>(null)
   /** The live task plan for the active conversation (re-read on change; undefined = none). */
@@ -2207,6 +2217,101 @@ export function ChatPageLocal() {
     if (prompt) void replayTurn(prompt.id, undefined, thinkingLevel)
   }
 
+  const forkConversationAt = async (assistantId: string) => {
+    const sourceId = activeRef.current
+    if (!sourceId || streaming || preparing.current || turnConvRef.current) return
+    let createdForkId: string | undefined
+    try {
+      const sourceConversation = await convStore.getConversation(accountId, sourceId)
+      const sourceMessages = await msgStore.listMessages(accountId, sourceId)
+      const selectedIndex = sourceMessages.findIndex((message) => message.id === assistantId && message.role === 'assistant')
+      if (selectedIndex < 0) return
+      const branchMessages = sourceMessages.slice(0, selectedIndex + 1)
+      const forkId = newId()
+      createdForkId = forkId
+      const now = Date.now()
+      const messageIds = new Map(branchMessages.map((message) => [message.id, newId()]))
+      const mediaRows = await attStore.listConversationAttachments(accountId, sourceId)
+      const mediaById = new Map(mediaRows.map((media) => [media.id, media]))
+      const neededMedia = new Set(branchMessages.flatMap((message) => {
+        const extra = message as LocalMessage & { outputMediaIds?: string[] }
+        return [...(message.attachmentIds ?? []), ...(message.attachments ?? []).flatMap((file) => file.mediaId ? [file.mediaId] : []), ...(extra.outputMediaIds ?? [])]
+      }))
+      const pendingMedia = [...neededMedia]
+      while (pendingMedia.length) {
+        const parent = mediaById.get(pendingMedia.pop()!)?.parentMediaId
+        if (parent && !neededMedia.has(parent)) { neededMedia.add(parent); pendingMedia.push(parent) }
+      }
+      const mediaIds = new Map(mediaRows.filter((media) => neededMedia.has(media.id)).map((media) => [media.id, newId()]))
+      const mediaMessageIds = new Map([...messageIds].map(([oldId, newMessageId]) => [oldId, newMessageId]))
+      await convStore.putConversation(accountId, {
+        ...(sourceConversation ?? { pinned: false, archived: false, createdAt: now }),
+        id: forkId, accountId, title: `Fork: ${sourceConversation?.title || 'Conversation'}`,
+        pinned: false, archived: false, createdAt: now, updatedAt: now,
+      })
+      for (const media of mediaRows) {
+        const newMediaId = mediaIds.get(media.id)
+        if (!newMediaId) continue
+        await attStore.putAttachment(accountId, {
+          ...media, id: newMediaId, accountId, conversationId: forkId,
+          ...(media.messageId ? { messageId: mediaMessageIds.get(media.messageId) } : {}),
+          ...(media.parentMediaId ? { parentMediaId: mediaIds.get(media.parentMediaId) } : {}),
+        })
+      }
+      for (const message of branchMessages) {
+        const extra = message as LocalMessage & { outputMediaIds?: string[] }
+        const copied = {
+          ...message,
+          id: messageIds.get(message.id)!,
+          accountId,
+          conversationId: forkId,
+          attachmentIds: message.attachmentIds?.flatMap((id) => mediaIds.has(id) ? [mediaIds.get(id)!] : []),
+          attachments: message.attachments?.map((file) => ({ ...file, ...(file.mediaId ? { mediaId: mediaIds.get(file.mediaId) } : {}) })),
+          ...(extra.outputMediaIds ? { outputMediaIds: extra.outputMediaIds.flatMap((id) => mediaIds.has(id) ? [mediaIds.get(id)!] : []) } : {}),
+        } as LocalMessage
+        await msgStore.putMessage(accountId, copied)
+      }
+      for (const doc of await docStore.listConversationDocuments(accountId, sourceId)) {
+        await docStore.putDocument({ ...doc, id: newId(), accountId, conversationId: forkId })
+      }
+      await refreshList()
+      setNewChatId(newId())
+      setActiveId(forkId)
+      setContinuityId(null)
+      setSidebarOpen(false)
+      toast.success('Fork created')
+    } catch (error) {
+      if (createdForkId) await convStore.deleteConversation(accountId, createdForkId).catch(() => undefined)
+      toast.error(errorMessage(error))
+    }
+  }
+
+  const revertResponse = async (assistantId: string) => {
+    const conversationId = activeRef.current
+    if (!conversationId || streaming || preparing.current || turnConvRef.current) return
+    try {
+      const rows = await msgStore.listMessages(accountId, conversationId)
+      const responseIndex = rows.findIndex((message) => message.id === assistantId && message.role === 'assistant')
+      const prompt = responseIndex > 0 ? [...rows.slice(0, responseIndex)].reverse().find((message) => message.role === 'user') : undefined
+      if (!prompt) return
+      const accepted = await confirm('Revert the chat to before this response? This removes the response and all later messages. Project files and artifacts stay unchanged; you can undo the transcript change.', {
+        title: 'Revert chat', confirmText: 'Revert response',
+      })
+      if (!accepted || activeRef.current !== conversationId) return
+      await turnFinalizationRef.current
+      if (activeRef.current !== conversationId) return
+      const versionId = await msgStore.deleteMessagesAfter(accountId, conversationId, prompt.id)
+      messageViewCache.invalidate(accountId, conversationId)
+      liveMessagesRef.current = null
+      setLastRevert({ conversationId, versionId })
+      setHistoryRevision((value) => value + 1)
+      setIncompleteExecution(null)
+      toast.success('Chat reverted. You can undo it below.')
+    } catch (error) {
+      toast.error(errorMessage(error))
+    }
+  }
+
   const continueGenerating = () => {
     if (streaming || activeId === null) return
     // Continue the last partial answer IN THE SAME BUBBLE: reuse its assistant
@@ -2273,7 +2378,7 @@ export function ChatPageLocal() {
     setPreparingChat(true)
     try {
       if (messages.slice(index + 1).some((message) => message.role === 'user')) {
-        const accepted = await confirm('This will replace later messages. A saved version will let you restore them from Previous replies.', {
+        const accepted = await confirm('This will replace later messages. A saved copy of the current transcript will be kept so the change can be undone.', {
           title: 'Save a version and replace?', confirmText: 'Replace messages',
         })
         if (!accepted) return false
@@ -2281,7 +2386,8 @@ export function ChatPageLocal() {
       if (activeRef.current !== activeId || !navigator.onLine || turnConvRef.current) return false
       await turnFinalizationRef.current
       if (activeRef.current !== activeId) return false
-      await msgStore.deleteMessagesAfter(accountId, activeId, mid, newContent)
+      const versionId = await msgStore.deleteMessagesAfter(accountId, activeId, mid, newContent)
+      setLastRevert({ conversationId: activeId, versionId })
       messageViewCache.invalidate(accountId, activeId)
       if (activeRef.current !== activeId) return false
       const content = newContent ?? messages[index].content
@@ -2385,6 +2491,8 @@ export function ChatPageLocal() {
         onOpen={() => setSidebarOpen(true)}
         searchAccount={accountId}
         activeId={activeId}
+        generatingId={streaming ? streamingConv : null}
+        unreadIds={unreadIds}
         onSelect={(id) => { setDraftPrompt(''); setActiveId(String(id)) }}
         onNew={() => void newConversation()}
         onDeleted={handleDeleted}
@@ -2411,9 +2519,6 @@ export function ChatPageLocal() {
 
         <VerificationBanner />
         <ReturnNudge accountId={accountId} busy={streaming || preparingChat} onContinue={(id) => { setDraftPrompt(''); setActiveId(id); setContinuityId(id) }} />
-        <div className="mx-auto flex w-full max-w-3xl justify-end px-4 pt-1">
-          <button type="button" aria-pressed={chatUi.focusMode} onClick={() => setChatUi({ focusMode: !chatUi.focusMode })} className="rounded-lg px-2 py-1 text-xs text-ink-500 hover:bg-surface-2">Focus view</button>
-        </div>
 
         {continuityId === activeId && activeId && conversations.some((conversation) => conversation.id === activeId) && (
           <div className="mx-auto flex w-full max-w-3xl items-center gap-3 px-4 py-2 text-xs text-ink-500" data-testid="session-continuity">
@@ -2489,6 +2594,8 @@ export function ChatPageLocal() {
                     }
                     canRegenerate={m.role === 'assistant' && !streaming}
                     onRegenerate={() => regenerate(m.id)}
+                    onFork={m.role === 'assistant' ? () => void forkConversationAt(String(m.id)) : undefined}
+                    onRevert={m.role === 'assistant' ? () => void revertResponse(String(m.id)) : undefined}
                     onContinue={m.outputTruncated && m === messages.at(-1) ? continueGenerating : undefined}
                     onAskUserAnswer={
                       m.pendingQuestion
@@ -2532,9 +2639,6 @@ export function ChatPageLocal() {
           <ContextIndicator data={contextInfo} />
         </div>
 
-        {/* Unified Workspace: tasks + artifacts in one clean, collapsible strip.
-            Renders nothing when the conversation has neither, keeping an ordinary
-            chat clean. */}
         {completionNotice && completionNotice.conversationId === activeId && (
           <div role="status" aria-live="polite" className="mx-auto w-full max-w-3xl px-4 py-1.5 text-xs text-ink-500" data-testid="response-ready">
             <span aria-hidden="true" className="mr-1 text-emerald-600">✓</span>{completionNotice.message}
@@ -2547,29 +2651,18 @@ export function ChatPageLocal() {
             <button type="button" className="rounded border border-surface-3 px-3 py-1.5 hover:bg-surface-2" onClick={() => void restoreDeleted(lastDeleted).catch((error) => toast.error(errorMessage(error)))}>Undo delete</button>
           </div>
         )}
-        {activeId && <TranscriptHistory key={`history:${activeId}`} accountId={accountId} conversationId={activeId} revision={historyRevision} busy={streaming || preparingChat} onRestore={restoreTranscript} />}
+        {lastRevert?.conversationId === activeId && (
+          <div role="status" aria-live="polite" className="mx-auto flex w-full max-w-3xl items-center justify-between gap-3 px-4 py-1.5 text-xs text-ink-500" data-testid="revert-undo">
+            <span>Earlier transcript saved. Project files and artifacts were left as they are.</span>
+            <button type="button" disabled={streaming || preparingChat} className="shrink-0 rounded border border-surface-3 px-2.5 py-1 text-ink-700 hover:bg-surface-2 disabled:opacity-50" onClick={() => void restoreTranscript(lastRevert.versionId).then(() => setLastRevert(null)).catch((error) => toast.error(errorMessage(error)))}>Undo</button>
+          </div>
+        )}
 
         {pendingSubmission && pendingSubmission.conversationId === (activeId ?? newChatId) && (
           <div role="status" aria-live="polite" className="mx-auto w-full max-w-3xl px-4 py-2 text-sm text-ink-700" data-testid="send-acknowledgment">
             <span className="thinking-shimmer-text">Sending</span> · <span className="break-words">{pendingSubmission.text.slice(0, 160)}</span>
           </div>
         )}
-
-        <WorkspacePanel
-          plan={taskPlan}
-          onCancelPlan={(id) => void handleCancelPlan(id)}
-          onClearPlan={(id) => void handleClearPlan(id)}
-          artifacts={documents}
-          onPreview={(d) => setPreviewingDoc(d)}
-          onEdit={(d) => setEditingDoc({ name: d.name, content: d.content })}
-          onDownload={downloadDocument}
-          onDelete={(name) => void deleteDoc(name)}
-          editing={editingDoc}
-          onEditingContent={(name, content) => setEditingDoc({ name, content })}
-          onSaveEditing={() => void saveEditedDoc()}
-          onCancelEditing={() => setEditingDoc(null)}
-          defaultTab={taskPlan ? 'tasks' : 'artifacts'}
-        />
 
         {/* Incomplete-execution notice: a compact, quiet inline line (not a chunky
             full-width strip) so transient state doesn't crowd the workspace. */}
@@ -2692,6 +2785,24 @@ export function ChatPageLocal() {
           }
         />
 
+        {/* Workspace sits directly below the chat input so files and tasks stay
+            within reach without taking space above the composer. */}
+        <WorkspacePanel
+          plan={taskPlan}
+          onCancelPlan={(id) => void handleCancelPlan(id)}
+          onClearPlan={(id) => void handleClearPlan(id)}
+          artifacts={documents}
+          onPreview={(d) => setPreviewingDoc(d)}
+          onEdit={(d) => setEditingDoc({ name: d.name, content: d.content })}
+          onDownload={downloadDocument}
+          onDelete={(name) => void deleteDoc(name)}
+          editing={editingDoc}
+          onEditingContent={(name, content) => setEditingDoc({ name, content })}
+          onSaveEditing={() => void saveEditedDoc()}
+          onCancelEditing={() => setEditingDoc(null)}
+          defaultTab={taskPlan ? 'tasks' : 'artifacts'}
+        />
+
         <CommandPalette
           open={commandPaletteOpen}
           conversations={conversations}
@@ -2699,7 +2810,6 @@ export function ChatPageLocal() {
           onSelect={(id) => { setDraftPrompt(''); setActiveId(String(id)); setContinuityId(String(id)) }}
           onNew={() => { setDraftPrompt(''); void newConversation() }}
           onSettings={() => setShowSettings(true)}
-          onToggleFocus={() => setChatUi({ focusMode: !chatUi.focusMode })}
         />
         {showSettings && (
           <SettingsModal

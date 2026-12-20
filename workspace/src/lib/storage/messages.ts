@@ -99,7 +99,7 @@ export async function deleteMessagesAfter(
   conversationId: string,
   messageId: string,
   editedContent?: string,
-): Promise<void> {
+): Promise<string> {
   const db = await openDB()
   const tx = db.transaction(['messages', 'summaries', 'messageVersions'], 'readwrite')
   const store = tx.objectStore('messages')
@@ -121,6 +121,7 @@ export async function deleteMessagesAfter(
   }
   await tx.objectStore('summaries').delete(pk(accountId, conversationId))
   await tx.done
+  return versionId
 }
 
 export async function replaceMessageContent(

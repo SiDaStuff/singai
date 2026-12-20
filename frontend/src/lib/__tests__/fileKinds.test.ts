@@ -28,10 +28,12 @@ describe('fileKinds — text vs binary split', () => {
     }
   })
 
-  it('methodForKind: html renders, text edits, binary downloads-only', () => {
+  it('methodForKind selects HTML, JavaScript, text, or download-only previews', () => {
     expect(methodForKind('html')).toBe('html')
     expect(methodForKind('markdown')).toBe('text')
     expect(methodForKind('json')).toBe('text')
+    expect(methodForKind('js')).toBe('javascript')
+    expect(methodForKind('MJS')).toBe('javascript')
     expect(methodForKind('docx')).toBe('binary')
     expect(methodForKind('PDF')).toBe('binary') // case-insensitive
   })

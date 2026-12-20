@@ -1,5 +1,5 @@
 import { RecoveryNotice } from './RecoveryNotice'
-import { AlertTriangle, BrainCircuit, Check, Copy, FileText, Pencil, RefreshCw, ThumbsDown, ThumbsUp } from 'lucide-react'
+import { AlertTriangle, BrainCircuit, Check, Copy, FileText, GitBranch, Pencil, RefreshCw, RotateCcw, ThumbsDown, ThumbsUp } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { useCopy } from '../lib/useCopy'
 import { Markdown } from './Markdown'
@@ -93,6 +93,8 @@ interface MessageBubbleProps {
   onViewSubagent?: (callId: string) => void
   onRegenerate?: () => void
   canRegenerate?: boolean
+  onFork?: () => void
+  onRevert?: () => void
   onThinkMore?: () => void
   /** Edit one of the user's own messages. Resolves true on success. */
   onEditMessage?: (convId: number | string, messageId: number | string, newContent: string) => Promise<boolean>
@@ -130,7 +132,7 @@ function CollapsibleText({ text }: { text: string }) {
   )
 }
 
-function MessageBubbleInner({ message, mediaAccountId, streaming, activityGroups, turnSegments, lastEventAt, onViewSubagent, onRegenerate, canRegenerate, onThinkMore, onEditMessage, onContinue, onAskUserAnswer, onOpenLightbox, onFeedback, feedback }: MessageBubbleProps) {
+function MessageBubbleInner({ message, mediaAccountId, streaming, activityGroups, turnSegments, lastEventAt, onViewSubagent, onRegenerate, canRegenerate, onFork, onRevert, onThinkMore, onEditMessage, onContinue, onAskUserAnswer, onOpenLightbox, onFeedback, feedback }: MessageBubbleProps) {
   const { copied, copy, label } = useCopy(message.content)
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState('')
@@ -545,6 +547,16 @@ function MessageBubbleInner({ message, mediaAccountId, streaming, activityGroups
                 <ThumbsDown size={12} />
               </button>
             </>
+          )}
+          {onFork && !streaming && !isEmpty && (
+            <button type="button" onClick={onFork} className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[11px] font-medium text-ink-400 transition-colors hover:bg-surface-2 hover:text-ink-700" title="Fork conversation from this response" data-testid="message-fork">
+              <GitBranch size={12} /> Fork
+            </button>
+          )}
+          {onRevert && !streaming && !isEmpty && (
+            <button type="button" onClick={onRevert} className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[11px] font-medium text-ink-400 transition-colors hover:bg-surface-2 hover:text-ink-700" title="Revert chat to before this response" data-testid="message-revert">
+              <RotateCcw size={12} /> Revert
+            </button>
           )}
         </div>
       </div>

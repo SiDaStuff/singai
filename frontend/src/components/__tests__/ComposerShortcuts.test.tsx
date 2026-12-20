@@ -74,9 +74,9 @@ describe('Composer shortcuts + /commands', () => {
     expect(onStop).toHaveBeenCalled()
   })
 
-  it('shows shortcut hints in the footer', () => {
+  it('hides the shortcut hint strip', () => {
     render(<Composer {...base} onSend={() => {}} />)
-    expect(screen.getByText(/Ctrl\+Enter/)).toBeTruthy()
-    expect(screen.getByText(/Shift\+Enter/)).toBeTruthy()
+    expect(screen.queryByText(/Ctrl\+Enter/)).toBeNull()
+    expect(screen.queryByText(/Shift\+Enter/)).toBeNull()
   })
 })

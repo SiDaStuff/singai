@@ -1,5 +1,5 @@
 import { useMemo, useState, type ReactNode } from 'react'
-import { FolderTree, MessageSquarePlus, Search, Settings, Sparkles, X } from 'lucide-react'
+import { FolderTree, MessageSquarePlus, Search, Settings, X } from 'lucide-react'
 import type { SidebarConversation } from './Sidebar'
 
 interface CommandPaletteProps {
@@ -9,11 +9,10 @@ interface CommandPaletteProps {
   onSelect: (id: number | string) => void
   onNew: () => void
   onSettings: () => void
-  onToggleFocus: () => void
   onOpenProject?: () => void
 }
 
-export function CommandPalette({ open, conversations, onClose, onSelect, onNew, onSettings, onToggleFocus, onOpenProject }: CommandPaletteProps) {
+export function CommandPalette({ open, conversations, onClose, onSelect, onNew, onSettings, onOpenProject }: CommandPaletteProps) {
   const [query, setQuery] = useState('')
   const matches = useMemo(() => {
     const term = query.trim().toLowerCase()
@@ -25,7 +24,6 @@ export function CommandPalette({ open, conversations, onClose, onSelect, onNew, 
     return !term || `${label} ${hint}`.toLowerCase().includes(term)
   }
   const anyActionMatches = showAction('New chat', 'Start a fresh conversation')
-    || showAction('Toggle focus view', 'Give the conversation more room')
     || showAction('Open settings', 'Personalize Sing')
     || Boolean(onOpenProject && showAction('Open project files', 'Browse the current workspace'))
   if (!open) return null
@@ -42,7 +40,6 @@ export function CommandPalette({ open, conversations, onClose, onSelect, onNew, 
         <div className="max-h-[60vh] overflow-y-auto p-2">
           <p className="px-2 pb-1 pt-2 text-[10px] font-semibold uppercase tracking-wide text-ink-400">Actions</p>
           {showAction('New chat', 'Start a fresh conversation') && <PaletteAction icon={<MessageSquarePlus size={15} />} label="New chat" hint="Start a fresh conversation" onClick={() => action(onNew)} />}
-          {showAction('Toggle focus view', 'Give the conversation more room') && <PaletteAction icon={<Sparkles size={15} />} label="Toggle focus view" hint="Give the conversation more room" onClick={() => action(onToggleFocus)} />}
           {onOpenProject && showAction('Open project files', 'Browse the current workspace') && <PaletteAction icon={<FolderTree size={15} />} label="Open project files" hint="Browse the current workspace" onClick={() => action(onOpenProject)} />}
           {showAction('Open settings', 'Personalize Sing') && <PaletteAction icon={<Settings size={15} />} label="Open settings" hint="Personalize Sing" onClick={() => action(onSettings)} />}
           <p className="px-2 pb-1 pt-3 text-[10px] font-semibold uppercase tracking-wide text-ink-400">{query ? 'Matching chats' : 'Recent chats'}</p>

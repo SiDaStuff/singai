@@ -989,7 +989,7 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
     expect(screen.queryByText(/answer was interrupted and is incomplete/i)).not.toBeInTheDocument()
   })
 
-  it.each(['success', 'error'])('editing an earlier message preserves a restorable version after %s', async (outcome) => {
+  it.each(['success', 'error'])('editing an earlier message keeps an undo action after %s', async (outcome) => {
     const user = userEvent.setup()
     renderPage()
     const textarea = screen.getByPlaceholderText(/Message Sing AI/)
@@ -1030,8 +1030,8 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
       else latest!.onEvent({ type: 'done', status: 'success', content: 'Revised answer' })
     })
     await waitFor(() => expect(screen.queryByTitle(/Stop generating/i)).toBeNull())
-    await user.click(await screen.findByText(/Previous replies/))
-    await user.click(await screen.findByRole('button', { name: /Restore Before editing/ }))
+    await user.click(await screen.findByTestId('revert-undo'))
+    await user.click(screen.getByRole('button', { name: 'Undo' }))
     await screen.findByText('Second question')
     expect(inferCalls).toHaveLength(3)
   })
@@ -1055,6 +1055,47 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
     const occurrences = inferCalls[1].context.filter((c) => c.content === 'Only question').length
     expect(occurrences).toBe(1)
     expect(inferCalls[1].content).toBe('Only question')
+  })
+
+  it('reverts an assistant reply and restores it with Undo', async () => {
+    const user = userEvent.setup()
+    renderPage()
+    const textarea = screen.getByPlaceholderText(/Message Sing AI/)
+    await user.type(textarea, 'Question to revert')
+    await user.keyboard('{Enter}')
+    await waitFor(() => expect(inferCalls.length).toBe(1))
+    latest!.onEvent({ type: 'delta', text: 'Reply to revert' })
+    latest!.onEvent({ type: 'done', status: 'success', content: 'Reply to revert' })
+    await screen.findByText('Reply to revert')
+
+    await user.click(screen.getByTestId('message-revert'))
+    await user.click(await screen.findByRole('button', { name: 'Revert response' }))
+    await waitFor(() => expect(screen.queryByText('Reply to revert')).not.toBeInTheDocument())
+    await user.click(screen.getByRole('button', { name: 'Undo' }))
+    await screen.findByText('Reply to revert')
+  })
+
+  it('forks the transcript through the selected assistant reply', async () => {
+    const user = userEvent.setup()
+    renderPage()
+    const textarea = screen.getByPlaceholderText(/Message Sing AI/)
+    await user.type(textarea, 'Question to branch')
+    await user.keyboard('{Enter}')
+    await waitFor(() => expect(inferCalls.length).toBe(1))
+    await act(async () => {
+      latest!.onEvent({ type: 'delta', text: 'Branch answer' })
+      latest!.onEvent({ type: 'done', status: 'success', content: 'Branch answer' })
+    })
+    await screen.findByText('Branch answer')
+
+    await user.click(screen.getByTestId('message-fork'))
+    await screen.findByText('Fork created')
+    const conversations = await conv.listConversations('7')
+    expect(conversations).toHaveLength(2)
+    const fork = conversations.find((conversation) => conversation.title.startsWith('Fork:'))
+    expect(fork).toBeDefined()
+    const forkMessages = await msgs.listMessages('7', fork!.id)
+    expect(forkMessages.map((message) => message.content)).toEqual(['Question to branch', 'Branch answer'])
   })
 
   it('switching chats while a turn streams leaves the other chat input usable', async () => {

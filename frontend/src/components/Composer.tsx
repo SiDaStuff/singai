@@ -968,14 +968,6 @@ export function Composer({
         <p className="mt-2 text-center text-[11px] text-ink-400">
           Sing AI can make mistakes. Check important information.
         </p>
-        <p className="mt-1 hidden text-center text-[11px] text-ink-500 sm:block">
-          <kbd className="rounded border border-surface-3 bg-surface-1 px-1 font-sans text-[10px]">Enter</kbd> {chatUi.enterToSend ? 'send' : 'newline'} &nbsp;·&nbsp;
-          <kbd className="rounded border border-surface-3 bg-surface-1 px-1 font-sans text-[10px]">Shift+Enter</kbd> {chatUi.enterToSend ? 'newline' : 'send'} &nbsp;·&nbsp;
-          <kbd className="rounded border border-surface-3 bg-surface-1 px-1 font-sans text-[10px]">Ctrl+Enter</kbd> send &nbsp;·&nbsp;
-          <kbd className="rounded border border-surface-3 bg-surface-1 px-1 font-sans text-[10px]">Esc</kbd> stop &nbsp;·&nbsp;
-          <span className="font-mono text-[10px]">/</span> commands
-          &nbsp;·&nbsp; <span className="font-mono text-[10px]">@</span> files
-        </p>
       </div>
     </div>
   )

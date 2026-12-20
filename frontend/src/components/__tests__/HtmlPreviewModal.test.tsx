@@ -1,9 +1,13 @@
 // HtmlPreviewModal: isolated preview popup for an HTML document. Confirms the
 // iframe supports normal pages without granting access to the app origin.
 import { describe, it, expect, vi } from 'vitest'
-import { render, screen } from '@testing-library/react'
+import { fireEvent, render, screen } from '@testing-library/react'
 import { ThemeProvider } from '../../lib/theme'
 import { HtmlPreviewModal } from '../HtmlPreviewModal'
+
+vi.mock('../Markdown', () => ({
+  Markdown: ({ content }: { content: string }) => <h1>{content.replace(/^#\s*/, '')}</h1>,
+}))
 
 describe('HtmlPreviewModal', () => {
   it('renders a complete HTML document in a full-size isolated iframe', () => {
@@ -53,5 +57,31 @@ describe('HtmlPreviewModal', () => {
     // The script tag is escaped, never rendered as live HTML.
     expect(srcdoc).not.toContain('<script>')
     expect(srcdoc).toContain('&lt;script&gt;')
+  })
+
+  it('renders Markdown artifacts with the app Markdown renderer', async () => {
+    const { container } = render(
+      <ThemeProvider>
+        <HtmlPreviewModal name="notes.md" kind="md" content="# Artifact notes" onClose={vi.fn()} />
+      </ThemeProvider>,
+    )
+    expect(await screen.findByRole('heading', { name: 'Artifact notes' })).toBeInTheDocument()
+    expect(container.querySelector('iframe')).toBeNull()
+  })
+
+  it('runs JavaScript only inside the isolated preview iframe', () => {
+    const { container } = render(
+      <ThemeProvider>
+        <HtmlPreviewModal name="demo.js" kind="js" content="console.log('hello')" onClose={vi.fn()} />
+      </ThemeProvider>,
+    )
+    expect(container.querySelector('iframe')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: /run/i }))
+    const iframe = container.querySelector('iframe')
+    const srcdoc = iframe?.getAttribute('srcDoc') ?? ''
+    expect(iframe?.getAttribute('sandbox')).toContain('allow-scripts')
+    expect(iframe?.getAttribute('sandbox')).not.toContain('allow-same-origin')
+    expect(srcdoc).toContain("connect-src 'none'")
+    expect(srcdoc).toContain("console.log('hello')")
   })
 })

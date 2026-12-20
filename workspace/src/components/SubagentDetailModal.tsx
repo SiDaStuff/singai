@@ -37,29 +37,21 @@ export function SubagentDetailModal({ sub, onClose }: { sub: SubagentDetail; onC
   useEffect(() => { close.current = onClose }, [onClose])
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null
-    const overflow = document.body.style.overflow
-    document.body.style.overflow = 'hidden'
     panel.current?.focus()
     const keydown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') { event.preventDefault(); close.current(); return }
-      if (event.key !== 'Tab') return
-      const items = Array.from(panel.current?.querySelectorAll<HTMLElement>('button, a[href], [tabindex="0"]') ?? []).filter((element) => !element.matches(':disabled'))
-      const first = items[0], last = items[items.length - 1]
-      if (!first) { event.preventDefault(); panel.current?.focus(); return }
-      if (!panel.current?.contains(document.activeElement) || document.activeElement === panel.current || (event.shiftKey && document.activeElement === first)) { event.preventDefault(); (event.shiftKey ? last : first)?.focus() }
-      else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus() }
     }
     document.addEventListener('keydown', keydown)
-    return () => { document.removeEventListener('keydown', keydown); document.body.style.overflow = overflow; if (previous?.isConnected) previous.focus({ preventScroll: true }) }
+    return () => { document.removeEventListener('keydown', keydown); if (previous?.isConnected) previous.focus({ preventScroll: true }) }
   }, [])
 
   useEffect(() => {
     if (isWorking) feedEnd.current?.scrollIntoView?.({ behavior: 'smooth', block: 'end' })
   }, [sub.feed?.length, sub.content?.length, sub.thinking?.length, isWorking])
 
-  return createPortal(<div className="fixed inset-0 z-[60] flex justify-end bg-black/50" onClick={onClose}>
-    <div ref={panel} role="dialog" aria-modal="true" aria-labelledby={`${id}-title`} tabIndex={-1}
-      className="flex h-full w-full min-w-0 flex-col bg-surface-0 shadow-2xl outline-none sm:max-w-xl sm:border-l sm:border-surface-3"
+  return createPortal(<div className="pointer-events-none fixed inset-0 z-[60] flex justify-end">
+    <aside ref={panel} role="dialog" aria-labelledby={`${id}-title`} tabIndex={-1}
+      className="pointer-events-auto flex h-full w-full min-w-0 flex-col border-l border-surface-3 bg-surface-0 shadow-2xl outline-none sm:max-w-xl"
       style={{ paddingTop: 'env(safe-area-inset-top, 0px)', paddingBottom: 'env(safe-area-inset-bottom, 0px)', paddingLeft: 'env(safe-area-inset-left, 0px)', paddingRight: 'env(safe-area-inset-right, 0px)' }} onClick={(event) => event.stopPropagation()}>
       <header className="flex shrink-0 items-center gap-3 border-b border-surface-3 px-4 py-2">
         <GitBranch size={18} className="text-ink-500" aria-hidden="true" /><h2 id={`${id}-title`} className="flex-1 text-sm font-semibold text-ink-900">Agent task</h2>
@@ -100,6 +92,6 @@ export function SubagentDetailModal({ sub, onClose }: { sub: SubagentDetail; onC
           )}
         </section>
       </div>
-    </div>
+    </aside>
   </div>, document.body)
 }

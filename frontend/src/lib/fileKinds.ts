@@ -10,7 +10,7 @@
 //
 // Everything here is a pure function so it is fully unit-testable.
 
-export type FileMethod = 'html' | 'text' | 'binary'
+export type FileMethod = 'html' | 'javascript' | 'text' | 'binary'
 
 /**
  * Curated roster of TEXT-BASED extensions the model may generate and that the user
@@ -66,6 +66,7 @@ export function isTextKind(kind: string): boolean {
 export function methodForKind(kind: string): FileMethod {
   const k = kind.toLowerCase()
   if (k === 'html' || k === 'htm' || k === 'xhtml') return 'html'
+  if (k === 'js' || k === 'mjs' || k === 'cjs') return 'javascript'
   if (isBinaryKind(k)) return 'binary'
   return 'text'
 }

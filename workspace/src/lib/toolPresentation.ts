@@ -65,6 +65,16 @@ export function toolPresentation(tool: string, args: Record<string, unknown> = {
         : diagnostics || (envelope.ok === true ? stdout || 'Command completed successfully.' : 'Command failed without diagnostic output.')
     }
   }
-  if (result !== undefined && output === undefined) output = typeof parsed === 'string' ? parsed : JSON.stringify(parsed, null, 2)
+  if (result !== undefined && output === undefined) {
+    const error = string(value?.error)
+    if (error && tool === 'edit_file') {
+      const hint = string(value?.hint) ?? 'Read the file again, then copy a short, unique block exactly as shown, including spaces and line breaks.'
+      output = `${error}\n\n${hint}\n\nExample (replace the sample text with the exact text returned by read_project_file):\n{\n  "path": "src/App.tsx",\n  "search": "  const title = \"Sing\";",\n  "replace": "  const title = \"Sing AI\";"\n}\n\nIf it still fails, call read_project_file again; previous edits may have changed the file.`
+    } else if (error && (tool === 'edit_document' || tool === 'edit_artifact' || tool === 'edit_artifact_section')) {
+      output = `${error}\n\n${string(value?.hint) ?? 'Read the current document or section again and copy a unique text block exactly, including whitespace.'}\n\nUse the returned name and exact current text in the next edit call.`
+    } else {
+      output = typeof parsed === 'string' ? parsed : JSON.stringify(parsed, null, 2)
+    }
+  }
   return { label, detail, output }
 }

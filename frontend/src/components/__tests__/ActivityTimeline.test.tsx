@@ -171,7 +171,10 @@ describe('ActivityTimeline thinking row', () => {
     const user = userEvent.setup()
     let closed = false
     const { rerender } = render(<ThemeProvider><SubagentDetailModal sub={{ callId: 'a', role: 'Audit storage', status: 'running' }} onClose={() => { closed = true }} /></ThemeProvider>)
-    expect(screen.getByRole('dialog', { name: 'Agent task' })).toBeInTheDocument()
+    const panel = screen.getByRole('dialog', { name: 'Agent task' })
+    expect(panel).toBeInTheDocument()
+    expect(panel).not.toHaveAttribute('aria-modal')
+    expect(panel.parentElement).toHaveClass('pointer-events-none')
     expect(screen.getByRole('status')).toHaveTextContent('Working')
     rerender(<ThemeProvider><SubagentDetailModal sub={{ callId: 'a', role: 'Audit storage', status: 'completed', output: 'Verified result' }} onClose={() => { closed = true }} /></ThemeProvider>)
     expect(screen.getByRole('status')).toHaveTextContent('Completed')

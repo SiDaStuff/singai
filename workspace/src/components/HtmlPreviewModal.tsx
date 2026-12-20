@@ -11,9 +11,10 @@
 // inject a tiny bootstrap BEFORE the document's own scripts that installs
 // in-memory storage shims and a cookie shim, so ordinary pages run normally
 // while remaining unable to reach anything real.
-import { useMemo } from 'react'
-import { X, Trash2, ExternalLink } from 'lucide-react'
+import { useMemo, useState } from 'react'
+import { X, Trash2, ExternalLink, Play } from 'lucide-react'
 import type { DocumentKind } from '../lib/storage/documents'
+import { Markdown } from './Markdown'
 
 /** Bootstrap injected at the very top of the previewed document.
  *
@@ -71,6 +72,26 @@ function escapeHtml(s: string): string {
   return s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!)
 }
 
+function isMarkdown(kind: string): boolean {
+  return ['md', 'markdown', 'mdown', 'mdx'].includes(kind.toLowerCase())
+}
+
+function isJavaScript(kind: string): boolean {
+  return ['js', 'mjs', 'cjs'].includes(kind.toLowerCase())
+}
+
+function formatJson(content: string): string {
+  try { return JSON.stringify(JSON.parse(content), null, 2) } catch { return content }
+}
+
+/** JavaScript runs in the same opaque-origin sandbox as HTML previews. CSP
+ *  blocks network access and nested browsing; the script can only interact with
+ *  this isolated preview document. */
+function withJavaScriptRunner(source: string): string {
+  const encodedSource = JSON.stringify(source).replace(/</g, '\\u003c')
+  return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; connect-src 'none'; img-src data: blob:; form-action 'none'; base-uri 'none'"><style>body{margin:0;padding:16px;font:13px/1.5 ui-monospace,monospace;color:#1f2937;background:#fff}pre{white-space:pre-wrap;overflow-wrap:anywhere}.error{color:#b91c1c}.label{font:11px system-ui;color:#6b7280;margin-bottom:8px}</style></head><body><div class="label">Sandboxed JavaScript output</div><pre id="output"></pre><script>const output=document.getElementById('output');const write=(kind,args)=>{const row=document.createElement('div');if(kind==='error')row.className='error';row.textContent=args.map(v=>{try{return typeof v==='string'?v:JSON.stringify(v)}catch{return String(v)}}).join(' ');output.appendChild(row)};const safeConsole={log:(...a)=>write('log',a),info:(...a)=>write('info',a),warn:(...a)=>write('warn',a),error:(...a)=>write('error',a),table:(...a)=>write('log',a),clear:()=>{output.replaceChildren()}};window.addEventListener('error',e=>write('error',[e.message]));window.addEventListener('unhandledrejection',e=>write('error',[e.reason]));try{new Function('console','document','window',${encodedSource})(safeConsole,document,window)}catch(e){write('error',[e&&e.stack||e])}</script></body></html>`
+}
+
 export function HtmlPreviewModal({
   name,
   kind,
@@ -84,13 +105,18 @@ export function HtmlPreviewModal({
   onClose: () => void
   onDelete?: () => void
 }) {
+  const [runState, setRunState] = useState<{ name: string; kind: string; content: string; count: number } | null>(null)
+  const runCount = runState?.name === name && runState.kind === kind && runState.content === content ? runState.count : 0
+  const javascript = isJavaScript(kind)
   const srcDoc = useMemo(() => {
     if (kind === 'html') return withBootstrap(content)
+    if (javascript) return withBootstrap(withJavaScriptRunner(content))
     // Non-HTML: show as plain text (escaped) so nothing is executed.
+    const text = kind.toLowerCase() === 'json' || kind.toLowerCase() === 'json5' ? formatJson(content) : content
     return '<!doctype html><meta charset="utf-8"><pre style="font:12px/1.5 ui-monospace,monospace;white-space:pre-wrap;word-break:break-word;padding:16px">'
-      + escapeHtml(content)
+      + escapeHtml(text)
       + '</pre>'
-  }, [kind, content])
+  }, [kind, content, javascript])
 
   /** Open a local blob wrapper in a top-level tab without uploading anything.
    *
@@ -132,6 +158,7 @@ export function HtmlPreviewModal({
         <div className="flex shrink-0 items-center gap-2 border-b border-surface-2 px-4 py-2">
           <span className="min-w-0 flex-1 truncate text-sm font-medium text-ink-900">{name}</span>
           <span className="hidden rounded-full bg-surface-2 px-2 py-px text-[10px] uppercase tracking-wide text-ink-400 sm:inline">{kind}</span>
+          {javascript && <button type="button" onClick={() => setRunState((current) => ({ name, kind, content, count: current?.name === name && current.kind === kind && current.content === content ? current.count + 1 : 1 }))} className="inline-flex items-center gap-1 rounded-lg bg-brand-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-brand-700" data-testid="artifact-run"><Play size={12} /> Run</button>}
           <button
             onClick={openInTab}
             className="inline-flex items-center gap-1 rounded-lg border border-surface-3 px-2 py-1 text-[11px] font-medium text-ink-600 hover:bg-surface-2"
@@ -149,8 +176,8 @@ export function HtmlPreviewModal({
             <X size={18} />
           </button>
         </div>
-        <div className="min-h-0 flex-1 overflow-hidden bg-white">
-          <iframe
+        <div className={`min-h-0 flex-1 overflow-auto ${isMarkdown(kind) ? 'bg-surface-0 p-5 sm:p-8' : 'bg-white'}`}>
+          {isMarkdown(kind) ? <div className="md mx-auto max-w-3xl text-ink-800"><Markdown content={content} /></div> : javascript && runCount === 0 ? <div className="flex h-full items-center justify-center text-sm text-ink-500">Run this JavaScript file in an isolated preview sandbox.</div> : <iframe
             title={name}
             // Scripts run (ordinary pages need them) but the frame stays an
             // opaque origin: no same-origin access to the app. Forms, modals,
@@ -161,7 +188,8 @@ export function HtmlPreviewModal({
             srcDoc={srcDoc}
             className="block h-full w-full border-0"
             data-testid="preview-frame"
-          />
+            key={javascript ? runCount : kind}
+          />}
         </div>
       </div>
     </div>

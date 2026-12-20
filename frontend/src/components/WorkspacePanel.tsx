@@ -23,6 +23,7 @@ import {
   ListChecks,
   Pencil,
   ExternalLink,
+  X,
   Trash2,
   Download,
 } from 'lucide-react'
@@ -128,7 +129,7 @@ export function WorkspacePanel({
 
   return (
     <section
-      className={`shrink-0 border-t border-surface-2 bg-surface-0/95 backdrop-blur-sm ${docked ? 'fixed right-2 top-2 z-40 bottom-[9.5rem] overflow-auto rounded-xl border shadow-2xl' : ''}`}
+      className={`shrink-0 border-t border-surface-2 bg-surface-0/95 backdrop-blur-sm ${docked ? 'fixed right-2 top-2 bottom-2 z-40 overflow-auto rounded-xl border shadow-2xl' : ''}`}
       aria-label="Workspace"
       data-testid="workspace-panel"
       style={docked ? { resize: 'horizontal', minWidth: '18rem', maxWidth: 'min(80vw, 52rem)', width: 'min(28rem, 80vw)' } : undefined}
@@ -153,6 +154,7 @@ export function WorkspacePanel({
           <button type="button" onClick={() => { if (!docked) window.dispatchEvent(new Event('sing:undock-review-panel')); setDocked((value) => !value) }} aria-label={docked ? 'Dock workspace below chat' : 'Open workspace side panel'} title={docked ? 'Dock below chat' : 'Open side panel'} className="rounded-md p-1.5 text-ink-400 hover:bg-surface-2 hover:text-ink-700" data-testid="workspace-dock-toggle">
             <ExternalLink size={14} />
           </button>
+          {docked && <button type="button" onClick={() => setDocked(false)} aria-label="Close workspace side panel" title="Close side panel" className="rounded-md p-1.5 text-ink-400 hover:bg-surface-2 hover:text-ink-700"><X size={14} /></button>}
         </div>
 
         {plan && plan.tasks.length > 0 && (

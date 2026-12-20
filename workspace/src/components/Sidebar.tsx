@@ -41,6 +41,8 @@ interface SidebarProps {
   onClose: () => void
   conversations: SidebarConversation[]
   activeId: number | string | null
+  generatingId?: number | string | null
+  unreadIds?: Array<number | string>
   onSelect: (id: number | string) => void
   onNew: () => void
   deletedConversations?: SidebarConversation[]
@@ -64,6 +66,8 @@ export function Sidebar({
   onClose,
   conversations,
   activeId,
+  generatingId,
+  unreadIds = [],
   onSelect,
   onNew,
   onDeleted,
@@ -316,7 +320,7 @@ export function Sidebar({
                   c.pinned ? 'bg-brand-500/10 text-ink-900' : ''
                 } ${c.id === activeId ? 'bg-surface-2 text-ink-900' : 'text-ink-700 hover:bg-surface-2/60'}`}
               >
-                <MessageSquarePlus size={15} className="shrink-0 text-ink-400" />
+                {String(generatingId) === String(c.id) ? <span aria-label="Generating" title="Generating" className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-brand-500 border-t-transparent" /> : unreadIds.some((id) => String(id) === String(c.id)) && activeId !== c.id ? <span aria-label="Unread reply" title="Unread reply" className="h-2 w-2 shrink-0 rounded-full bg-brand-500" /> : <MessageSquarePlus size={15} className="shrink-0 text-ink-400" />}
                 <div className="min-w-0 flex-1">
                   {renamingId === c.id ? (
                     <input
