@@ -95,7 +95,7 @@ pub fn register(reg: &mut ToolRegistry) {
         id: "update_task",
         display_name: "Update task",
         description:
-            "Update one task using ids and status from the latest get_task_plan result. Use in_progress when work starts, waiting_user only for a specific user decision, blocked for a concrete external blocker, and completed only with evidence in result. Dependencies must be complete before work starts. If the tool reports stale ids or a version conflict, reread the plan and rebuild the call; do not retry unchanged.",
+            "Update one task using ids and status from the current conversation task-plan context or the latest get_task_plan result. Use in_progress when work starts, waiting_user only for a specific user decision, blocked for a concrete external blocker, and completed only with evidence in result. Dependencies must be complete before work starts. If the tool reports stale ids or a version conflict, reread the plan and rebuild the call; do not retry unchanged.",
         params: vec![
             params::string("plan_id", "the plan id returned by create/get", true),
             params::string("task_id", "the task id returned by create/get", true),

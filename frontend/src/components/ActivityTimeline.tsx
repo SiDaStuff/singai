@@ -10,8 +10,8 @@
 //   * "Thinking"                    — reasoning again after the tool (the earlier
 //                                     thinking line is settled, not repeated)
 //
-// What is NEVER shown: "Preparing context", "Sending request", "Saving your
-// response", "Activating capabilities", or any other internal lifecycle step.
+// Context preparation is shown and timed because it can take long enough to
+// make a new turn feel stalled. Request/save/capability plumbing stays hidden.
 //
 // When the turn completes the lines stay as a quiet record above the answer.
 // Long completed tool runs fold into an expandable work summary; failures keep
@@ -102,12 +102,16 @@ function isFileEdit(activity: { label: string }): boolean {
     && !/^(editing|creating|deleting)\s+(task plan|directory|image|agent|subagent)(\s|$)/i.test(activity.label)
 }
 
+function isContextSetup(segment: TurnSegment): boolean {
+  return segment.kind === 'activity' && /conversation context/i.test(segment.label)
+}
+
 /** Fold long completed tool runs while keeping every step available on demand. */
 function compactCompletedActivityRuns(segments: TurnSegment[]): DisplayTurnSegment[] {
   const out: DisplayTurnSegment[] = []
   for (let i = 0; i < segments.length;) {
     const first = segments[i]
-    if (first.kind !== 'activity' || first.status !== 'completed' || first.subagentCallId) { out.push(first); i++; continue }
+    if (first.kind !== 'activity' || first.status !== 'completed' || first.subagentCallId || isContextSetup(first)) { out.push(first); i++; continue }
     const run: CompletedActivity[] = []
     const steps: WorkEntry[] = []
     let j = i
@@ -116,7 +120,7 @@ function compactCompletedActivityRuns(segments: TurnSegment[]): DisplayTurnSegme
       if (item.kind === 'thinking' && item.status === 'completed') {
         steps.push({ ...item, label: 'Thinking' }); j++; continue
       }
-      if (item.kind !== 'activity' || item.status !== 'completed' || item.subagentCallId) break
+      if (item.kind !== 'activity' || item.status !== 'completed' || item.subagentCallId || isContextSetup(item)) break
       run.push(item)
       steps.push(item)
       j++
@@ -203,6 +207,7 @@ export function ActivityLine({ label, detail, output, status, startedAt, endedAt
             {elapsed}
           </span>
         )}
+        {status === 'active' && <span className="shrink-0 rounded-full bg-brand-500/10 px-1.5 py-0.5 text-[9px] font-medium text-brand-600 dark:text-brand-400" data-testid="activity-in-progress">In progress</span>}
       </div>
       {open && inspectable && (
         <div className="ml-5 mt-1 rounded border border-surface-3 bg-surface-1 p-2">
@@ -299,7 +304,7 @@ export function ThinkingLine({ activity, autoOpen }: { activity: Activity; autoO
  * silence and its timer ticks, so the UI proves it is alive without fabricating
  * progress.
  */
-export function WorkingLine({ since }: { since?: number }) {
+export function WorkingLine({ since, label = 'Waiting for the model' }: { since?: number; label?: string }) {
   const [start] = useState(() => since ?? Date.now())
   const [, setClock] = useState(0)
   useEffect(() => {
@@ -313,7 +318,7 @@ export function WorkingLine({ since }: { since?: number }) {
         <span className="mt-0.5 shrink-0 text-ink-400">
           <StatusMark status="active" />
         </span>
-        <div className="min-w-0 flex-1 text-ink-800"><div>Working…</div><div className="mt-2 flex flex-col gap-1.5" aria-hidden="true"><SkeletonBar className="h-2.5 w-52 max-w-[85%]"/><SkeletonBar className="h-2.5 w-40 max-w-[70%]"/></div></div>
+        <div className="min-w-0 flex-1 text-ink-800"><div>{label}</div><div className="mt-2 flex flex-col gap-1.5" aria-hidden="true"><SkeletonBar className="h-2.5 w-52 max-w-[85%]"/><SkeletonBar className="h-2.5 w-40 max-w-[70%]"/></div></div>
         {elapsed && (
           <span className="shrink-0 tabular-nums text-[10px] text-ink-400" data-testid="working-elapsed">
             {elapsed}
@@ -322,6 +327,17 @@ export function WorkingLine({ since }: { since?: number }) {
       </li>
     </ul>
   )
+}
+
+function TurnTiming({ segments }: { segments: TurnSegment[] }) {
+  const elapsed = (start?: number, end?: number) => start === undefined ? 0 : Math.max(0, (end ?? Date.now()) - start)
+  const format = (ms: number) => ms < 1000 ? '<1s' : `${Math.round(ms / 1000)}s`
+  const thinking = segments.reduce((sum, item) => item.kind === 'thinking' ? sum + elapsed(item.startedAt, item.endedAt) : sum, 0)
+  const setup = segments.reduce((sum, item) => item.kind === 'activity' && /conversation context/i.test(item.label) ? sum + elapsed(item.startedAt, item.endedAt) : sum, 0)
+  const work = segments.reduce((sum, item) => item.kind === 'activity' && !/conversation context/i.test(item.label) ? sum + elapsed(item.startedAt, item.endedAt) : sum, 0)
+  const parts = [thinking ? `Thinking ${format(thinking)}` : '', work ? `Working ${format(work)}` : '', setup ? `Setup ${format(setup)}` : ''].filter(Boolean)
+  if (!parts.length) return null
+  return <div className="mb-1 text-[10px] tabular-nums text-ink-400" aria-label="Turn timing" data-testid="turn-timing">{parts.join(' · ')}</div>
 }
 
 /** How long the stream may be silent before the "Working…" row appears (ms).
@@ -409,6 +425,7 @@ export function TurnTimeline({
   const showWorking = Boolean(streaming && latestActive === -1 && (silent || trailingIsNonText))
   return (
     <div data-testid="turn-timeline">
+      <TurnTiming segments={segments} />
       {displaySegments.map((s, i) => {
         if (s.kind === 'work_summary') return ui.focusMode ? null : <ul key={s.id} className="my-1"><WorkSummary activities={s.activities} steps={s.steps}/></ul>
         if (s.kind === 'text') {
@@ -466,7 +483,7 @@ export function TurnTimeline({
 }
 
 /** Lifecycle kinds that are internal plumbing and must never be rendered. */
-const HIDDEN_KINDS = new Set(['context', 'request', 'saving', 'capability'])
+const HIDDEN_KINDS = new Set(['request', 'saving', 'capability'])
 
 /** The inline activity narrative for one assistant response. */
 export function ActivityTimeline({

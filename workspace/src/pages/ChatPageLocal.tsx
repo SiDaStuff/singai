@@ -56,6 +56,7 @@ import { createLatestThrottle, createCoalescedPersist } from '../lib/streaming'
 import * as taskEngine from '../lib/taskEngine'
 import * as taskPlanStore from '../lib/storage/taskPlans'
 import type { TaskPlanRecord } from '../lib/storage/taskPlans'
+import { conversationToolContext } from '../lib/turnContext'
 import { RecoveryNotice } from '../components/RecoveryNotice'
 import { ReturnNudge } from '../components/ReturnNudge'
 import { WorkspacePanel } from '../components/WorkspacePanel'
@@ -94,7 +95,7 @@ import { suggestedPrompts } from '../lib/suggestions'
 import { getAgentMode } from '../lib/agentMode'
 
 /** Lifecycle kinds that are internal plumbing and never rendered in the transcript. */
-const HIDDEN_ACTIVITY_KINDS = new Set(['context', 'request', 'saving', 'capability'])
+const HIDDEN_ACTIVITY_KINDS = new Set(['request', 'saving', 'capability'])
 
 /**
  * Cap on how many assistant messages have their generated images eagerly
@@ -1237,6 +1238,8 @@ export function ChatPageLocal() {
     const initialSegments = appendText([], continuePartial?.priorContent ?? '')
     turnSegmentsRef.current = initialSegments
     setTurnSegments(initialSegments)
+    const contextStartedAt = Date.now()
+    pushActivity({ id: 'context-prep', kind: 'context', label: 'Preparing conversation context', status: 'active', startedAt: contextStartedAt })
     thinkingPhaseRef.current = null
     thinkingPhaseSeq.current = 0
     // Reset any previous execution contract result from a prior turn.
@@ -1418,6 +1421,8 @@ export function ChatPageLocal() {
     })
     if (preparation.signal.aborted || streamTargetRef.current !== streamId) return
     const context = build.context.map((c) => ({ role: c.role, content: c.content }))
+    const toolContext = await conversationToolContext(accountId, convId)
+    context.unshift({ role: toolContext.role, content: toolContext.content })
     // Project intelligence (desktop): when a project is open, give the model its
     // name/root/stack and the read-only tool roster as a context line so
     // it can investigate with the tools instead of guessing.
@@ -1428,6 +1433,8 @@ export function ChatPageLocal() {
       const proj = projectContextLines()
       if (proj) context.unshift(proj)
     }
+    if (preparation.signal.aborted || streamTargetRef.current !== streamId) return
+    pushActivity({ id: 'context-prep', kind: 'context', label: 'Conversation context ready', detail: toolContext.detail, status: 'completed', startedAt: contextStartedAt, endedAt: Date.now() })
     // Stop may have been pressed while native MCP initialization was awaiting.
     if (preparation.signal.aborted || streamTargetRef.current !== streamId) return
     if (trace) trace.contextEndMs = performance.now()

@@ -158,7 +158,7 @@ describe('ChatPageLocal — local-first lifecycle', () => {
       expect(assistant.generation?.truncated).toBe(false)
       expect(assistant.generation?.incompleteReason).toBeUndefined()
     })
-    await screen.findByTestId('response-ready')
+    await screen.findByText(answer)
     expect(inferCalls).toHaveLength(1)
     expect(screen.queryByText(/answer was interrupted/i)).not.toBeInTheDocument()
   })
@@ -175,9 +175,10 @@ describe('ChatPageLocal — local-first lifecycle', () => {
     // inferChat was called with the local conversation id + empty prior context.
     await waitFor(() => expect(inferCalls.length).toBe(1))
     expect(inferCalls[0].content).toBe('Hello local')
-    // Brand new conversation → only the current user turn (the backend adds the
-    // base system prompt itself).
-    expect(inferCalls[0].context).toEqual([{ role: 'user', content: 'Hello local' }])
+    // The current conversation tool snapshot precedes the current user turn.
+    expect(inferCalls[0].context[0]).toMatchObject({ role: 'user', content: expect.stringContaining('[Current conversation tool context]') })
+    expect(inferCalls[0].context[0].content).toContain('Task plan: none exists for this conversation')
+    expect(inferCalls[0].context.at(-1)).toEqual({ role: 'user', content: 'Hello local' })
 
     // Stream deltas.
     await waitFor(() => expect(latest).not.toBeNull())
@@ -218,9 +219,10 @@ describe('ChatPageLocal — local-first lifecycle', () => {
     await user.keyboard('{Enter}')
     await waitFor(() => expect(inferCalls.length).toBe(2))
     const ctx = inferCalls[1].context
-    // Prior messages then the current turn (the backend adds the system prompt).
-    expect(ctx[0]).toEqual({ role: 'user', content: 'First question' })
-    expect(ctx[1]).toEqual({ role: 'assistant', content: 'First answer' })
+    // The tool snapshot is followed by prior messages and the current turn.
+    expect(ctx[0].content).toContain('[Current conversation tool context]')
+    expect(ctx[1]).toEqual({ role: 'user', content: 'First question' })
+    expect(ctx[2]).toEqual({ role: 'assistant', content: 'First answer' })
     expect(ctx[ctx.length - 1]).toEqual({ role: 'user', content: 'Second question' })
     latest!.onEvent({ type: 'done', status: 'success', content: 'Second answer' })
   })
@@ -288,6 +290,9 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
     await waitFor(() => expect(latest).not.toBeNull())
     // Backend emits the task tool activity (start then success) BEFORE completing.
     latest!.onEvent({ type: 'tool', tool: { id: 'call1', name: 'create_task_plan', status: 'start' } })
+    // Start must be visible and active while the operation is still pending.
+    expect(await screen.findByText('Creating task plan')).toBeInTheDocument()
+    expect(screen.getAllByTestId('activity-active').length).toBeGreaterThan(0)
     latest!.onEvent({ type: 'tool', tool: { id: 'call1', name: 'create_task_plan', status: 'success' } })
     // The model then answers and the turn completes.
     latest!.onEvent({ type: 'delta', text: 'Plan created with 3 steps.' })

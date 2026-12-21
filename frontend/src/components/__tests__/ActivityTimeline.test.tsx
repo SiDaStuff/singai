@@ -33,7 +33,7 @@ const done: ActivityGroup[] = [
   },
 ]
 
-// Plumbing entries that must NEVER render.
+// Request/save plumbing stays hidden; context prep is user-visible and timed.
 const withPlumbing: ActivityGroup[] = [
   {
     label: 'Preparing context',
@@ -69,10 +69,9 @@ describe('ActivityTimeline (inline narrative)', () => {
     expect(container.firstChild).toBeNull()
   })
 
-  it('never renders lifecycle plumbing (Preparing context / Sending request / Saving response)', () => {
+  it('shows context setup but keeps request and save plumbing hidden', () => {
     renderTimeline(withPlumbing)
-    expect(screen.queryByText(/Preparing context/)).not.toBeInTheDocument()
-    expect(screen.queryByText(/Preparing conversation context/)).not.toBeInTheDocument()
+    expect(screen.getByText(/Preparing conversation context/)).toBeInTheDocument()
     expect(screen.queryByText(/Sending request/)).not.toBeInTheDocument()
     expect(screen.queryByText(/Saving/)).not.toBeInTheDocument()
     expect(screen.getByText('Searching the web for "rust"')).toBeInTheDocument()
@@ -163,6 +162,12 @@ describe('ActivityTimeline (inline narrative)', () => {
     expect(screen.getByText('Searching the web')).toBeInTheDocument()
     expect(screen.getByText('Calculator')).toBeInTheDocument()
     expect(screen.getByText('Monthly credit limit reached for this account')).toBeInTheDocument()
+  })
+
+  it('labels a started tool call as in progress before its result arrives', () => {
+    renderTimeline([{ label: 'Executing tools', done: false, entries: [{ id: 'file-1', kind: 'tool', label: 'Creating src/App.tsx', status: 'active', startedAt: Date.now() }] }])
+    expect(screen.getByText('Creating src/App.tsx')).toBeInTheDocument()
+    expect(screen.getByTestId('activity-in-progress')).toHaveTextContent('In progress')
   })
 })
 
@@ -333,7 +338,7 @@ describe('TurnTimeline (interleaved transcript)', () => {
     const root = container.querySelector('[data-testid="turn-timeline"]')!
     const text = root.textContent ?? ''
     const iText = text.indexOf('Let me check that.')
-    const iThink = text.indexOf('Thinking')
+    const iThink = text.indexOf('Thinking', iText)
     const iTool = text.indexOf('Searching the web')
     const iAnswer = text.indexOf('It is 47F and clear.')
     expect(iText).toBeGreaterThanOrEqual(0)
@@ -358,7 +363,20 @@ describe('TurnTimeline (interleaved transcript)', () => {
       </ThemeProvider>,
     )
     expect(screen.getByTestId('working-row')).toBeInTheDocument()
-    expect(screen.getByText('Working…')).toBeInTheDocument()
+    expect(screen.getByText('Waiting for the model')).toBeInTheDocument()
+  })
+
+  it('shows measured setup, thinking, and tool work in the turn overview', () => {
+    const timed: TurnSegment[] = [
+      { kind: 'activity', id: 'context-prep', label: 'Conversation context ready', status: 'completed', startedAt: 1000, endedAt: 2500 },
+      { kind: 'thinking', id: 'thinking-1', text: 'hidden', status: 'completed', startedAt: 2500, endedAt: 4500 },
+      { kind: 'activity', id: 'tool-1', label: 'Creating src/App.tsx', status: 'completed', startedAt: 4500, endedAt: 7500 },
+    ]
+    render(<ThemeProvider><TurnTimeline segments={timed} /></ThemeProvider>)
+    expect(screen.getByTestId('turn-timing')).toHaveTextContent('Thinking 2s')
+    expect(screen.getByTestId('turn-timing')).toHaveTextContent('Working 3s')
+    expect(screen.getByTestId('turn-timing')).toHaveTextContent('Setup 2s')
+    expect(screen.getByText('Creating src/App.tsx')).toBeInTheDocument()
   })
 
   it('does not show "Working…" once the turn has finished', () => {
