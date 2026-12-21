@@ -22,6 +22,7 @@
 
 import { useEffect, useState } from 'react'
 import { useChatUi } from '../lib/chatUi'
+import { useDevMode } from '../lib/devMode'
 import { Check, AlertTriangle, Ban, ChevronRight, Sparkles, Search, Globe, Terminal, Calculator, Code2, FileText, Image, Bot, Wrench, Clock3, ShieldCheck } from 'lucide-react'
 import { thinkingTopic, type Activity, type ActivityGroup, type ActivityStatus, type TurnSegment } from '../lib/activity'
 import { SubagentTaskCard } from './SubagentTaskCard'
@@ -402,6 +403,7 @@ export function TurnTimeline({
   autoOpenThinking?: boolean
 }) {
   const ui = useChatUi()
+  const devMode = useDevMode()
   useTicker(streaming)
   const silent = useSilence(streaming, lastEventAt)
   const displaySegments = compactCompletedActivityRuns(segments)
@@ -425,10 +427,10 @@ export function TurnTimeline({
   const showWorking = Boolean(streaming && latestActive === -1 && (silent || trailingIsNonText))
   return (
     <div data-testid="turn-timeline">
-      <TurnTiming segments={segments} />
+      <TurnTiming segments={devMode ? segments : segments.filter((segment) => !(segment.kind === 'activity' && /conversation context/i.test(segment.label)))} />
       {displaySegments.map((s, i) => {
         if (s.kind === 'work_summary') return ui.focusMode ? null : <ul key={s.id} className="my-1"><WorkSummary activities={s.activities} steps={s.steps}/></ul>
-        if (s.kind === 'activity' && /conversation context/i.test(s.label)) return <ul key={s.id} className="my-1"><li className="rounded-md bg-surface-2/50 px-2 py-1 text-[10px] leading-relaxed text-ink-400" data-testid="context-activity-background"><span className="font-medium text-ink-500">{s.label}</span>{s.detail ? <span className="ml-1.5">· {s.detail}</span> : null}</li></ul>
+        if (s.kind === 'activity' && /conversation context/i.test(s.label)) return devMode ? <ul key={s.id} className="my-1"><li className="rounded-md bg-surface-2/50 px-2 py-1 text-[10px] leading-relaxed text-ink-400" data-testid="context-activity-background"><span className="font-medium text-ink-500">{s.label}</span>{s.detail ? <span className="ml-1.5">· {s.detail}</span> : null}</li></ul> : null
         if (s.kind === 'text') {
           return (
             <div
@@ -505,8 +507,9 @@ export function ActivityTimeline({
 }) {
   // Flatten groups → entries (groups are only a grouping aid from the reducer).
   const ui = useChatUi()
+  const devMode = useDevMode()
   const entries = groups.flatMap((g) => g.entries)
-  const filtered = entries.filter((e) => !HIDDEN_KINDS.has(e.kind) && (!ui.focusMode || !['completed', 'cancelled'].includes(e.status)))
+  const filtered = entries.filter((e) => !HIDDEN_KINDS.has(e.kind) && (devMode || e.kind !== 'context') && (!ui.focusMode || !['completed', 'cancelled'].includes(e.status)))
   const work: (Activity | { kind: 'work_summary'; id: string; activities: Activity[] })[] = []
   for (let i = 0; i < filtered.length;) {
     const first = filtered[i]

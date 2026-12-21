@@ -69,9 +69,9 @@ describe('ActivityTimeline (inline narrative)', () => {
     expect(container.firstChild).toBeNull()
   })
 
-  it('shows context setup but keeps request and save plumbing hidden', () => {
+  it('hides context setup from the normal activity view', () => {
     renderTimeline(withPlumbing)
-    expect(screen.getByText(/Preparing conversation context/)).toBeInTheDocument()
+    expect(screen.queryByText(/Preparing conversation context/)).not.toBeInTheDocument()
     expect(screen.queryByText(/Sending request/)).not.toBeInTheDocument()
     expect(screen.queryByText(/Saving/)).not.toBeInTheDocument()
     expect(screen.getByText('Searching the web for "rust"')).toBeInTheDocument()
@@ -375,9 +375,9 @@ describe('TurnTimeline (interleaved transcript)', () => {
     render(<ThemeProvider><TurnTimeline segments={timed} /></ThemeProvider>)
     expect(screen.getByTestId('turn-timing')).toHaveTextContent('Thinking 2s')
     expect(screen.getByTestId('turn-timing')).toHaveTextContent('Working 3s')
-    expect(screen.getByTestId('turn-timing')).toHaveTextContent('Setup 2s')
+    expect(screen.getByTestId('turn-timing')).not.toHaveTextContent('Setup')
     expect(screen.getByText('Creating src/App.tsx')).toBeInTheDocument()
-    expect(screen.getByTestId('context-activity-background')).toHaveTextContent(/Conversation context ready.*Task plan and 2 local documents loaded/)
+    expect(screen.queryByTestId('context-activity-background')).not.toBeInTheDocument()
   })
 
   it('does not show "Working…" once the turn has finished', () => {
