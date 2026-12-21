@@ -785,27 +785,27 @@ pub async fn resolve_auto_candidates(
     // Auto. (Previously an account with no grants got "unrecognized model auto"
     // because the candidates were intersected with its empty grant set.)
     let approved = models::auto_model_ids(&state.db).await?;
+    // Reuse one catalog snapshot for candidates and fallback lookup. Loading the
+    // enabled catalog twice here added a redundant SQLite round trip to every
+    // Auto-routed turn.
+    let catalog = models::enabled_models(&state.db).await?;
     let candidates: Vec<models::Model> = if approved.is_empty() {
         // No approved list configured: Auto may route across every enabled
         // chat-capable model in the catalog.
-        models::enabled_models(&state.db)
-            .await?
-            .into_iter()
+        catalog
+            .iter()
             .filter(|m| m.supports_operation("chat"))
+            .cloned()
             .collect()
     } else {
         // Approved list configured: use those models (enabled + chat-capable),
         // resolved from the catalog WITHOUT a per-user-grant intersection.
-        let enabled = models::enabled_models(&state.db).await?;
         approved
             .iter()
-            .filter_map(|id| enabled.iter().find(|m| m.id == *id).cloned())
+            .filter_map(|id| catalog.iter().find(|m| m.id == *id).cloned())
             .filter(|m| m.supports_operation("chat"))
             .collect()
     };
-    // The full enabled catalog, used to resolve the admin-configured fallback
-    // model (which may not be in the approved Auto list).
-    let catalog = models::enabled_models(&state.db).await?;
     let ctx = crate::auto_router::AutoContext {
         has_images,
         effort: effort.map(str::to_string),
