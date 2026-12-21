@@ -1,7 +1,7 @@
 // Heavy Markdown renderer — split from Markdown.tsx so react-markdown,
 // remark-gfm/math, rehype-katex and KaTeX load lazily on first message render.
 // See Markdown.tsx for the why.
-import { memo, useMemo, useState, Suspense, lazy } from 'react'
+import { Children, isValidElement, memo, useMemo, useState, Suspense, lazy, type ReactElement, type ReactNode } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
@@ -24,6 +24,46 @@ const SyntaxBlock = lazy(() =>
 
 // Cap on characters before a code block is collapsed by default.
 const AUTO_COLLAPSE_CHARS = 6000
+const TABLE_COLLAPSE_ROWS = 8
+
+function countTableRows(node: ReactNode): number {
+  let count = 0
+  for (const child of Children.toArray(node)) {
+    if (!isValidElement(child)) continue
+    const element = child as ReactElement<{ children?: ReactNode }>
+    count += element.type === 'tr' ? 1 : countTableRows(element.props.children)
+  }
+  return count
+}
+
+function tableText(node: ReactNode): string {
+  return Children.toArray(node).map((child) => {
+    if (typeof child === 'string' || typeof child === 'number') return String(child)
+    if (!isValidElement(child)) return ''
+    return tableText((child as ReactElement<{ children?: ReactNode }>).props.children)
+  }).join(' ')
+}
+
+function MarkdownTable({ children, ...props }: { children?: ReactNode; [key: string]: unknown }) {
+  const [expanded, setExpanded] = useState(false)
+  const rows = Math.max(0, countTableRows(children) - 1)
+  const long = rows > TABLE_COLLAPSE_ROWS
+  const label = tableText(children).toLowerCase().includes('provider') ? 'providers found' : 'rows'
+  const table = <table {...props}>{children}</table>
+  return (
+    <div className="my-3 min-w-0 max-w-full">
+      <div className="mb-1 px-1 text-[10px] font-medium text-ink-400">{rows} {label}</div>
+      {long ? (
+        <details open={expanded} className="group rounded-lg border border-surface-3">
+            <summary onClick={(event) => { event.preventDefault(); setExpanded((value) => !value) }} className="cursor-pointer list-none rounded-lg bg-surface-2/70 px-3 py-2 text-[11px] font-medium text-ink-600 hover:bg-surface-2">
+            {expanded ? 'Hide table' : 'Show table'}
+          </summary>
+          {expanded && <div className="md-table-scroll mt-0" role="region" aria-label="Table (scroll horizontally)" tabIndex={0}>{table}</div>}
+        </details>
+      ) : <div className="md-table-scroll" role="region" aria-label="Table (scroll horizontally)" tabIndex={0}>{table}</div>}
+    </div>
+  )
+}
 
 function CodeBlock({
   className,
@@ -174,11 +214,7 @@ function MarkdownInner({ content }: { content: string }) {
       )
     },
     table({ children, node: _node, ...props }) {
-      return (
-        <div className="md-table-scroll" role="region" aria-label="Table (scroll horizontally)" tabIndex={0}>
-          <table {...props}>{children}</table>
-        </div>
-      )
+      return <MarkdownTable {...props}>{children}</MarkdownTable>
     },
     pre({ children }) {
       // `children` is react-markdown's <code> element; pull its className

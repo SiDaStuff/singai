@@ -109,7 +109,7 @@ export function WorkspacePanel({
     const parts: string[] = []
     if (hasTasks && plan) {
       const done = plan.tasks.filter((t) => t.status === 'completed').length
-      parts.push(`${done}/${plan.tasks.length} tasks`)
+      parts.push(done === plan.tasks.length ? `${done}/${plan.tasks.length} complete` : `${done}/${plan.tasks.length} tasks`)
     }
     if (hasArtifacts) parts.push(`${artifacts.length} file${artifacts.length === 1 ? '' : 's'}`)
     return parts.join(' · ')
@@ -130,7 +130,7 @@ export function WorkspacePanel({
 
   return (
     <section
-      className={`shrink-0 border-t border-surface-2 bg-surface-0/95 backdrop-blur-sm ${docked ? 'fixed right-2 top-2 bottom-2 z-40 overflow-auto rounded-xl border shadow-2xl' : ''}`}
+      className={`shrink-0 rounded-xl border border-surface-2 bg-surface-0/95 shadow-sm backdrop-blur-sm ${docked ? 'fixed right-2 top-2 bottom-2 z-40 overflow-auto rounded-xl border shadow-2xl' : 'mx-3 mb-2'}`}
       aria-label="Workspace"
       data-testid="workspace-panel"
       style={docked ? { resize: 'horizontal', minWidth: '18rem', maxWidth: 'min(80vw, 52rem)', width: 'min(28rem, 80vw)' } : undefined}

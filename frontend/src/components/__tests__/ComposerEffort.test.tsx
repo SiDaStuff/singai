@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, fireEvent } from '@testing-library/react'
 import { Composer } from '../Composer'
 
-// The model panel offers model selection, routing preference, and effort.
+// The model panel groups Auto/Fast/Strong beside concrete model choices.
 const models = [
   { id: 1, display_name: 'auto', full_id: 'auto', input_modalities: ['text'] as string[] },
 ]
@@ -34,13 +34,16 @@ function openPanel() {
 describe('Composer model panel (variant + effort + model)', () => {
   beforeEach(() => vi.clearAllMocks())
 
-  it('offers Auto, Fast, and Strong routing choices', () => {
+  it('offers Auto, Fast, and Strong as model choices, without a separate routing section', () => {
     renderComposer(() => {})
     openPanel()
     expect(screen.getByTestId('variant-auto')).toBeInTheDocument()
     expect(screen.getByTestId('variant-strong')).toBeInTheDocument()
     expect(screen.getByTestId('variant-fast')).toBeInTheDocument()
     expect(screen.getByTestId('model-select-toggle')).toHaveTextContent('Auto')
+    expect(screen.queryByText('Auto routing')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByTestId('variant-strong'))
+    expect(screen.getByTestId('model-select-toggle')).toHaveTextContent('Strong')
   })
 
   it('exposes the four effort modes inside the panel', async () => {

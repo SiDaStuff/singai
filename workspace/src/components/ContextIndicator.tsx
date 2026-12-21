@@ -35,7 +35,8 @@ export function ContextIndicator({ data }: { data: ContextIndicatorData | null }
       <button
         onClick={() => setOpen((o) => !o)}
         title={data.approximate ? 'Context usage (estimated)' : 'Context usage (last provider report)'}
-        className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${color} hover:bg-surface-2`}
+        aria-label={pct === null ? 'Context summarized' : `Context usage ${pct}%`}
+        className={`inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-medium ${color} hover:bg-surface-2`}
       >
         <Cpu size={12} />
         {pct === null ? 'context summarized' : `${pct}% context`}

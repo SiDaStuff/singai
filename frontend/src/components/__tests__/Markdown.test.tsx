@@ -1,5 +1,5 @@
 import { beforeAll, describe, it, expect } from 'vitest'
-import { render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { Markdown } from '../Markdown'
 import { MarkdownImpl as WorkspaceMarkdown } from '../../../../workspace/src/components/MarkdownImpl'
 import { ThemeProvider } from '../../lib/theme'
@@ -32,6 +32,15 @@ describe('Markdown', () => {
       expect(screen.getAllByRole('columnheader')).toHaveLength(2)
       expect(screen.getByText('Media').tagName).toBe('STRONG')
       expect(screen.getByRole('cell', { name: '123' })).toHaveStyle({ textAlign: 'right' })
+    })
+
+    it(`${label} summarizes and collapses long provider tables`, async () => {
+      const rows = Array.from({ length: 9 }, (_, index) => `| Provider ${index + 1} | free |`).join('\n')
+      render(<Renderer content={`| Provider | Limit |\n| --- | --- |\n${rows}`} />)
+      expect(await screen.findByText('9 providers found')).toBeInTheDocument()
+      expect(screen.queryByRole('table')).not.toBeInTheDocument()
+      fireEvent.click(screen.getByText('Show table'))
+      expect(await screen.findByRole('table')).toBeInTheDocument()
     })
   }
 

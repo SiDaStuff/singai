@@ -1,4 +1,4 @@
-import { ArrowUp, Camera, FileText, FolderOpen, Image, Mic, Paperclip, Plus, Square, X } from 'lucide-react'
+import { ArrowUp, Camera, CircleHelp, FileText, FolderOpen, Image, Mic, Paperclip, Plus, Square, X } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import type { LimitInfo, ModelInfo } from '../lib/api'
 import { useChatUi } from '../lib/chatUi'
@@ -613,7 +613,7 @@ export function Composer({
   }
 
   return (
-    <div className="shrink-0 bg-gradient-to-t from-surface-0 via-surface-0/95 to-surface-0/0 px-3 pb-[max(0.875rem,var(--safe-bottom))] pt-2 sm:px-6">
+    <div className="shrink-0 bg-gradient-to-t from-surface-0 via-surface-0/95 to-surface-0/0 px-3 pb-[max(0.875rem,var(--safe-bottom))] pt-3 sm:px-6">
       {draggingFiles && (
         <div role="status" className="pointer-events-none fixed inset-4 z-50 flex items-center justify-center rounded-2xl border-2 border-dashed border-brand-400 bg-surface-0/95 p-6 text-center font-medium text-brand-600">
           Drop files to attach to your message
@@ -768,7 +768,7 @@ export function Composer({
               </div>
             </div>
           )}
-          <div className="flex items-end justify-between gap-2 px-3 pb-2 pt-1">
+          <div className="flex items-center justify-between gap-2 px-3 pb-2 pt-1">
             <div className="flex min-w-0 flex-wrap items-center gap-2">
               <ModelSelect
                   models={models}
@@ -976,9 +976,11 @@ export function Composer({
             }}
           />
         </div>
-        <p className="mt-1 text-center text-[10px] text-ink-400" title="Sing AI can make mistakes. Check important information.">
-          AI can make mistakes · check important information
-        </p>
+        <div className="mt-0.5 flex justify-center">
+          <button type="button" aria-label="AI accuracy information" title="Sing AI can make mistakes. Check important information." className="inline-flex h-5 items-center gap-1 rounded-full px-2 text-[10px] text-ink-400 hover:bg-surface-2 hover:text-ink-600">
+            <CircleHelp size={11} /> AI accuracy
+          </button>
+        </div>
       </div>
     </div>
   )
@@ -1033,7 +1035,7 @@ function ModelSelect({
         data-testid="model-select-toggle"
       >
         <span className="truncate">
-          {isAuto ? 'Auto' : (current?.display_name ?? value)}
+          {isAuto ? ({ auto: 'Auto', fast: 'Fast', strong: 'Strong' }[autoVariant] ?? 'Auto') : (current?.display_name ?? value)}
         </span>
         <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
           <path d="m6 9 6 6 6-6" />
@@ -1050,14 +1052,6 @@ function ModelSelect({
             {/* Effort selector — moved from the inline pill into the model panel */}
             <div className="px-3 pb-1 pt-2 text-[10px] font-semibold uppercase tracking-wide text-ink-400">
               Effort
-            </div>
-            <div className="px-1.5">
-              <div className="px-1.5 pb-1 pt-1 text-[10px] font-semibold uppercase tracking-wide text-ink-400">Auto routing</div>
-              {[{ v: 'auto', label: 'Auto', hint: 'balanced' }, { v: 'fast', label: 'Fast', hint: 'speed first' }, { v: 'strong', label: 'Strong', hint: 'strength first' }].map((o) => (
-                <button key={o.v} type="button" onClick={() => onAutoVariant(o.v)} aria-pressed={autoVariant === o.v} data-testid={`variant-${o.v}`} className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors ${autoVariant === o.v ? 'bg-brand-600 text-white' : 'text-ink-700 hover:bg-surface-2'}`}>
-                  <span className="text-[13px] font-medium">{o.label}</span><span className={`ml-auto text-[11px] ${autoVariant === o.v ? 'text-white' : 'text-ink-400'}`}>{o.hint}</span>
-                </button>
-              ))}
             </div>
             <div className="px-1.5 pt-1">
               {efforts.map((o) => {
@@ -1091,19 +1085,11 @@ function ModelSelect({
               Model
             </div>
             <div className="max-h-48 overflow-y-auto px-1.5 pb-1.5">
-              <button
-                onClick={() => {
-                  onChange('auto')
-                  setOpen(false)
-                }}
-                className={`block w-full rounded-lg px-2.5 py-2 text-left text-[13px] hover:bg-surface-2 ${
-                  isAuto ? 'text-brand-600' : 'text-ink-700'
-                }`}
-                data-testid="model-auto"
-                aria-pressed={isAuto}
-              >
-                Auto (routed)
-              </button>
+              {[{ v: 'auto', label: 'Auto', hint: 'balanced' }, { v: 'fast', label: 'Fast', hint: 'speed first' }, { v: 'strong', label: 'Strong', hint: 'strength first' }].map((o) => (
+                <button key={o.v} type="button" onClick={() => { onChange('auto'); onAutoVariant(o.v); setOpen(false) }} className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[13px] hover:bg-surface-2 ${isAuto && autoVariant === o.v ? 'text-brand-600' : 'text-ink-700'}`} data-testid={`variant-${o.v}`} aria-pressed={isAuto && autoVariant === o.v}>
+                  <span className="font-medium">{o.label}</span><span className="ml-auto text-[11px] text-ink-400">{o.hint}</span>
+                </button>
+              ))}
               {models
                 .filter((m) => m.full_id !== 'auto')
                 .map((m) => (

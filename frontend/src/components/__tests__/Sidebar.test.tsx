@@ -15,7 +15,8 @@ const conversations = [
   { id: 2, title: 'Second chat', created_at: 2, updated_at: 2 },
 ]
 
-function renderSidebar(overrides: Partial<Parameters<typeof Sidebar>[0]> = {}) {
+function renderSidebar(overrides: Partial<Parameters<typeof Sidebar>[0]> = {}, sectionsOpen = true) {
+  window.localStorage.setItem('singai:sidebar-sections-open', String(sectionsOpen))
   return render(
     <ThemeProvider>
       <ToastProvider>
@@ -42,6 +43,12 @@ function renderSidebar(overrides: Partial<Parameters<typeof Sidebar>[0]> = {}) {
 beforeEach(() => vi.clearAllMocks())
 
 describe('Sidebar conversation mutations', () => {
+  it('starts with chat sections collapsed until the user opens them', () => {
+    renderSidebar({}, false)
+    expect(screen.getByRole('button', { name: /Recent chats/ })).toHaveAttribute('aria-expanded', 'false')
+    expect(document.querySelector('nav[aria-label="Conversations"]')).toHaveAttribute('hidden')
+  })
+
   it('separates archived rows and makes title search and activation keyboard accessible', async () => {
     const user = userEvent.setup()
     const onSelect = vi.fn()

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { Menu, AlertTriangle, Search, ChevronDown } from 'lucide-react'
+import { Menu, AlertTriangle, ChevronDown, MoreHorizontal, Eye, EyeOff } from 'lucide-react'
 import { metaApi, ApiError, inferChat, transcribeAudio, feedbackApi, postToolResult, type LimitInfo, type ModelInfo, type ToolActivity, type AttachmentInput } from '../lib/api'
 import { Composer, type PendingAttachment } from '../components/Composer'
 import { AskUserPanel } from '../components/AskUserPanel'
@@ -11,7 +11,7 @@ import { ImageLightbox } from '../components/ImageLightbox'
 import { SingAIMark } from '../components/SingAILogo'
 import { MessageListSkeleton } from '../components/ChatSkeleton'
 import { useAuth } from '../lib/auth'
-import { useChatUi, getChatUi } from '../lib/chatUi'
+import { useChatUi, getChatUi, setChatUi } from '../lib/chatUi'
 import { useToast } from '../lib/toast'
 import { useConfirm } from '../lib/confirm'
 import { errorMessage } from '../lib/mutation'
@@ -179,7 +179,6 @@ export function ChatPageLocal() {
       return null
     }
   })
-  const [completionNotice, setCompletionNotice] = useState<{ conversationId: string; message: string } | null>(null)
   const [historyRevision, setHistoryRevision] = useState(0)
   const [lastRevert, setLastRevert] = useState<{ conversationId: string; versionId: string } | null>(null)
   const [deletedConversations, setDeletedConversations] = useState<LocalConversation[]>([])
@@ -884,7 +883,6 @@ export function ChatPageLocal() {
     preparing.current = true
     setPreparingChat(true)
     setContinuityId(null)
-    setCompletionNotice(null)
     setPendingSubmission({ conversationId: activeRef.current ?? newChatId, text: content.trim() || attachments?.[0]?.name || 'your attachment' })
     setAttachmentEmbedding(hasEmbeddableAttachment(attachments))
     try {
@@ -1028,7 +1026,6 @@ export function ChatPageLocal() {
     // than once, correlated by a turn-scoped id. Declared early (before context
     // prep) so it can timestamp submit→context-prep too.
     const turnId = assistantId
-    const turnStartedAt = Date.now()
     const trace = devMode
       ? {
           submitMs: performance.now(),
@@ -1895,7 +1892,6 @@ export function ChatPageLocal() {
               })
               if (trace) trace.flushMs += performance.now() - t1
             }
-            let terminalSaved = false
             // Persist the terminal generation flags (pending:false + truncation)
             // AFTER the final content flush, so the LAST write for this row is the
             // finished turn — a refresh then reconciles it as FINISHED (or truncated
@@ -1920,7 +1916,6 @@ export function ChatPageLocal() {
                 },
                 trace: buildTrace(),
               })
-              terminalSaved = true
             } catch (error) {
               toast.error(`Could not save the completed response: ${errorMessage(error)}`)
             }
@@ -1931,10 +1926,6 @@ export function ChatPageLocal() {
             })
             await refreshList()
             void metaApi.limits().then(setLimits).catch(() => undefined)
-            if (terminalSaved && !interruptedReason && activeRef.current === convId && activityOwnerRef.current === assistantId && !turnConvRef.current) {
-              const updatedFiles = (await docStore.listConversationDocuments(accountId, convId)).filter((doc) => doc.updatedAt >= turnStartedAt)
-              if (activeRef.current === convId && activityOwnerRef.current === assistantId && !preparing.current && !turnConvRef.current && (deliveredText.trim() || updatedFiles.length)) setCompletionNotice({ conversationId: convId, message: updatedFiles.length ? `Response ready · ${updatedFiles.length} file${updatedFiles.length === 1 ? '' : 's'} updated` : 'Response ready' })
-            }
             // (Streamlined UI: the "Saving response" stage was removed — nothing to
             // settle; persistence is silent.)
             // An execution can make progress and still stop with actionable work.
@@ -2510,11 +2501,6 @@ export function ChatPageLocal() {
     [accountId, activeId, model, toast],
   )
 
-  useEffect(() => {
-    if (!completionNotice) return
-    const timer = window.setTimeout(() => setCompletionNotice(null), 4000)
-    return () => window.clearTimeout(timer)
-  }, [completionNotice])
 
   const showEmpty = activeId === null
   const activePendingQuestion = [...messages].reverse().find((message) => message.pendingQuestion)?.pendingQuestion
@@ -2541,6 +2527,7 @@ export function ChatPageLocal() {
 
   return (
     <div className={`flex h-full overflow-hidden ${chatUi.darkCodeBlocks ? 'md-code-dark' : ''} ${chatUi.reduceMotion ? 'md-reduce-motion' : ''}`}>
+      <div className={chatUi.focusMode ? 'hidden' : 'contents'}>
       <Sidebar
         open={sidebarOpen}
         onClose={() => setSidebarOpen(false)}
@@ -2561,6 +2548,7 @@ export function ChatPageLocal() {
         onOpenSettings={() => setShowSettings(true)}
         loading={loadingConversations}
       />
+      </div>
 
       <main className="flex h-full min-w-0 flex-1 flex-col bg-surface-0">
         <header className="sticky top-0 z-20 flex min-h-14 shrink-0 items-center gap-2 border-b border-surface-2 bg-surface-0/90 px-3 py-2 pt-[max(var(--safe-top),0.5rem)] backdrop-blur-md sm:px-4">
@@ -2572,12 +2560,17 @@ export function ChatPageLocal() {
               <div className="hidden text-[10px] text-ink-400 sm:block">{user?.role === 'guest' ? assistantSetup.name : 'Sing AI'}</div>
             </div>
           </div>
-          <button type="button" aria-label={`Choose model: ${models.find((item) => item.full_id === model)?.display_name ?? (model ? model : 'Auto')}`} title="Choose model and effort" onClick={() => window.dispatchEvent(new CustomEvent('sing:open-model-selector'))} className="inline-flex h-9 max-w-[42vw] shrink items-center gap-1.5 rounded-lg border border-surface-3 bg-surface-1 px-2.5 text-xs font-medium text-ink-700 transition-colors hover:bg-surface-2 hover:text-ink-900">
-            <span className="truncate">{models.find((item) => item.full_id === model)?.display_name ?? (model ? model : 'Auto')} · {headerEffort[0].toUpperCase() + headerEffort.slice(1)}</span><ChevronDown size={13} className="shrink-0 text-ink-400" />
+          <button type="button" aria-label={`Choose model and effort: ${models.find((item) => item.full_id === model)?.display_name ?? (model ? model : 'Auto')} / ${headerEffort}`} title="Choose model and effort" onClick={() => window.dispatchEvent(new CustomEvent('sing:open-model-selector'))} className="inline-flex h-9 max-w-[42vw] shrink items-center gap-1.5 rounded-lg border border-surface-3 bg-surface-1 px-2.5 text-xs font-medium text-ink-700 transition-colors hover:bg-surface-2 hover:text-ink-900">
+            <span className="truncate">{models.find((item) => item.full_id === model)?.display_name ?? (model ? model : 'Auto')} / {headerEffort[0].toUpperCase() + headerEffort.slice(1)}</span><ChevronDown size={13} className="shrink-0 text-ink-400" />
           </button>
-          <button type="button" aria-label="Search chats and actions" title="Search chats and actions · Ctrl K" onClick={() => setCommandPaletteOpen(true)} className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-ink-500 transition-colors hover:bg-surface-2 hover:text-ink-800"><Search size={16} /></button>
-          <div className="hidden sm:block"><ContextIndicator data={contextInfo} /></div>
-          <span role="status" aria-live="polite" className={`hidden items-center gap-1.5 text-[11px] sm:inline-flex ${streaming && streamingConv === activeId ? 'text-brand-600' : 'text-ink-400'}`}><span aria-hidden="true" className={`h-1.5 w-1.5 rounded-full ${streaming && streamingConv === activeId ? 'animate-pulse bg-brand-500' : 'bg-emerald-500'}`} />{streaming && streamingConv === activeId ? 'Replying' : 'Ready'}</span>
+          <details className="relative shrink-0">
+            <summary aria-label="Chat controls" title="Chat controls" className="flex h-9 w-9 cursor-pointer list-none items-center justify-center rounded-lg text-ink-500 hover:bg-surface-2 hover:text-ink-800"><MoreHorizontal size={18} /></summary>
+            <div className="absolute right-0 top-full z-30 mt-1.5 w-56 rounded-xl border border-surface-3 bg-surface-0 p-1.5 shadow-xl">
+              <div className="flex items-center justify-between rounded-lg px-2.5 py-2 text-xs text-ink-600"><span>Context</span><ContextIndicator data={contextInfo} /></div>
+              <div role="status" aria-live="polite" title={streaming && streamingConv === activeId ? 'Sing AI is responding' : 'Sing AI is ready'} className="flex items-center gap-2 rounded-lg px-2.5 py-2 text-xs text-ink-600"><span aria-hidden="true" className={`h-2 w-2 rounded-full ${streaming && streamingConv === activeId ? 'animate-pulse bg-brand-500' : 'bg-emerald-500'}`} />{streaming && streamingConv === activeId ? 'Replying' : 'Ready'}</div>
+              <button type="button" onClick={(event) => { setChatUi({ focusMode: !chatUi.focusMode }); event.currentTarget.closest('details')?.removeAttribute('open') }} className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-ink-700 hover:bg-surface-2">{chatUi.focusMode ? <EyeOff size={14} /> : <Eye size={14} />}{chatUi.focusMode ? 'Exit focus mode' : 'Focus mode'}</button>
+            </div>
+          </details>
         </header>
 
         <VerificationBanner />
@@ -2624,7 +2617,7 @@ export function ChatPageLocal() {
                 Start a conversation below.
               </div>
             ) : (
-              <div ref={scroll.contentRef} className={`mx-auto flex max-w-3xl flex-col ${chatUi.compactMode ? 'gap-3' : 'gap-6'} px-4 py-6`}>
+              <div ref={scroll.contentRef} className={`mx-auto flex w-full ${chatUi.focusMode ? 'max-w-5xl' : 'max-w-3xl'} flex-col ${chatUi.compactMode ? 'gap-3' : 'gap-6'} px-4 py-6`}>
                 {firstVisible > 0 && (
                   <button onClick={showEarlier} className="self-center rounded-lg border border-surface-3 px-3 py-2 text-sm text-ink-700 hover:bg-surface-2">
                     Show earlier messages ({firstVisible})
@@ -2699,12 +2692,6 @@ export function ChatPageLocal() {
             </button>
           )}
         </div>
-
-        {completionNotice && completionNotice.conversationId === activeId && (
-          <div role="status" aria-live="polite" className="mx-auto w-full max-w-3xl px-4 py-1.5 text-xs text-ink-500" data-testid="response-ready">
-            <span aria-hidden="true" className="mr-1 text-emerald-600">✓</span>{completionNotice.message}
-          </div>
-        )}
 
         {lastDeleted && deletedConversations.some((conversation) => conversation.id === lastDeleted) && (
           <div role="status" className="mx-auto flex w-full max-w-3xl items-center justify-between px-4 py-2 text-xs text-ink-700">
@@ -2815,7 +2802,7 @@ export function ChatPageLocal() {
 
         {/* Workspace sits directly above the input so files and tasks stay
             within reach without taking space below the composer. */}
-        <WorkspacePanel
+        {!chatUi.focusMode && <WorkspacePanel
           plan={taskPlan}
           onCancelPlan={(id) => void handleCancelPlan(id)}
           onClearPlan={(id) => void handleClearPlan(id)}
@@ -2829,7 +2816,7 @@ export function ChatPageLocal() {
           onSaveEditing={() => void saveEditedDoc()}
           onCancelEditing={() => setEditingDoc(null)}
           defaultTab={taskPlan ? 'tasks' : 'artifacts'}
-        />
+        />}
 
         <Composer
           key={draftId}

@@ -107,7 +107,7 @@ export function Sidebar({
     try { return window.localStorage.getItem('singai:sidebar-collapsed') === 'true' } catch { return false }
   })
   const [sectionsOpen, setSectionsOpen] = useState(() => {
-    try { return window.localStorage.getItem('singai:sidebar-sections-open') !== 'false' } catch { return true }
+    try { return window.localStorage.getItem('singai:sidebar-sections-open') === 'true' } catch { return false }
   })
   const [actionsId, setActionsId] = useState<number | string | null>(null)
   const [showAllChats, setShowAllChats] = useState(false)
@@ -337,7 +337,7 @@ export function Sidebar({
               {!term && !archiveView && c.projectName && filtered[index - 1]?.projectName !== c.projectName && <div className="flex items-center gap-1.5 px-2.5 pb-1 pt-2 text-[10px] font-semibold uppercase tracking-[0.08em] text-ink-400"><FolderTree size={11} />{c.projectName}</div>}
               {!term && !archiveView && !c.projectName && filtered[index - 1]?.projectName && <div className="px-2.5 pb-1 pt-2 text-[10px] font-semibold uppercase tracking-[0.08em] text-ink-400">Other chats</div>}
               <div
-                className={`conversation-row group flex flex-wrap items-center gap-2 rounded-lg px-2.5 py-2 text-sm lg:flex-nowrap ${
+                className={`conversation-row group flex flex-wrap items-center gap-2 rounded-lg px-2.5 py-1 text-[13px] lg:flex-nowrap ${
               c.pinned ? 'text-ink-700' : ''
                 } ${c.id === activeId ? 'bg-brand-500/10 text-ink-900' : 'text-ink-700 hover:bg-surface-2/60'}`}
               >
@@ -371,7 +371,7 @@ export function Sidebar({
                   )}
                 </div>
                 <div className="relative shrink-0">
-                  <button type="button" aria-label={`Actions for ${c.title}`} aria-haspopup="menu" aria-expanded={actionsId === c.id} onClick={(event) => { event.stopPropagation(); setActionsId(actionsId === c.id ? null : c.id) }} className="relative z-[1] inline-flex h-10 w-10 items-center justify-center rounded-md text-ink-400 hover:bg-surface-3 hover:text-ink-800 focus-visible:bg-surface-3 lg:h-8 lg:w-8"><MoreHorizontal size={16} /></button>
+                  <button type="button" aria-label={`Actions for ${c.title}`} aria-haspopup="menu" aria-expanded={actionsId === c.id} onClick={(event) => { event.stopPropagation(); setActionsId(actionsId === c.id ? null : c.id) }} className="relative z-[1] inline-flex h-8 w-8 items-center justify-center rounded-md text-ink-400 hover:bg-surface-3 hover:text-ink-800 focus-visible:bg-surface-3"><MoreHorizontal size={16} /></button>
                   {actionsId === c.id && <><button type="button" aria-label="Close conversation actions" className="fixed inset-0 z-10 cursor-default" onClick={() => setActionsId(null)} /><div role="menu" aria-label={`Actions for ${c.title}`} className="absolute right-0 top-full z-20 mt-1 w-44 overflow-hidden rounded-xl border border-surface-3 bg-surface-0 p-1 shadow-xl">
                     {onPin && <button role="menuitem" type="button" onClick={() => { setActionsId(null); void mutate(() => onPin(c.id, !c.pinned)) }} className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-ink-700 hover:bg-surface-2">{c.pinned ? <PinOff size={14} /> : <Pin size={14} />}{c.pinned ? 'Unpin chat' : 'Pin chat'}</button>}
                     {onArchive && <button role="menuitem" type="button" onClick={() => { setActionsId(null); void mutate(() => onArchive(c.id, !c.archived)) }} className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-ink-700 hover:bg-surface-2">{c.archived ? <ArchiveRestore size={14} /> : <Archive size={14} />}{c.archived ? 'Unarchive chat' : 'Archive chat'}</button>}
