@@ -81,7 +81,7 @@ describe('ActivityTimeline (inline narrative)', () => {
     renderTimeline(running)
     expect(screen.getByText('Searching the web for "rust"')).toBeInTheDocument()
     expect(screen.getByText('Calculator')).toBeInTheDocument()
-    expect(screen.getByText('Thinking')).toBeInTheDocument()
+    expect(screen.getAllByText('Thinking').length).toBeGreaterThan(0)
     expect(screen.queryByRole('button', { name: /Executing tools/ })).not.toBeInTheDocument()
     expect(screen.getAllByTestId('activity-active').length).toBeGreaterThan(0)
   })
@@ -206,7 +206,7 @@ describe('ActivityTimeline thinking row', () => {
 
   it('shows what the model is thinking about instead of a bare "Thinking"', () => {
     renderTimeline(thinkingGroups)
-    expect(screen.getByText('Thinking')).toBeInTheDocument()
+    expect(screen.getByTestId('thinking-row')).toHaveTextContent('Thinking')
     expect(screen.getByTestId('thinking-topic')).toHaveTextContent(
       'I should check the weather before answering',
     )
@@ -363,12 +363,12 @@ describe('TurnTimeline (interleaved transcript)', () => {
       </ThemeProvider>,
     )
     expect(screen.getByTestId('working-row')).toBeInTheDocument()
-    expect(screen.getByText('Waiting for the model')).toBeInTheDocument()
+    expect(screen.getByTestId('working-row')).toHaveTextContent('Thinking')
   })
 
   it('shows measured setup, thinking, and tool work in the turn overview', () => {
     const timed: TurnSegment[] = [
-      { kind: 'activity', id: 'context-prep', label: 'Conversation context ready', status: 'completed', startedAt: 1000, endedAt: 2500 },
+      { kind: 'activity', id: 'context-prep', label: 'Conversation context ready', detail: 'Task plan and 2 local documents loaded', status: 'completed', startedAt: 1000, endedAt: 2500 },
       { kind: 'thinking', id: 'thinking-1', text: 'hidden', status: 'completed', startedAt: 2500, endedAt: 4500 },
       { kind: 'activity', id: 'tool-1', label: 'Creating src/App.tsx', status: 'completed', startedAt: 4500, endedAt: 7500 },
     ]
@@ -377,6 +377,7 @@ describe('TurnTimeline (interleaved transcript)', () => {
     expect(screen.getByTestId('turn-timing')).toHaveTextContent('Working 3s')
     expect(screen.getByTestId('turn-timing')).toHaveTextContent('Setup 2s')
     expect(screen.getByText('Creating src/App.tsx')).toBeInTheDocument()
+    expect(screen.getByTestId('context-activity-background')).toHaveTextContent(/Conversation context ready.*Task plan and 2 local documents loaded/)
   })
 
   it('does not show "Working…" once the turn has finished', () => {

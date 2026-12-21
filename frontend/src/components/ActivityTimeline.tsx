@@ -304,7 +304,7 @@ export function ThinkingLine({ activity, autoOpen }: { activity: Activity; autoO
  * silence and its timer ticks, so the UI proves it is alive without fabricating
  * progress.
  */
-export function WorkingLine({ since, label = 'Waiting for the model' }: { since?: number; label?: string }) {
+export function WorkingLine({ since, label = 'Thinking' }: { since?: number; label?: string }) {
   const [start] = useState(() => since ?? Date.now())
   const [, setClock] = useState(0)
   useEffect(() => {
@@ -428,6 +428,7 @@ export function TurnTimeline({
       <TurnTiming segments={segments} />
       {displaySegments.map((s, i) => {
         if (s.kind === 'work_summary') return ui.focusMode ? null : <ul key={s.id} className="my-1"><WorkSummary activities={s.activities} steps={s.steps}/></ul>
+        if (s.kind === 'activity' && /conversation context/i.test(s.label)) return <ul key={s.id} className="my-1"><li className="rounded-md bg-surface-2/50 px-2 py-1 text-[10px] leading-relaxed text-ink-400" data-testid="context-activity-background"><span className="font-medium text-ink-500">{s.label}</span>{s.detail ? <span className="ml-1.5">· {s.detail}</span> : null}</li></ul>
         if (s.kind === 'text') {
           return (
             <div
