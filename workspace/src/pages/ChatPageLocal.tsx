@@ -32,6 +32,7 @@ import { useToast } from '../lib/toast'
 import { useConfirm } from '../lib/confirm'
 import { errorMessage } from '../lib/mutation'
 import { useSmartScroll } from '../lib/useSmartScroll'
+import { useScreenWakeLock } from '../lib/useScreenWakeLock'
 import * as convStore from '../lib/storage/conversations'
 import * as msgStore from '../lib/storage/messages'
 import * as attStore from '../lib/storage/attachments'
@@ -201,9 +202,6 @@ export function ChatPageLocal() {
       return null
     }
   })
-  const [lastVisitedId, setLastVisitedId] = useState<string | null>(() => {
-    try { return localStorage.getItem(`singai:lastvisited:${accountId}`) || localStorage.getItem(`singai:localactive:${accountId}`) } catch { return null }
-  })
   const [completionNotice, setCompletionNotice] = useState<{ conversationId: string; message: string } | null>(null)
   const [historyRevision, setHistoryRevision] = useState(0)
   const [lastRevert, setLastRevert] = useState<{ conversationId: string; versionId: string } | null>(null)
@@ -231,6 +229,7 @@ export function ChatPageLocal() {
   const [preparingChat, setPreparingChat] = useState(false)
   const [pendingSubmission, setPendingSubmission] = useState<{ conversationId: string; text: string } | null>(null)
   const [streaming, setStreaming] = useState(false)
+  useScreenWakeLock(streaming)
   /** The conversation that owns the in-flight turn. Lets the composer show the
    *  correct state per chat: switching to another chat must not leave its input
    *  stuck in the generating state. */
@@ -553,7 +552,6 @@ export function ChatPageLocal() {
       else {
         localStorage.setItem(key, activeId)
         localStorage.setItem(`singai:lastvisited:${accountId}`, activeId)
-        setLastVisitedId(activeId)
       }
     } catch {}
     if (activeId === null) {
@@ -986,7 +984,6 @@ export function ChatPageLocal() {
       localStorage.removeItem(`singai:lastvisited:${accountId}`)
       localStorage.removeItem(`singai:lastseen:${accountId}`)
       localStorage.removeItem(`singai:lastnudge:${accountId}`)
-      setLastVisitedId(null)
     } catch {
       /* storage unavailable */
     }
@@ -2866,8 +2863,6 @@ export function ChatPageLocal() {
             {showEmpty ? (
               <LocalEmptyState
                 displayName={user?.username ?? (user?.email ? user.email.split('@')[0] : '')}
-                resumeConversation={conversations.find((conversation) => conversation.id === lastVisitedId && !conversation.archived)}
-                onResume={(id) => setActiveId(id)}
                 useCase={useCase}
                 projectName={activeProject?.name}
                 onExample={(prompt) => setDraftPrompt(prompt)}
@@ -3239,15 +3234,13 @@ function blankAssistant(id: string, convId: string): ViewMessage {
 }
 
 interface LocalEmptyStateProps {
-  resumeConversation?: LocalConversation
-  onResume: (id: string) => void
   useCase: string
   projectName?: string
   displayName: string
   onExample: (prompt: string) => void
 }
 
-function LocalEmptyState({ displayName, onExample, useCase, projectName, resumeConversation, onResume }: LocalEmptyStateProps) {
+function LocalEmptyState({ displayName, onExample, useCase, projectName }: LocalEmptyStateProps) {
   const firstName = displayName?.trim() || ''
   const examples = suggestedPrompts(useCase, projectName)
   return (
@@ -3257,11 +3250,6 @@ function LocalEmptyState({ displayName, onExample, useCase, projectName, resumeC
       </div>
       <h1 className="max-w-full text-2xl font-semibold tracking-tight text-ink-900 [overflow-wrap:anywhere] sm:text-3xl">Welcome{firstName ? `, ${firstName}` : ''}</h1>
       <p className="mt-2 max-w-md text-[0.95rem] text-ink-500">What would you like to work on?</p>
-      {resumeConversation && (
-        <button type="button" onClick={() => onResume(resumeConversation.id)} className="mt-5 max-w-full truncate rounded-xl border border-brand-500/30 bg-brand-500/5 px-4 py-2.5 text-sm text-ink-800" aria-label={`Resume conversation: ${resumeConversation.title}`}>
-          Resume: {resumeConversation.title}
-        </button>
-      )}
       <div className="mt-7 grid w-full max-w-xl grid-cols-1 gap-2.5 sm:grid-cols-2">
         {examples.map((example) => (
           <button

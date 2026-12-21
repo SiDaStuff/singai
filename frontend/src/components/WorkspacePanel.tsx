@@ -91,7 +91,8 @@ export function WorkspacePanel({
   const visible = hasTasks || hasArtifacts
   const ui = useChatUi()
   const preference = `${ui.focusMode}:${ui.compactWorkspace}`
-  const defaultExpanded = !ui.focusMode && !ui.compactWorkspace && (typeof window === 'undefined' || window.innerWidth >= 640)
+  const allTasksComplete = Boolean(plan && plan.tasks.length > 0 && plan.tasks.every((task) => task.status === 'completed'))
+  const defaultExpanded = !ui.focusMode && !ui.compactWorkspace && !allTasksComplete && (typeof window === 'undefined' || window.innerWidth >= 640)
   const [expansion, setExpansion] = useState({ preference, open: defaultExpanded })
   const expanded = expansion.preference === preference ? expansion.open : defaultExpanded
   const [tab, setTab] = useState<WorkspaceTab>(
@@ -157,7 +158,7 @@ export function WorkspacePanel({
           {docked && <button type="button" onClick={() => setDocked(false)} aria-label="Close workspace side panel" title="Close side panel" className="rounded-md p-1.5 text-ink-400 hover:bg-surface-2 hover:text-ink-700"><X size={14} /></button>}
         </div>
 
-        {plan && plan.tasks.length > 0 && (
+        {plan && plan.tasks.length > 0 && !allTasksComplete && (
           <div className="mt-1 px-1" data-testid="workspace-progress">
             <div className="flex items-center justify-between gap-3 text-xs text-ink-500">
               <span>{completed} of {plan.tasks.length} complete</span>

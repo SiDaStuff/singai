@@ -253,7 +253,7 @@ body {
 }
 .md-table-scroll table {
   border-collapse: collapse;
-  width: max-content;
+  width: fit-content;
   min-width: 100%;
   margin: 0;
   table-layout: auto;
@@ -290,7 +290,12 @@ body {
   background: var(--color-surface-2);
   font-weight: 600;
   white-space: nowrap;
+  position: sticky;
+  top: 0;
+  z-index: 1;
 }
+.md-table-scroll tbody tr:nth-child(even) { background: color-mix(in srgb, var(--color-surface-2) 32%, transparent); }
+.md-table-scroll tbody tr:hover { background: color-mix(in srgb, var(--color-brand-500) 7%, transparent); }
 .md img,
 .md video {
   max-width: 100%;

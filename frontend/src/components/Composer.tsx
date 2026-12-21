@@ -226,8 +226,7 @@ export function Composer({
     setLocalThinkingLevel(level)
     onThinkingLevelChange?.(level)
   }
-  // Routing is automatic; effort and model remain explicit choices.
-  const autoVariant = 'auto'
+  const [autoVariant, setAutoVariant] = useState('auto')
   const [attachments, setAttachments] = useState<PendingAttachment[]>([])
   const [fileErr, setFileErr] = useState<string | null>(null)
   const fileRef = useRef<HTMLInputElement>(null)
@@ -779,6 +778,8 @@ export function Composer({
 
                   thinkingLevel={currentThinkingLevel}
                   onThinkingLevel={updateThinkingLevel}
+                  autoVariant={autoVariant}
+                  onAutoVariant={setAutoVariant}
                 />
               {!streaming && (
                 <div ref={addMenuRef} className="relative" onKeyDown={(event) => {
@@ -975,8 +976,8 @@ export function Composer({
             }}
           />
         </div>
-        <p className="mt-2 text-center text-[11px] text-ink-400">
-          Sing AI can make mistakes. Check important information.
+        <p className="mt-1 text-center text-[10px] text-ink-400" title="Sing AI can make mistakes. Check important information.">
+          AI can make mistakes · check important information
         </p>
       </div>
     </div>
@@ -990,6 +991,8 @@ function ModelSelect({
   disabled,
   thinkingLevel,
   onThinkingLevel,
+  autoVariant,
+  onAutoVariant,
 }: {
   models: ModelInfo[]
   value: string
@@ -997,6 +1000,8 @@ function ModelSelect({
   disabled?: boolean
   thinkingLevel: string
   onThinkingLevel: (v: string) => void
+  autoVariant: string
+  onAutoVariant: (v: string) => void
 }) {
   const [open, setOpen] = useState(false)
   useEffect(() => {
@@ -1047,6 +1052,14 @@ function ModelSelect({
               Effort
             </div>
             <div className="px-1.5">
+              <div className="px-1.5 pb-1 pt-1 text-[10px] font-semibold uppercase tracking-wide text-ink-400">Auto routing</div>
+              {[{ v: 'auto', label: 'Auto', hint: 'balanced' }, { v: 'fast', label: 'Fast', hint: 'speed first' }, { v: 'strong', label: 'Strong', hint: 'strength first' }].map((o) => (
+                <button key={o.v} type="button" onClick={() => onAutoVariant(o.v)} aria-pressed={autoVariant === o.v} data-testid={`variant-${o.v}`} className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors ${autoVariant === o.v ? 'bg-brand-600 text-white' : 'text-ink-700 hover:bg-surface-2'}`}>
+                  <span className="text-[13px] font-medium">{o.label}</span><span className={`ml-auto text-[11px] ${autoVariant === o.v ? 'text-white' : 'text-ink-400'}`}>{o.hint}</span>
+                </button>
+              ))}
+            </div>
+            <div className="px-1.5 pt-1">
               {efforts.map((o) => {
                 const active = thinkingLevel === o.v
                 return (
@@ -1073,7 +1086,7 @@ function ModelSelect({
               })}
             </div>
 
-            {/* Concrete model list (below the variant + effort controls) */}
+            {/* Concrete model list */}
             <div className="border-t border-surface-2 px-3 pb-1 pt-2 text-[10px] font-semibold uppercase tracking-wide text-ink-400">
               Model
             </div>

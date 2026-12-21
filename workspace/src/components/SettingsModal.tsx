@@ -319,6 +319,16 @@ export function SettingsModal({
                 </div>
 
                 <div>
+                  <h4 className="mb-2 text-sm font-semibold text-ink-800">Accent color</h4>
+                  <div className="flex gap-3">
+                    {ACCENT_COLORS.map((color) => <button key={color.value} type="button" aria-label={color.name + ' accent'} aria-pressed={assistantSetup.accentColor === color.value} onClick={() => updateAssistantSetup({ accentColor: color.value })}
+                      className={'flex h-10 w-10 items-center justify-center rounded-full border-2 ' + (assistantSetup.accentColor === color.value ? 'border-ink-900' : 'border-transparent')} style={{ backgroundColor: color.value }}>
+                      {assistantSetup.accentColor === color.value && <Check size={18} className="text-white" />}
+                    </button>)}
+                  </div>
+                </div>
+
+                <div>
                   <h4 className="mb-1 text-sm font-semibold text-ink-800">Messages</h4>
                   <div className="divide-y divide-surface-2">
                     <ToggleRow testId="set-larger-text" label="Larger text" hint="Increase message and reply font size." checked={chatUi.largerText} onChange={(v) => setUi({ largerText: v })} />
@@ -367,15 +377,6 @@ export function SettingsModal({
                     <input aria-label="Assistant name" value={assistantSetup.name} maxLength={40} onChange={(event) => { setAssistantSetup((current) => ({ ...current, name: event.target.value })); setAssistantSetupSaved(false) }} onBlur={() => updateAssistantSetup({ name: assistantSetup.name })}
                       className="w-full rounded-xl border border-surface-3 bg-surface-0 px-3.5 py-2.5 text-sm text-ink-900 outline-none focus:border-brand-500" />
                   </label>
-                  <fieldset>
-                    <legend className="mb-2 text-sm font-medium text-ink-700">Accent color</legend>
-                    <div className="flex gap-3">
-                      {ACCENT_COLORS.map((color) => <button key={color.value} type="button" aria-label={color.name + ' accent'} aria-pressed={assistantSetup.accentColor === color.value} onClick={() => updateAssistantSetup({ accentColor: color.value })}
-                        className={'flex h-10 w-10 items-center justify-center rounded-full border-2 ' + (assistantSetup.accentColor === color.value ? 'border-ink-900' : 'border-transparent')} style={{ backgroundColor: color.value }}>
-                        {assistantSetup.accentColor === color.value && <Check size={18} className="text-white" />}
-                      </button>)}
-                    </div>
-                  </fieldset>
                   <fieldset>
                     <legend className="mb-2 text-sm font-medium text-ink-700">What will you use it for?</legend>
                     <div className="flex flex-wrap gap-2">

@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, fireEvent } from '@testing-library/react'
 import { Composer } from '../Composer'
 
-// The model panel offers model selection and effort. Routing stays automatic.
+// The model panel offers model selection, routing preference, and effort.
 const models = [
   { id: 1, display_name: 'auto', full_id: 'auto', input_modalities: ['text'] as string[] },
 ]
@@ -34,15 +34,13 @@ function openPanel() {
 describe('Composer model panel (variant + effort + model)', () => {
   beforeEach(() => vi.clearAllMocks())
 
-  it('offers one Auto choice without routing variants', () => {
-    localStorage.setItem('singai:autovariant', 'strong')
+  it('offers Auto, Fast, and Strong routing choices', () => {
     renderComposer(() => {})
     openPanel()
-    expect(screen.queryByTestId('variant-auto')).not.toBeInTheDocument()
-    expect(screen.queryByTestId('variant-strong')).not.toBeInTheDocument()
-    expect(screen.queryByTestId('variant-fast')).not.toBeInTheDocument()
+    expect(screen.getByTestId('variant-auto')).toBeInTheDocument()
+    expect(screen.getByTestId('variant-strong')).toBeInTheDocument()
+    expect(screen.getByTestId('variant-fast')).toBeInTheDocument()
     expect(screen.getByTestId('model-select-toggle')).toHaveTextContent('Auto')
-    localStorage.removeItem('singai:autovariant')
   })
 
   it('exposes the four effort modes inside the panel', async () => {
@@ -66,17 +64,17 @@ describe('Composer model panel (variant + effort + model)', () => {
     const onSend = vi.fn()
     renderComposer(onSend)
 
-    // The coordinator routes automatically; effort remains a user choice.
     openPanel()
     fireEvent.click(screen.getByTestId('effort-high'))
+    fireEvent.click(screen.getByTestId('variant-fast'))
     // Close the panel before sending.
     fireEvent.click(screen.getByTestId('model-select-toggle'))
     await typeAndSubmit('analyse this deeply')
-    expect(onSend).toHaveBeenLastCalledWith('analyse this deeply', 'high', 'auto', undefined)
+    expect(onSend).toHaveBeenLastCalledWith('analyse this deeply', 'high', 'fast', undefined)
   })
 
-  it('ignores a saved legacy variant when sending', async () => {
-    localStorage.setItem('singai:autovariant', 'fast')
+  it('uses Auto by default instead of a stale saved preference', async () => {
+    localStorage.setItem('singai:autovariant', 'strong')
     const onSend = vi.fn()
     renderComposer(onSend)
     await typeAndSubmit('hello')

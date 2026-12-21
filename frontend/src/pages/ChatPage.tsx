@@ -20,6 +20,7 @@ import { useChatUi } from '../lib/chatUi'
 import { useToast } from '../lib/toast'
 import { errorMessage } from '../lib/mutation'
 import { useSmartScroll } from '../lib/useSmartScroll'
+import { useScreenWakeLock } from '../lib/useScreenWakeLock'
 import { VerificationBanner } from '../components/VerificationBanner'
 
 interface LocalMessage extends Message {
@@ -60,6 +61,7 @@ export function ChatPage() {
   const [model, setModel] = useState('')
   const [headerEffort, setHeaderEffort] = useState('low')
   const [streaming, setStreaming] = useState(false)
+  useScreenWakeLock(streaming)
   /** The last image the user attached in this active conversation (browser
    *  session memory only — cleared when switching conversations or closing the
    *  tab). Lets them re-use it for a follow-up edit without re-uploading. */

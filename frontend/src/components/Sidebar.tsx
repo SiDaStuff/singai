@@ -110,6 +110,7 @@ export function Sidebar({
     try { return window.localStorage.getItem('singai:sidebar-sections-open') !== 'false' } catch { return true }
   })
   const [actionsId, setActionsId] = useState<number | string | null>(null)
+  const [showAllChats, setShowAllChats] = useState(false)
   const setSidebarCollapsed = (value: boolean) => {
     setCollapsed(value)
     try { window.localStorage.setItem('singai:sidebar-collapsed', String(value)) } catch { /* storage unavailable */ }
@@ -177,6 +178,7 @@ export function Sidebar({
         : !!conversation.archived === archiveView)
       .sort((first, second) => Number(!!second.pinned) - Number(!!first.pinned))
   }, [conversations, term, matchingChats, archiveView])
+  const visibleChats = term || archiveView || showAllChats ? filtered : filtered.slice(0, 8)
 
   const mutate = async (action: () => void) => {
     try {
@@ -275,8 +277,6 @@ export function Sidebar({
             <Plus size={16} />
             <span className={collapsed ? 'lg:hidden' : ''}>New chat</span>
           </button>
-          <button type="button" onClick={() => { window.dispatchEvent(new CustomEvent('sing:open-command-palette')); if (open) onClose() }} title="Search chats · Ctrl K" aria-label="Search chats" className={`flex h-10 w-full items-center justify-center gap-2 rounded-lg px-3 text-sm text-ink-600 transition-colors hover:bg-surface-2 hover:text-ink-900 ${collapsed ? 'lg:px-0' : ''}`}><Search size={16} /><span className={`flex-1 text-left ${collapsed ? 'lg:hidden' : ''}`}>Search chats</span><kbd className={`text-[10px] text-ink-400 ${collapsed ? 'lg:hidden' : ''}`}>{navigator.platform.includes('Mac') ? '⌘K' : 'Ctrl K'}</kbd></button>
-          <button type="button" onClick={() => { setSectionsOpen(true); setSidebarCollapsed(false); setArchiveView(false); setTrashView(false) }} title="Chats" aria-label="Show chats" className={`flex h-10 w-full items-center justify-center gap-2 rounded-lg px-3 text-sm text-ink-600 transition-colors hover:bg-surface-2 hover:text-ink-900 ${collapsed ? 'lg:px-0' : ''}`}><MessageSquarePlus size={16} /><span className={collapsed ? 'lg:hidden' : ''}>Chats</span></button>
           {onOpenProject && <button type="button" onClick={() => { onOpenProject(); if (window.innerWidth < 1024) onClose() }} title={collapsed ? 'Project files' : undefined} className={`flex h-10 w-full items-center justify-center gap-2 rounded-lg px-3 text-sm text-ink-600 transition-colors hover:bg-surface-2 hover:text-ink-900 ${collapsed ? 'lg:px-0' : ''}`}><FolderTree size={15} /><span className={collapsed ? 'lg:hidden' : ''}>Project files</span></button>}
         </nav>
 
@@ -330,7 +330,7 @@ export function Sidebar({
               {term && searchAccount && term.length > 1 && !matchingChats ? 'Searching messages…' : term ? 'No matches' : archiveView ? 'No archived chats' : 'No conversations yet'}
             </div>
           ) : (
-            filtered.map((c, index) => (
+            visibleChats.map((c, index) => (
               <Fragment key={c.id}>
               {!term && !archiveView && index === 0 && c.pinned && <div className="px-2.5 pb-1 pt-2 text-[10px] font-semibold uppercase tracking-[0.08em] text-ink-400">Pinned</div>}
               {!term && !archiveView && index > 0 && !!filtered[index - 1].pinned !== !!c.pinned && <div className="px-2.5 pb-1 pt-3 text-[10px] font-semibold uppercase tracking-[0.08em] text-ink-400">{c.pinned ? 'Pinned' : 'Recent'}</div>}
@@ -338,8 +338,8 @@ export function Sidebar({
               {!term && !archiveView && !c.projectName && filtered[index - 1]?.projectName && <div className="px-2.5 pb-1 pt-2 text-[10px] font-semibold uppercase tracking-[0.08em] text-ink-400">Other chats</div>}
               <div
                 className={`conversation-row group flex flex-wrap items-center gap-2 rounded-lg px-2.5 py-2 text-sm lg:flex-nowrap ${
-                  c.pinned ? 'bg-brand-500/10 text-ink-900' : ''
-                } ${c.id === activeId ? 'bg-surface-2 text-ink-900' : 'text-ink-700 hover:bg-surface-2/60'}`}
+              c.pinned ? 'text-ink-700' : ''
+                } ${c.id === activeId ? 'bg-brand-500/10 text-ink-900' : 'text-ink-700 hover:bg-surface-2/60'}`}
               >
                 {String(generatingId) === String(c.id) ? <span aria-label="Generating" title="Generating" className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-brand-500 border-t-transparent" /> : unreadIds.some((id) => String(id) === String(c.id)) && activeId !== c.id ? <span aria-label="Unread reply" title="Unread reply" className="h-2 w-2 shrink-0 rounded-full bg-brand-500" /> : <MessageSquarePlus size={15} className="shrink-0 text-ink-400" />}
                 <div className="min-w-0 flex-1">
@@ -383,20 +383,10 @@ export function Sidebar({
               </Fragment>
             ))
           )}
+          {!term && !archiveView && filtered.length > 8 && <button type="button" onClick={() => setShowAllChats((value) => !value)} className="my-1 w-full rounded-lg px-3 py-2 text-left text-xs font-medium text-ink-500 hover:bg-surface-2 hover:text-ink-800">{showAllChats ? 'Show fewer chats' : `Show all ${filtered.length} chats`}</button>}
         </nav>
 
         <div className="border-t border-surface-2 p-2">
-          <button onClick={onOpenSettings} className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm text-ink-600 transition-colors hover:bg-surface-2 hover:text-ink-900 ${collapsed ? 'lg:hidden' : ''}`}><Settings size={16} />Settings</button>
-          {user?.role === 'admin' && (
-            <button
-              onClick={() => (window.location.hash = '#/admin')}
-              title="Admin dashboard"
-              className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm text-ink-700 hover:bg-surface-2 ${collapsed ? 'lg:justify-center lg:px-0' : ''}`}
-            >
-              <Shield size={16} />
-              <span className={collapsed ? 'lg:hidden' : ''}>Admin dashboard</span>
-            </button>
-          )}
           <div className="relative">
             <button
               ref={accountRef}
@@ -438,6 +428,7 @@ export function Sidebar({
                   >
                     <Settings size={15} /> Settings
                   </button>
+                  {user?.role === 'admin' && <button role="menuitem" onClick={() => { setMenuOpen(false); window.location.hash = '#/admin' }} className="flex w-full items-center gap-2 px-3 py-2 text-sm text-ink-700 hover:bg-surface-2"><Shield size={15} /> Admin dashboard</button>}
                   <div className="border-t border-surface-2 px-3 pb-1 pt-2 text-[10px] font-semibold uppercase tracking-wide text-ink-400">Appearance</div>
                   {[{ id: 'light', label: 'Light', icon: Sun }, { id: 'dark', label: 'Dark', icon: Moon }, { id: 'system', label: 'Match system', icon: Monitor }].map(({ id, label, icon: Icon }) => <button key={id} role="menuitemradio" aria-checked={mode === id} onClick={() => { setMode(id as 'light' | 'dark' | 'system'); setMenuOpen(false) }} className={`flex w-full items-center gap-2 px-3 py-2 text-sm hover:bg-surface-2 ${mode === id ? 'text-brand-600' : 'text-ink-700'}`}><Icon size={15} />{label}</button>)}
                   {user?.role !== 'guest' && <button
