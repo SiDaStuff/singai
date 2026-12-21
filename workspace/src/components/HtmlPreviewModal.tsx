@@ -89,6 +89,19 @@ function withBootstrap(html: string): string {
   return PREVIEW_BOOTSTRAP + html
 }
 
+function withLocalAssets(html: string, assets: { name: string; kind: string; content: string }[]): string {
+  const byName = new Map(assets.map((asset) => [asset.name, asset]))
+  return html.replace(/(href|src)=("|')([^"']+)("|')/gi, (full, attr, quote, ref) => {
+    if (/^(?:https?:|data:|blob:|#|\/\/)/i.test(ref)) return full
+    const normalizedRef = ref.replace(/^\.\//, '')
+    const asset = byName.get(ref) || byName.get(normalizedRef) || assets.find((candidate) => candidate.name.endsWith(`/${normalizedRef}`))
+    if (!asset) return full
+    const mime = asset.kind.toLowerCase() === 'css' ? 'text/css' : asset.kind.toLowerCase() === 'js' ? 'text/javascript' : 'text/plain'
+    const data = `data:${mime};charset=utf-8,${encodeURIComponent(asset.content)}`
+    return `${attr}=${quote}${data}${quote}`
+  })
+}
+
 function escapeHtml(s: string): string {
   return s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!)
 }
@@ -119,25 +132,27 @@ export function HtmlPreviewModal({
   content,
   onClose,
   onDelete,
+  assets = [],
 }: {
   name: string
   kind: DocumentKind
   content: string
   onClose: () => void
   onDelete?: () => void
+  assets?: { name: string; kind: string; content: string }[]
 }) {
   const [runState, setRunState] = useState<{ name: string; kind: string; content: string; count: number } | null>(null)
   const runCount = runState?.name === name && runState.kind === kind && runState.content === content ? runState.count : 0
   const javascript = isJavaScript(kind)
   const srcDoc = useMemo(() => {
-    if (kind === 'html') return withBootstrap(content)
+    if (kind.toLowerCase() === 'html') return withBootstrap(withLocalAssets(content, assets))
     if (javascript) return withBootstrap(withJavaScriptRunner(content))
     // Non-HTML: show as plain text (escaped) so nothing is executed.
     const text = kind.toLowerCase() === 'json' || kind.toLowerCase() === 'json5' ? formatJson(content) : content
     return '<!doctype html><meta charset="utf-8"><pre style="font:12px/1.5 ui-monospace,monospace;white-space:pre-wrap;word-break:break-word;padding:16px">'
       + escapeHtml(text)
       + '</pre>'
-  }, [kind, content, javascript])
+  }, [kind, content, javascript, assets])
   const previewFrame = useRef<HTMLIFrameElement>(null)
   useLayoutEffect(() => {
     if (previewFrame.current) previewFrame.current.srcdoc = trustedPreviewHtml(srcDoc)
@@ -149,7 +164,7 @@ export function HtmlPreviewModal({
    *  inside an opaque-origin sandbox (never `allow-same-origin`) so agent HTML
    *  cannot access the app's storage. `noopener` also severs the opener. */
   const openInTab = () => {
-    const doc = kind === 'html' ? content : srcDoc
+    const doc = srcDoc
     // Escape the document so it is inert as a `srcdoc` attribute value; the
     // wrapper itself carries only static markup + this escaped string.
     const escaped = doc

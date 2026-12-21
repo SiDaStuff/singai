@@ -115,7 +115,7 @@ describe('ask_user pauses an active task and resumes it', () => {
     expect(pending[0].taskId).toBe(created.plan!.tasks[0].id)
 
     // Answer it.
-    const free = screen.getByPlaceholderText(/type your answer/i)
+    const free = screen.getByPlaceholderText(/write your answer/i)
     await user.click(free)
     await user.type(free, 'red')
     await user.keyboard('{Enter}')

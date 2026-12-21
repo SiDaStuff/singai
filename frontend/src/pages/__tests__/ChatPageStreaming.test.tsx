@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { render, screen, waitFor } from '@testing-library/react'
+import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { ThemeProvider } from '../../lib/theme'
 import { ToastProvider } from '../../lib/toast'
@@ -74,18 +74,23 @@ describe('ChatPage streaming placement', () => {
     const user = userEvent.setup()
     vi.mocked(convApi.list).mockResolvedValueOnce([{ id: 7, title: 'Legacy', created_at: 1, updated_at: 1 }])
     renderChat()
-    await user.click(await screen.findByTitle('Rename'))
+    await user.click(await screen.findByRole('button', { name: 'Actions for Legacy' }))
+    await user.click(screen.getByRole('menuitem', { name: 'Rename' }))
     const field = screen.getByLabelText('Conversation title')
     await user.clear(field)
     await user.type(field, 'Revised{Enter}')
     expect(convApi.rename).toHaveBeenCalledWith(7, 'Revised')
     vi.mocked(convApi.remove).mockRejectedValueOnce(new Error('Could not delete'))
-    await user.click(screen.getByTitle('Delete'))
-    await user.keyboard('{Tab}{Enter}')
+    await user.click(screen.getByRole('button', { name: 'Actions for Revised' }))
+    await user.click(screen.getByRole('menuitem', { name: 'Delete' }))
+    const failedDeleteDialog = await screen.findByRole('dialog')
+    await user.click(within(failedDeleteDialog).getByRole('button', { name: 'Delete' }))
     expect(await screen.findByText('Could not delete')).toBeInTheDocument()
     expect(screen.getByText('Revised')).toBeInTheDocument()
-    await user.click(screen.getByTitle('Delete'))
-    await user.keyboard('{Tab}{Enter}')
+    await user.click(screen.getByRole('button', { name: 'Actions for Revised' }))
+    await user.click(screen.getByRole('menuitem', { name: 'Delete' }))
+    const deleteDialog = await screen.findByRole('dialog')
+    await user.click(within(deleteDialog).getByRole('button', { name: 'Delete' }))
     expect(convApi.remove).toHaveBeenCalledWith(7)
     await waitFor(() => expect(screen.queryByText('Revised')).toBeNull())
   })
@@ -190,7 +195,7 @@ describe('ChatPage streaming placement', () => {
 
     latestHandlers!.onError(new Error('upstream 500'))
 
-    expect(await screen.findByText(/Sorry, something went wrong/)).toBeInTheDocument()
+    expect(await screen.findByText('We could not finish this step')).toBeInTheDocument()
     await waitFor(() => expect(screen.queryByTestId('assistant-loading')).not.toBeInTheDocument())
   })
 

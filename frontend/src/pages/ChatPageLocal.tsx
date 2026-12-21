@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { Menu, AlertTriangle } from 'lucide-react'
+import { Menu, AlertTriangle, Search, ChevronDown } from 'lucide-react'
 import { metaApi, ApiError, inferChat, transcribeAudio, feedbackApi, postToolResult, type LimitInfo, type ModelInfo, type ToolActivity, type AttachmentInput } from '../lib/api'
 import { Composer, type PendingAttachment } from '../components/Composer'
 import { AskUserPanel } from '../components/AskUserPanel'
@@ -198,6 +198,7 @@ export function ChatPageLocal() {
   const [models, setModels] = useState<ModelInfo[]>([])
   const [limits, setLimits] = useState<LimitInfo | null>(null)
   const [model, setModel] = useState('')
+  const [headerEffort, setHeaderEffort] = useState('low')
   const [draftPrompt, setDraftPrompt] = useState('')
   const [newChatId, setNewChatId] = useState(() => newId())
   const drafts = useRef(new Map<string, { text: string }>())
@@ -2565,15 +2566,21 @@ export function ChatPageLocal() {
       />
 
       <main className="flex h-full min-w-0 flex-1 flex-col bg-surface-0">
-        <header className="flex items-center gap-2 border-b border-surface-2 px-3 py-2 pt-[max(var(--safe-top),0.5rem)] lg:hidden">
-          <button aria-label="Open sidebar" onClick={() => setSidebarOpen(true)} className="h-12 w-12 rounded-lg p-0 text-ink-500 hover:bg-surface-2">
-            <Menu size={20} />
-          </button>
-          <div className="flex items-center gap-2">
-            <SingAIMark size={22} variant="idle" />
-            <span className="text-sm font-semibold text-ink-900">{user?.role === 'guest' ? assistantSetup.name : 'Sing AI'}</span>
+        <header className="sticky top-0 z-20 flex min-h-14 shrink-0 items-center gap-2 border-b border-surface-2 bg-surface-0/90 px-3 py-2 pt-[max(var(--safe-top),0.5rem)] backdrop-blur-md sm:px-4">
+          <button aria-label="Open sidebar" onClick={() => setSidebarOpen(true)} className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-ink-500 transition-colors hover:bg-surface-2 hover:text-ink-800 lg:hidden"><Menu size={19} /></button>
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            <div className="hidden shrink-0 lg:block"><SingAIMark size={20} variant="idle" /></div>
+            <div className="min-w-0">
+              <div className="truncate text-sm font-semibold text-ink-900">{activeId ? conversations.find((conversation) => String(conversation.id) === activeId)?.title ?? 'Conversation' : 'New chat'}</div>
+              <div className="hidden text-[10px] text-ink-400 sm:block">{user?.role === 'guest' ? assistantSetup.name : 'Sing AI'}</div>
+            </div>
           </div>
-          <div className="ml-auto"><ContextIndicator data={contextInfo} /></div>
+          <button type="button" aria-label={`Choose model: ${models.find((item) => item.full_id === model)?.display_name ?? (model ? model : 'Auto')}`} title="Choose model and effort" onClick={() => window.dispatchEvent(new CustomEvent('sing:open-model-selector'))} className="inline-flex h-9 max-w-[42vw] shrink items-center gap-1.5 rounded-lg border border-surface-3 bg-surface-1 px-2.5 text-xs font-medium text-ink-700 transition-colors hover:bg-surface-2 hover:text-ink-900">
+            <span className="truncate">{models.find((item) => item.full_id === model)?.display_name ?? (model ? model : 'Auto')} · {headerEffort[0].toUpperCase() + headerEffort.slice(1)}</span><ChevronDown size={13} className="shrink-0 text-ink-400" />
+          </button>
+          <button type="button" aria-label="Search chats and actions" title="Search chats and actions · Ctrl K" onClick={() => setCommandPaletteOpen(true)} className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-ink-500 transition-colors hover:bg-surface-2 hover:text-ink-800"><Search size={16} /></button>
+          <div className="hidden sm:block"><ContextIndicator data={contextInfo} /></div>
+          <span role="status" aria-live="polite" className={`hidden items-center gap-1.5 text-[11px] sm:inline-flex ${streaming && streamingConv === activeId ? 'text-brand-600' : 'text-ink-400'}`}><span aria-hidden="true" className={`h-1.5 w-1.5 rounded-full ${streaming && streamingConv === activeId ? 'animate-pulse bg-brand-500' : 'bg-emerald-500'}`} />{streaming && streamingConv === activeId ? 'Replying' : 'Ready'}</span>
         </header>
 
         <VerificationBanner />
@@ -2696,10 +2703,6 @@ export function ChatPageLocal() {
               Jump to latest
             </button>
           )}
-        </div>
-
-        <div className="hidden px-6 lg:block">
-          <ContextIndicator data={contextInfo} />
         </div>
 
         {completionNotice && completionNotice.conversationId === activeId && (
@@ -2840,6 +2843,8 @@ export function ChatPageLocal() {
           models={models}
           model={model}
           onModelChange={setModel}
+          thinkingLevel={headerEffort}
+          onThinkingLevelChange={setHeaderEffort}
           onCommand={(action) => {
             if (action.kind === 'newChat') { void newConversation(); return }
             if (action.kind === 'mcp') { toast.error('MCP server settings are available in the desktop workspace.'); return }
@@ -2888,6 +2893,8 @@ export function ChatPageLocal() {
           onSelect={(id) => { setDraftPrompt(''); setActiveId(String(id)); setContinuityId(String(id)) }}
           onNew={() => { setDraftPrompt(''); void newConversation() }}
           onSettings={() => setShowSettings(true)}
+          onToggleSidebar={() => { if (window.innerWidth >= 1024) window.dispatchEvent(new CustomEvent('sing:toggle-sidebar')); else setSidebarOpen((value) => !value) }}
+          onOpenModel={() => window.dispatchEvent(new CustomEvent('sing:open-model-selector'))}
         />
         {showSettings && (
           <SettingsModal
@@ -2901,6 +2908,7 @@ export function ChatPageLocal() {
             name={previewingDoc.name}
             kind={previewingDoc.kind}
             content={previewingDoc.content}
+            assets={documents}
             onClose={() => setPreviewingDoc(null)}
             onDelete={() => void deleteDoc(previewingDoc.name)}
           />

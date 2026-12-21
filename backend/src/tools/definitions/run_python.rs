@@ -15,11 +15,12 @@ use crate::tools::registry::{ToolContext, ToolExecution, ToolRegistry};
 use crate::tools::schemas::{Param, ParamType};
 
 pub fn register(reg: &mut ToolRegistry) {
-    let mut params = vec![params::string(
-        "code",
-        "the Python 3 code to run (prints go to stdout)",
-        true,
-    )];
+    let mut params = vec![
+        params::string("code", "Python 3 code to run", true),
+        params::strings("packages", "optional PyPI packages to install with micropip (max 5)", false),
+        params::integer("timeout_seconds", "execution time limit in seconds (1-60; default 20)", false, 20),
+        params::integer("max_output_chars", "combined stdout/stderr limit (1000-20000; default 8000)", false, 8000),
+    ];
     // The backend adds this hidden param (never shown to the model) so the
     // browser-side executor receives the current turn's uploaded text files.
     params.push(Param {
@@ -30,24 +31,23 @@ pub fn register(reg: &mut ToolRegistry) {
         default: None,
         custom_schema: Some(serde_json::json!({
             "type": "object",
-            "additionalProperties": { "type": "string" }
+            "additionalProperties": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "name": { "type": "string" },
+                    "mime": { "type": "string" },
+                    "text": { "type": "string" },
+                    "data_url": { "type": "string" }
+                }
+            }
         })),
     });
     reg.register(ToolExecution {
         id: "run_python",
         display_name: "Run Python",
         description:
-            "Run a short Python 3 snippet IN THE BROWSER via Pyodide (WebAssembly). The code runs \
-             locally on the user's device with no network access and is never sent to a server, so \
-             it is private and needs no server-side sandbox. First call loads Pyodide (~10MB) and \
-             may take a few seconds; later calls are fast. Returns the printed stdout and stderr. \
-             Use this for computation, data transformations, and quick math that would be clearer in \
-             Python. If files were uploaded this turn, their extracted text is available in the \
-             `uploads` dict (keyed by filename: str) for analysis/transformation. To render an \
-             inline image (e.g. a chart), produce a PNG and call `singai_render_png(<base64>)` — the \
-             result is shown inline in the chat. Do not use it for filesystem, network, or \
-             long-running daemons — it is a sandboxed interpreter. Standard python libs are \
-             available; pip installs are not.",
+            "Run Python 3 in local Pyodide. Optional packages install from PyPI with micropip (max 5; package installation needs network access). Execution accepts model-set timeout_seconds (1-60, default 20) and max_output_chars (1000-20000, default 8000). Uploaded extractable files are available as uploads keyed by filename and files_by_id keyed by attachment id; entries include id, name, mime, and text. Current conversation artifacts are available read-only as artifacts keyed by filename. Use known attachment ids to select files. Call singai_render_png(base64_string) to render a PNG inline. No general filesystem or shell access.",
         params,
         timeout: std::time::Duration::from_secs(60),
         run: |_ctx: &ToolContext, _args: Value| {

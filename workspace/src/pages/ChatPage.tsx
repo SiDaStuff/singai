@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { Menu } from 'lucide-react'
+import { Menu, ChevronDown } from 'lucide-react'
 import {
   convApi,
   metaApi,
@@ -57,6 +57,7 @@ export function ChatPage() {
   const [models, setModels] = useState<ModelInfo[]>([])
   const [limits, setLimits] = useState<LimitInfo | null>(null)
   const [model, setModel] = useState('')
+  const [headerEffort, setHeaderEffort] = useState('low')
   const [streaming, setStreaming] = useState(false)
   /** The last image the user attached in this active conversation (browser
    *  session memory only — cleared when switching conversations or closing the
@@ -533,15 +534,10 @@ export function ChatPage() {
       />
 
       <main className="flex h-full min-w-0 flex-1 flex-col bg-surface-0">
-        {/* Top bar (mobile) */}
-        <header className="flex items-center gap-2 border-b border-surface-2 px-3 py-2 pt-[max(var(--safe-top),0.5rem)] lg:hidden">
-          <button aria-label="Open sidebar" onClick={() => setSidebarOpen(true)} className="rounded-lg p-2 text-ink-500 hover:bg-surface-2">
-            <Menu size={20} />
-          </button>
-          <div className="flex items-center gap-2">
-            <SingAIMark size={22} variant="idle" />
-            <span className="text-sm font-semibold text-ink-900">Sing AI</span>
-          </div>
+        <header className="sticky top-0 z-20 flex min-h-14 shrink-0 items-center gap-2 border-b border-surface-2 bg-surface-0/90 px-3 py-2 pt-[max(var(--safe-top),0.5rem)] backdrop-blur-md sm:px-4">
+          <button aria-label="Open sidebar" onClick={() => setSidebarOpen(true)} className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-ink-500 transition-colors hover:bg-surface-2 hover:text-ink-800 lg:hidden"><Menu size={19} /></button>
+          <div className="flex min-w-0 flex-1 items-center gap-2"><div className="hidden shrink-0 lg:block"><SingAIMark size={20} variant="idle" /></div><span className="truncate text-sm font-semibold text-ink-900">{activeId ? conversations.find((conversation) => conversation.id === activeId)?.title ?? 'Conversation' : 'New chat'}</span></div>
+          <button type="button" aria-label={`Choose model: ${models.find((item) => item.full_id === model)?.display_name ?? (model ? model : 'Auto')}, ${headerEffort} effort`} title="Choose model and effort" onClick={() => window.dispatchEvent(new CustomEvent('sing:open-model-selector'))} className="inline-flex h-9 max-w-[42vw] shrink items-center gap-1.5 rounded-lg border border-surface-3 bg-surface-1 px-2.5 text-xs font-medium text-ink-700 transition-colors hover:bg-surface-2 hover:text-ink-900"><span className="truncate">{models.find((item) => item.full_id === model)?.display_name ?? (model ? model : 'Auto')} · {headerEffort[0].toUpperCase() + headerEffort.slice(1)}</span><ChevronDown size={13} className="shrink-0 text-ink-400" /></button>
         </header>
 
         {error && (
@@ -606,6 +602,8 @@ export function ChatPage() {
           models={models}
           model={model}
           onModelChange={setModel}
+          thinkingLevel={headerEffort}
+          onThinkingLevelChange={setHeaderEffort}
           onCommand={(action) => {
             if (action.kind === 'newChat') void newConversation()
             else if (action.kind === 'mcp') setShowSettings(true)

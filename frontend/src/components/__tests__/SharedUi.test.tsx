@@ -33,13 +33,13 @@ for (const [name, AuthShell, Sidebar, Camera, Theme, Toast, Confirm] of [
       expect(screen.getByRole('link', { name: 'Terms' })).not.toHaveAttribute('target')
     })
 
-    it('keeps support and theme controls in the sidebar without adding project tools', () => {
+    it('keeps support and appearance controls in the sidebar without adding project tools', () => {
       localStorage.setItem('sing-ai-theme', 'light')
       render(<Theme><Toast><Confirm><Sidebar open onClose={() => {}} conversations={[]} activeId={null} onSelect={() => {}} onNew={() => {}} onDeleted={() => {}} onRenamed={() => {}} onOpenSettings={() => {}} /></Confirm></Toast></Theme>)
       expect(screen.getByRole('link', { name: 'Support' })).toHaveAttribute('href', '#/support')
-      fireEvent.click(screen.getByRole('button', { name: 'Dark mode' }))
+      fireEvent.click(screen.getByRole('button', { name: /fixture@test.dev/ }))
+      fireEvent.click(screen.getByRole('menuitemradio', { name: 'Dark' }))
       expect(localStorage.getItem('sing-ai-theme')).toBe('dark')
-      expect(screen.getByRole('button', { name: 'Light mode' })).toBeInTheDocument()
       expect(screen.queryByRole('button', { name: 'Project files' })).not.toBeInTheDocument()
     })
 

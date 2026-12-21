@@ -2,21 +2,27 @@ import {
   LogOut,
   MessageSquarePlus,
   Moon,
-  Sun,
   Pencil,
   Plus,
   Search,
   Settings,
   Shield,
+  Sun,
   Trash2,
   Pin,
   PinOff,
   Archive,
   ArchiveRestore,
+  ChevronDown,
+  ChevronRight,
+  MoreHorizontal,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Monitor,
   FolderTree,
   X,
 } from 'lucide-react'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
 import { SingAIMark } from './SingAILogo'
 import { SidebarSkeleton } from './ChatSkeleton'
 import { useAuth } from '../lib/auth'
@@ -30,8 +36,11 @@ import { readAssistantSetup } from '../lib/assistantSetup'
 export interface SidebarConversation {
   id: number | string
   title: string
+  projectName?: string
   pinned?: boolean
   archived?: boolean
+  generating?: boolean
+  unread?: boolean
 }
 
 interface SidebarProps {
@@ -52,11 +61,9 @@ interface SidebarProps {
   onPin?: (id: number | string, pinned: boolean) => void
   onArchive?: (id: number | string, archived: boolean) => void
   onOpenSettings: () => void
-  /** Workspace extension: open the project folder explorer. Omitted in the web
-   *  app, so the button never appears there. */
-  onOpenProject?: () => void
   /** True while conversations are hydrating from local storage. */
   loading?: boolean
+  onOpenProject?: () => void
 }
 
 export function Sidebar({
@@ -77,14 +84,14 @@ export function Sidebar({
   onPin,
   onArchive,
   onOpenSettings,
-  onOpenProject,
   loading,
+  onOpenProject,
 }: SidebarProps) {
   const { user, logout } = useAuth()
   const accountLabel = user?.role === 'guest'
     ? readAssistantSetup().name
     : user?.name || user?.username || user?.email || '?'
-  const { theme, toggle } = useTheme()
+  const { mode, setMode } = useTheme()
   const toast = useToast()
   const confirm = useConfirm()
   const [query, setQuery] = useState('')
@@ -96,6 +103,22 @@ export function Sidebar({
   const focusSearch = useRef(false)
   const drawerTrigger = useRef<HTMLElement | null>(null)
   const [menuOpen, setMenuOpen] = useState(false)
+  const [collapsed, setCollapsed] = useState(() => {
+    try { return window.localStorage.getItem('singai:sidebar-collapsed') === 'true' } catch { return false }
+  })
+  const [sectionsOpen, setSectionsOpen] = useState(() => {
+    try { return window.localStorage.getItem('singai:sidebar-sections-open') !== 'false' } catch { return true }
+  })
+  const [actionsId, setActionsId] = useState<number | string | null>(null)
+  const setSidebarCollapsed = (value: boolean) => {
+    setCollapsed(value)
+    try { window.localStorage.setItem('singai:sidebar-collapsed', String(value)) } catch { /* storage unavailable */ }
+  }
+  useEffect(() => {
+    const toggle = () => setSidebarCollapsed(!collapsed)
+    window.addEventListener('sing:toggle-sidebar', toggle)
+    return () => window.removeEventListener('sing:toggle-sidebar', toggle)
+  }, [collapsed])
   useEffect(() => {
     const shortcut = (event: KeyboardEvent) => {
       if (event.isComposing || event.altKey || event.shiftKey || !(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 'k') return
@@ -207,7 +230,8 @@ export function Sidebar({
         aria-label="Chat sidebar"
         onKeyDown={(event) => {
           if (event.key === 'Escape' && !event.nativeEvent.isComposing) {
-            if (menuOpen) {
+            if (actionsId !== null) setActionsId(null)
+            else if (menuOpen) {
               setMenuOpen(false)
               accountRef.current?.focus()
             } else if (renamingId !== null) setRenamingId(null)
@@ -221,21 +245,22 @@ export function Sidebar({
           if (event.shiftKey && event.target === first) { event.preventDefault(); last?.focus() }
           else if (!event.shiftKey && event.target === last) { event.preventDefault(); first?.focus() }
         }}
-        className={`fixed inset-y-0 left-0 z-40 flex w-[min(22rem,calc(100vw-3rem))] flex-col bg-surface-1 transition-transform duration-200 lg:static lg:w-72 lg:translate-x-0 pt-[var(--safe-top)] pb-[var(--safe-bottom)] lg:py-0 ${
+        className={`fixed inset-y-0 left-0 z-40 flex w-[min(22rem,calc(100vw-3rem))] flex-col border-r border-surface-2 bg-surface-1 transition-[width,transform] duration-200 lg:static lg:translate-x-0 pt-[var(--safe-top)] pb-[var(--safe-bottom)] lg:py-0 ${collapsed ? 'lg:w-[4.25rem]' : 'lg:w-72'} ${
           open ? 'translate-x-0' : '-translate-x-full max-lg:hidden'
         }`}
       >
-        <div className="flex items-center justify-between border-b border-surface-2 px-3 py-3">
+        <div className={`flex items-center justify-between border-b border-surface-2 px-3 py-3 ${collapsed ? 'lg:justify-center lg:px-2' : ''}`}>
           <div className="flex items-center gap-2.5">
             <SingAIMark size={26} variant="idle" />
-            <span className="text-[15px] font-semibold tracking-tight text-ink-900">Sing AI</span>
+            <span className={`text-[15px] font-semibold tracking-tight text-ink-900 ${collapsed ? 'lg:hidden' : ''}`}>Sing AI</span>
           </div>
-          <button aria-label="Close sidebar" onClick={onClose} className="h-12 w-12 rounded-lg p-0 text-ink-500 hover:bg-surface-2 lg:hidden">
-            <X size={18} />
-          </button>
+          <div className="flex items-center">
+            <button aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'} title={collapsed ? 'Expand sidebar' : 'Collapse sidebar'} onClick={() => setSidebarCollapsed(!collapsed)} className="hidden h-9 w-9 items-center justify-center rounded-lg text-ink-500 hover:bg-surface-2 hover:text-ink-800 lg:inline-flex">{collapsed ? <PanelLeftOpen size={17} /> : <PanelLeftClose size={17} />}</button>
+            <button aria-label="Close sidebar" onClick={onClose} className="h-12 w-12 rounded-lg p-0 text-ink-500 hover:bg-surface-2 lg:hidden"><X size={18} /></button>
+          </div>
         </div>
 
-        <div className="px-3 py-2">
+        <nav aria-label="Main navigation" className="space-y-1 px-2 py-2">
           <button
             onClick={() => {
               setQuery('')
@@ -244,26 +269,18 @@ export function Sidebar({
               if (open) onClose()
               onNew()
             }}
-            className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-brand-600 px-3 py-2 text-sm font-medium text-white transition-colors hover:bg-brand-500"
+            title={collapsed ? 'New chat' : undefined}
+            className={`inline-flex h-10 w-full items-center justify-center gap-2 rounded-lg bg-brand-600 px-3 text-sm font-medium text-white transition-colors hover:bg-brand-500 ${collapsed ? 'lg:px-0' : ''}`}
           >
             <Plus size={16} />
-            New chat
+            <span className={collapsed ? 'lg:hidden' : ''}>New chat</span>
           </button>
-          {onOpenProject && (
-            <button
-              onClick={() => {
-                onOpenProject()
-                if (window.innerWidth < 1024) onClose()
-              }}
-              className="mt-1.5 inline-flex w-full items-center justify-center gap-2 rounded-lg border border-surface-3 px-3 py-2 text-sm font-medium text-ink-600 transition-colors hover:bg-surface-2"
-            >
-              <FolderTree size={15} />
-              Project files
-            </button>
-          )}
-        </div>
+          <button type="button" onClick={() => { window.dispatchEvent(new CustomEvent('sing:open-command-palette')); if (open) onClose() }} title="Search chats · Ctrl K" aria-label="Search chats" className={`flex h-10 w-full items-center justify-center gap-2 rounded-lg px-3 text-sm text-ink-600 transition-colors hover:bg-surface-2 hover:text-ink-900 ${collapsed ? 'lg:px-0' : ''}`}><Search size={16} /><span className={`flex-1 text-left ${collapsed ? 'lg:hidden' : ''}`}>Search chats</span><kbd className={`text-[10px] text-ink-400 ${collapsed ? 'lg:hidden' : ''}`}>{navigator.platform.includes('Mac') ? '⌘K' : 'Ctrl K'}</kbd></button>
+          <button type="button" onClick={() => { setSectionsOpen(true); setSidebarCollapsed(false); setArchiveView(false); setTrashView(false) }} title="Chats" aria-label="Show chats" className={`flex h-10 w-full items-center justify-center gap-2 rounded-lg px-3 text-sm text-ink-600 transition-colors hover:bg-surface-2 hover:text-ink-900 ${collapsed ? 'lg:px-0' : ''}`}><MessageSquarePlus size={16} /><span className={collapsed ? 'lg:hidden' : ''}>Chats</span></button>
+          {onOpenProject && <button type="button" onClick={() => { onOpenProject(); if (window.innerWidth < 1024) onClose() }} title={collapsed ? 'Project files' : undefined} className={`flex h-10 w-full items-center justify-center gap-2 rounded-lg px-3 text-sm text-ink-600 transition-colors hover:bg-surface-2 hover:text-ink-900 ${collapsed ? 'lg:px-0' : ''}`}><FolderTree size={15} /><span className={collapsed ? 'lg:hidden' : ''}>Project files</span></button>}
+        </nav>
 
-        <div className="px-3 py-2">
+        <div className={`px-3 py-2 ${collapsed ? 'lg:hidden' : ''}`}>
           <div className="flex items-center gap-2 rounded-lg bg-surface-2 px-2.5 py-2 focus-within:ring-2 focus-within:ring-brand-500">
             <Search size={15} className="text-ink-400" />
             <input
@@ -281,16 +298,16 @@ export function Sidebar({
           </div>
         </div>
 
-        {onArchive && (
-          <div className="flex items-center justify-between px-4 py-1 text-xs font-medium text-ink-500">
+        <div className={`flex items-center justify-between px-3 pb-1 pt-2 ${collapsed ? 'lg:hidden' : ''}`}>
+          <button type="button" aria-expanded={sectionsOpen} onClick={() => { const next = !sectionsOpen; setSectionsOpen(next); try { window.localStorage.setItem('singai:sidebar-sections-open', String(next)) } catch { /* storage unavailable */ } }} className="flex min-w-0 flex-1 items-center gap-1.5 rounded px-1 py-1 text-left text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-400 hover:text-ink-700">
+            {sectionsOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
             <span>{query.trim() ? 'Search results' : archiveView ? 'Archived chats' : 'Recent chats'}</span>
-            <button className="rounded-lg px-2 py-1.5 text-ink-700 hover:bg-surface-2" onClick={() => { setQuery(''); setArchiveView(!archiveView) }}>
-              {archiveView ? 'Show recent' : 'View archive'}
-            </button>
-          </div>
-        )}
+            <span className="ml-auto font-normal tracking-normal">{filtered.length}</span>
+          </button>
+          {onArchive && <button type="button" aria-label={archiveView ? 'Show recent chats' : 'View archived chats'} title={archiveView ? 'Show recent chats' : 'View archived chats'} onClick={() => { setQuery(''); setArchiveView(!archiveView) }} className="rounded-md p-1.5 text-ink-400 hover:bg-surface-2 hover:text-ink-700"><Archive size={14} /></button>}
+        </div>
         {onRestore && (
-          <div className="px-4 py-1">
+          <div className={`px-4 py-1 ${collapsed ? 'lg:hidden' : ''}`}>
             <button type="button" onClick={() => setTrashView((value) => !value)} aria-pressed={trashView} className="rounded-lg px-2 py-1.5 text-xs text-ink-700 hover:bg-surface-2">{trashView ? 'Back to conversations' : `Trash (${deletedConversations.length})`}</button>
           </div>
         )}
@@ -305,7 +322,7 @@ export function Sidebar({
             ))}
           </div>
         )}
-        <nav hidden={trashView} aria-label="Conversations" className="min-h-0 flex-1 overflow-y-auto px-2 py-1">
+        <nav hidden={trashView || !sectionsOpen} aria-label="Conversations" className={`min-h-0 flex-1 overflow-y-auto px-2 py-1 ${collapsed ? 'lg:hidden' : ''}`}>
           {loading && conversations.length === 0 ? (
             <SidebarSkeleton />
           ) : filtered.length === 0 ? (
@@ -313,9 +330,13 @@ export function Sidebar({
               {term && searchAccount && term.length > 1 && !matchingChats ? 'Searching messages…' : term ? 'No matches' : archiveView ? 'No archived chats' : 'No conversations yet'}
             </div>
           ) : (
-            filtered.map((c) => (
+            filtered.map((c, index) => (
+              <Fragment key={c.id}>
+              {!term && !archiveView && index === 0 && c.pinned && <div className="px-2.5 pb-1 pt-2 text-[10px] font-semibold uppercase tracking-[0.08em] text-ink-400">Pinned</div>}
+              {!term && !archiveView && index > 0 && !!filtered[index - 1].pinned !== !!c.pinned && <div className="px-2.5 pb-1 pt-3 text-[10px] font-semibold uppercase tracking-[0.08em] text-ink-400">{c.pinned ? 'Pinned' : 'Recent'}</div>}
+              {!term && !archiveView && c.projectName && filtered[index - 1]?.projectName !== c.projectName && <div className="flex items-center gap-1.5 px-2.5 pb-1 pt-2 text-[10px] font-semibold uppercase tracking-[0.08em] text-ink-400"><FolderTree size={11} />{c.projectName}</div>}
+              {!term && !archiveView && !c.projectName && filtered[index - 1]?.projectName && <div className="px-2.5 pb-1 pt-2 text-[10px] font-semibold uppercase tracking-[0.08em] text-ink-400">Other chats</div>}
               <div
-                key={c.id}
                 className={`conversation-row group flex flex-wrap items-center gap-2 rounded-lg px-2.5 py-2 text-sm lg:flex-nowrap ${
                   c.pinned ? 'bg-brand-500/10 text-ink-900' : ''
                 } ${c.id === activeId ? 'bg-surface-2 text-ink-900' : 'text-ink-700 hover:bg-surface-2/60'}`}
@@ -349,76 +370,31 @@ export function Sidebar({
                     >{c.title}</button>
                   )}
                 </div>
-                {/* Per-conversation actions are ALWAYS visible: hover-only reveal
-                    (opacity-0 group-hover:opacity-100) made them undiscoverable on
-                    touch devices (Android has no hover). Icon-only + a slightly
-                    muted tone keeps the row readable without hiding the controls. */}
-                <div className="relative flex w-full shrink-0 items-center justify-end gap-1 [&>button]:flex [&>button]:h-12 [&>button]:w-12 [&>button]:items-center [&>button]:justify-center lg:w-auto lg:gap-0 lg:[&>button]:h-7 lg:[&>button]:w-7">
-                  {onPin && (
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        void mutate(() => onPin(c.id, !c.pinned))
-                      }}
-                      className={`rounded p-1 hover:bg-surface-3 ${c.pinned ? 'text-brand-600' : 'text-ink-400 hover:text-ink-700'}`}
-                      title={c.pinned ? 'Unpin' : 'Pin'}
-                    >
-                      {c.pinned ? <Pin size={13} /> : <PinOff size={13} />}
-                    </button>
-                  )}
-                  {onArchive && (
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        void mutate(() => onArchive(c.id, !c.archived))
-                      }}
-                      className={`rounded p-1 hover:bg-surface-3 ${c.archived ? 'text-brand-600' : 'text-ink-400 hover:text-ink-700'}`}
-                      title={c.archived ? 'Unarchive' : 'Archive'}
-                    >
-                      {c.archived ? <ArchiveRestore size={13} /> : <Archive size={13} />}
-                    </button>
-                  )}
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation()
-                      startRename(c.id, c.title)
-                    }}
-                    className="rounded p-1 text-ink-400 hover:bg-surface-3 hover:text-ink-700"
-                    title="Rename"
-                  >
-                    <Pencil size={13} />
-                  </button>
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation()
-                      void remove(c.id)
-                    }}
-                    className="rounded p-1 text-ink-400 hover:bg-red-500/10 hover:text-red-500"
-                    title="Delete"
-                  >
-                    <Trash2 size={13} />
-                  </button>
+                <div className="relative shrink-0">
+                  <button type="button" aria-label={`Actions for ${c.title}`} aria-haspopup="menu" aria-expanded={actionsId === c.id} onClick={(event) => { event.stopPropagation(); setActionsId(actionsId === c.id ? null : c.id) }} className="relative z-[1] inline-flex h-10 w-10 items-center justify-center rounded-md text-ink-400 hover:bg-surface-3 hover:text-ink-800 focus-visible:bg-surface-3 lg:h-8 lg:w-8"><MoreHorizontal size={16} /></button>
+                  {actionsId === c.id && <><button type="button" aria-label="Close conversation actions" className="fixed inset-0 z-10 cursor-default" onClick={() => setActionsId(null)} /><div role="menu" aria-label={`Actions for ${c.title}`} className="absolute right-0 top-full z-20 mt-1 w-44 overflow-hidden rounded-xl border border-surface-3 bg-surface-0 p-1 shadow-xl">
+                    {onPin && <button role="menuitem" type="button" onClick={() => { setActionsId(null); void mutate(() => onPin(c.id, !c.pinned)) }} className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-ink-700 hover:bg-surface-2">{c.pinned ? <PinOff size={14} /> : <Pin size={14} />}{c.pinned ? 'Unpin chat' : 'Pin chat'}</button>}
+                    {onArchive && <button role="menuitem" type="button" onClick={() => { setActionsId(null); void mutate(() => onArchive(c.id, !c.archived)) }} className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-ink-700 hover:bg-surface-2">{c.archived ? <ArchiveRestore size={14} /> : <Archive size={14} />}{c.archived ? 'Unarchive chat' : 'Archive chat'}</button>}
+                    <button role="menuitem" type="button" onClick={() => { setActionsId(null); startRename(c.id, c.title) }} className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-ink-700 hover:bg-surface-2"><Pencil size={14} />Rename</button>
+                    <button role="menuitem" type="button" onClick={() => { setActionsId(null); void remove(c.id) }} className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-red-600 hover:bg-red-500/10"><Trash2 size={14} />Delete</button>
+                  </div></>}
                 </div>
               </div>
+              </Fragment>
             ))
           )}
         </nav>
 
         <div className="border-t border-surface-2 p-2">
-          <button
-            onClick={toggle}
-            className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm text-ink-700 hover:bg-surface-2"
-          >
-            {theme === 'dark' ? <Sun size={16} /> : <Moon size={16} />}
-            {theme === 'dark' ? 'Light mode' : 'Dark mode'}
-          </button>
+          <button onClick={onOpenSettings} className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm text-ink-600 transition-colors hover:bg-surface-2 hover:text-ink-900 ${collapsed ? 'lg:hidden' : ''}`}><Settings size={16} />Settings</button>
           {user?.role === 'admin' && (
             <button
               onClick={() => (window.location.hash = '#/admin')}
-              className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm text-ink-700 hover:bg-surface-2"
+              title="Admin dashboard"
+              className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm text-ink-700 hover:bg-surface-2 ${collapsed ? 'lg:justify-center lg:px-0' : ''}`}
             >
               <Shield size={16} />
-              Admin dashboard
+              <span className={collapsed ? 'lg:hidden' : ''}>Admin dashboard</span>
             </button>
           )}
           <div className="relative">
@@ -427,12 +403,13 @@ export function Sidebar({
               onClick={() => setMenuOpen((o) => !o)}
               aria-haspopup="menu"
               aria-expanded={menuOpen}
-              className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm text-ink-700 hover:bg-surface-2"
+              title={accountLabel}
+              className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm text-ink-700 hover:bg-surface-2 ${collapsed ? 'lg:justify-center lg:px-0' : ''}`}
             >
               <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-brand-500 text-[11px] font-semibold uppercase text-white">
                 {accountLabel.charAt(0)}
               </div>
-              <span className="flex-1 truncate text-left">
+              <span className={`flex-1 truncate text-left ${collapsed ? 'lg:hidden' : ''}`}>
                 {accountLabel}
               </span>
             </button>
@@ -442,7 +419,7 @@ export function Sidebar({
                 <div className="fixed inset-0 z-10" onClick={() => setMenuOpen(false)} />
                 <div
                   role="menu"
-                  className="absolute inset-x-2 bottom-full z-20 mb-1 overflow-hidden rounded-xl border border-surface-3 bg-surface-1 py-1 shadow-lg"
+                  className={`absolute inset-x-2 bottom-full z-20 mb-1 overflow-hidden rounded-xl border border-surface-3 bg-surface-1 py-1 shadow-lg ${collapsed ? 'lg:inset-x-auto lg:bottom-0 lg:left-full lg:ml-1 lg:w-56' : ''}`}
                 >
                   <div className="border-b border-surface-2 px-3 py-2">
                     <div className="truncate text-sm font-medium text-ink-900">
@@ -461,6 +438,8 @@ export function Sidebar({
                   >
                     <Settings size={15} /> Settings
                   </button>
+                  <div className="border-t border-surface-2 px-3 pb-1 pt-2 text-[10px] font-semibold uppercase tracking-wide text-ink-400">Appearance</div>
+                  {[{ id: 'light', label: 'Light', icon: Sun }, { id: 'dark', label: 'Dark', icon: Moon }, { id: 'system', label: 'Match system', icon: Monitor }].map(({ id, label, icon: Icon }) => <button key={id} role="menuitemradio" aria-checked={mode === id} onClick={() => { setMode(id as 'light' | 'dark' | 'system'); setMenuOpen(false) }} className={`flex w-full items-center gap-2 px-3 py-2 text-sm hover:bg-surface-2 ${mode === id ? 'text-brand-600' : 'text-ink-700'}`}><Icon size={15} />{label}</button>)}
                   {user?.role !== 'guest' && <button
                     role="menuitem"
                     onClick={() => {
@@ -475,7 +454,7 @@ export function Sidebar({
               </>
             )}
           </div>
-          <div className="border-t border-surface-2 px-3 py-2 text-[11px] text-ink-400">
+          <div className={`border-t border-surface-2 px-3 py-2 text-[11px] text-ink-400 ${collapsed ? 'lg:hidden' : ''}`}>
             <div className="flex gap-3">
               <a href="#/terms" className="hover:text-ink-300 hover:underline">Terms</a>
               <a href="#/privacy" className="hover:text-ink-300 hover:underline">Privacy</a>

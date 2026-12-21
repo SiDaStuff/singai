@@ -65,7 +65,7 @@ pub fn register(reg: &mut ToolRegistry) {
         id: "create_task_plan",
         display_name: "Create task plan",
         description:
-            "Create a practical plan for a genuinely multi-step request; skip it for simple work. Keep tasks small, actionable, and checkable; use dependencies only when order matters. If a plan already exists, resume it instead of creating another. If the user asked you to do the work, call begin_task_execution, mark each task in_progress before acting, and complete it with evidence. A plan alone is not completed work.",
+            "Create a practical plan for substantive multi-step work. In Ultra workflow mode, create or resume a tracked plan for every substantive request, including project/code work and concrete deliverables; simple factual or single-step requests can stay direct. Keep tasks small, actionable, and checkable; use dependencies only when order matters. If a plan already exists, resume it instead of creating another. If the user asked you to do the work, call begin_task_execution, mark each task in_progress before acting, and complete it with evidence. A plan alone is not completed work.",
         params: vec![
             params::string("title", "short plan title", true),
             params::string("objective", "what solving this achieves", true),

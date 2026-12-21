@@ -1,5 +1,5 @@
 import { useMemo, useState, type ReactNode } from 'react'
-import { FolderTree, MessageSquarePlus, Search, Settings, X } from 'lucide-react'
+import { Cpu, FolderTree, Menu, MessageSquarePlus, Search, Settings, X } from 'lucide-react'
 import type { SidebarConversation } from './Sidebar'
 
 interface CommandPaletteProps {
@@ -10,9 +10,11 @@ interface CommandPaletteProps {
   onNew: () => void
   onSettings: () => void
   onOpenProject?: () => void
+  onToggleSidebar?: () => void
+  onOpenModel?: () => void
 }
 
-export function CommandPalette({ open, conversations, onClose, onSelect, onNew, onSettings, onOpenProject }: CommandPaletteProps) {
+export function CommandPalette({ open, conversations, onClose, onSelect, onNew, onSettings, onOpenProject, onToggleSidebar, onOpenModel }: CommandPaletteProps) {
   const [query, setQuery] = useState('')
   const matches = useMemo(() => {
     const term = query.trim().toLowerCase()
@@ -25,6 +27,8 @@ export function CommandPalette({ open, conversations, onClose, onSelect, onNew, 
   }
   const anyActionMatches = showAction('New chat', 'Start a fresh conversation')
     || showAction('Open settings', 'Personalize Sing')
+    || Boolean(onToggleSidebar && showAction('Toggle sidebar', 'Collapse or expand navigation'))
+    || Boolean(onOpenModel && showAction('Change model', 'Choose a model and effort'))
     || Boolean(onOpenProject && showAction('Open project files', 'Browse the current workspace'))
   if (!open) return null
   const close = () => { setQuery(''); onClose() }
@@ -42,6 +46,8 @@ export function CommandPalette({ open, conversations, onClose, onSelect, onNew, 
           {showAction('New chat', 'Start a fresh conversation') && <PaletteAction icon={<MessageSquarePlus size={15} />} label="New chat" hint="Start a fresh conversation" onClick={() => action(onNew)} />}
           {onOpenProject && showAction('Open project files', 'Browse the current workspace') && <PaletteAction icon={<FolderTree size={15} />} label="Open project files" hint="Browse the current workspace" onClick={() => action(onOpenProject)} />}
           {showAction('Open settings', 'Personalize Sing') && <PaletteAction icon={<Settings size={15} />} label="Open settings" hint="Personalize Sing" onClick={() => action(onSettings)} />}
+          {onToggleSidebar && showAction('Toggle sidebar', 'Collapse or expand navigation') && <PaletteAction icon={<Menu size={15} />} label="Toggle sidebar" hint="Collapse or expand navigation" onClick={() => action(onToggleSidebar)} />}
+          {onOpenModel && showAction('Change model', 'Choose a model and effort') && <PaletteAction icon={<Cpu size={15} />} label="Change model" hint="Choose a model and effort" onClick={() => action(onOpenModel)} />}
           <p className="px-2 pb-1 pt-3 text-[10px] font-semibold uppercase tracking-wide text-ink-400">{query ? 'Matching chats' : 'Recent chats'}</p>
           {matches.map((chat) => <button key={chat.id} type="button" onClick={() => action(() => onSelect(chat.id))} className="flex w-full items-center rounded-lg px-2.5 py-2 text-left text-sm text-ink-700 hover:bg-surface-2"><span className="min-w-0 flex-1 truncate">{chat.title}</span>{chat.pinned && <span className="ml-2 text-[10px] text-brand-600">Pinned</span>}</button>)}
           {!matches.length && query.trim() && !anyActionMatches && <p className="px-2.5 py-3 text-sm text-ink-400">No chats or actions match that search.</p>}

@@ -47,11 +47,16 @@ describe('Sidebar conversation mutations', () => {
     const onSelect = vi.fn()
     renderSidebar({ onSelect, conversations: [conversations[0], { ...conversations[1], archived: true }] })
     expect(screen.queryByText('Second chat')).toBeNull()
-    await user.click(screen.getByText('View archive'))
+    await user.click(screen.getByRole('button', { name: 'View archived chats' }))
     expect(screen.queryByText('First chat')).toBeNull()
+    await user.click(screen.getByRole('button', { name: 'Show recent chats' }))
+    const paletteRequested = vi.fn()
+    window.addEventListener('sing:open-command-palette', paletteRequested, { once: true })
     await user.keyboard('{Control>}k{/Control}')
-    expect(screen.getByLabelText('Search conversations')).toHaveFocus()
-    await user.keyboard(' first {Tab}{Tab}{Tab}{Enter}')
+    expect(paletteRequested).toHaveBeenCalledOnce()
+    const search = screen.getByLabelText('Search conversations')
+    await user.type(search, 'first')
+    await user.click(screen.getByRole('button', { name: 'First chat' }))
     expect(onSelect).toHaveBeenCalledWith(1)
   })
 
@@ -61,8 +66,8 @@ describe('Sidebar conversation mutations', () => {
     renderSidebar({ onRenamed })
 
     await waitFor(() => screen.getByText('First chat'))
-    const renameButtons = screen.getAllByTitle('Rename')
-    await user.click(renameButtons[0])
+    await user.click(screen.getByRole('button', { name: 'Actions for First chat' }))
+    await user.click(screen.getByRole('menuitem', { name: 'Rename' }))
     const input = screen.getByDisplayValue('First chat')
     await user.clear(input)
     await user.type(input, 'Renamed chat')
@@ -79,8 +84,8 @@ describe('Sidebar conversation mutations', () => {
     renderSidebar({ onDeleted })
 
     await waitFor(() => screen.getByText('First chat'))
-    const deleteButtons = screen.getAllByTitle('Delete')
-    await user.click(deleteButtons[0])
+    await user.click(screen.getByRole('button', { name: 'Actions for First chat' }))
+    await user.click(screen.getByRole('menuitem', { name: 'Delete' }))
     // Confirm via the custom modal popup.
     const dialog = await screen.findByRole('dialog')
     await user.click(within(dialog).getByRole('button', { name: 'Delete' }))
@@ -96,12 +101,12 @@ describe('Sidebar conversation mutations', () => {
     renderSidebar({ onPin, onArchive })
 
     await waitFor(() => screen.getByText('First chat'))
-    // The action buttons are only revealed on hover (opacity); fireEvent bypasses
-    // the pointer-events visibility guard to assert the delegation logic.
-    screen.getAllByTitle('Pin')[0] && fireEvent.click(screen.getAllByTitle('Pin')[0])
+    await userEvent.setup().click(screen.getByRole('button', { name: 'Actions for First chat' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Pin chat' }))
     expect(onPin).toHaveBeenCalledWith(1, true)
 
-    fireEvent.click(screen.getAllByTitle('Archive')[0])
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for First chat' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Archive chat' }))
     expect(onArchive).toHaveBeenCalledWith(1, true)
   })
 })

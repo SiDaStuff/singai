@@ -85,6 +85,22 @@ button:disabled { cursor: not-allowed; }
 
 .conversation-row { position: relative; }
 .conversation-row button[aria-current] { font-weight: 600; }
+.conversation-row {
+  transition: background-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
+}
+.conversation-row:focus-within {
+  outline: 2px solid color-mix(in srgb, var(--color-brand-500) 55%, transparent);
+  outline-offset: 1px;
+}
+aside[aria-label='Chat sidebar'] {
+  scrollbar-gutter: stable;
+}
+[role='menu'] {
+  box-shadow: 0 12px 32px rgb(15 23 42 / 0.12);
+}
+.dark [role='menu'] {
+  box-shadow: 0 14px 36px rgb(0 0 0 / 0.38);
+}
 
 @keyframes setup-pop {
   0% { transform: scale(0.82); opacity: 0; }

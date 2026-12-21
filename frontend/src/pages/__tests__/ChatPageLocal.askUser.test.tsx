@@ -90,7 +90,7 @@ describe('ask_user pause/resume through ChatPageLocal', () => {
     const cid = pending[0].conversationId
 
     // Answer via free text on the question card.
-    const free = screen.getByPlaceholderText(/type your answer/i)
+    const free = screen.getByPlaceholderText(/write your answer/i)
     await user.click(free)
     await user.type(free, 'modern & minimal')
     await user.keyboard('{Enter}')

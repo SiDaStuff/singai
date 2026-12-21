@@ -35,6 +35,8 @@ interface ComposerProps {
   models: ModelInfo[]
   model: string
   onModelChange: (m: string) => void
+  thinkingLevel?: string
+  onThinkingLevelChange?: (level: string) => void
   onSend: (content: string, thinkingLevel: string, autoVariant: string, attachments?: PendingAttachment[]) => void | Promise<boolean | undefined>
   onStop: () => void
   streaming: boolean
@@ -182,6 +184,8 @@ export function Composer({
   models,
   model,
   onModelChange,
+  thinkingLevel,
+  onThinkingLevelChange,
   onSend,
   onStop,
   streaming,
@@ -216,7 +220,12 @@ export function Composer({
     if (draft) draft.text = text
   }, [draft, text])
   // Default effort is LOW: fast, minimal tool use. The user can raise it per turn.
-  const [thinkingLevel, setThinkingLevel] = useState('low')
+  const [localThinkingLevel, setLocalThinkingLevel] = useState('low')
+  const currentThinkingLevel = thinkingLevel ?? localThinkingLevel
+  const updateThinkingLevel = (level: string) => {
+    setLocalThinkingLevel(level)
+    onThinkingLevelChange?.(level)
+  }
   // Routing is automatic; effort and model remain explicit choices.
   const autoVariant = 'auto'
   const [attachments, setAttachments] = useState<PendingAttachment[]>([])
@@ -539,7 +548,7 @@ export function Composer({
     submitting.current = true
     let sent
     try {
-      sent = onSend(value, thinkingLevel, autoVariant, normalized.length ? normalized : undefined)
+      sent = onSend(value, currentThinkingLevel, autoVariant, normalized.length ? normalized : undefined)
     } catch {
       submitting.current = false
       setFileErr('Could not send. Please try again.')
@@ -768,8 +777,8 @@ export function Composer({
                   onChange={onModelChange}
                   disabled={!available}
 
-                  thinkingLevel={thinkingLevel}
-                  onThinkingLevel={setThinkingLevel}
+                  thinkingLevel={currentThinkingLevel}
+                  onThinkingLevel={updateThinkingLevel}
                 />
               {!streaming && (
                 <div ref={addMenuRef} className="relative" onKeyDown={(event) => {
@@ -883,6 +892,7 @@ export function Composer({
                     : ''}
                 </span>
               )}
+              {text.trim() && !streaming && <span className="hidden shrink-0 items-center gap-1 text-[10px] text-ink-400 sm:inline-flex" title="Your unsent text is kept while you switch between chats in this session."><span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-brand-400" />Draft</span>}
             </div>
             {streaming ? (
               <button
@@ -989,13 +999,18 @@ function ModelSelect({
   onThinkingLevel: (v: string) => void
 }) {
   const [open, setOpen] = useState(false)
+  useEffect(() => {
+    const show = () => setOpen(true)
+    window.addEventListener('sing:open-model-selector', show)
+    return () => window.removeEventListener('sing:open-model-selector', show)
+  }, [])
   const current = models.find((m) => m.full_id === value)
   const isAuto = value === 'auto' || value === ''
   const efforts: { v: string; label: string; hint: string; dot: string }[] = [
     { v: 'low', label: 'Low', hint: 'fast, minimal tools', dot: 'bg-ink-400' },
     { v: 'medium', label: 'Medium', hint: 'balanced', dot: 'bg-brand-400' },
     { v: 'high', label: 'High', hint: 'thorough', dot: 'bg-brand-500' },
-    { v: 'ultra', label: 'Ultra', hint: 'deep workflow', dot: 'bg-red-500' },
+    { v: 'ultra', label: 'Ultra', hint: 'tracked workflow for substantive work', dot: 'bg-red-500' },
   ]
 
   return (

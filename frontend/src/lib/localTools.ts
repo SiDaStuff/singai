@@ -831,6 +831,10 @@ export async function executeLocalTool(
         const code = String(args['code'] ?? '')
         if (!code.trim()) return { error: 'code is required' }
         if (code.length > 20_000) return { error: 'code is too large' }
+        const packages = Array.isArray(args['packages']) ? args['packages'].map(String).slice(0, 5) : []
+        if (packages.some((name) => !/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(name))) return { error: 'packages must be valid PyPI package names' }
+        const timeoutSeconds = Math.max(1, Math.min(60, Number(args['timeout_seconds']) || 20))
+        const maxOutputChars = Math.max(1000, Math.min(20_000, Number(args['max_output_chars']) || 8000))
         try {
           const py = await getPyodide()
           // Uploaded files (folded server-side from this turn's decodable text
@@ -839,23 +843,42 @@ export async function executeLocalTool(
           // backend already embedded the text into `_attachments`.
           const attachmentsArg = args['_attachments']
           const hasUploads = attachmentsArg && typeof attachmentsArg === 'object'
+          const artifactRows = conversationId ? await docs.listConversationDocuments(accountId, conversationId) : []
+          const artifactsArg = Object.fromEntries(artifactRows.slice(0, 20).map((doc) => [doc.name, doc.content.slice(0, 60_000)]))
           // Run against py.globals itself and read _so/_se/_PNGS back from the
           // SAME globals - prior versions created buffers in a separate dict but
           // read them from py.globals, so stdout/stderr always came back empty.
           const driver = `
-import io as _io, contextlib as _cl, traceback as _tb, base64 as _b64, json as _json
+import io as _io, contextlib as _cl, traceback as _tb, base64 as _b64, json as _json, time as _time, sys as _sys
 _SO = _io.StringIO(); _SE = _io.StringIO()
 _PNGS = []
 def singai_render_png(data_b64):
     """Render a base64-encoded PNG inline in the chat (returns the data URL for use in the script)."""
     raw = _b64.b64decode(data_b64)
-    _PNGS.append(raw)
+    _PNGS.append(data_b64)
     return "data:image/png;base64," + data_b64
 try:
     uploads = _json.loads(_UPLOADS_JSON) if _UPLOADS_JSON else {}
+    files_by_id = {item.get('id'): item for item in uploads.values() if isinstance(item, dict) and item.get('id')}
+    uploads = {name: item.get('text', '') if isinstance(item, dict) else item for name, item in uploads.items()}
+    artifacts = _json.loads(_ARTIFACTS_JSON) if _ARTIFACTS_JSON else {}
+    _packages = _json.loads(_PACKAGES_JSON) if _PACKAGES_JSON else []
+    if _packages:
+        import micropip as _micropip
+        await _micropip.install(_packages)
     _code = compile(_SRC, "<user>", "exec")
+    _USER_GLOBALS = {"__name__": "__main__", "uploads": uploads, "files_by_id": files_by_id, "artifacts": artifacts}
+    _deadline = _time.monotonic() + float(_TIMEOUT_SECONDS)
+    def _timeout_trace(_frame, _event, _arg):
+        if _time.monotonic() >= _deadline:
+            raise TimeoutError(f"Python exceeded its {_TIMEOUT_SECONDS}s execution limit")
+        return _timeout_trace
     with _cl.redirect_stdout(_SO), _cl.redirect_stderr(_SE):
-        exec(_code, {"__name__": "__main__"})
+        _sys.settrace(_timeout_trace)
+        try:
+            exec(_code, _USER_GLOBALS)
+        finally:
+            _sys.settrace(None)
 except BaseException:
     _SE.write(_tb.format_exc())
 `
@@ -867,7 +890,13 @@ except BaseException:
           // PyodideLike typing).
           const uploadsJson = JSON.stringify(hasUploads ? attachmentsArg : {})
           py.globals.set('_UPLOADS_JSON', uploadsJson)
-          await py.runPythonAsync(driver)
+          py.globals.set('_ARTIFACTS_JSON', JSON.stringify(artifactsArg))
+          py.globals.set('_PACKAGES_JSON', JSON.stringify(packages))
+          py.globals.set('_TIMEOUT_SECONDS', timeoutSeconds)
+          let timer: ReturnType<typeof setTimeout> | undefined
+          try {
+            await Promise.race([py.runPythonAsync(driver), new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`Python exceeded its ${timeoutSeconds}s execution limit`)), timeoutSeconds * 1000) })])
+          } finally { if (timer) clearTimeout(timer) }
           const stdoutGlobal = py.globals.get('_SO')
           const stderrGlobal = py.globals.get('_SE')
           const pngsGlobal = py.globals.get('_PNGS')
@@ -877,8 +906,13 @@ except BaseException:
             }
             return value == null ? '' : String(value)
           }
-          const stdout = readPythonValue(stdoutGlobal)
+          let stdout = readPythonValue(stdoutGlobal)
           let stderr = readPythonValue(stderrGlobal)
+          if (stdout.length + stderr.length > maxOutputChars) {
+            const room = Math.max(0, maxOutputChars - stdout.length)
+            stdout = stdout.slice(0, maxOutputChars)
+            stderr = stderr.slice(0, room) + '\n[Python output truncated at the configured limit]'
+          }
           // Collect any PNGs the script rendered via singai_render_png() into the
           // `images` result field - the SSE loop already emits these as `image`
           // events and MessageBubble renders them inline. Bound total size so the

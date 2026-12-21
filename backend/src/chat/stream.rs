@@ -187,7 +187,7 @@ pub fn effort_mode_instruction(level: Option<&str>) -> &'static str {
              answering. A simple question still gets a direct answer."
         }
         Some("ultra") => {
-            "Effort mode: ULTRA. For a substantial request, run a complete workflow: identify the requested outcome and constraints; inspect relevant context; form a short plan when it helps; execute each step; verify important results against evidence; then deliver the finished result and report remaining blockers. Use tools for current facts and verifiable work. Delegate only independent subtasks, then inspect and integrate their results. For project changes, inspect source and conventions, edit all requested parts, run relevant checks, and review the resulting diff. Ask only when a missing decision blocks safe or correct progress. Do not narrate plans as progress or repeat the answer in a redundant review pass. Keep simple requests direct."
+            "Effort mode: ULTRA. For every substantive request, use the tracked workflow: inspect the conversation task plan; resume an active plan or create a concise plan with checkable tasks; call begin_task_execution; mark each task in_progress before doing it; perform the work; verify results; and complete each task with concrete evidence before answering. This applies to multi-step research, project/code work, document creation or editing, and concrete deliverables. Keep simple factual questions and single-step requests direct without creating a plan. Use tools for current facts and verifiable work. Delegate only independent subtasks, then inspect and integrate their results. For project changes, inspect source and conventions, edit all requested parts, run relevant checks, and review the resulting diff. Ask only when a missing decision blocks safe or correct progress. Do not narrate plans as progress or repeat the answer in a redundant review pass. Keep simple requests direct."
         }
         _ => "",
     }
@@ -2249,30 +2249,27 @@ fn run_tool_loop(
                         // In-browser Python should be able to use the files the user
                         // attached this turn. The browser cannot read server memory,
                         // so fold the DECODABLE text attachments into the request
-                        // args as _attachments (filename -> extracted text, bounded).
-                        // Binary/PDF/image files are skipped; the model sees them via
-                        // the manifest and the dedicated view/image tools instead.
+                        // args as _attachments (bounded text + stable attachment metadata).
+                        // The Python tool can address files by id or filename; raw
+                        // binary stays in the normal attachment/image tools.
                         let mut args = args;
                         if call.name == "run_python" {
                             let mut attachments_map = serde_json::Map::new();
                             for a in turn_attachments.iter() {
-                                let Some(text) = attachment_text(a) else { continue };
+                                let text = attachment_text(a);
                                 const PY_UPLOAD_CHARS_PER_FILE: usize = 60_000;
                                 const PY_UPLOAD_CHARS_TOTAL: usize = 150_000;
-                                let mut body: String = text.chars().take(PY_UPLOAD_CHARS_PER_FILE).collect();
-                                let truncated = text.chars().count() > body.chars().count();
-                                if truncated {
-                                    body.push_str("\n[truncated - read the full file with view_attachment]");
+                                let mut body = text.as_deref().map(|value| value.chars().take(PY_UPLOAD_CHARS_PER_FILE).collect::<String>());
+                                if let Some(value) = text.as_deref() {
+                                    if value.chars().count() > body.as_ref().map(|v: &String| v.chars().count()).unwrap_or(0) {
+                                        body.as_mut().unwrap().push_str("\n[truncated - read the full file with view_attachment]");
+                                    }
                                 }
                                 if attachments_map.len() >= 8 {
                                     break;
                                 }
-                                let current: usize = attachments_map
-                                    .values()
-                                    .filter_map(|v| v.as_str())
-                                    .map(|s| s.chars().count())
-                                    .sum();
-                                if current + body.chars().count() > PY_UPLOAD_CHARS_TOTAL {
+                                let current: usize = attachments_map.values().filter_map(|v| v.get("text")).filter_map(|v| v.as_str()).map(|s| s.chars().count()).sum();
+                                if current + body.as_ref().map(|v| v.chars().count()).unwrap_or(0) > PY_UPLOAD_CHARS_TOTAL {
                                     break;
                                 }
                                 let key = if a.name.is_empty() {
@@ -2280,7 +2277,10 @@ fn run_tool_loop(
                                 } else {
                                     a.name.clone()
                                 };
-                                attachments_map.insert(key, serde_json::Value::String(body));
+                                let mut entry = serde_json::json!({"id": a.id, "name": a.name, "mime": a.mime});
+                                if let Some(value) = body { entry["text"] = serde_json::Value::String(value); }
+                                if a.mime.starts_with("image/") { entry["data_url"] = serde_json::Value::String(attachment_data_url(a)); }
+                                attachments_map.insert(key, entry);
                             }
                             if !attachments_map.is_empty() {
                                 if let Some(obj) = args.as_object_mut() {
@@ -3839,7 +3839,9 @@ mod tests {
 
         // ULTRA uses a task-matched workflow rather than a second answer-check pass.
         let ultra = effort_mode_instruction(Some("ultra"));
-        assert!(ultra.contains("complete workflow"));
+        assert!(ultra.contains("tracked workflow"));
+        assert!(ultra.contains("begin_task_execution"));
+        assert!(ultra.contains("complete each task with concrete evidence"));
         assert!(ultra.contains("Delegate only independent subtasks"));
         assert!(ultra.contains("Do not narrate plans as progress"));
         // Simple questions still get direct answers in every mode.
