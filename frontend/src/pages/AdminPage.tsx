@@ -677,7 +677,7 @@ function ModelsTab() {
                   <td className="px-3 py-2 text-ink-500">{safeList(m.output_modalities).join(', ') || '—'}</td>
                   <td className="px-3 py-2">
                     {m.manual_strength != null ? (
-                      <span title="Owner-set strength (the model's quality ranking, used by Strong Auto mode)">
+                      <span title="Owner-set strength (the model's quality ranking — the primary axis in Auto mode and the only axis in Strong mode)">
                         <span className="font-medium text-ink-900">{m.manual_strength}</span>
                         <span className="text-ink-400">/100</span>
                       </span>
@@ -954,7 +954,9 @@ function ModelEditor({ model, onDone }: { model: AdminModel | 'new'; onDone: () 
           <span className="mt-1 block text-xs text-ink-400">
             Your own capability ranking copied from the provider (e.g. OpenRouter). This is the
             ONLY source of "how good the model is" — probes never measure strength, only speed and
-            reliability. Leave empty for 0. In "strong" Auto mode this score drives most of the pick.
+            reliability. Leave empty for 0. This is the primary axis of Auto mode and the
+            only axis of Strong mode, so a higher score wins unless the turn needs a
+            capability the model lacks.
           </span>
         </label>
 

@@ -179,8 +179,8 @@ export function AutoTab() {
         className={inputCls}
       >
         <option value="">Use global variant</option>
-        <option value="auto">Auto (balanced)</option>
-        <option value="strong">Strong (quality first)</option>
+        <option value="auto">Auto (strength-led)</option>
+        <option value="strong">Strong (highest strength only)</option>
         <option value="fast">Fast (speed + reliability)</option>
       </select>
     </label>
@@ -215,10 +215,10 @@ export function AutoTab() {
         <h3 className="text-sm font-semibold text-ink-900">Approved Auto models</h3>
         <p className="text-[12px] text-ink-400">
           Pick a model from the catalog to add it to Auto's candidate list. The list
-          order IS the pick priority: the first entry is Auto's first choice, the next
-          one is used when the first is unavailable (failover), and so on. Use the
-          arrows to rearrange. An empty list means Auto may use any model the account
-          is granted.
+          narrows which models Auto may pick, and its order settles ties between
+          models of equal score; the variant above still decides the ranking, so a
+          weaker model cannot win just by being listed first. Use the arrows to
+          rearrange. An empty list means Auto may use any model the account is granted.
         </p>
 
         {approved.length > 0 && (
@@ -314,8 +314,8 @@ export function AutoTab() {
               onChange={(e) => setConfig({ ...config, effort_profile: e.target.value as AutoRouterConfig['effort_profile'] })}
               className={inputCls}
             >
-              <option value="auto">Auto — balances speed, strength &amp; reliability</option>
-              <option value="strong">Strong — prioritizes strength (quality / capability)</option>
+              <option value="auto">Auto — strength-led, speed breaks near-ties (default)</option>
+              <option value="strong">Strong — highest strength that works, speed ignored</option>
               <option value="fast">Fast — prioritizes speed &amp; reliability</option>
             </select>
           </label>
@@ -535,9 +535,10 @@ export function AutoTab() {
         <div className="grid gap-4 sm:grid-cols-2">
           {check('use_measured_scores', 'Use measured scores in ranking', 'Adds probe-measured speed + reliability to the static weights below. Strength is manual-only.')}
           {num('min_samples_for_measured', 'Min samples to trust', 'A model needs at least this many probe samples before its scores count.')}
-          {num('strength_weight', 'Strength weight', 'Points added at score 100 for the model’s manual strength score.')}
-          {num('speed_weight', 'Speed weight', 'Points added at score 100 for tokens/sec.')}
+          {num('strength_weight', 'Strength weight', 'Points added at score 100 for the model’s manual strength score. Primary axis: at 500, one strength point is worth 5 score points.')}
+          {num('speed_weight', 'Speed weight', 'Points added at score 100 for tokens/sec. Bounded: speed reorders models of similar strength, it cannot promote a much weaker one.')}
           {num('reliability_weight', 'Reliability weight', 'Points added at score 100 for completing within the retry budget.')}
+          {num('secondary_bonus_cap', 'Preference-layer cap', 'How far tags, tooling, context window and sort-order nudges may shift a score, up or down. Keeps the heuristic layer from outvoting strength.')}
         </div>
       </section>
 

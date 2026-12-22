@@ -36,6 +36,7 @@ export interface ContextTurnResult {
   context: { role: 'system' | 'user' | 'assistant'; content: string }[]
   /** Estimated input tokens used (approximate). */
   estimatedTokens: number
+  lastInput?: Pick<LocalMessage, 'inputTokens' | 'usageSource'>
   budget: ModelBudgetInfo
   /** Utilization (0..1) or null when the model window is unknown. */
   utilization: number | null
@@ -79,9 +80,10 @@ export async function buildContextForTurn(
   if (opts.customInstructions?.trim()) system.push(opts.customInstructions.trim())
   const systemTokens = segmentTokens(system)
 
-  const messages = await msgs.listMessages(accountId, conversationId)
+  const [messages, storedSummary] = await Promise.all([
+    msgs.listMessages(accountId, conversationId), summ.getSummary(accountId, conversationId),
+  ])
   const visible = opts.excludeMessageId ? messages.filter((m) => m.id !== opts.excludeMessageId) : messages
-  const storedSummary = await summ.getSummary(accountId, conversationId)
   const summary = storedSummary && summ.summaryCoversHistory(storedSummary, messages) ? storedSummary : undefined
 
   // Reserve approximate room for tool framing and image references.
@@ -132,8 +134,14 @@ export async function buildContextForTurn(
     (knownWindow && (usable === 0 || (utilization !== null && utilization >= thresholds.compact)))
   const excessTokens = knownWindow ? Math.max(0, estimatedTokens - usable) : 0
 
+  // Older provider counts describe a different prompt after switching models or compacting.
+  const last = messages.at(-1)
+  const lastInput = last?.role === 'assistant' && last.model === model.full_id && last.inputTokens != null &&
+    (!summary || last.createdAt > summary.createdAt)
+    ? { inputTokens: last.inputTokens, usageSource: last.usageSource } : undefined
   return {
     context,
+    lastInput,
     estimatedTokens,
     budget,
     utilization,

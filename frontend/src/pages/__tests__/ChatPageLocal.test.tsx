@@ -135,6 +135,7 @@ describe('ChatPageLocal — local-first lifecycle', () => {
     expect(screen.getByLabelText('Message Sing AI')).toHaveValue('')
     await user.upload(document.querySelector<HTMLInputElement>('input[type="file"]')!, new File(['hello'], 'isolated.txt', { type: 'text/plain' }))
     await screen.findByText('isolated.txt')
+    await user.click(screen.getByRole('button', { name: /^Recent chats/ }))
     await user.click(screen.getByRole('button', { name: 'Own thread' }))
     expect(screen.getByLabelText('Message Sing AI')).toHaveValue('Next turn')
     expect(screen.queryByText('isolated.txt')).toBeNull()
@@ -696,6 +697,42 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
   })
 
 
+  it('uses the composer ring to compact a finished turn and refresh the reported usage', async () => {
+    const user = userEvent.setup()
+    vi.mocked(metaApi.models).mockResolvedValueOnce([{ id: 1, display_name: 'Auto', full_id: 'auto', context_window: 16000, input_modalities: ['text'] }] as Awaited<ReturnType<typeof metaApi.models>>)
+    renderPage()
+    await user.type(screen.getByLabelText('Message Sing AI'), 'Remember the blue door{Enter}')
+    await waitFor(() => expect(inferCalls).toHaveLength(1))
+    await user.click(screen.getByRole('button', { name: /Context usage/ }))
+    expect(screen.getByText('Compact now')).toBeDisabled()
+    act(() => latest!.onEvent({ type: 'done', status: 'success', content: 'Got it.', input_tokens: 8000, input_usage_source: 'provider' }))
+    await screen.findByRole('button', { name: /Context usage.*50%/ })
+    await user.click(screen.getByText('Compact now'))
+    await waitFor(() => expect(inferCalls).toHaveLength(2))
+    expect(inferCalls[1].context[0].content).toBe('Remember the blue door')
+    act(() => latest!.onEvent({ type: 'done', status: 'success', content: 'Blue door.' }))
+    expect(await screen.findByText('Summarized')).toBeVisible()
+    expect(screen.queryByRole('button', { name: /Context usage.*50%/ })).toBeNull()
+    expect((await msgs.listMessages('7', inferCalls[0].convId)).map((m) => m.content)).toEqual(['Remember the blue door', 'Got it.'])
+  })
+
+  it('previews the actual shell failure in a live row and keeps the full diagnostics expandable', async () => {
+    const user = userEvent.setup()
+    renderPage()
+    await user.type(screen.getByLabelText('Message Sing AI'), 'Run the script{Enter}')
+    await waitFor(() => expect(latest).not.toBeNull())
+    const call = { id: 'cmd-1', name: 'run_command', args: { command: 'python -' } }
+    act(() => latest!.onEvent({ type: 'tool', tool: { ...call, status: 'start' } }))
+    expect(screen.getByText('Running: python -')).toBeVisible()
+    const result = JSON.stringify({ change_tracking: 'outside review', ok: false, exit_code: 1, stderr: 'File "<stdin>", line 1\nSyntaxError: unterminated string literal' })
+    act(() => latest!.onEvent({ type: 'tool', tool: { ...call, status: 'error', result, display_result: result } }))
+    expect(screen.getByText('SyntaxError: unterminated string literal')).toBeVisible()
+    await user.click(screen.getByRole('button', { name: /Running: python/ }))
+    expect(screen.getByLabelText('Tool response')).toHaveTextContent('line 1')
+    expect(screen.queryByText(/change_tracking/)).toBeNull()
+    act(() => latest!.onEvent({ type: 'done', status: 'success', content: 'Stopped.' }))
+  })
+
   it('shows a project file name, exact returned line window, and source when the result arrives', async () => {
     const user = userEvent.setup()
     renderPage()
@@ -1132,7 +1169,7 @@ describe('ChatPageLocal — LIVE context indicator recomputes from stored histor
   // This conversation has messages but NO send happens — the context indicator is
   // fed solely by the live recompute effect (not sendIn), proving it stays fresh
   // as the conversation grows instead of only updating at send time.
-  it('renders the context chip after seeding history using the live recompute', async () => {
+  it('renders the context ring after seeding history using the live recompute', async () => {
     vi.mocked(metaApi.models).mockResolvedValueOnce([
       { id: 1, display_name: 'auto', full_id: 'auto', input_modalities: ['text'], context_window: 128_000 },
     ])
@@ -1163,7 +1200,7 @@ describe('ChatPageLocal — LIVE context indicator recomputes from stored histor
     expect(screen.queryByTestId('reconnect-continue')).not.toBeInTheDocument()
     // The LIVE recompute effect fires (debounced ~350ms) and sets contextInfo.
     await waitFor(
-      () => expect(screen.getAllByText(/\d+% context/).length).toBeGreaterThan(0),
+      () => expect(screen.getByRole('button', { name: /Context usage.*[1-9]\d*% used/ })).toBeVisible(),
       { timeout: 3000 },
     )
   })
@@ -1461,7 +1498,9 @@ it('resumes the last conversation from a new chat and recovers a deleted convers
   await screen.findByText('Retained question')
   expect(screen.getByTestId('session-continuity')).toHaveTextContent('Recoverable')
   await userEvent.click(screen.getByRole('button', { name: 'New chat' }))
-  await userEvent.click(screen.getByRole('button', { name: 'Resume conversation: Recoverable' }))
+  expect(screen.queryByRole('button', { name: /Resume conversation/ })).toBeNull()
+  await userEvent.click(screen.getByRole('button', { name: /^Recent chats/ }))
+  await userEvent.click(screen.getByRole('button', { name: 'Recoverable' }))
   await screen.findByText('Retained question')
   await userEvent.click(screen.getByRole('button', { name: 'Actions for Recoverable' }))
   await userEvent.click(screen.getByRole('menuitem', { name: 'Delete' }))

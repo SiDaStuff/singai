@@ -948,10 +948,11 @@ async fn manual_strength_is_trusted_by_auto_without_samples() {
     );
 
     let cfg = sing_ai_backend::auto_router::AutoRouterConfig {
-        effort_profile: "strong".into(),
+        effort_profile: "auto".into(),
         ..Default::default()
     };
-    // `strong` prefers the high manual strength even with zero probe samples.
+    // The DEFAULT `auto` profile prefers the high manual strength by a wide
+    // margin even with zero probe samples (and `strong` is even more rigid).
     let ctx = sing_ai_backend::auto_router::AutoContext {
         effort: Some("medium".into()),
         ..Default::default()

@@ -10,6 +10,7 @@
 
 import { workspaceApi, type AgentMode, type CommandGate, type CommandSession } from './workspaceBridge'
 import { getAgentMode } from './agentMode'
+import { commandErrorPreview } from './toolPresentation'
 import { beginEditRun, changeSummary, recordCommandRun, type CommandRunRecord } from './editReview'
 import { postToolResult, setLocalToolHandler, getLocalToolHandler } from './api'
 
@@ -186,6 +187,24 @@ function gateToResult(gate: CommandGate): Record<string, unknown> {
   }
 }
 
+/** Keep the captured log in the local review and activity. Only send a concise
+ * excerpt to the model so a verbose build cannot exhaust the delivery limit. */
+export function commandResultForModel(result: Record<string, unknown>): Record<string, unknown> {
+  const limit = 8192
+  const brief = { ...result }
+  for (const key of ['stdout', 'stderr']) {
+    const log = result[key]
+    if (typeof log !== 'string' || log.length <= limit) continue
+    const head = log.slice(0, limit / 2).replace(/[\uD800-\uDBFF]$/, '')
+    const tail = log.slice(-limit / 2).replace(/^[\uDC00-\uDFFF]/, '')
+    const diagnostic = result.ok === false ? commandErrorPreview(log) : ''
+    const extra = diagnostic && !head.includes(diagnostic) && !tail.includes(diagnostic) ? diagnostic + '\n' : ''
+    brief[key] = head + '\n… [' + (log.length - head.length - tail.length) + ' characters omitted] …\n' + extra + tail
+    brief.truncated = true
+  }
+  return brief
+}
+
 /** Execute one agent tool through the Tauri backend. */
 async function runAgentTool(
   toolId: AgentToolId,
@@ -280,19 +299,21 @@ async function runAgentTool(
           endedAt: Date.now(),
           ...record,
         })
-        let gate = await workspaceApi.runCommand(mode, command, false, timeoutSecs, background, session)
+        const workingDir = String(args.working_dir ?? '').trim() || undefined
+        const run = (approved: boolean) => workspaceApi.runCommand(mode, command, approved, timeoutSecs, background, session, workingDir)
+        let gate = await run(false)
         if (gate.kind === 'needsApproval') {
           const approved = await requestApproval(
             'command',
             gate.command,
-            `risk: ${gate.risk}`,
+            [workingDir && 'Directory: ' + workingDir, 'Risk: ' + gate.risk].filter(Boolean).join(' · '),
           )
           if (!approved) {
             const declined = { ok: false, error: 'the user declined this command', risk: gate.risk, command }
             recordRun({ ok: false, outcome: 'declined', risk: gate.risk, error: declined.error })
             return declined
           }
-          gate = await workspaceApi.runCommand(mode, command, true, timeoutSecs, background, session)
+          gate = await run(true)
         }
         const commandResult = gateToResult(gate)
         const outcome = gate.kind === 'ran'
@@ -309,7 +330,9 @@ async function runAgentTool(
           stderr: typeof commandResult.stderr === 'string' ? commandResult.stderr : undefined,
           background_pid: typeof commandResult.pid === 'number' ? commandResult.pid : undefined,
         })
-        return { ...commandResult, command, mutating: true, change_tracking: 'shell-created file changes are not tracked or revertible in this review panel; inspect the project diff before keeping changes' }
+        // The call already carries the command. Keep the model response focused
+        // on the outcome and diagnostics. The edit-review log retains the command.
+        return commandResult
       }
       case 'start_terminal': {
         const command = String(args['command'] ?? '').trim()
@@ -480,7 +503,7 @@ export function enableAgentToolBridge(onActivity?: (activity: string) => void): 
   setLocalToolHandler(async (req) => {
     if (isAgentTool(req.tool_id)) {
       const result = await handleAgentToolRequest(req)
-      await postToolResult(req.request_id, result)
+      await postToolResult(req.request_id, req.tool_id === 'run_command' && result ? commandResultForModel(result) : result)
       return
     }
     return previous?.(req)

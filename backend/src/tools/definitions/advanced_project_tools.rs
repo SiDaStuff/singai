@@ -38,7 +38,11 @@ pub fn register(reg: &mut ToolRegistry) {
         params: vec![
             params::string("path", "relative file path inside the project (e.g. src/main.rs)", true),
             params::integer("start_line", "1-based first line to read (default 1)", false, 1),
-            params::integer("end_line", "1-based last line to read INCLUSIVE (default start_line + 200; max start_line + 499)", false, 201),
+            // Let the project reader compute the default from the requested start.
+            crate::tools::schemas::Param {
+                default: None,
+                ..params::integer("end_line", "Inclusive JSON integer, e.g. 640. Omit for start_line + 200 (max start_line + 499).", false, 201)
+            },
         ],
         timeout: std::time::Duration::from_secs(15),
         run: local_only_run,

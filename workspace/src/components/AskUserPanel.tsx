@@ -1,4 +1,4 @@
-import { ArrowRight, CircleHelp, Send } from 'lucide-react'
+import { ArrowRight, CircleHelp, Check } from 'lucide-react'
 import { useState } from 'react'
 
 export interface AskUserPanelQuestion {
@@ -21,7 +21,6 @@ export function AskUserPanel({ question, onAnswer }: AskUserPanelProps) {
     const value = answer.trim()
     if (!value) return
     onAnswer(value)
-    setAnswer('')
   }
   return (
     <section
@@ -70,8 +69,8 @@ export function AskUserPanel({ question, onAnswer }: AskUserPanelProps) {
               disabled={!answer.trim()}
               className="inline-flex items-center gap-1.5 rounded-xl bg-brand-600 px-3.5 py-2.5 text-sm font-medium text-white transition hover:bg-brand-500 disabled:cursor-not-allowed disabled:opacity-45"
             >
-              <Send size={14} />
-              Send
+              <Check size={14} />
+              Confirm
             </button>
           </div>
         )}

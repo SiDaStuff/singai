@@ -158,6 +158,23 @@ pub fn resolve_inside(rel: &str) -> Result<PathBuf, String> {
     Err("path is outside the workspace".into())
 }
 
+/// Resolve a command's directory without injecting a shell-specific cd prefix.
+pub fn command_directory(rel: &str) -> Result<PathBuf, String> {
+    let dir = resolve_inside(rel)?;
+    let base = root()?;
+    let relative = dir.strip_prefix(&base).map_err(|_| "working_dir is outside the project")?;
+    if !dir.is_dir() {
+        return Err("working_dir must be an existing project directory".into());
+    }
+    for part in relative.components() {
+        let name = part.as_os_str().to_string_lossy();
+        if is_forbidden_file(&name) || is_excluded_dir(&name) {
+            return Err("working_dir is a protected directory".into());
+        }
+    }
+    Ok(dir)
+}
+
 /// Resolve an existing OR new file against the current workspace root.
 pub fn resolve_writable_path(rel: &str) -> Result<PathBuf, String> {
     let root = root()?;
@@ -291,6 +308,13 @@ mod tests {
         // A benign relative path resolves inside.
         let ok = resolve_inside("sub").unwrap();
         assert!(ok.starts_with(&dir.canonicalize().unwrap()));
+        assert_eq!(command_directory("sub").unwrap(), ok);
+        assert_eq!(command_directory("").unwrap(), dir.canonicalize().unwrap());
+        fs::write(sub.join("file"), b"test").unwrap();
+        fs::create_dir(sub.join(".git")).unwrap();
+        for bad in ["sub/..", "sub/file", "sub/.git", "missing"] {
+            assert!(command_directory(bad).is_err());
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

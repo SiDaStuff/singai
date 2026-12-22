@@ -1,10 +1,11 @@
-import { ArrowUp, Bot, Camera, CircleHelp, FileText, FolderOpen, Image, Mic, Paperclip, Plus, Square, X } from 'lucide-react'
+import { ArrowUp, Bot, Camera, FileText, FolderOpen, Image, Mic, Paperclip, Plus, Square, X } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import type { LimitInfo, ModelInfo } from '../lib/api'
 import { useChatUi } from '../lib/chatUi'
 import { attachmentPrompts } from '../lib/suggestions'
 import { mimeForExtension } from '../lib/fileKinds'
 import { compressImage } from '../lib/imageCompression'
+import { AccuracyInfo, ContextIndicator, type ContextIndicatorData } from './ContextIndicator'
 import { CameraCaptureModal } from './CameraCaptureModal'
 import { AGENT_MODES, useAgentMode, setAgentMode } from '../lib/agentMode'
 import {
@@ -69,6 +70,9 @@ interface ComposerProps {
   onTranscribe?: (audio: Blob, mime: string) => Promise<string>
   /** Handle a command action (new chat, compact, mcp). Called when a user selects
    *  a command that requires an action beyond filling the composer. */
+  contextInfo?: ContextIndicatorData | null
+  compacting?: boolean
+  canCompact?: boolean
   onCommand?: (action: CommandAction) => void
 }
 
@@ -207,6 +211,9 @@ export function Composer({
   onClearProjectFolder,
   showAgentMode,
   onTranscribe,
+  contextInfo,
+  compacting,
+  canCompact,
   onCommand,
   initialPrompt,
   firstMessage,
@@ -373,7 +380,7 @@ export function Composer({
 
   const available = !disabled && !streaming
   // Sending is blocked while another chat generates, but typing stays enabled.
-  const canSend = available && !busyElsewhere && !offline && !preparingChat && !transcribing && !recording
+  const canSend = available && !compacting && !busyElsewhere && !offline && !preparingChat && !transcribing && !recording
 
   // Release the microphone if the composer unmounts mid-recording.
   useEffect(() => () => {
@@ -806,8 +813,8 @@ export function Composer({
               </div>
             </div>
           )}
-          <div className="flex items-center justify-between gap-2 px-3 pb-2 pt-1">
-            <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <div className="flex items-center justify-between gap-1 px-2 pb-2 pt-1 sm:gap-2 sm:px-3">
+            <div className="flex min-w-0 flex-wrap items-center gap-0 sm:gap-2">
               <ModelSelect
                   models={models}
                   value={model}
@@ -977,6 +984,12 @@ export function Composer({
               )}
               {text.trim() && !streaming && <span className="hidden shrink-0 items-center gap-1 text-[10px] text-ink-400 sm:inline-flex" title="Your unsent text is kept while you switch between chats in this session."><span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-brand-400" />Draft</span>}
             </div>
+            {contextInfo !== undefined && onCommand && (
+              <div className="ml-auto flex shrink-0">
+                <ContextIndicator data={contextInfo} onCompact={() => onCommand({ kind: 'compact' })}
+                  compacting={compacting} disabled={!canCompact || streaming || busyElsewhere || preparingChat || offline} />
+              </div>
+            )}
             {streaming ? (
               <button
                 onClick={onStop}
@@ -1058,9 +1071,7 @@ export function Composer({
           />
         </div>
         <div className="mt-0.5 flex justify-center">
-          <button type="button" aria-label="AI accuracy information" title="Sing AI can make mistakes. Check important information." className="inline-flex h-5 items-center gap-1 rounded-full px-2 text-[10px] text-ink-400 hover:bg-surface-2 hover:text-ink-600">
-            <CircleHelp size={11} /> AI accuracy
-          </button>
+          <AccuracyInfo />
         </div>
       </div>
     </div>
@@ -1185,7 +1196,7 @@ function ModelSelect({
         onClick={() => !disabled && setOpen((o) => !o)}
         aria-expanded={open}
         disabled={disabled}
-        className="inline-flex max-w-[min(14rem,39vw)] items-center gap-1.5 rounded-lg px-2 py-1.5 text-[13px] font-medium text-ink-700 transition-colors hover:bg-surface-2 disabled:opacity-50"
+        className="inline-flex max-w-[min(14rem,calc(100vw-15rem))] sm:max-w-[min(14rem,39vw)] items-center gap-1.5 rounded-lg px-2 py-1.5 text-[13px] font-medium text-ink-700 transition-colors hover:bg-surface-2 disabled:opacity-50"
         data-testid="model-select-toggle"
       >
         <span className="truncate">
@@ -1239,7 +1250,7 @@ function ModelSelect({
               Model
             </div>
             <div className="max-h-48 overflow-y-auto px-1.5 pb-1.5">
-              {[{ v: 'auto', label: 'Auto', hint: 'balanced' }, { v: 'fast', label: 'Fast', hint: 'speed first' }, { v: 'strong', label: 'Strong', hint: 'strength first' }].map((o) => (
+              {[{ v: 'auto', label: 'Auto', hint: 'strength-led' }, { v: 'fast', label: 'Fast', hint: 'speed first' }, { v: 'strong', label: 'Strong', hint: 'strongest only' }].map((o) => (
                 <button key={o.v} type="button" onClick={() => { onChange('auto'); onAutoVariant(o.v); setOpen(false) }} className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[13px] hover:bg-surface-2 ${isAuto && autoVariant === o.v ? 'text-brand-600' : 'text-ink-700'}`} data-testid={`variant-${o.v}`} aria-pressed={isAuto && autoVariant === o.v}>
                   <span className="font-medium">{o.label}</span><span className="ml-auto text-[11px] text-ink-400">{o.hint}</span>
                 </button>

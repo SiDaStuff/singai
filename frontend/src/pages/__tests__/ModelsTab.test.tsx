@@ -75,7 +75,7 @@ beforeEach(() => {
   adminApi.models.mockResolvedValue(adminModels)
   adminApi.audit.mockResolvedValue([])
   adminApi.getAutoConfig.mockResolvedValue({
-    effort_profile: 'balanced',
+    effort_profile: 'auto',
     vision_bonus: 60,
     tool_supported_bonus: 20,
     tool_missing_penalty: 200,

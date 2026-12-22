@@ -27,7 +27,7 @@ vi.mock('../../lib/mutation', () => ({
 vi.mock('../../lib/toast', () => ({ useToast: () => ({ success: toastSuccess, error: toastError }) }))
 
 const CONFIG = {
-  effort_profile: 'balanced',
+  effort_profile: 'auto',
   vision_bonus: 40, tool_supported_bonus: 20, tool_missing_penalty: 30,
   fast_bonus: 20, reasoning_bonus: 25, context_window_scale: 2,
   context_window_cap: 60, default_bonus: 10, sort_order_scale: 1,

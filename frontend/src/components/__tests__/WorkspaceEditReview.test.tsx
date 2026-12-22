@@ -165,9 +165,11 @@ describe('workspace edit review, command response viewer, and thinking defaults'
     })
     const result = await handleAgentToolRequest({
       request_id: 'command-result', tool_id: 'run_command',
-      args: { command: 'npm test', timeout_secs: 30 },
+      args: { command: 'npm test', timeout_secs: 30, working_dir: 'frontend' },
     })
-    expect(run).toHaveBeenCalledWith('auto', 'npm test', false, 30, false, undefined)
+    expect(run).toHaveBeenCalledWith('auto', 'npm test', false, 30, false, undefined, 'frontend')
+    expect(result).not.toHaveProperty('change_tracking')
+    expect(result).not.toHaveProperty('command')
     expect(result).toMatchObject({ ok: false, exit_code: 1, stdout: 'one test failed', stderr: 'missing package.json' })
   })
 

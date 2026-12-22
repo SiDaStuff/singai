@@ -13,7 +13,7 @@
 // access stays scoped server-side to the opened project root.
 
 import type { WorkspaceInfo } from './workspaceBridge'
-import { postToolResult, setLocalToolHandler, getLocalToolHandler } from './api'
+import { clientPlatform, postToolResult, setLocalToolHandler, getLocalToolHandler } from './api'
 
 /** The read-only project tool ids the backend implements. Anything else is
  *  rejected here before reaching Tauri. */
@@ -251,23 +251,13 @@ export function projectContextLines(): { role: 'user'; content: string } | null 
     }
   }
   lines.push(
-    'DESKTOP PROJECT WORKFLOW. Start read-only to understand the project; switch to write/exec tools only when you are ready to act. Follow this order:\n' +
-      '  1. get_project_info and get_project_structure ONCE to learn the stack and layout.\n' +
-      '  2. list_project_files (args: dir — omit for the root; depth 1-4 to expand subfolders) to get exact relative paths.\n' +
-      '  3. read_project_file (arg: path) to see a file\u2019s current text and line numbers. When it returns `truncated: true`, read the rest with read_project_file_page (args: path, start_line, end_line).\n' +
-      '  4. search_project_files (arg: pattern — a short case-insensitive substring) to find symbols or references.\n' +
-      '  5. To read several small files at once (≤5), use read_multiple_files (arg: paths — an array). To search only one folder or filter by glob, use project_find (args: query, in_dir, glob, max_results).\n' +
-      '\n' +
-      'PATH RULE: every path you pass must be RELATIVE to the project root and taken VERBATIM from a tool result. Never guess or invent a path.\n' +
-      '\n' +
-      'TO CHANGE FILES, pick the right tool:\n' +
-      '  - make_dir: create a missing folder (arg: path) BEFORE create_file into it.\n' +
-      '  - create_file: make a NEW file. Pass the complete final content in one go.\n' +
-      '  - edit_file: change part of an EXISTING file. The search string must match EXACTLY ONCE in the file\u2019s current text — read the file first, copy the text verbatim, and include enough surrounding context to make it unique.\n' +
-      '  - delete_file: remove a file. This ALWAYS asks the user for confirmation first.\n' +
-      '  - run_command: run a shell command (PowerShell on Windows); set timeout_secs for long builds.\n' +
-      '\n' +
-      'ERROR HANDLING: correct calls using returned errors and hints. After an exact-text edit misses, reread the current file and reconstruct search from its contents; never retry unchanged. Reread after each successful edit before another exact-text edit. After a timeout or ambiguous write, inspect current state before acting again. REPORTING: cite real file paths and line numbers. Reuse earlier reads only until that file changes.',
+    'Use the project facts above. Go directly to the relevant files. Only inspect missing layout or stack details. Use known relative paths, project_find for scoped searches and read_multiple_files for up to 5 small files.',
+    'Use JSON integers for line numbers and timeouts. Example read_project_file_page: {"path":"src/main.ts","start_line":320,"end_line":380}. Omit end_line for the default page.',
+    'Read current text before edit_file. Match a unique block exactly. Reuse reads until the file changes. After a mismatch or uncertain write, inspect the affected region before retrying.',
+    'run_command starts in the project root. Use working_dir for a known subfolder, e.g. {"command":"npm test","working_dir":"frontend","timeout_secs":180}. Keep output focused, preserve exit codes and fix the reported cause before retrying.',
+    clientPlatform() === 'windows'
+      ? "PowerShell: for Python with nested quotes pipe a literal here-string directly to stdin instead of python -c or scratch files. Example command:\n@'\nprint(\"hello\")\n'@ | python -\nexit $LASTEXITCODE"
+      : "Bash: for Python with nested quotes use a quoted heredoc instead of python -c or scratch files. Example command:\npython3 - <<'PY'\nprint(\"hello\")\nPY",
   )
   return { role: 'user', content: lines.join('\n') }
 }

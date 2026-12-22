@@ -1,5 +1,5 @@
-import { useState } from 'react'
-import { Cpu } from 'lucide-react'
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
+import { CircleHelp } from 'lucide-react'
 
 export interface ContextIndicatorData {
   /** Estimated input tokens used (approximate). */
@@ -16,45 +16,98 @@ export interface ContextIndicatorData {
   approximate: boolean
 }
 
-const fmt = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : `${n}`)
-
-/**
- * A subtle context-usage indicator (Part 5): shows an approximate % of the model
- * context window used and whether older content is summarized. Expandable panel
- * shows breakdown. Never claims exact token counts.
- */
-export function ContextIndicator({ data }: { data: ContextIndicatorData | null }) {
+function ComposerPopover({ label, trigger, children, centered = false }: {
+  label: string
+  trigger: ReactNode
+  children: ReactNode
+  centered?: boolean
+}) {
   const [open, setOpen] = useState(false)
-  if (!data) return null
-  const pct = data.unknown || data.capacity <= 0 ? null : Math.round((data.used / data.capacity) * 100)
-  if (pct === null && !data.summarized) return null
-  const color = pct === null ? 'text-ink-400' : pct >= 80 ? 'text-amber-600' : pct >= 65 ? 'text-amber-500' : 'text-ink-400'
-
+  const container = useRef<HTMLDivElement>(null)
+  const button = useRef<HTMLButtonElement>(null)
+  const id = useId()
+  useEffect(() => {
+    if (!open) return
+    const dismiss = (event: Event) => {
+      if (!container.current?.contains(event.target as Node)) setOpen(false)
+    }
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return
+      event.stopPropagation()
+      setOpen(false)
+      button.current?.focus()
+    }
+    document.addEventListener('pointerdown', dismiss)
+    document.addEventListener('focusin', dismiss)
+    document.addEventListener('keydown', escape, true)
+    return () => {
+      document.removeEventListener('pointerdown', dismiss)
+      document.removeEventListener('focusin', dismiss)
+      document.removeEventListener('keydown', escape, true)
+    }
+  }, [open])
   return (
-    <div className="relative select-none">
-      <button
-        onClick={() => setOpen((o) => !o)}
-        title={data.approximate ? 'Context usage (estimated)' : 'Context usage (last provider report)'}
-        aria-label={pct === null ? 'Context summarized' : `Context usage ${pct}%`}
-        className={`inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-medium ${color} hover:bg-surface-2`}
-      >
-        <Cpu size={12} />
-        {pct === null ? 'context summarized' : `${pct}% context`}
-        {pct !== null && data.summarized && <span className="text-brand-600">· summarized</span>}
+    <div className="relative flex shrink-0" ref={container}>
+      <button type="button" ref={button} onClick={() => setOpen((value) => !value)} title={label}
+        aria-label={label} aria-expanded={open} aria-controls={open ? id : undefined}
+        className={'inline-flex items-center justify-center gap-1 rounded-full text-ink-500 hover:bg-surface-2 hover:text-ink-800 focus-visible:ring-2 focus-visible:ring-brand-500 ' +
+          (centered ? 'h-5 px-2 text-[10px]' : 'h-10 w-10 lg:h-8 lg:w-8')}>
+        {trigger}
       </button>
       {open && (
-        <div className="absolute bottom-full right-0 z-30 mb-2 w-56 rounded-xl border border-surface-3 bg-surface-1 p-3 text-[12px] shadow-lg">
-          <div className="mb-1 flex justify-between"><span className="text-ink-500">{data.approximate ? 'Estimated input' : 'Last prompt input'}</span><span className="font-mono text-ink-800">{fmt(data.used)} tok</span></div>
-          <div className="mb-1 flex justify-between"><span className="text-ink-500">Model capacity</span><span className="font-mono text-ink-800">{data.unknown ? 'unknown' : fmt(data.capacity) + ' tok'}</span></div>
-          <div className="mb-1 flex justify-between"><span className="text-ink-500">Output reserved</span><span className="font-mono text-ink-800">{fmt(data.reservedOutput)} tok</span></div>
-          <div className="mb-1 flex justify-between"><span className="text-ink-500">Older content</span><span className="text-ink-800">{data.summarized ? 'summarized' : 'full history'}</span></div>
-          {data.approximate && (
-            <p className="mt-1 border-t border-surface-2 pt-1 text-[10px] text-ink-400">
-              Approximate token estimate (no exact tokenizer for this model).
-            </p>
-          )}
+        <div id={id} role="region" aria-label={label}
+          className={'absolute bottom-full z-40 mb-2 max-h-[55dvh] overflow-y-auto rounded-2xl border border-surface-3 bg-surface-1 p-4 text-left text-xs leading-5 text-ink-700 shadow-lg ' +
+            (centered ? 'left-1/2 w-72 max-w-[85vw] -translate-x-1/2' : 'right-0 w-64 max-w-[calc(100vw-7rem)]')}>
+          {children}
         </div>
       )}
     </div>
+  )
+}
+
+export function AccuracyInfo() {
+  return (
+    <ComposerPopover label="AI accuracy information" centered trigger={<><CircleHelp size={12} /> AI accuracy</>}>
+      <p className="mb-1 font-semibold text-ink-900">Sing AI can make mistakes</p>
+      <p>Check important facts, dates and numbers against the original sources. Open citations to confirm they support the answer, and review changes before using them.</p>
+    </ComposerPopover>
+  )
+}
+
+export function ContextIndicator({ data, onCompact, compacting, disabled }: {
+  data: ContextIndicatorData | null
+  onCompact: () => void
+  compacting?: boolean
+  disabled?: boolean
+}) {
+  const capacity = data && !data.unknown ? data.capacity : 0
+  const pct = data && capacity > 0 ? Math.max(0, 100 * data.used / capacity) : null
+  const usage = pct === null ? 'Unknown capacity' : Math.round(pct) + '% used'
+  const ring = (
+    <svg aria-hidden="true" width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="2.5">
+      <circle cx="10" cy="10" r="8" opacity="0.24" strokeDasharray={pct === null ? '2 2' : undefined} />
+      {pct !== null && <circle cx="10" cy="10" r="8" pathLength="100" transform="rotate(-90 10 10)"
+        strokeDasharray={Math.min(100, pct) + ' 100'} className={pct >= 80 ? 'text-amber-500' : 'text-brand-500'} />}
+    </svg>
+  )
+  return (
+    <ComposerPopover label={'Context usage · ' + usage} trigger={ring}>
+      <div className="mb-2 flex items-center justify-between gap-2 font-semibold text-ink-900">
+        <span>Context</span><span className="tabular-nums">{usage}</span>
+      </div>
+      {data ? <dl className="grid grid-cols-[1fr_auto] gap-x-3 gap-y-1 tabular-nums [&_dd]:text-right [&_dt]:text-ink-500">
+        <dt>{data.approximate ? 'Estimated input' : 'Last prompt input'}</dt><dd>{data.used.toLocaleString()} tokens</dd>
+        <dt>Model capacity</dt><dd>{capacity ? capacity.toLocaleString() : 'Unknown'}</dd>
+        <dt>Output reserved</dt><dd>{data.reservedOutput.toLocaleString()}</dd>
+        <dt>Older content</dt><dd>{data.summarized ? 'Summarized' : 'Full history'}</dd>
+      </dl> : <p>Usage will appear once your conversation loads.</p>}
+      <p className="mt-3 border-t border-surface-3 pt-2 text-[11px] leading-4 text-ink-500">
+        Compaction summarizes older messages for the model. Your original messages stay in this chat.
+      </p>
+      <button type="button" onClick={onCompact} disabled={disabled || compacting} aria-busy={!!compacting}
+        className="mt-3 w-full rounded-lg bg-brand-600 px-3 py-2 font-medium text-white hover:bg-brand-500 disabled:opacity-50">
+        {compacting ? 'Compacting…' : 'Compact now'}
+      </button>
+    </ComposerPopover>
   )
 }

@@ -507,6 +507,8 @@ export interface AutoRouterConfig {
   reliability_weight: number
   /** Minimum probe samples required before a measured score is trusted. */
   min_samples_for_measured: number
+  /** Cap on how far tags/tooling/window/sort nudges may shift a score. */
+  secondary_bonus_cap: number
   /** Hard cap on the automatic context budget for routing (tokens). Default 500k. */
   context_limit_tokens: number
 }

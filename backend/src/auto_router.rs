@@ -10,8 +10,18 @@
 //!     models that accept image input are eligible.
 //!   * Tooling — for High/Ultra effort (which may delegate/plan/tool heavily),
 //!     prefer models that advertise tool support.
-//!   * Speed vs. quality — Low/Medium prefer "fast" (or lower `sort_order`);
-//!     High/Ultra prefer "reasoning"-class models (or higher `context_window`).
+//!   * Strengths are the primary axis — the DEFAULT variant is `auto`, which
+//!     ranks on the model's admin-set strength score and treats speed and
+//!     reliability as a BOUNDED bonus on top of it (see `variant_strength_mult`
+//!     and the weight defaults): speed can reorder models whose strengths are
+//!     close, but it can never invert a real strength gap. That is the whole
+//!     calibration — Auto should not pick a strength-15 model just because it is
+//!     quick when a strength-38 model that is nearly as fast is available.
+//!   * `strong` is LEXICOGRAPHIC — it picks the highest strength score that
+//!     actually works (provider configured, capability/context eligible) and
+//!     never trades strength for speed. Speed/reliability only separate models
+//!     with an *equal* strength score.
+//!   * `fast` is speed + reliability first, strength nearly ignored.
 //!   * Deterministic tie-break — `is_default`, then `sort_order`, then id.
 //!
 //! Only models the user is authorized for AND enabled are ever considered (the
@@ -25,16 +35,23 @@ use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
 /// Runtime-tunable routing weights.  Values deliberately match the historical
-/// constants below, so databases with no app_config rows behave identically.
+/// constants below, so databases with no app_config rows behave identically
+/// (the default profile is `auto`, strength-led with a bounded speed bonus).
 ///
 /// Every field is admin-editable from the Auto tab. The router is deterministic
 /// and pure: given the same models + context + config it always picks the same
 /// model, so an administrator can reason about (and reproduce) any decision.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AutoRouterConfig {
-    /// Global auto variant: `auto` (balanced) | `strong` (strength first) | `fast`
-    /// (speed + reliability first). This is what "Auto mode" picks as its primary
-    /// weighting. Per-chat the user can override it via the model selector.
+    /// Global auto variant: `auto` (default; strength-led with a bounded speed
+    /// bonus) | `strong` (highest strength score that works, speed ignored) |
+    /// `fast` (speed + reliability first). This is what "Auto mode" picks as its
+    /// primary weighting. Per-chat the user can override it via the model selector.
+    ///
+    /// The DEFAULT is `auto`: strength leads the score, but a fast model beats a
+    /// slow one of roughly equal strength. `strong` is the explicit "spend the
+    /// speed, give me the strongest model that actually works" choice. An admin
+    /// can switch this to `strong` or `fast` here.
     #[serde(default = "default_variant")]
     pub effort_profile: String,
     /// Score added when the turn has image attachments and the model accepts them.
@@ -138,15 +155,32 @@ pub struct AutoRouterConfig {
     pub use_measured_scores: bool,
     /// Weight (points at score 100) for a model's manual strength. Strength is
     /// admin-set only (`manual_strength` on the catalog row); a model with no
-    /// manual score counts as 0 for the strength axis.
+    /// manual score counts as 0 for the strength axis. This is the primary axis:
+    /// at the defaults one strength point is worth 5 score points, while a
+    /// model's ENTIRE speed + reliability advantage is worth only 40 — so a
+    /// strength gap of ~18 points (e.g. 15 vs 38) can never be bought back with
+    /// speed.
     #[serde(default = "default_strength_weight")]
     pub strength_weight: i64,
-    /// Weight (points at score 100) for a model's measured throughput.
+    /// Weight (points at score 100) for a model's measured throughput. Deliberately
+    /// small relative to `strength_weight`: speed reorders models of similar
+    /// strength (which is what "Auto taking speed into account" means) but cannot
+    /// promote a much weaker model over a stronger, nearly-as-fast one.
     #[serde(default = "default_speed_weight")]
     pub speed_weight: i64,
-    /// Weight (points at score 100) for a model's measured reliability.
+    /// Weight (points at score 100) for a model's measured reliability. A model
+    /// that fails turns is punished by the failover machinery anyway, so this
+    /// stays a subordinate signal next to strength.
     #[serde(default = "default_reliability_weight")]
     pub reliability_weight: i64,
+    /// How far the preference layer (tags, tooling, context window, default and
+    /// sort-order nudges) may shift a model's score, up or down. Bounded on
+    /// purpose: the preference layer can break a near-tie, but it can never
+    /// outvote the strength axis. The protected margin is
+    /// `(speed_weight + reliability_weight + 2 × this) / (strength_weight / 100)`
+    /// strength points — 18 at the defaults.
+    #[serde(default = "default_secondary_bonus_cap")]
+    pub secondary_bonus_cap: i64,
     /// Minimum number of probe samples before a measured score is trusted. A
     /// freshly probed model is not allowed to leapfrog proven ones on one lucky
     /// run.
@@ -176,13 +210,19 @@ fn default_long_context_threshold() -> i64 {
     32_768
 }
 fn default_strength_weight() -> i64 {
-    60
+    500
 }
 fn default_speed_weight() -> i64 {
-    30
+    25
 }
 fn default_reliability_weight() -> i64 {
-    40
+    15
+}
+/// Cap on how much the preference layer may shift a score (see
+/// `secondary_bonus_cap`). 25 in the same units as `strength_weight` — i.e. the
+/// whole preference layer is worth at most 5 strength points either way.
+fn default_secondary_bonus_cap() -> i64 {
+    25
 }
 fn default_min_samples() -> i64 {
     3
@@ -244,6 +284,7 @@ impl Default for AutoRouterConfig {
             strength_weight: default_strength_weight(),
             speed_weight: default_speed_weight(),
             reliability_weight: default_reliability_weight(),
+            secondary_bonus_cap: default_secondary_bonus_cap(),
             min_samples_for_measured: default_min_samples(),
             context_limit_tokens: default_context_limit(),
         }
@@ -281,6 +322,7 @@ impl AutoRouterConfig {
             ("strength_weight", self.strength_weight),
             ("speed_weight", self.speed_weight),
             ("reliability_weight", self.reliability_weight),
+            ("secondary_bonus_cap", self.secondary_bonus_cap),
             ("min_samples_for_measured", self.min_samples_for_measured),
             ("context_limit_tokens", self.context_limit_tokens),
         ] {
@@ -535,6 +577,32 @@ pub fn rank_with_config<'a>(
     ctx: &AutoContext,
     cfg: &AutoRouterConfig,
 ) -> Vec<&'a Model> {
+    rank_ordered(models, ctx, cfg, &[])
+}
+
+/// Rank, breaking ties by an administrator priority order (`priority` is the
+/// approved Auto list's model ids, highest priority first).
+///
+/// This is what the chat path uses when an approved Auto list exists: the list
+/// defines *which* models are candidates and *how ties are settled*, but the
+/// active variant still decides the ordering — otherwise admin priority alone
+/// would override strength calibration and Auto would pick whatever the list
+/// happened to put first, however weak the model.
+pub fn rank_with_priority<'a>(
+    models: &'a [Model],
+    ctx: &AutoContext,
+    cfg: &AutoRouterConfig,
+    priority: &[i64],
+) -> Vec<&'a Model> {
+    rank_ordered(models, ctx, cfg, priority)
+}
+
+fn rank_ordered<'a>(
+    models: &'a [Model],
+    ctx: &AutoContext,
+    cfg: &AutoRouterConfig,
+    priority: &[i64],
+) -> Vec<&'a Model> {
     let mut eligible: Vec<&Model> = models.iter().collect();
 
     // Hard cap on how many models may be considered (0 = no cap).
@@ -615,35 +683,45 @@ pub fn rank_with_config<'a>(
         eligible = models.iter().collect();
     }
 
-    // Sort by deterministic score (higher = preferred) via descending sort_by_key.
-    eligible.sort_by_key(|m| std::cmp::Reverse(score_with_config(m, ctx, cfg)));
-
-    // Deterministic tie-breaks for equal scores.
-    if cfg.context_tiebreak || cfg.order_tiebreak {
-        eligible.sort_by(|a, b| {
-            let sa = score_with_config(a, ctx, cfg);
-            let sb = score_with_config(b, ctx, cfg);
-            sb.cmp(&sa)
-                .then_with(|| {
-                    if cfg.context_tiebreak {
-                        b.context_window
-                            .unwrap_or(0)
-                            .cmp(&a.context_window.unwrap_or(0))
-                    } else {
-                        std::cmp::Ordering::Equal
-                    }
-                })
-                .then_with(|| {
-                    if cfg.order_tiebreak {
-                        a.sort_order.cmp(&b.sort_order)
-                    } else {
-                        std::cmp::Ordering::Equal
-                    }
-                })
-                .then_with(|| a.id.cmp(&b.id))
-        });
-    }
+    // Sort by the deterministic comparison key (higher = preferred). Under
+    // `strong` the key's primary component is the raw strength score, so the
+    // highest-strength model that is eligible always wins.
+    eligible.sort_by(|a, b| {
+        let (pa, sa) = rank_key(a, ctx, cfg);
+        let (pb, sb) = rank_key(b, ctx, cfg);
+        pb.cmp(&pa)
+            .then_with(|| sb.cmp(&sa))
+            .then_with(|| {
+                if cfg.context_tiebreak {
+                    b.context_window
+                        .unwrap_or(0)
+                        .cmp(&a.context_window.unwrap_or(0))
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .then_with(|| {
+                if cfg.order_tiebreak {
+                    a.sort_order.cmp(&b.sort_order)
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            // Administrator priority settles remaining ties (models the admin
+            // did not list sort after the listed ones, in id order).
+            .then_with(|| priority_rank(a, priority).cmp(&priority_rank(b, priority)))
+            .then_with(|| a.id.cmp(&b.id))
+    });
     eligible
+}
+
+/// Position of a model in the administrator priority list; unlisted models sort
+/// after every listed one.
+fn priority_rank(m: &Model, priority: &[i64]) -> usize {
+    priority
+        .iter()
+        .position(|id| *id == m.id)
+        .unwrap_or(usize::MAX)
 }
 
 /// The effective variant for this turn. Resolution order: a per-request
@@ -682,17 +760,38 @@ fn manual_strength(m: &Model) -> f64 {
 }
 
 /// A comparable readiness score for one candidate under this context.
+///
+/// The score has three layers, in decreasing authority:
+///
+/// 1. **Strength** — the admin-set `manual_strength`, weighted by
+///    `strength_weight` (500 by default, so 1 strength point = 5 score points).
+/// 2. **Measured speed + reliability** — probe results weighted by
+///    `speed_weight` / `reliability_weight`. Together they are worth at most
+///    40 points (8 strength points) at the defaults: enough to reorder models
+///    of *similar* strength — which is what "Auto also takes speed into
+///    account" means — never enough to promote a much weaker model.
+/// 3. **Preferences** — tags, tooling, context window, default and sort-order
+///    nudges, compressed to ±`secondary_bonus_cap` (25 at the defaults = 5
+///    strength points each way) so the heuristic layer can break a near-tie but
+///    never outvote capability.
+///
+/// The resulting protected margin is
+/// `(speed_weight + reliability_weight + 2 × secondary_bonus_cap) / (strength_weight / 100)`
+/// strength points — **18 at the defaults**. Two models further apart than that
+/// can never be reordered by speed or preferences; inside that band, speed
+/// decides. A capability penalty (`tool_missing_penalty` on a high/ultra effort
+/// turn) is applied after the clamp because it is a functional requirement, not
+/// a preference.
 fn score_with_config(m: &Model, ctx: &AutoContext, cfg: &AutoRouterConfig) -> i64 {
     let variant = effective_profile(cfg, ctx);
+    let fast_profile = variant == "fast";
 
-    // Strength axis = admin-set manual strength (0 when unset). Probes never
-    // measure strength. Weight it by the variant so `strong` leans on it hard,
-    // `fast` barely, and `auto` balances it against speed + reliability.
+    // --- 1. Strength axis = admin-set manual strength (0 when unset). ---
     let strength = manual_strength(m);
     let strength_contrib =
         (strength / 100.0 * cfg.strength_weight as f64 * variant_strength_mult(&variant)) as i64;
 
-    // Speed + reliability come from probes (trusted once enough samples exist).
+    // --- 2. Speed + reliability from probes (trusted once enough samples). ---
     let (speed_contrib, rel_contrib) = if cfg.use_measured_scores {
         match ctx.measured.get(&m.id) {
             Some(ms) if ms.is_trusted(cfg.min_samples_for_measured) => {
@@ -709,100 +808,160 @@ fn score_with_config(m: &Model, ctx: &AutoContext, cfg: &AutoRouterConfig) -> i6
     } else {
         (0, 0)
     };
-    let mut s = strength_contrib + speed_contrib + rel_contrib;
 
-    let effort_high = effort_is_high(ctx.effort.as_deref());
-    let fast_profile = variant == "fast";
-    let strong_profile = variant == "strong";
-
-    // Tooling matters most for high-effort agentic turns.
-    if effort_high && !m.supports_tools {
-        s -= cfg.tool_missing_penalty;
-    }
-    // Preference for tools is soft otherwise.
+    // --- 3. Preferences (bounded, see `secondary_bonus_cap`). ---
+    let mut pref = 0i64;
     if m.supports_tools {
-        s += cfg.tool_supported_bonus;
+        pref += cfg.tool_supported_bonus;
     }
-    // Speed vs quality by variant. `fast` rewards speed tags hardest; `strong`
-    // rewards reasoning-class models and larger windows.
-    if strong_profile {
+    if fast_profile {
+        // `fast` rewards speed tags and ignores the reasoning-class bonus.
+        if is_fast(m) {
+            pref += cfg.fast_bonus;
+        }
+    } else {
         if is_reasoning(m) {
-            s += cfg.reasoning_bonus;
+            pref += cfg.reasoning_bonus;
         }
         if let Some(w) = m.context_window {
-            s += ((w / 1024).max(0) * cfg.context_window_scale).min(cfg.context_window_cap);
+            pref += ((w / 1024).max(0) * cfg.context_window_scale).min(cfg.context_window_cap);
         }
-    } else if !fast_profile && is_fast(m) {
-        s += cfg.fast_bonus;
-    }
-    if fast_profile && is_fast(m) {
-        s += cfg.fast_bonus;
+        if is_fast(m) {
+            pref += cfg.fast_bonus;
+        }
     }
     // Basic-content heuristic (never an LLM call): a long or technical prompt is
     // a soft preference for a reasoning-class / larger-context model.
     if ctx.looks_technical || ctx.prompt_chars >= 2_000 {
         if is_reasoning(m) {
-            s += cfg.reasoning_bonus;
+            pref += cfg.reasoning_bonus;
         }
         if let Some(w) = m.context_window {
-            s += ((w / 1024).max(0) * cfg.context_window_scale).min(cfg.context_window_cap);
+            pref += ((w / 1024).max(0) * cfg.context_window_scale).min(cfg.context_window_cap);
         }
     }
     // Long-context preference (independent of variant).
     if cfg.long_context_bonus != 0 {
         if let Some(w) = m.context_window {
             if w >= cfg.long_context_threshold {
-                s += cfg.long_context_bonus;
+                pref += cfg.long_context_bonus;
             }
         }
     }
     // Soft preference for multimodal models even without images this turn.
     if cfg.vision_capable_bonus != 0 && accepts_images(m) {
-        s += cfg.vision_capable_bonus;
+        pref += cfg.vision_capable_bonus;
     }
     // Vision capability bonus when the turn explicitly needs it.
     if ctx.has_images && accepts_images(m) {
-        s += cfg.vision_bonus;
+        pref += cfg.vision_bonus;
     }
     // Default + sort-order tie-breakers.
     if cfg.default_tiebreak && m.is_default {
-        s += cfg.default_bonus;
+        pref += cfg.default_bonus;
     }
     if cfg.sort_tiebreak {
-        s -= m.sort_order.min(cfg.sort_order_cap).max(0) * cfg.sort_order_scale;
+        pref -= m.sort_order.min(cfg.sort_order_cap).max(0) * cfg.sort_order_scale;
     } else if cfg.soft_sort_penalty != 0 {
-        s -= m.sort_order.max(0) * cfg.soft_sort_penalty;
+        pref -= m.sort_order.max(0) * cfg.soft_sort_penalty;
+    }
+    let cap = (cfg.secondary_bonus_cap.max(0) as f64 * variant_preference_mult(&variant)) as i64;
+    let pref = soft_cap(pref, cap);
+
+    let mut s = strength_contrib + speed_contrib + rel_contrib + pref;
+
+    // Tooling matters most for high-effort agentic turns; this one is a hard
+    // functional penalty rather than a preference, so it sits outside the cap.
+    if effort_is_high(ctx.effort.as_deref()) && !m.supports_tools {
+        s -= cfg.tool_missing_penalty;
     }
     s
 }
 
-/// Variant multiplier on the strength axis. Strong weights it ~1.6×, auto ~1.0×,
-/// fast ~0.4× — so an admin's strength ranking dominates strong mode but barely
-/// moves fast mode.
+/// Compress a raw preference sum into `[-cap, cap]` while staying strictly
+/// monotone in the raw value: `cap * raw / (cap + |raw|)`.
+///
+/// A plain clamp would be wrong here — most models collect the same tag and
+/// tooling bonuses, so clamping flattened them all to an identical `+cap` and
+/// destroyed the preference layer's ability to discriminate at all. This curve
+/// is near-linear for small sums (cheap distinctions survive) and saturating
+/// for large ones, so the total preference shift can never exceed `cap` points
+/// — which is what keeps the heuristic layer from outvoting strength.
+fn soft_cap(raw: i64, cap: i64) -> i64 {
+    if cap <= 0 {
+        return 0;
+    }
+    let magnitude = raw.saturating_abs();
+    let numerator = cap.saturating_mul(raw);
+    let denominator = cap.saturating_add(magnitude);
+    if denominator == 0 {
+        0
+    } else {
+        numerator / denominator
+    }
+}
+
+/// The comparison key used to order candidates, highest first:
+/// `(primary, secondary)`.
+///
+/// * `strong` is **lexicographic**: the primary key is the model's own strength
+///   score, so the highest-strength model that is eligible always wins and speed
+///   can never buy a strength gap back. A model that is missing a capability the
+///   turn requires (no tool calling on a high/ultra effort turn) is demoted out
+///   of the top tier, because "works" includes "can actually serve this turn".
+///   Speed/reliability/preferences only separate models of *equal* strength.
+/// * `auto` and `fast` use the blended score from [`score_with_config`] as the
+///   primary key (strength-led for `auto`, speed-led for `fast`).
+fn rank_key(m: &Model, ctx: &AutoContext, cfg: &AutoRouterConfig) -> (i64, i64) {
+    let score = score_with_config(m, ctx, cfg);
+    if effective_profile(cfg, ctx) == "strong" {
+        // Strength in 1/1000ths so the blended score remains a finer tie-break.
+        let mut strength_key = (manual_strength(m) * 1_000.0).round() as i64;
+        if effort_is_high(ctx.effort.as_deref()) && !m.supports_tools {
+            // Functional demotion: a tool-less model cannot serve an agentic
+            // high/ultra turn, so it drops below every tool-capable candidate
+            // regardless of strength.
+            strength_key -= 1_000_000;
+        }
+        (strength_key, score)
+    } else {
+        (score, 0)
+    }
+}
+
+/// Variant multiplier on the strength axis. `fast` discounts strength hard so
+/// throughput dominates there; `auto` and `strong` keep it at full weight
+/// (`strong` ranks by strength lexicographically, see [`rank_key`]).
 fn variant_strength_mult(variant: &str) -> f64 {
     match variant {
-        "strong" => 1.6,
-        "fast" => 0.4,
+        "fast" => 0.15,
         _ => 1.0,
     }
 }
 
-/// Variant multiplier on the speed axis. Fast weights it ~1.5×, auto ~1.0×,
-/// strong ~0.5×.
+/// Variant multiplier on the speed axis: `fast` doubles it, others keep it at
+/// weight. Under the `auto` default the speed axis is bounded by
+/// `speed_weight`, so this cannot turn a much weaker model into the pick.
 fn variant_speed_mult(variant: &str) -> f64 {
     match variant {
-        "fast" => 1.5,
-        "strong" => 0.5,
+        "fast" => 2.0,
         _ => 1.0,
     }
 }
 
-/// Variant multiplier on the reliability axis. Fast weights it ~1.5×, auto ~1.0×,
-/// strong ~0.5×.
+/// Variant multiplier on the reliability axis (mirrors the speed multiplier).
 fn variant_reliability_mult(variant: &str) -> f64 {
     match variant {
-        "fast" => 1.5,
-        "strong" => 0.5,
+        "fast" => 2.0,
+        _ => 1.0,
+    }
+}
+
+/// Variant multiplier on the preference-layer cap: `fast` doubles the room the
+/// tag/tooling/window nudges get, `auto` and `strong` keep the default.
+fn variant_preference_mult(variant: &str) -> f64 {
+    match variant {
+        "fast" => 2.0,
         _ => 1.0,
     }
 }
@@ -1036,7 +1195,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_variant_balances_all_three() {
+    fn auto_variant_keeps_strength_authoritative() {
         let pure_strength = model(
             1,
             "logfare",
@@ -1065,6 +1224,10 @@ mod tests {
         );
         let models = vec![pure_strength, balanced];
         let mut measured_map = HashMap::new();
+        // `ps` is the strongest model but slow + flaky; `bal` is weaker but fast
+        // + reliable. Under the DEFAULT `auto` profile the 20-point strength gap
+        // must still decide it — speed buys 58 points here, but the strength gap
+        // is worth 100, and the protected margin is 33.
         measured_map.insert(
             1,
             MeasuredScore {
@@ -1085,10 +1248,209 @@ mod tests {
             measured: measured_map,
             ..Default::default()
         };
-        let cfg = AutoRouterConfig::default(); // effort_profile = auto
+        // `AutoRouterConfig::default()` is the `auto` profile.
+        let cfg = AutoRouterConfig::default();
+        assert_eq!(cfg.effort_profile, "auto");
         assert_eq!(
             rank_with_config(&models, &ctx, &cfg)[0].model_identifier,
-            "bal"
+            "ps",
+            "a 20-point strength gap must not be bought back with speed"
+        );
+    }
+
+    #[test]
+    fn auto_default_lets_strength_lead_without_ignoring_speed() {
+        // The user's calibration case: a strength-15 model that is fast must NOT
+        // beat a strength-38 model that is nearly as fast. But the same speed
+        // bonus must still be able to reorder two models of NEARLY EQUAL
+        // strength, otherwise Auto would just be `strong`.
+        let weak_fast = model(
+            1,
+            "logfare",
+            "weak-fast",
+            "WEAK-FAST",
+            "fast,chat",
+            true,
+            false,
+            2,
+            Some(16384),
+            false,
+            Some(15.0),
+        );
+        let strong_slower = model(
+            2,
+            "logfare",
+            "strong-slower",
+            "STRONG-SLOWER",
+            "chat",
+            true,
+            false,
+            2,
+            Some(16384),
+            false,
+            Some(38.0),
+        );
+        let models = vec![weak_fast, strong_slower];
+        let mut measured_map = HashMap::new();
+        // The weak model is 2x faster and more reliable; the strong model is only
+        // fractionally slower — "almost as fast".
+        measured_map.insert(
+            1,
+            MeasuredScore {
+                speed: 88.0,
+                reliability: 90.0,
+                samples: 10,
+            },
+        );
+        measured_map.insert(
+            2,
+            MeasuredScore {
+                speed: 82.0,
+                reliability: 90.0,
+                samples: 10,
+            },
+        );
+        let ctx = AutoContext {
+            measured: measured_map,
+            ..Default::default()
+        };
+        let cfg = AutoRouterConfig::default();
+        assert_eq!(cfg.effort_profile, "auto");
+        assert_eq!(
+            rank_with_config(&models, &ctx, &cfg)[0].model_identifier,
+            "strong-slower",
+            "a 23-point strength gap must beat a 6-point speed edge"
+        );
+    }
+
+    #[test]
+    fn default_profile_is_strength_led() {
+        // The default Auto profile is `auto`: strength leads, but a much weaker
+        // (yet far faster and more reliable) model must NOT outrank a strong one.
+        let weak_fast = model(
+            1,
+            "logfare",
+            "weak",
+            "WEAK",
+            "fast,chat",
+            true,
+            false,
+            1,
+            Some(1024),
+            false,
+            Some(20.0),
+        );
+        let strong = model(
+            2,
+            "logfare",
+            "strong",
+            "STRONG",
+            "chat",
+            true,
+            false,
+            2,
+            Some(8192),
+            false,
+            Some(95.0),
+        );
+        let models = vec![weak_fast.clone(), strong.clone()];
+        let mut measured_map = HashMap::new();
+        measured_map.insert(
+            1,
+            MeasuredScore {
+                speed: 100.0,
+                reliability: 100.0,
+                samples: 10,
+            },
+        );
+        measured_map.insert(
+            2,
+            MeasuredScore {
+                speed: 5.0,
+                reliability: 5.0,
+                samples: 10,
+            },
+        );
+        let ctx = AutoContext {
+            measured: measured_map,
+            ..Default::default()
+        };
+        // `AutoRouterConfig::default()` is the `auto` profile.
+        let cfg = AutoRouterConfig::default();
+        assert_eq!(cfg.effort_profile, "auto");
+        let ranked = rank_with_config(&models, &ctx, &cfg);
+        // Strongest model wins: strength must outweigh a 95-point speed edge.
+        assert_eq!(ranked[0].model_identifier, "strong");
+    }
+
+    #[test]
+    fn strong_picks_the_highest_strength_that_works() {
+        // `strong` is lexicographic: the highest strength wins even when the
+        // runner-up is dramatically faster and more reliable. Nothing about speed
+        // can buy a strength gap back in this variant.
+        let low = model(
+            1,
+            "logfare",
+            "low",
+            "LOW",
+            "fast,chat",
+            true,
+            false,
+            1,
+            Some(16384),
+            false,
+            Some(64.0),
+        );
+        let high = model(
+            2,
+            "logfare",
+            "high",
+            "HIGH",
+            "chat",
+            true,
+            false,
+            2,
+            Some(8192),
+            false,
+            Some(64.5),
+        );
+        let models = vec![low, high];
+        let mut measured_map = HashMap::new();
+        measured_map.insert(
+            1,
+            MeasuredScore {
+                speed: 100.0,
+                reliability: 100.0,
+                samples: 10,
+            },
+        );
+        measured_map.insert(
+            2,
+            MeasuredScore {
+                speed: 1.0,
+                reliability: 1.0,
+                samples: 10,
+            },
+        );
+        let ctx = AutoContext {
+            measured: measured_map,
+            ..Default::default()
+        };
+        let cfg = AutoRouterConfig {
+            effort_profile: "strong".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            rank_with_config(&models, &ctx, &cfg)[0].model_identifier,
+            "high"
+        );
+        // Under the default `auto` profile the same 0.5-point strength edge is NOT
+        // enough to beat a perfect speed/reliability score — that is the whole
+        // difference between the two variants.
+        let cfg_auto = AutoRouterConfig::default();
+        assert_eq!(
+            rank_with_config(&models, &ctx, &cfg_auto)[0].model_identifier,
+            "low"
         );
     }
 
@@ -1202,6 +1564,149 @@ mod tests {
     fn best_returns_none_when_all_unavailable() {
         let models = vec![fast(1, 1)];
         assert!(best(&models, &AutoContext::default(), &|_| false).is_none());
+    }
+
+    #[test]
+    fn approved_priority_list_still_ranks_by_strength() {
+        // The admin-approved Auto list chooses the candidates and settles ties,
+        // but it must NOT override the strength calibration: a weak model cannot
+        // win just because the admin listed it first.
+        let weak_first = model(
+            1,
+            "logfare",
+            "weak-listed-first",
+            "WEAK",
+            "fast,chat",
+            true,
+            false,
+            1,
+            Some(16384),
+            false,
+            Some(15.0),
+        );
+        let strong_second = model(
+            2,
+            "logfare",
+            "strong-listed-second",
+            "STRONG",
+            "chat",
+            true,
+            false,
+            1,
+            Some(16384),
+            false,
+            Some(38.0),
+        );
+        let models = vec![weak_first, strong_second];
+        let mut measured_map = HashMap::new();
+        measured_map.insert(
+            1,
+            MeasuredScore {
+                speed: 88.0,
+                reliability: 90.0,
+                samples: 10,
+            },
+        );
+        measured_map.insert(
+            2,
+            MeasuredScore {
+                speed: 82.0,
+                reliability: 90.0,
+                samples: 10,
+            },
+        );
+        let ctx = AutoContext {
+            measured: measured_map,
+            ..Default::default()
+        };
+        let cfg = AutoRouterConfig::default();
+        // Priority lists the weak model first: [1, 2].
+        let ranked = rank_with_priority(&models, &ctx, &cfg, &[1, 2]);
+        assert_eq!(
+            ranked[0].model_identifier, "strong-listed-second",
+            "priority must not promote a much weaker model over a stronger one"
+        );
+        // Priority still settles a genuine tie: two models identical on every
+        // scored axis (strength, speed, reliability, window, sort order) order by
+        // the approved list, and only by it.
+        let a = model(
+            3,
+            "logfare",
+            "tie-a",
+            "TIE-A",
+            "chat",
+            true,
+            false,
+            1,
+            Some(16384),
+            false,
+            Some(38.0),
+        );
+        let b = model(
+            4,
+            "logfare",
+            "tie-b",
+            "TIE-B",
+            "chat",
+            true,
+            false,
+            1,
+            Some(16384),
+            false,
+            Some(38.0),
+        );
+        let tied = vec![a, b];
+        let mut tied_measured = HashMap::new();
+        for id in [3, 4] {
+            tied_measured.insert(
+                id,
+                MeasuredScore {
+                    speed: 85.0,
+                    reliability: 90.0,
+                    samples: 10,
+                },
+            );
+        }
+        let tied_ctx = AutoContext {
+            measured: tied_measured,
+            ..Default::default()
+        };
+        assert_eq!(
+            rank_with_priority(&tied, &tied_ctx, &cfg, &[3, 4])[0].model_identifier,
+            "tie-a",
+            "the approved list breaks a real tie"
+        );
+        assert_eq!(
+            rank_with_priority(&tied, &tied_ctx, &cfg, &[4, 3])[0].model_identifier,
+            "tie-b",
+            "reordering the approved list flips a real tie"
+        );
+    }
+
+    #[test]
+    fn soft_cap_is_monotone_and_bounded() {
+        // The preference layer must stay bounded (so it cannot outvote strength)
+        // without flattening distinct preference sums into one value.
+        assert_eq!(soft_cap(0, 25), 0);
+        assert_eq!(soft_cap(25, 0), 0);
+        assert!(soft_cap(1_000_000, 25).abs() <= 25);
+        assert!(soft_cap(-1_000_000, 25).abs() <= 25);
+        // Strictly increasing on the positive side, strictly increasing on the
+        // negative side: cheap preference differences still discriminate.
+        let positives: Vec<i64> = [1, 5, 25, 100, 400]
+            .iter()
+            .map(|r| soft_cap(*r, 25))
+            .collect();
+        assert!(positives.windows(2).all(|w| w[1] > w[0]), "{positives:?}");
+        let negatives: Vec<i64> = [-1, -5, -25, -100, -400]
+            .iter()
+            .map(|r| soft_cap(*r, 25))
+            .collect();
+        assert!(negatives.windows(2).all(|w| w[1] < w[0]), "{negatives:?}");
+        // Odd symmetry.
+        for raw in [7, 40, 999] {
+            assert_eq!(soft_cap(-raw, 25), -soft_cap(raw, 25));
+        }
     }
 
     #[test]

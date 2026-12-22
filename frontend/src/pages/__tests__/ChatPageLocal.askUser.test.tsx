@@ -14,7 +14,7 @@ import { ChatPageLocal } from '../ChatPageLocal'
 import { closeDB, openDB, DB_NAME } from '../../lib/storage/database'
 import * as msgs from '../../lib/storage/messages'
 import * as pq from '../../lib/storage/pendingQuestions'
-import { postToolResult } from '../../lib/api'
+import { inferChat, postToolResult } from '../../lib/api'
 
 vi.mock('../../lib/auth', () => ({
   useAuth: () => ({ user: { id: 9, email: 'ask@test.dev', role: 'user' }, logout: vi.fn() }),
@@ -44,6 +44,7 @@ vi.mock('../../components/Markdown', () => ({ Markdown: ({ content }: { content:
 
 beforeEach(async () => {
   latest = null
+  vi.mocked(inferChat).mockClear()
   inferCalls.length = 0
   vi.mocked(postToolResult).mockReset().mockResolvedValue(true)
   await closeDB()
@@ -70,6 +71,49 @@ function emitNormal(final: string) {
 }
 
 describe('ask_user pause/resume through ChatPageLocal', () => {
+  it('restores a pending question after a reload and includes its decision only in context', async () => {
+    const user = userEvent.setup()
+    const page = renderPage()
+    await user.type(screen.getByLabelText('Message Sing AI'), 'Style my page{Enter}')
+    await waitFor(() => expect(latest).not.toBeNull())
+    emitAsk()
+    await waitFor(async () => expect(await pq.listPendingQuestions('9')).toHaveLength(1))
+    page.unmount()
+    const reloaded = renderPage()
+    await user.click(await screen.findByRole('button', { name: 'Modern' }))
+    await waitFor(() => expect(inferCalls).toHaveLength(2))
+    expect(postToolResult).not.toHaveBeenCalled()
+    const context = vi.mocked(inferChat).mock.calls[1][3]
+    expect(context.filter((item) => item.content.includes('Modern'))).toHaveLength(1)
+    expect(screen.queryByText('Modern')).toBeNull()
+    emitNormal('Applied it.')
+    await screen.findByText('Applied it.')
+    reloaded.unmount()
+    renderPage()
+    await screen.findByText('Applied it.')
+    expect(screen.queryByText(/Modern/)).toBeNull()
+  })
+
+  it('keeps an undelivered answer editable without saving a chat message or restarting the stream', async () => {
+    const user = userEvent.setup()
+    vi.mocked(postToolResult).mockResolvedValueOnce(false)
+    renderPage()
+    await user.type(screen.getByLabelText('Message Sing AI'), 'Style my site{Enter}')
+    await waitFor(() => expect(latest).not.toBeNull())
+    emitAsk()
+    const input = await screen.findByLabelText('Answer the question')
+    await user.type(input, 'Minimal{Enter}')
+    await screen.findByText(/Could not deliver your answer/)
+    expect(input).toHaveValue('Minimal')
+    const [pending] = await pq.listPendingQuestions('9')
+    const rows = await msgs.listMessages('9', pending.conversationId)
+    expect(rows.some((m) => m.content.includes('Minimal'))).toBe(false)
+    await user.click(screen.getByRole('button', { name: 'Confirm' }))
+    await waitFor(() => expect(screen.queryByText('Which style?')).toBeNull())
+    expect(inferCalls).toHaveLength(1)
+    emitNormal('Done.')
+  })
+
   it('renders the question, persists it, and resumes with the answer exactly once', async () => {
     const user = userEvent.setup()
     renderPage()
@@ -84,6 +128,7 @@ describe('ask_user pause/resume through ChatPageLocal', () => {
 
     // A PendingQuestion was persisted to IndexedDB.
     const aid = '9'
+    await waitFor(async () => expect(await pq.listPendingQuestions(aid)).toHaveLength(1))
     const pending = await pq.listPendingQuestions(aid)
     expect(pending.length).toBe(1)
     expect(pending[0].question).toBe('Which style?')
@@ -98,9 +143,11 @@ describe('ask_user pause/resume through ChatPageLocal', () => {
     await waitFor(() => expect(screen.queryByText('Which style?')).not.toBeInTheDocument())
     expect(inferCalls).toHaveLength(1) // same stream, never a replacement request
 
-    // The answer was appended to IndexedDB exactly once as a user message.
+    // Only the original prompt is a chat message. The decision stays in model context.
+    expect(screen.queryByText('modern & minimal')).not.toBeInTheDocument()
     const rows = await msgs.listMessages(aid, cid)
-    const answers = rows.filter((m) => m.role === 'user' && m.content === 'modern & minimal')
+    expect(rows.filter((m) => m.role === 'user')).toHaveLength(1)
+    const answers = rows.filter((m) => m.role === 'tool' && JSON.parse(m.content).answer === 'modern & minimal')
     expect(answers.length).toBe(1)
     // The pending question was consumed on answer (no outstanding question remains).
     expect((await pq.listPendingQuestions(aid)).length).toBe(0)

@@ -142,6 +142,7 @@ export const workspaceApi = {
     timeoutSecs?: number,
     background = false,
     session?: InteractiveCommandOptions,
+    workingDir?: string,
   ): Promise<CommandGate> {
     const { invoke } = await import('@tauri-apps/api/core')
     return invoke<CommandGate>('run_command', {
@@ -150,6 +151,7 @@ export const workspaceApi = {
       approved,
       timeoutSecs,
       background,
+      workingDir,
       ...(session ? { interactive: session.interactive, owner: session.owner, waitMs: session.waitMs } : {}),
     })
   },

@@ -2797,10 +2797,15 @@ pub fn validate_local_tool_args(
                 ),
                 ("content", &["text", "body", "code", "file_text"]),
             ],
-            "run_command" => &[(
-                "command",
-                &["cmd", "script", "bash", "powershell", "shell_command"],
-            )],
+            "run_command" => &[
+                ("command", &["cmd", "script", "bash", "powershell", "shell_command"]),
+                ("working_dir", &["cwd", "workdir"]),
+            ],
+            "read_project_file_page" => &[
+                ("path", &["file_path", "filepath", "filename", "rel", "target_file"]),
+                ("start_line", &["startLine"]),
+                ("end_line", &["endLine"]),
+            ],
             "list_project_files" => &[("dir", &["directory", "folder", "path"])],
             "search_project_files" => &[("pattern", &["query", "search", "regex"])],
             _ => &[],
@@ -2813,6 +2818,33 @@ pub fn validate_local_tool_args(
                         break;
                     }
                 }
+            }
+        }
+        // Recover lossless decimal strings before schema validation. Never round,
+        // parse expressions or infer paths. Missing end_line is relative to start.
+        let numeric: &[&str] = match name {
+            "read_project_file_page" => &["start_line", "end_line"],
+            "run_command" => &["timeout_secs"],
+            "project_find" => &["max_results"],
+            "list_project_files" => &["depth"],
+            _ => &[],
+        };
+        for &key in numeric {
+            if obj.get(key).is_some_and(serde_json::Value::is_null) {
+                obj.remove(key);
+            } else if let Some(n) = obj.get(key).and_then(|v| v.as_str())
+                .and_then(|s| s.trim().parse::<u32>().ok())
+            {
+                obj.insert(key.into(), n.into());
+            }
+        }
+        if name == "read_project_file_page" {
+            let start = obj.get("start_line").map_or(Some(1), |n| n.as_u64());
+            let end = obj.get("end_line").map_or(start, |n| n.as_u64());
+            if !matches!((start, end), (Some(a), Some(b)) if a > 0 && b >= a && b <= u32::MAX as u64) {
+                return Err(crate::tools::errors::ToolError::validation(
+                    "Use positive integer lines with end_line >= start_line. Omit end_line for the next page.",
+                ));
             }
         }
     }
@@ -3163,6 +3195,12 @@ fn bounded_args(raw: &str) -> serde_json::Value {
             // it is short: it is never useful in the activity line.
             serde_json::Value::String(s) if s.len() <= 200 && !s.starts_with("data:") => {
                 out.insert(key.to_string(), serde_json::Value::String(s.clone()));
+            }
+            // A long command still needs a useful label while it runs. Only
+            // send the prefix that fits in the activity line, never the script.
+            serde_json::Value::String(s) if key == "command" && !s.starts_with("data:") => {
+                let preview = crate::tools::errors::truncate_chars(s, 99);
+                out.insert(key.to_string(), serde_json::Value::String(preview));
             }
             serde_json::Value::Array(paths) if key == "paths" => {
                 // A small filename list is useful context, unlike arbitrary
@@ -3708,6 +3746,25 @@ mod tests {
     }
 
     #[test]
+    fn local_tool_project_arguments_recover_without_a_retry() {
+        let tools = crate::tools::definitions::build_registry();
+        let page = |raw: &str| super::validate_local_tool_args(&tools, "read_project_file_page", raw);
+        let range = page(r#"{"path":"src/a.rs","start_line":"701","end_line":"760"}"#).unwrap();
+        assert_eq!(range["start_line"], 701);
+        assert_eq!(range["end_line"], 760);
+        let next = page(r#"{"path":"src/a.rs","start_line":900}"#).unwrap();
+        assert!(next.get("end_line").is_none());
+        for bad in [r#""1+2""#, "2.5", "0", "-1", "8"] {
+            assert!(page(&format!(r#"{{"path":"a","start_line":9,"end_line":{bad}}}"#)).is_err());
+        }
+        let command = super::validate_local_tool_args(
+            &tools, "run_command", r#"{"command":"npm test","working_dir":"frontend","timeout_secs":"30"}"#,
+        ).unwrap();
+        assert_eq!(command["working_dir"], "frontend");
+        assert_eq!(command["timeout_secs"], 30);
+    }
+
+    #[test]
     fn validation_error_names_the_declared_arguments() {
         let registry = crate::tools::definitions::build_registry();
         let hint = super::declared_args_hint(&registry, "create_task_plan");
@@ -3893,12 +3950,16 @@ mod tests {
             "max_results": 5,
             "include_answer": true,
             "content": "x".repeat(5000),
+            "command": format!("npm test {}", "x".repeat(500)),
             "image": "data:image/png;base64,AAAA",
             "nested": { "a": 1 },
             "paths": ["src/main.rs", "src/lib.rs", "data:payload"]
         })
         .to_string();
         let out = super::bounded_args(&raw);
+        let command = out["command"].as_str().unwrap();
+        assert!(command.starts_with("npm test ") && command.ends_with('…'));
+        assert_eq!(command.chars().count(), 100);
         assert_eq!(out["query"], "weather in Reading PA");
         assert_eq!(out["name"], "index.html");
         assert_eq!(

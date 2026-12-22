@@ -8,6 +8,20 @@ const number = (value: unknown): number | undefined =>
 const string = (value: unknown): string | undefined =>
   typeof value === 'string' && value.trim() ? value : undefined
 
+/** Prefer the diagnostic itself to a traceback header, source excerpt or shell metadata. */
+export function commandErrorPreview(output: string): string {
+  // A compiler may emit warnings on stderr but the error on stdout. Prefer a
+  // specific diagnostic from either stream, then favor stderr over summaries.
+  const lines = output.replace(/\x1b\[[0-9;]*m/g, '').split(/\r?\n/).map((line) => line.trim())
+    .filter((line) => line && !/^stderr:$|^\^+$/.test(line))
+  const stdoutAt = lines.indexOf('stdout:')
+  const preferred = stdoutAt > 0 ? lines.slice(0, stdoutAt) : lines.slice(stdoutAt + 1)
+  const diagnostic = lines.find((line) => /^(?:[\w.]+(?:Error|Exception)|error|fatal)(?:\b|:)|\berror (?:TS\d+|[A-Z]\d{3,}):/i.test(line))
+    ?? preferred.find((line) => /\b(?:error|failed|not found|denied|cannot|is not recognized)\b/i.test(line))
+    ?? preferred[0] ?? 'Command failed without diagnostic output.'
+  return diagnostic.length > 160 ? diagnostic.slice(0, 157) + '…' : diagnostic
+}
+
 /** One presenter for SSE results and desktop bridge enrichment. Read windows are
  * not edits: show their actual source lines, never invented +0/-0 statistics. */
 export function toolPresentation(tool: string, args: Record<string, unknown> = {}, result?: unknown): {
@@ -25,7 +39,8 @@ export function toolPresentation(tool: string, args: Record<string, unknown> = {
   const names = Array.isArray(value?.entries)
     ? value.entries.map((entry) => string(record(entry)?.file)).filter((name): name is string => Boolean(name))
     : undefined
-  const label = toolNarrative(tool, { ...args, ...(path ? { path } : {}), ...(names?.length && !Array.isArray(args.paths) ? { paths: names } : {}) })
+  const command = tool === 'run_command' ? string(args.command) ?? string(value?.command) : undefined
+  const label = toolNarrative(tool, { ...args, ...(command ? { command } : {}), ...(path ? { path } : {}), ...(names?.length && !Array.isArray(args.paths) ? { paths: names } : {}) })
   const lines = Array.isArray(value?.lines) ? value.lines.filter((line): line is string => typeof line === 'string') : undefined
   let detail: string | undefined
   let output: string | undefined
@@ -52,17 +67,20 @@ export function toolPresentation(tool: string, args: Record<string, unknown> = {
   } else if (tool === 'project_find' || tool === 'search_project_files') {
     const matches = Array.isArray(value?.matches) ? value.matches.length : undefined
     detail = [string(args.glob), matches !== undefined ? `${matches} matches` : undefined].filter(Boolean).join(' · ') || undefined
-  } else if (tool === 'run_command') {
-    if (envelope?.background === true) detail = `Started in background${number(envelope.pid) !== undefined ? ` · PID ${envelope.pid}` : ''}`
-    else if (envelope) detail = `Exit code: ${number(envelope.exit_code) ?? 'not run'}`
-    if (envelope) {
-      const stdout = String(envelope.stdout ?? '').trim()
-      const stderr = String(envelope.stderr ?? '').trim()
-      const error = string(envelope.error)
-      const diagnostics = [error, stderr && `stderr:\n${stderr}`, stdout && `stdout:\n${stdout}`].filter(Boolean).join('\n\n')
-      output = envelope.background === true
-        ? `Started in background${number(envelope.pid) !== undefined ? ` · PID ${envelope.pid}` : ''}`
-        : diagnostics || (envelope.ok === true ? stdout || 'Command completed successfully.' : 'Command failed without diagnostic output.')
+  } else if (tool === 'run_command' && value) {
+    const code = number(value.exit_code)
+    const failed = value.ok === false || envelope?.ok === false || !!value.error || (code != null && code !== 0)
+    const stdout = string(value.stdout)?.trim()
+    const stderr = string(value.stderr)?.trim()
+    const diagnostics = [string(value.error), stderr && 'stderr:\n' + stderr, stdout && 'stdout:\n' + stdout]
+      .filter(Boolean).join('\n\n')
+    if (value.background === true && !failed) {
+      detail = 'Started in background' + (number(value.pid) !== undefined ? ' · PID ' + value.pid : '')
+      output = detail
+    } else {
+      output = diagnostics || (failed ? 'Command failed without diagnostic output.' : 'Command completed successfully.')
+      detail = failed ? commandErrorPreview(output) : 'Exit code: ' + (code ?? 'not run')
+      if (failed && code != null) output += '\n\nExit code: ' + code
     }
   }
   if (result !== undefined && output === undefined) {

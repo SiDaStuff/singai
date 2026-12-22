@@ -832,12 +832,11 @@ pub async fn resolve_auto_candidates(
     };
 
     // Build the ranked candidate list (best first). This is the failover chain.
-    let ranked: Vec<&models::Model> = if approved.is_empty() {
-        crate::auto_router::rank_with_config(&candidates, &ctx, &auto_cfg)
-    } else {
-        // Administrator priority list: the enumeration order IS the chain.
-        priority_order(&candidates, &ctx, &auto_cfg)
-    };
+    // An administrator-approved Auto list narrows the candidates and settles
+    // ties, but the active variant still decides the order — otherwise the list
+    // order alone would override the strength calibration.
+    let ranked: Vec<&models::Model> =
+        crate::auto_router::rank_with_priority(&candidates, &ctx, &auto_cfg, &approved);
 
     // Materialize the provider-backed candidates (skip providers not configured).
     let mut chain: Vec<(String, crate::providers::ProviderBox)> = Vec::new();
@@ -929,33 +928,6 @@ pub async fn resolve_auto_candidates(
         primary_display: models::user_facing_name(&m),
         candidates: chain,
     })
-}
-
-/// The administrator-priority ordering as a ranked slice (highest priority
-/// first), respecting image eligibility. Returns the FULL ordered set (not just
-/// the first), so it can seed the failover chain.
-fn priority_order<'a>(
-    candidates: &'a [models::Model],
-    ctx: &crate::auto_router::AutoContext,
-    cfg: &crate::auto_router::AutoRouterConfig,
-) -> Vec<&'a models::Model> {
-    let mut eligible: Vec<&models::Model> = candidates.iter().collect();
-    if ctx.has_images {
-        let vision: Vec<&models::Model> = eligible
-            .iter()
-            .copied()
-            .filter(|m| m.accepts_image_input())
-            .collect();
-        if !vision.is_empty() {
-            eligible = vision;
-        } else if !cfg.allow_text_fallback_for_images {
-            return Vec::new();
-        }
-    }
-    if !cfg.failover_enabled {
-        eligible.truncate(1);
-    }
-    eligible
 }
 
 /// The streaming chat endpoint (SSE).

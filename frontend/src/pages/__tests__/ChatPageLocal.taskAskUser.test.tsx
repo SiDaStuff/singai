@@ -129,7 +129,7 @@ describe('ask_user pauses an active task and resumes it', () => {
     expect(inferCalls).toBe(1) // answer resumes the same in-flight request
     // Answer appeared exactly once, pending question consumed.
     const rows = await msgs.listMessages(AID, convId)
-    expect(rows.filter((m) => m.role === 'user' && m.content === 'red').length).toBe(1)
+    expect(rows.filter((m) => m.role === 'tool' && JSON.parse(m.content).answer === 'red').length).toBe(1)
     expect((await pq.listPendingQuestions(AID)).length).toBe(0)
     // The real answer also resumes the task in the same turn.
     expect((await tp.getTaskPlan(AID, planId))!.tasks[0].status).toBe('in_progress')
@@ -145,6 +145,7 @@ describe('ask_user pauses an active task and resumes it', () => {
     emitAsk()
     await waitFor(() => expect(screen.getByText('Which color?')).toBeInTheDocument())
     // Still a valid pending question; no plan was hijacked.
+    await waitFor(async () => expect(await pq.listPendingQuestions(AID)).toHaveLength(1))
     const pending = await pq.listPendingQuestions(AID)
     expect(pending.length).toBe(1)
     expect(pending[0].planId).toBeUndefined()

@@ -648,12 +648,12 @@ pub enum CommandGate {
 /// foreground timeout — a long dev server can keep running while the agent
 /// continues. Implemented via CREATE_NO_WINDOW (Windows) / setsid (Unix).
 async fn command_gate_spawn_background(
+    root: std::path::PathBuf,
     command: &str,
     _risk: String,
     _required_approval: bool,
     _timeout_secs: u64,
 ) -> Result<CommandGate, String> {
-    let root = scope::root()?;
     let cmd = command.to_string();
     // Spawn with detached semantics: no console window, no interaction, and
     // (on Windows) DETACHED_PROCESS + CREATE_NO_WINDOW. Output is discarded (a
@@ -731,6 +731,7 @@ pub async fn run_command(
     approved: Option<bool>,
     timeout_secs: Option<u64>,
     background: Option<bool>,
+    working_dir: Option<String>,
     interactive: Option<bool>,
     owner: Option<String>,
     wait_ms: Option<u64>,
@@ -746,6 +747,7 @@ pub async fn run_command(
     // killed too early but a hung command can't run forever. Bounded to a sane
     // range; default 180s.
     let timeout_secs = timeout_secs.unwrap_or(180).clamp(1, 3600);
+    let directory = scope::command_directory(working_dir.as_deref().unwrap_or_default())?;
 
     if interactive.unwrap_or(false) {
         if background.unwrap_or(false) {
@@ -771,12 +773,11 @@ pub async fn run_command(
             }
             let owner =
                 owner.ok_or("Interactive commands require a local account/conversation owner")?;
-            let root = scope::root()?;
             let sessions = sessions.inner().clone();
             return tauri::async_runtime::spawn_blocking(move || {
                 sessions.start(
                     owner,
-                    root,
+                    directory,
                     command,
                     risk.risk_string(),
                     approved,
@@ -795,6 +796,7 @@ pub async fn run_command(
         ($approved_now:expr) => {
             if background.unwrap_or(false) {
                 command_gate_spawn_background(
+                    directory,
                     &command,
                     risk.risk_string(),
                     $approved_now,
@@ -802,7 +804,7 @@ pub async fn run_command(
                 )
                 .await
             } else {
-                run_in_root(&command, risk.risk_string(), $approved_now, timeout_secs).await
+                run_in_directory(directory, &command, risk.risk_string(), $approved_now, timeout_secs).await
             }
         };
     }
@@ -1047,13 +1049,13 @@ pub async fn close_command_sessions(
         .map_err(|e| e.to_string())
 }
 
-async fn run_in_root(
+async fn run_in_directory(
+    root: std::path::PathBuf,
     command: &str,
     risk: String,
     required_approval: bool,
     timeout_secs: u64,
 ) -> Result<CommandGate, String> {
-    let root = scope::root()?;
     let cmd = command.to_string();
     // Run the shell with a hard wall-clock timeout and bounded output. A hung
     // process (a dev server, a command awaiting stdin, a network-hanging install)
@@ -1095,7 +1097,7 @@ async fn run_in_root(
         // the process and a hung command is killed after SHELL_TIMEOUT.
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
-        const DATA_CAP: usize = 512 * 1024;
+        const DATA_CAP: usize = 64 * 1024;
         let out_handle = spawn_drain(stdout, DATA_CAP);
         let err_handle = spawn_drain(stderr, DATA_CAP);
 
@@ -1127,12 +1129,8 @@ async fn run_in_root(
     .map_err(|e| e)?;
 
     let (status, stdout_bytes, stderr_bytes) = output;
-    let stdout = String::from_utf8_lossy(&stdout_bytes).to_string();
-    let stderr = String::from_utf8_lossy(&stderr_bytes).to_string();
-    // Bound the returned output so a chatty build never floods the chat.
-    const MAX_OUTPUT: usize = 64 * 1024;
-    let stdout = truncate(&stdout, MAX_OUTPUT);
-    let stderr = truncate(&stderr, MAX_OUTPUT);
+    let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
     let exit_code = status.code();
 
     Ok(CommandGate::Ran(CommandResult {
@@ -1145,8 +1143,8 @@ async fn run_in_root(
     }))
 }
 
-/// Spawn a thread that drains a child's pipe into a bounded `Vec<u8>`, discarding
-/// bytes past `cap`. Returns a join handle; the thread ends when the pipe closes.
+/// Drain to EOF even when the display limit is reached. Closing the pipe early
+/// can break the child, and the final lines often contain the actual failure.
 fn spawn_drain<R: std::io::Read + Send + 'static>(
     mut pipe: Option<R>,
     cap: usize,
@@ -1155,36 +1153,51 @@ fn spawn_drain<R: std::io::Read + Send + 'static>(
         let Some(mut pipe) = pipe.take() else {
             return Vec::new();
         };
-        let mut buf = Vec::with_capacity(cap.min(8192));
+        let head_limit = cap / 2;
+        let tail_limit = cap - head_limit;
+        let mut head = Vec::new();
+        let mut tail = std::collections::VecDeque::<u8>::new();
         let mut chunk = [0u8; 8192];
+        let mut omitted = 0u64;
         loop {
             match pipe.read(&mut chunk) {
                 Ok(0) => break,
                 Ok(n) => {
-                    let room = cap.saturating_sub(buf.len());
-                    if room == 0 {
-                        break;
-                    }
-                    let take = n.min(room);
-                    buf.extend_from_slice(&chunk[..take]);
+                    let take = n.min(head_limit - head.len());
+                    head.extend_from_slice(&chunk[..take]);
+                    tail.extend(&chunk[take..n]);
+                    let excess = tail.len().saturating_sub(tail_limit);
+                    tail.drain(..excess);
+                    omitted += excess as u64;
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
             }
         }
-        buf
+        if omitted > 0 {
+            head.extend_from_slice(format!("\n… ({omitted} bytes omitted) …\n").as_bytes());
+        }
+        head.extend(tail);
+        head
     })
 }
 
-fn truncate(s: &str, max: usize) -> String {
-    if s.len() <= max {
-        return s.to_string();
+#[cfg(test)]
+mod command_output_tests {
+    use super::spawn_drain;
+    use std::io::Cursor;
+
+    #[test]
+    fn keeps_complete_short_output_and_the_final_diagnostic_of_large_logs() {
+        let drain = |input: Vec<u8>| spawn_drain(Some(Cursor::new(input)), 64).join().unwrap();
+        assert_eq!(drain(vec![b'x'; 64]), vec![b'x'; 64]);
+        let input = format!("start{}SyntaxError: missing quote", "x".repeat(600_000));
+        let log = String::from_utf8(drain(input.into_bytes())).unwrap();
+        assert!(log.starts_with("start"));
+        assert!(log.contains("bytes omitted"));
+        assert!(log.ends_with("SyntaxError: missing quote"));
+        assert!(log.len() < 128);
     }
-    let mut cut = max;
-    while cut > 0 && !s.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    format!("{}\n… (output truncated)", &s[..cut])
 }
 
 impl crate::agent_mode::Risk {

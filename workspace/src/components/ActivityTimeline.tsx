@@ -115,6 +115,12 @@ function compactCompletedActivityRuns(segments: TurnSegment[]): DisplayTurnSegme
   const out: DisplayTurnSegment[] = []
   for (let i = 0; i < segments.length;) {
     const first = segments[i]
+    const previous = out.at(-1)
+    if (first.kind === 'text' && previous?.kind === 'text') {
+      out[out.length - 1] = { ...previous, text: previous.text + first.text }
+      i++
+      continue
+    }
     if (first.kind !== 'activity' || first.status !== 'completed' || first.subagentCallId || isContextSetup(first)) { out.push(first); i++; continue }
     const run: CompletedActivity[] = []
     const steps: WorkEntry[] = []
@@ -415,7 +421,9 @@ export function TurnTimeline({
   const devMode = useDevMode()
   useTicker(streaming)
   const silent = useSilence(streaming, lastEventAt)
-  const displaySegments = compactCompletedActivityRuns(segments)
+  // A hidden setup row must not split a continued paragraph, table or code fence.
+  const visible = devMode ? segments : segments.filter((item) => !isContextSetup(item))
+  const displaySegments = compactCompletedActivityRuns(visible)
 
   // The index of the LAST thinking segment: that row auto-opens (when its text
   // exists), so the newest reasoning — including the live phase — is visible
@@ -436,7 +444,7 @@ export function TurnTimeline({
   const showWorking = Boolean(streaming && latestActive === -1 && (silent || trailingIsNonText))
   return (
     <div data-testid="turn-timeline">
-      <TurnTiming segments={devMode ? segments : segments.filter((segment) => !(segment.kind === 'activity' && /conversation context/i.test(segment.label)))} />
+      <TurnTiming segments={visible} />
       {displaySegments.map((s, i) => {
         if (s.kind === 'work_summary') return ui.focusMode ? null : <ul key={s.id} className="my-1"><WorkSummary activities={s.activities} steps={s.steps}/></ul>
         if (s.kind === 'activity' && /conversation context/i.test(s.label)) return devMode ? <ul key={s.id} className="my-1"><li className="rounded-md bg-surface-2/50 px-2 py-1 text-[10px] leading-relaxed text-ink-400" data-testid="context-activity-background"><span className="font-medium text-ink-500">{s.label}</span>{s.detail ? <span className="ml-1.5">· {s.detail}</span> : null}</li></ul> : null

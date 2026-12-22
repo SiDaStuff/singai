@@ -88,9 +88,10 @@ pub fn register(reg: &mut ToolRegistry) {
         id: "run_command",
         display_name: "Run command",
         description:
-            "Run one shell command inside the opened desktop project (PowerShell on Windows, bash elsewhere), headless (no console window). The command ALWAYS runs under a hard wall-clock timeout and is auto-killed if it outlives it. Set `timeout_secs` to bound long-running builds (default 180s, max 3600s). Ask mode requests approval; Auto mode uses command safety review and the native gate; YOLO mode skips command review, classification, and approval prompts, and runs directly with the user's OS permissions, including sudo when available. Plan mode never runs commands. Before a build or test, inspect project manifests and run from the correct package directory; this starts in the opened project root. A failed command returns ok=false, exit_code, stdout and stderr; inspect those fields and continue recoverable work. Use background=true only for an intentional long-running server or watcher.",
+            "Run one command in the project root or working_dir (project subfolder). Windows uses PowerShell, other platforms bash. For multiline Python or embedded quotes, pipe a literal here-string to python - on Windows or use a quoted heredoc in bash. Foreground commands time out. Use background only for servers or watchers. Inspect exit_code, stderr and stdout before retrying. Shell edits are outside edit review. Respect the current mode and command approval gates.",
         params: vec![
             params::string("command", "the shell command to run inside the project root", true),
+            params::string("working_dir", "optional existing project-relative directory, e.g. frontend (default: project root)", false),
             params::string("shell", "informational hint: powershell | bash | cmd | auto (the platform default is used)", false),
             params::integer("timeout_secs", "kill the command if it runs this many seconds (default 180, max 3600)", false, 180),
             params::boolean("background", "run detached in the background and return immediately (for long dev servers / watchers); the result is delivered separately", false),

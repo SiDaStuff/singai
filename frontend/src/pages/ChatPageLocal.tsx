@@ -64,8 +64,9 @@ import {
 } from '../lib/activity'
 import { buildContextForTurn, indicatorEstimate } from '../lib/contextManager'
 import { compactConversation, prepareContextForTurn } from '../lib/compaction'
-import { ContextIndicator, type ContextIndicatorData } from '../components/ContextIndicator'
-import { toolPresentation } from '../lib/toolPresentation'
+import { inputBudget } from '../lib/contextBudget'
+import type { ContextIndicatorData } from '../components/ContextIndicator'
+import { commandErrorPreview, toolPresentation } from '../lib/toolPresentation'
 import { VerificationBanner } from '../components/VerificationBanner'
 import { readAssistantSetup } from '../lib/assistantSetup'
 import { getSettings } from '../lib/storage/settings'
@@ -136,6 +137,10 @@ interface ViewMessage extends LocalMessage {
 }
 
 const HISTORY_BATCH = 80
+
+function isQuestionAnswer(message: LocalMessage) {
+  return message.role === 'tool' || (message.role === 'user' && message.id.startsWith('ans-'))
+}
 
 function hasEmbeddableAttachment(attachments?: PendingAttachment[]) {
   const supportedExtensions = /\.(pdf|docx?|xlsx?|pptx?|odt|ods|odp|rtf|epub|txt|csv|tsv|md|markdown|json|jsonl|ndjson|xml|yaml|yml|toml|ini|cfg|conf|log|html?|css|js|jsx|ts|tsx|py|rs|go|java|c|h|cpp|cs|rb|php|kt|swift|scala|lua|r|pl|sql|sh|ps1|bat)$/i
@@ -234,6 +239,7 @@ export function ChatPageLocal() {
   const pendingImageRef = useRef<{ name: string; mime: string; dataUrl: string } | null>(null)
   /** Latest context-usage estimate for the subtle indicator (Part 5). */
   const [contextInfo, setContextInfo] = useState<ContextIndicatorData | null>(null)
+  const [compactingId, setCompactingId] = useState<string | null>(null)
   /** Epoch ms of the most recent stream event for the live turn. A REF (not
    *  state) so a token burst never triggers a render; the timeline's own ticker
    *  reads it to decide whether the turn has gone silent. */
@@ -561,7 +567,8 @@ export function ChatPageLocal() {
       try {
         const rows = await msgStore.listMessages(accountId, activeId)
         if (cancelled) return
-        let view = rows.map((m) => {
+        // Include legacy answers in context but keep them out of the transcript.
+        let view = rows.filter((m) => !isQuestionAnswer(m)).map((m) => {
           const t = m.trace
           const flags = { failed: m.generation?.failed, errorMessage: m.generation?.errorMessage, errorCode: m.generation?.errorCode, isGuest: user?.role === 'guest', outputTruncated: m.generation?.truncated, incompleteReason: m.generation?.incompleteReason }
           if (!t) return { ...m, ...flags }
@@ -697,18 +704,21 @@ export function ChatPageLocal() {
   // at send time, this keeps it fresh afterward.
   useEffect(() => {
     if (activeId === null) {
-      setContextInfo(null)
+      const budget = inputBudget(models.find((m) => m.full_id === model) ?? {})
+      setContextInfo({ used: 0, capacity: budget.contextWindow, reservedOutput: budget.reservedOutput,
+        unknown: !budget.contextWindow, summarized: false, approximate: true })
       return
     }
+    if (streamingConv === activeId && streaming) return
+    if (compactingId === activeId) return
     let cancelled = false
     const timer = setTimeout(async () => {
       const selectedModel = models.find((m) => m.full_id === model) ?? { full_id: model }
       try {
         const build = await buildContextForTurn(accountId, activeId, '', selectedModel, { keepRecentWindow: 14 })
         const est = indicatorEstimate(build)
-        const stored = await msgStore.listMessages(accountId, activeId)
         if (cancelled || activeRef.current !== activeId) return
-        const reported = [...stored].reverse().find((m) => m.role === 'assistant' && m.inputTokens != null && m.model === model)
+        const reported = build.lastInput
         setContextInfo({
           used: reported?.inputTokens ?? est.used,
           capacity: est.capacity,
@@ -723,7 +733,7 @@ export function ChatPageLocal() {
     }, 350)
     return () => { cancelled = true; clearTimeout(timer) }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [messages, activeId, accountId, model])
+  }, [messages, activeId, accountId, model, models, streaming, streamingConv, compactingId])
 
   // New chat: show the "Welcome, {name} / Start a new conversation" empty state.
   // We do NOT create a placeholder conversation: activeId is null, so the empty
@@ -1172,21 +1182,21 @@ export function ChatPageLocal() {
       const lastUser = [...stored].reverse().find((m) => m.role === 'user')
       if (lastUser && lastUser.content.trim() === content.trim()) excludeId = lastUser.id
     }
-    const build = await prepareContextForTurn(accountId, convId, content, selectedModel, {
-      keepRecentWindow: 14,
-      excludeMessageId: excludeId,
-      signal: preparation.signal,
-    })
+    // Read independent tool state while preparing the conversation history.
+    const [build, toolContext] = await Promise.all([
+      prepareContextForTurn(accountId, convId, content, selectedModel, {
+        keepRecentWindow: 14, excludeMessageId: excludeId, signal: preparation.signal,
+      }),
+      conversationToolContext(accountId, convId),
+    ])
     if (preparation.signal.aborted || streamTargetRef.current !== streamId) return
     const context = build.context.map((c) => ({ role: c.role, content: c.content }))
-    const toolContext = await conversationToolContext(accountId, convId)
     context.unshift({ role: toolContext.role, content: toolContext.content })
-    if (preparation.signal.aborted || streamTargetRef.current !== streamId) return
     pushActivity({ id: 'context-prep', kind: 'context', label: 'Conversation context ready', detail: toolContext.detail, status: 'completed', startedAt: contextStartedAt, endedAt: Date.now() })
     if (trace) trace.contextEndMs = performance.now()
     // Surface the approximate usage in the subtle indicator.
     const est = indicatorEstimate(build)
-    setContextInfo({
+    if (activeRef.current === convId) setContextInfo({
       used: est.used,
       capacity: est.capacity,
       reservedOutput: est.reservedOutput,
@@ -1592,11 +1602,13 @@ export function ChatPageLocal() {
           pushActivity({
             id: `tool-${tool.id}`,
             kind,
-            label: tool.args ? presentation.label : previousTool?.label ?? presentation.label,
+            label: tool.args && (tool.name !== 'run_command' || tool.args.command) ? presentation.label : previousTool?.label ?? presentation.label,
             // Keep the bridge's source-window detail and readable output; the
             // terminal SSE must not replace it with a generic name/JSON dump.
             detail: tool.status === 'error'
-              ? (rawOut ? toolErrorDetail(tool.name, rawOut) : 'failed')
+              ? (tool.name === 'run_command'
+                ? presentation.detail ?? commandErrorPreview(previousTool?.output ?? presentation.output ?? '')
+                : rawOut ? toolErrorDetail(tool.name, rawOut) : 'failed')
               : presentation.detail ?? previousTool?.detail,
             output: previousTool?.output ?? presentation.output,
             status: tool.status === 'start' ? 'active' : tool.status === 'error' ? 'failed' : 'completed',
@@ -1660,6 +1672,8 @@ export function ChatPageLocal() {
           // Keep this turn live while the real user answers. Serialize question
           // persistence with answer consumption so a fast answer cannot resurrect it.
           const stored = (async () => {
+            // A question may be the very first event, before any assistant text is saved.
+            await flushAssistantNow()
             let planId: string | undefined
             let taskId: string | undefined
             try {
@@ -1866,7 +1880,7 @@ export function ChatPageLocal() {
           // Only protocol metadata can mark output interrupted. Neither wording
           // nor task state may veto the endpoint's clean stop or rewrite its text.
           const deliveredText = finalContent
-          if (u.input_tokens != null) {
+          if (u.input_tokens != null && activeRef.current === convId) {
             setContextInfo((prev) => prev ? { ...prev, used: u.input_tokens!, approximate: u.input_usage_source !== 'provider' } : prev)
           }
           const interruptedReason = interruptionReason(u.finish_reason)
@@ -2101,16 +2115,25 @@ export function ChatPageLocal() {
       // A stored question also survives refresh, when the old stream is gone.
       const pendingBefore = await pqStore.getPendingQuestion(accountId, pendingId)
       if (!pendingBefore || pendingBefore.conversationId !== conversationId) return
-      // Persist the answer as a normal user message (appears exactly once, and the
-      // context manager includes it when we resume). Remove the pending question.
+      let deliveredLive = false
+      if (live?.requestId && turnConvRef.current === conversationId && stopRef.current) {
+        deliveredLive = await postToolResult(live.requestId, { answer })
+        if (!deliveredLive) {
+          // An ambiguous delivery must not launch a duplicate inference turn.
+          toast.error('Could not deliver your answer. Please try again, or stop the request first.')
+          return
+        }
+      }
+      if (!deliveredLive && (streaming || turnConvRef.current || !navigator.onLine)) {
+        toast.error('Reconnect and wait for the current response to finish before answering.')
+        return
+      }
+      // Keep the decision available to later turns and compaction, without creating a chat bubble.
       await msgStore.putMessage(accountId, {
-        id: `ans-${pendingId}`,
-        accountId,
-        conversationId,
-        role: 'user',
-        content: answer,
-        createdAt: Date.now(),
+        id: 'ans-' + pendingId, accountId, conversationId, role: 'tool',
+        content: JSON.stringify({ question: pendingBefore.question, answer }), createdAt: Date.now(),
       })
+      messageViewCache.invalidate(accountId, conversationId)
       // If the question had paused a task, resume it to `in_progress` (exactly
       // once, guarded by answeringRef). Never restart a cancelled plan or re-open
       // a completed task; only a waiting_user/hard-stopped task transitions back.
@@ -2126,22 +2149,8 @@ export function ChatPageLocal() {
           /* non-fatal: not a task paused on this question */
         }
       }
-      let deliveredLive = false
-      if (live?.requestId && turnConvRef.current === conversationId && stopRef.current) {
-        deliveredLive = await postToolResult(live.requestId, { answer })
-        if (!deliveredLive) {
-          // An ambiguous delivery must not launch a duplicate inference turn.
-          toast.error('Could not deliver your answer. Please try again, or stop the request first.')
-          return
-        }
-      }
       await pqStore.deletePendingQuestion(accountId, pendingId)
       liveQuestionsRef.current.delete(pendingId)
-      if (deliveredLive) {
-        setMessages((prev) => prev.some((m) => m.id === `ans-${pendingId}`) ? prev : [...prev, {
-          id: `ans-${pendingId}`, accountId, conversationId, role: 'user', content: answer, createdAt: Date.now(),
-        }])
-      }
       // Clear the question only after the live answer is accepted (or when
       // recovering a disconnected turn from local storage).
       setMessages((prev) =>
@@ -2151,7 +2160,15 @@ export function ChatPageLocal() {
             : m,
         ),
       )
-      if (!deliveredLive) await sendIn(conversationId, "Proceed with the original task using the user's answer above.", { appendUser: false })
+      if (!deliveredLive) {
+        const paused = messages.find((m) => m.pendingQuestion?.pendingId === pendingId)
+        await sendIn(conversationId, "Proceed with the original task using the user's answer above.", {
+          appendUser: false,
+          continuePartial: paused ? { assistantId: paused.id, priorContent: paused.content } : undefined,
+        })
+      }
+    } catch (error) {
+      toast.error(errorMessage(error))
     } finally {
       answeringRef.current = null
     }
@@ -2237,7 +2254,10 @@ export function ChatPageLocal() {
       const sourceMessages = await msgStore.listMessages(accountId, sourceId)
       const selectedIndex = sourceMessages.findIndex((message) => message.id === assistantId && message.role === 'assistant')
       if (selectedIndex < 0) return
-      const branchMessages = sourceMessages.slice(0, selectedIndex + 1)
+      // A live question's answers are saved after the assistant row that owns them.
+      let end = selectedIndex + 1
+      while (end < sourceMessages.length && isQuestionAnswer(sourceMessages[end])) end++
+      const branchMessages = sourceMessages.slice(0, end)
       const forkId = newId()
       createdForkId = forkId
       const now = Date.now()
@@ -2274,6 +2294,7 @@ export function ChatPageLocal() {
         const copied = {
           ...message,
           id: messageIds.get(message.id)!,
+          role: isQuestionAnswer(message) ? 'tool' : message.role,
           accountId,
           conversationId: forkId,
           attachmentIds: message.attachmentIds?.flatMap((id) => mediaIds.has(id) ? [mediaIds.get(id)!] : []),
@@ -2573,7 +2594,6 @@ export function ChatPageLocal() {
           <details className="relative shrink-0">
             <summary aria-label="Chat controls" title="Chat controls" className="flex h-9 w-9 cursor-pointer list-none items-center justify-center rounded-lg text-ink-500 hover:bg-surface-2 hover:text-ink-800"><MoreHorizontal size={18} /></summary>
             <div className="absolute right-0 top-full z-30 mt-1.5 w-56 rounded-xl border border-surface-3 bg-surface-0 p-1.5 shadow-xl">
-              <div className="flex items-center justify-between rounded-lg px-2.5 py-2 text-xs text-ink-600"><span>Context</span><ContextIndicator data={contextInfo} /></div>
               <div role="status" aria-live="polite" title={streaming && streamingConv === activeId ? 'Sing AI is responding' : 'Sing AI is ready'} className="flex items-center gap-2 rounded-lg px-2.5 py-2 text-xs text-ink-600"><span aria-hidden="true" className={`h-2 w-2 rounded-full ${streaming && streamingConv === activeId ? 'animate-pulse bg-brand-500' : 'bg-emerald-500'}`} />{streaming && streamingConv === activeId ? 'Replying' : 'Ready'}</div>
               <button type="button" onClick={(event) => { setChatUi({ focusMode: !chatUi.focusMode }); event.currentTarget.closest('details')?.removeAttribute('open') }} className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-ink-700 hover:bg-surface-2">{chatUi.focusMode ? <EyeOff size={14} /> : <Eye size={14} />}{chatUi.focusMode ? 'Exit focus mode' : 'Focus mode'}</button>
             </div>
@@ -2802,6 +2822,7 @@ export function ChatPageLocal() {
 
         {activePendingQuestion && (
           <AskUserPanel
+            key={activePendingQuestion.pendingId}
             question={activePendingQuestion}
             onAnswer={(answer) => void handleAskUserAnswer(activePendingQuestion.pendingId, activePendingQuestion.conversationId, answer)}
           />
@@ -2834,18 +2855,24 @@ export function ChatPageLocal() {
           onModelChange={setModel}
           thinkingLevel={headerEffort}
           onThinkingLevelChange={setHeaderEffort}
+          contextInfo={contextInfo}
+          canCompact={!!activeId && !!model && messages.length >= 2 && !compactingId && !activePendingQuestion}
+          compacting={!!compactingId && compactingId === activeId}
           onCommand={(action) => {
             if (action.kind === 'newChat') { void newConversation(); return }
             if (action.kind === 'mcp') { toast.error('MCP server settings are available in the desktop workspace.'); return }
-            if (!activeId || !model || streaming) { toast.error('Open a conversation and wait for generation to finish before compacting.'); return }
+            if (compactingId) { toast.error('Compaction is already in progress.'); return }
+            if (!activeId || !model || streaming || activePendingQuestion) { toast.error('Open a conversation and wait for generation to finish before compacting.'); return }
+            setCompactingId(activeId)
             const conversationId = activeId
             void (async () => {
+              await turnFinalizationRef.current
               const all = await msgStore.listMessages(accountId, conversationId)
               if (all.length < 2) { toast.error('There are not enough messages to compact.'); return }
               const result = await compactConversation(accountId, conversationId, model, { fromIndex: 0, toIndex: Math.max(0, all.length - 2), modelInfo: models.find((m) => m.full_id === model) })
-              if (result.ok) { setContextInfo((prev) => prev ? { ...prev, summarized: true } : prev); toast.success('Conversation compacted. Original messages are preserved.') }
+              if (result.ok) toast.success('Conversation compacted. Original messages are preserved.')
               else toast.error(result.error ?? 'Could not compact the conversation.')
-            })().catch((e) => toast.error(errorMessage(e)))
+            })().catch((e) => toast.error(errorMessage(e))).finally(() => setCompactingId(null))
           }}
           onSend={(c, t, v, a) => {
             setDraftPrompt('')
@@ -3010,7 +3037,18 @@ function restoredGroups(m: ViewMessage): import('../lib/activity').ActivityGroup
 }
 
 function _restoredGroupsCompute(m: ViewMessage): import('../lib/activity').ActivityGroup[] {
-  if (m.trace?.activities?.length) return groupTrace({ items: m.trace.activities.map((a) => ({ ...a, kind: a.kind as ActivityKind, status: a.status as ActivityStatus, output: typeof a.output === 'string' ? a.output : undefined, subagentCallId: a.kind === 'subagent' && a.id.startsWith('subagent-') ? a.id.slice(9) : undefined })), groups: [] })
+  if (m.trace?.activities?.length) return groupTrace({
+    items: m.trace.activities.map((a) => {
+      const output = typeof a.output === 'string' ? a.output : undefined
+      // Older traces saved the first 160 characters of the shell envelope as detail.
+      const legacyCommand = a.status === 'failed' && a.detail?.includes('"change_tracking"')
+      return {
+        ...a, kind: a.kind as ActivityKind, status: a.status as ActivityStatus, output,
+        detail: legacyCommand ? commandErrorPreview(output ?? '') : a.detail,
+        subagentCallId: a.kind === 'subagent' && a.id.startsWith('subagent-') ? a.id.slice(9) : undefined,
+      }
+    }), groups: [],
+  })
   const items = (m.toolActivity ?? []).map((t) => ({
     id: String(t.id),
     kind: 'tool' as const,
