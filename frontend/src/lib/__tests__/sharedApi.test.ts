@@ -16,6 +16,26 @@ afterEach(() => {
 
 for (const [name, api] of [['web', web], ['workspace', workspace]] as const) {
   describe(`${name} shared API behavior`, () => {
+    it('uses saved Auto defaults and sends Fast or Strong only for Auto requests', async () => {
+      const bodies: Record<string, unknown>[] = []
+      vi.stubGlobal('fetch', vi.fn(async (_: string, init: RequestInit) => {
+        bodies.push(JSON.parse(String(init.body)))
+        return new Response('event: done\ndata: {"status":"success","finish_reason":"stop","content":"ok"}\n\n')
+      }))
+      for (const [model, variant] of [['auto', 'auto'], ['auto', 'fast'], ['auto', 'strong'], ['Manual', 'fast']]) {
+        for (const legacy of [false, true]) {
+          await new Promise<void>((resolve, reject) => {
+            const done = (update: web.StreamUpdate) => { if (update.type === 'done') resolve() }
+            const opts = { auto_variant: variant, thinking_level: 'high' }
+            if (legacy) api.streamChat(1, model, 'hello', done, reject, opts)
+            else api.inferChat('test', model, 'hello', [], done, reject, opts)
+          })
+          expect(bodies.at(-1)).toMatchObject({ model, thinking_level: 'high' })
+          expect(bodies.at(-1)?.auto_variant).toBe(model === 'auto' && variant !== 'auto' ? variant : undefined)
+        }
+      }
+    })
+
     it('does not read again after an explicit terminal even when the socket stays open', async () => {
       const read = vi.fn().mockResolvedValueOnce({ done: false, value: new TextEncoder().encode('event: done\ndata: {"status":"success","finish_reason":"stop","content":"ends with"}\n\n') })
         .mockImplementation(() => new Promise(() => {}))

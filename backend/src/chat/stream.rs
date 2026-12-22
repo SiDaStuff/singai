@@ -598,9 +598,7 @@ impl Generator {
         let model_supports_tools = model.supports_tools && req.tools_enabled;
         // Whether this model accepts image input (vision) — gates forwarding
         // image attachments as media parts to the provider.
-        let model_supports_images = serde_json::from_str::<Vec<String>>(&model.input_modalities)
-            .map(|m| m.iter().any(|x| x == "image"))
-            .unwrap_or(false);
+        let model_supports_images = model.accepts_image_input();
 
         // 4. Create a placeholder assistant message row (updated as we stream);
         //    every pass' content accumulates into this single assistant message.
@@ -720,9 +718,7 @@ impl Generator {
         .await?;
 
         let model_supports_tools = model.supports_tools && req.tools_enabled;
-        let model_supports_images = serde_json::from_str::<Vec<String>>(&model.input_modalities)
-            .map(|m| m.iter().any(|x| x == "image"))
-            .unwrap_or(false);
+        let model_supports_images = model.accepts_image_input();
 
         // The client supplies prior context; the CURRENT user message is
         // `req.content`. Append it as the final user turn so the model and tools
@@ -1071,10 +1067,9 @@ fn run_tool_loop(
         .await;
         // Running total of weighted micro-credits charged this turn.
         let mut turn_micro_credits: i64 = 0;
-        // Wall-clock start of the turn, used to record a successful turn as a
-        // measured benchmark sample (speed/reliability) for the model that served
-        // it. Content-free: only timings and token counts, never prompt/output text.
-        let turn_start = std::time::Instant::now();
+        // Output usage is per pass. Compare it with that pass's provider time,
+        // never the whole turn (which can include minutes waiting on the user).
+        let mut last_provider_ms = None;
         // Unlimited-quota users bypass credit reservations (request counts already
         // treat them as unlimited). Usage is still recorded for visibility.
         let unlimited_quota = crate::usage::is_unlimited(&db, user_id).await;
@@ -1446,6 +1441,7 @@ fn run_tool_loop(
                 tools: if model_tools.is_empty() { None } else { Some(model_tools.clone()) },
             };
 
+            let provider_start = std::time::Instant::now();
             let provider_cancel = cancel_rx.clone();
             let provider_result = tokio::select! {
                 biased;
@@ -1633,6 +1629,8 @@ fn run_tool_loop(
                 }
             }
 
+            last_provider_ms = (!provider_failed && !conned && done_tokens.is_some())
+                .then(|| provider_start.elapsed().as_millis().max(1) as i64);
             // Content-free provider time-to-first-delta for this pass.
             last_pass_ttf_ms = pass_first_delta.map(|t| t.duration_since(pass_start).as_millis() as u64);
 
@@ -2546,27 +2544,24 @@ fn run_tool_loop(
             _ => Outcome::Completed,
         };
         let _ = usage::settle_generation(&db, user_id, &request_id, outcome).await;
+        let served_ref = provider.last_served_ref().unwrap_or_else(|| model.clone());
+        let (served_provider, served_name) = served_ref.split_once('/').unwrap_or((&provider_name, &model));
+        // Affinity must follow the actual successful fallback, not the failed primary.
+        let served_id = if served_ref == model {
+            Some(model_id)
+        } else {
+            crate::models::find_model(&db, served_provider, served_name).await.ok().flatten().map(|m| m.id)
+        };
         let _ = usage::record_usage(
-            &db, user_id, Some(model_id), Some(&provider_name),
+            &db, user_id, served_id, Some(served_provider),
             status, input_tokens, output_tokens, Some(&request_id),
         ).await;
 
-        // Measure the turn for Auto's speed/reliability scores. A turn that
-        // actually produced an answer is a real-world sample of the model that
-        // served it; a failed/empty/cancelled turn is a reliability miss (handled
-        // by the failover provider as it retries candidates). Recorded detached so
-        // a slow DB never delays the stream, and content-free (timing + token
-        // counts only). The failover provider reports which candidate actually
-        // answered; manual selection attributes to the requested model.
-        if matches!(status, "success" | "incomplete") {
-            let served_ref = provider
-                .last_served_ref()
-                .unwrap_or_else(|| model.clone());
-            let latency_ms = turn_start.elapsed().as_millis() as i64;
-            let out_tokens = output_tokens;
+        // A cancelled, failed or empty response isn't a positive speed sample.
+        if let ("success" | "incomplete", Some(latency_ms)) = (status, last_provider_ms) {
             let live_db = db.clone();
             tokio::spawn(async move {
-                crate::auto_probe::record_live_turn(&live_db, &served_ref, latency_ms, out_tokens)
+                crate::auto_probe::record_live_turn(&live_db, &served_ref, latency_ms, output_tokens)
                     .await;
             });
         }
@@ -3232,9 +3227,9 @@ fn bounded_args(raw: &str) -> serde_json::Value {
 /// Maximum characters of ONE attachment folded into the model context. A large
 /// source file must not consume the whole window; the model can still read the
 /// rest through the `file_analysis` tool.
-const MAX_FOLDED_CHARS_PER_FILE: usize = 60_000;
+pub(crate) const MAX_FOLDED_CHARS_PER_FILE: usize = 60_000;
 /// Maximum characters of ALL attachments folded into one turn's context.
-const MAX_FOLDED_CHARS_TOTAL: usize = 180_000;
+pub(crate) const MAX_FOLDED_CHARS_TOTAL: usize = 180_000;
 
 /// Extract the human-readable text of an in-memory attachment, or `None` if the
 /// attachment is not a safely-decodable text format (images, PDFs, etc.). Used to

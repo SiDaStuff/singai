@@ -511,7 +511,7 @@ struct SettingValue {
 // Auto model allowlist
 // ---------------------------------------------------------------------------
 /// The administrator-approved set of models Auto mode may pick from. An empty
-/// list means "no restriction" (every granted model is eligible).
+/// list permits all enabled, configured streaming chat models.
 async fn get_auto_models(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
@@ -608,10 +608,8 @@ async fn benchmark_run_now(
 ///     capable, configured models that will be probed).
 ///   * `probe`    — `{ model_ref, probe_id, passed, responded }` per finished
 ///     probe, so the UI can tick each model's row as it is measured.
-///   * `complete` — `{ summary: {...}, ranking: [{model_id, strength, speed,
-///     reliability, samples, avg_latency_ms, avg_tokens_per_sec}] }`
-///     sorted best→worst by the measured score, so the admin sees
-///     exactly which models rank how (and which is Auto's pick).
+///   * complete — measured scores plus the actual Auto choice for a short
+///     low-effort text request using the saved configuration.
 async fn benchmark_run_stream(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
@@ -633,7 +631,6 @@ async fn benchmark_run_stream(
 
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
     let db = state.db.clone();
-    let config = state.config.clone();
 
     // Run the sweep on a spawned task (it may take many seconds with a 25s probe
     // timeout); every finished probe is forwarded as a `probe` event, and the
@@ -644,10 +641,9 @@ async fn benchmark_run_stream(
                 .event("start")
                 .data(start_payload.to_string()),
         );
-        let providers_for_sweep = crate::providers::build_registry_db(&config, &db).await;
         let summary = crate::auto_probe::run_probe_sweep_cb(
             &db,
-            &providers_for_sweep,
+            &providers,
             |model_ref, probe_id, responded, passed| {
                 let _ = tx.send(
                     Event::default().event("probe").data(
@@ -671,7 +667,14 @@ async fn benchmark_run_stream(
                 let ranking = crate::auto_probe::list_scores(&db)
                     .await
                     .unwrap_or_default();
+                // Benchmark order alone says nothing about the approved Auto pick.
+                let pick = crate::routes::chat::resolve_auto_candidates(
+                    &state, &providers, user.id, false, Some("low"), None, "Hello", Some(1502),
+                ).await.ok().and_then(|resolution| targets.iter()
+                    .find(|m| format!("{}/{}", m.provider, m.model_identifier) == resolution.primary_ref)
+                    .map(|m| m.id));
                 let complete = serde_json::json!({
+                    "auto_pick_id": pick,
                     "summary": {
                         "models": summary.models,
                         "probes": summary.probes,

@@ -373,7 +373,7 @@ fn decode_attachments(
         out.push(crate::chat::stream::GenerateAttachment {
             id,
             name: a.name.clone(),
-            mime: a.mime.clone(),
+            mime: a.mime.to_ascii_lowercase(),
             bytes,
         });
     }
@@ -619,57 +619,30 @@ async fn list_user_models(
     // The chat selector lists only chat models. Image generation/edit/variation
     // models stay granted for the image tools but are never offered here.
     let rows = models::models_for_user(&state.db, user.id).await?;
-    // Capture the granted ids BEFORE `rows` is consumed below (the Auto gate
-    // needs them to check access to the administrator-approved list).
-    let granted_ids: std::collections::HashSet<i64> = rows.iter().map(|m| m.id).collect();
-    let mut out: Vec<ModelDto> = rows
-        .into_iter()
-        .filter(|m| m.supports_operation("chat"))
-        .map(Into::into)
-        .collect();
-
-    // Auto is ALWAYS offered to every account. The catalog / admin-approved Auto
-    // list is the authority, not the per-user grant table, so a brand-new or
-    // grant-less account can still use Auto. (Previously Auto was hidden unless
-    // the user held a grant to an approved model — a new account saw
-    // "unrecognized model auto".)
-    let _ = &granted_ids; // retained for context; Auto no longer gates on grants
-    let should_offer_auto = true;
-
-    if should_offer_auto && !out.iter().any(|m| m.full_id == "auto") {
-        // Auto routes across the granted+enabled chat models, so its usable
-        // context is the LARGEST window among them (the router prefers a
-        // within-budget model, and a larger turn routes to the biggest one). This
-        // gives the context indicator a real number instead of "n/a"; None only
-        // when no candidate advertises a window at all.
-        let auto_ctx = out.iter().filter_map(|m| m.context_window).max();
-        let auto_out = out.iter().filter_map(|m| m.max_output_tokens).max();
-        if let Some(mut auto) = models::find_model(&state.db, "logfare", "auto")
-            .await?
-            .filter(|m| m.enabled)
-        {
-            if auto.context_window.is_none() {
-                auto.context_window = auto_ctx;
-            }
-            if auto.max_output_tokens.is_none() {
-                auto.max_output_tokens = auto_out;
-            }
-            out.insert(0, auto.into());
-        } else {
-            out.insert(
-                0,
-                ModelDto {
-                    id: 0,
-                    display_name: "Auto".to_string(),
-                    full_id: "auto".to_string(),
-                    supports_tools: true,
-                    input_modalities: vec!["text", "image"],
-                    context_window: auto_ctx,
-                    max_output_tokens: auto_out,
-                },
-            );
-        }
+    // Auto is the default even for accounts without manual model grants. Its
+    // capabilities come from the approved catalog, not the user's manual list.
+    let (catalog, _) = auto_catalog(&state.db).await?;
+    let mut input_modalities = vec!["text"];
+    if catalog.iter().any(models::Model::accepts_image_input) {
+        input_modalities.push("image");
     }
+    let mut out = vec![ModelDto {
+        id: catalog
+            .iter()
+            .find(|m| m.provider == "logfare" && m.model_identifier == "auto")
+            .map_or(0, |m| m.id),
+        display_name: "Auto".into(),
+        full_id: "auto".into(),
+        supports_tools: catalog.iter().any(|m| m.supports_tools),
+        input_modalities,
+        context_window: catalog.iter().filter_map(|m| m.context_window).max(),
+        max_output_tokens: catalog.iter().filter_map(|m| m.max_output_tokens).max(),
+    }];
+    out.extend(
+        rows.into_iter()
+            .filter(|m| m.supports_operation("chat") && models::user_model_id(m) != "auto")
+            .map(ModelDto::from),
+    );
     Ok(Json(out))
 }
 
@@ -744,6 +717,28 @@ fn estimate_prompt_tokens(chars: usize) -> i64 {
     (chars as u64).div_ceil(4) as i64 + SYSTEM_ALLOWANCE_TOKENS
 }
 
+/// Account for the text folded into the prompt and the framing of raster images.
+fn attachment_budget(files: &[AttachmentReq]) -> (bool, i64) {
+    use crate::chat::stream::{MAX_FOLDED_CHARS_PER_FILE, MAX_FOLDED_CHARS_TOTAL};
+    let mut chars = 0usize;
+    let mut images = 0;
+    for file in files {
+        let mime = file.mime.to_ascii_lowercase();
+        if mime.starts_with("image/") && mime != "image/svg+xml" {
+            images += 1;
+        } else if mime.starts_with("text/")
+            || matches!(
+                mime.as_str(),
+                "application/json" | "application/xml" | "image/svg+xml"
+            )
+        {
+            chars = (chars + (file.size as usize).min(MAX_FOLDED_CHARS_PER_FILE))
+                .min(MAX_FOLDED_CHARS_TOTAL);
+        }
+    }
+    (images > 0, chars.div_ceil(3) as i64 + 1024 * images)
+}
+
 /// The full Auto resolution: the primary model ref/display, plus a ranked list of
 /// every usable candidate `(provider/identifier, provider box)` that forms the
 /// silent failover chain. The candidates are ordered best-first so the generator
@@ -754,14 +749,21 @@ pub struct AutoResolution {
     pub candidates: Vec<(String, crate::providers::ProviderBox)>,
 }
 
-/// Resolve the full ranked Auto candidate chain for this turn.
-///
-/// * Administrator-approved list configured → that priority order is the chain.
-/// * No list → deterministic scoring order over every granted+enabled model.
-/// * An explicit fallback model and the canonical Auto default are appended as
-///   last-resort candidates so a single failing upstream never hard-errors.
-// The candidate chain is resolved from several loosely-related request facts;
-// bundling them into a struct would obscure this read-only query helper.
+/// Auto uses enabled chat models from the approved catalog, independently of
+/// manual grants. An empty approved list leaves the catalog unrestricted.
+async fn auto_catalog(db: &sqlx::SqlitePool) -> Result<(Vec<models::Model>, Vec<i64>), ApiError> {
+    let (mut catalog, approved) =
+        tokio::try_join!(models::enabled_models(db), models::auto_model_ids(db))?;
+    let allowed: std::collections::HashSet<_> = approved.iter().copied().collect();
+    catalog.retain(|m| {
+        m.supports_streaming
+            && m.supports_operation("chat")
+            && (allowed.is_empty() || allowed.contains(&m.id))
+    });
+    Ok((catalog, approved))
+}
+
+/// Convenience entry point for resolving a standard chat turn.
 #[allow(clippy::too_many_arguments)]
 pub async fn resolve_auto_candidates(
     state: &AppState,
@@ -773,161 +775,141 @@ pub async fn resolve_auto_candidates(
     prompt: &str,
     prompt_tokens_estimate: Option<i64>,
 ) -> Result<AutoResolution, ApiError> {
-    use crate::providers::traits::ProviderStatus;
-
-    // Only chat-capable models may serve a chat turn. Image-generation/edit/
-    // variation models cannot answer a chat request, so they are never routed a
-    // text turn.
-    //
-    // IMPORTANT: Auto is available to EVERY account regardless of per-user model
-    // grants. The catalog / administrator-approved Auto list is the authority —
-    // not the grant table — so a brand-new or stripped account can always use
-    // Auto. (Previously an account with no grants got "unrecognized model auto"
-    // because the candidates were intersected with its empty grant set.)
-    let approved = models::auto_model_ids(&state.db).await?;
-    // Reuse one catalog snapshot for candidates and fallback lookup. Loading the
-    // enabled catalog twice here added a redundant SQLite round trip to every
-    // Auto-routed turn.
-    let catalog = models::enabled_models(&state.db).await?;
-    let candidates: Vec<models::Model> = if approved.is_empty() {
-        // No approved list configured: Auto may route across every enabled
-        // chat-capable model in the catalog.
-        catalog
-            .iter()
-            .filter(|m| m.supports_operation("chat"))
-            .cloned()
-            .collect()
-    } else {
-        // Approved list configured: use those models (enabled + chat-capable),
-        // resolved from the catalog WITHOUT a per-user-grant intersection.
-        approved
-            .iter()
-            .filter_map(|id| catalog.iter().find(|m| m.id == *id).cloned())
-            .filter(|m| m.supports_operation("chat"))
-            .collect()
-    };
-    let ctx = crate::auto_router::AutoContext {
-        has_images,
-        effort: effort.map(str::to_string),
-        auto_variant: auto_variant.map(str::to_string),
-        prompt_chars: prompt.chars().count(),
-        looks_technical: crate::auto_router::looks_technical(prompt),
-        // Token estimate for the context-limit eligibility gate. Callers pass the
-        // best estimate they have of the LLM's real prompt size (history +
-        // current message + a system-prompt allowance). `None` disables the gate
-        // for this turn (never over-exclude on an unknown prompt).
-        estimated_prompt_tokens: prompt_tokens_estimate,
-        // Measured benchmark scores (strength/speed/reliability) loaded once per
-        // turn; empty when benchmarking hasn't run yet, in which case the router
-        // falls back to its static rules unchanged.
-        measured: crate::auto_probe::load_measured_scores(&state.db).await,
-    };
-    let auto_cfg = crate::auto_router::AutoRouterConfig::load(&state.db).await;
-    // Availability check: a candidate's provider must be Configured to be usable.
-    let avail = |provider: &str| -> bool {
-        providers
-            .get(provider)
-            .map(|p| p.availability().status == ProviderStatus::Configured)
-            .unwrap_or(false)
-    };
-
-    // Build the ranked candidate list (best first). This is the failover chain.
-    // An administrator-approved Auto list narrows the candidates and settles
-    // ties, but the active variant still decides the order — otherwise the list
-    // order alone would override the strength calibration.
-    let ranked: Vec<&models::Model> =
-        crate::auto_router::rank_with_priority(&candidates, &ctx, &auto_cfg, &approved);
-
-    // Materialize the provider-backed candidates (skip providers not configured).
-    let mut chain: Vec<(String, crate::providers::ProviderBox)> = Vec::new();
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut primary_model: Option<models::Model> = None;
-    for m in &ranked {
-        let model_ref = format!("{}/{}", m.provider, m.model_identifier);
-        if !seen.insert(model_ref.clone()) {
-            continue;
-        }
-        if let Some(boxed) = providers.get(&m.provider) {
-            if avail(&m.provider) {
-                if primary_model.is_none() {
-                    primary_model = Some((*m).clone());
-                }
-                chain.push((model_ref, boxed.clone()));
-            }
-        }
-    }
-
-    // An explicit fallback model may extend service when no routed candidate
-    // provider is usable. Only accepted in provider/identifier form, and never
-    // for a vision turn unless it actually accepts images.
-    if !auto_cfg.fallback_model.is_empty() && primary_model.is_none() {
-        if let Some((provider, ident)) = auto_cfg.fallback_model.split_once('/') {
-            if let Some(provider_box) = providers.get(provider) {
-                if avail(provider) {
-                    let m = catalog
-                        .iter()
-                        .find(|m| m.provider == provider && m.model_identifier == ident);
-                    let vision_ok =
-                        !has_images || m.map(|m| m.accepts_image_input()).unwrap_or(false);
-                    if vision_ok {
-                        if let Some(m) = m {
-                            primary_model = Some(m.clone());
-                        }
-                        chain.push((auto_cfg.fallback_model.clone(), provider_box.clone()));
-                    }
-                }
-            }
-        }
-    }
-
-    if let Some(best) = primary_model {
-        let display = crate::auto_router::friendly_name(&best);
-        let internal = format!("{}/{}", best.provider, best.model_identifier);
-        tracing::info!(
-            user_id,
-            auto = true,
-            provider = %best.provider,
-            model = %best.model_identifier,
-            candidates = chain.len(),
-            "auto mode resolved model"
-        );
-        return Ok(AutoResolution {
-            primary_ref: internal,
-            primary_display: display,
-            candidates: chain,
-        });
-    }
-
-    // A vision turn with no vision-capable candidate must FAIL clearly — never
-    // fall through to the text-only default model below (that silently sends an
-    // image to a model that cannot see it).
-    if has_images && primary_model.is_none() {
-        return Err(ApiError::bad_request(
-            "No image-capable model is available for this attachment. Pick a model that \
-             accepts images, or attach text/files instead. An administrator can grant a \
-             vision-capable model to this account.",
-        ));
-    }
-
-    // No usable Auto candidate → fall back to the canonical Auto model, which is
-    // always available to every account (see `list_user_models`).
-    let (internal, m) = models::resolve_user_model(&state.db, user_id, "auto").await?;
-    tracing::info!(
+    resolve_auto_turn(
+        state,
+        providers,
         user_id,
-        auto = true,
-        fallback_default = true,
-        "auto mode fell back to the user's default model"
-    );
-    // Include the default model's provider in the chain so the turn can still run.
-    let mut chain = chain;
-    if let Some(provider_box) = providers.get(&m.provider) {
-        chain.push((internal.clone(), provider_box.clone()));
+        crate::auto_router::AutoContext {
+            has_images,
+            effort: thinking_effort(effort),
+            auto_variant: auto_variant.map(str::to_string),
+            prompt_chars: prompt.chars().count(),
+            looks_technical: crate::auto_router::looks_technical(prompt),
+            estimated_prompt_tokens: prompt_tokens_estimate,
+            ..Default::default()
+        },
+        false,
+    )
+    .await
+}
+
+async fn resolve_auto_turn(
+    state: &AppState,
+    providers: &crate::providers::ProviderRegistry,
+    user_id: i64,
+    mut ctx: crate::auto_router::AutoContext,
+    needs_tools: bool,
+) -> Result<AutoResolution, ApiError> {
+    use crate::providers::traits::ProviderStatus;
+    if let Some(variant) = ctx.auto_variant.as_deref() {
+        if !matches!(
+            variant.trim().to_ascii_lowercase().as_str(),
+            "" | "auto" | "strong" | "fast" | "balanced" | "reasoning"
+        ) {
+            return Err(ApiError::bad_request(
+                "auto_variant must be auto, strong, or fast",
+            ));
+        }
     }
+    let (catalog, cfg, measured) = tokio::join!(
+        auto_catalog(&state.db),
+        crate::auto_router::AutoRouterConfig::load(&state.db),
+        crate::auto_probe::load_measured_scores(&state.db),
+    );
+    let (mut candidates, approved) = catalog?;
+    ctx.measured = measured;
+    if cfg.prefer_recent_model && cfg.recent_model_bonus != 0 {
+        ctx.recent_model_id = sqlx::query_scalar(
+            "SELECT model_id FROM usage_events WHERE user_id = ? AND request_status = 'success'
+             AND model_id IS NOT NULL ORDER BY created_at DESC, id DESC LIMIT 1",
+        )
+        .bind(user_id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|_| ApiError::internal())?;
+    }
+    // Filter offline providers before context or modality selection. A disabled
+    // large-window candidate must not displace every working smaller one.
+    let usable = |m: &models::Model| {
+        providers
+            .get(&m.provider)
+            .is_some_and(|p| p.availability().status == ProviderStatus::Configured)
+    };
+    candidates.retain(|m| (!needs_tools || m.supports_tools) && usable(m));
+    // Apply the chain caps after excluding incompatible retry targets, so a
+    // text-only fallback cannot consume a slot needed by a tool-capable model.
+    let max_candidates = cfg.max_candidates;
+    let cfg = crate::auto_router::AutoRouterConfig {
+        max_candidates: 0,
+        ..cfg
+    };
+    let mut ranked = crate::auto_router::rank_with_priority(&candidates, &ctx, &cfg, &approved);
+    let Some(&best) = ranked.first() else {
+        if ctx.has_images {
+            return Err(ApiError::bad_request("No image-capable model is available for this attachment. Pick a model that accepts images, or attach text/files instead."));
+        }
+        if needs_tools {
+            return Err(ApiError::bad_request(
+                "No Auto model with workspace tool support is available.",
+            ));
+        }
+        return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "auto_unavailable",
+            "No approved Auto chat model is available. Check the Auto model list and provider settings."));
+    };
+    // A pass is built for the primary's tools. Do not retry it on a model
+    // that cannot accept those schemas or a subsequent tool-result message.
+    ranked.retain(|m| !best.supports_tools || m.supports_tools);
+    if max_candidates > 0 {
+        ranked.truncate(max_candidates as usize);
+    }
+    let limit = if cfg.failover_enabled {
+        cfg.candidate_count as usize
+    } else {
+        1
+    };
+    // An explicit fallback reserves the final retry slot, but cannot widen the
+    // approval list, skip a capability check, or displace the primary.
+    if limit > 1 && !cfg.fallback_model.is_empty() {
+        if let Some(index) = ranked
+            .iter()
+            .position(|m| {
+                cfg.fallback_model.split_once('/')
+                    == Some((m.provider.as_str(), m.model_identifier.as_str()))
+            })
+            .filter(|&i| i >= limit)
+        {
+            ranked.swap(limit - 1, index);
+        }
+    }
+    let chain: Vec<_> = ranked
+        .into_iter()
+        .take(limit)
+        .map(|m| {
+            (
+                format!("{}/{}", m.provider, m.model_identifier),
+                providers[&m.provider].clone(),
+            )
+        })
+        .collect();
+    tracing::info!(user_id, auto = true, provider = %best.provider, model = %best.model_identifier,
+        candidates = chain.len(), "auto mode resolved model");
     Ok(AutoResolution {
-        primary_ref: internal,
-        primary_display: models::user_facing_name(&m),
+        primary_ref: chain[0].0.clone(),
+        primary_display: crate::auto_router::friendly_name(best),
         candidates: chain,
     })
+}
+
+impl AutoResolution {
+    fn into_route(self, state: &AppState) -> (String, Option<crate::providers::ProviderBox>) {
+        let name = self
+            .primary_ref
+            .split_once('/')
+            .map_or("auto", |(name, _)| name);
+        let provider = crate::providers::rotate::FailoverProvider::new(name, self.candidates)
+            .with_db(state.db.clone());
+        (self.primary_ref, Some(Arc::new(provider)))
+    }
 }
 
 /// The streaming chat endpoint (SSE).
@@ -945,17 +927,20 @@ async fn stream_chat(
     // The frontend sends a user-facing model name (e.g. `auto`); resolve it to
     // the internal provider/identifier and enforce access before streaming.
     // "auto" is a REAL model router now (not a fixed alias): pick the best
-    // available granted+enabled model for this turn (effort + modality aware).
+    // available approved model for this turn (effort + modality aware).
     // The provider registry is built ONCE and shared with the generator below —
     // building it is the most expensive per-request step (DB reads + client
     // construction), so resolve + generate must not do it twice.
     let auto_routed = body.model == "auto";
     let providers = Arc::new(crate::providers::build_registry_db(&state.config, &state.db).await);
     let (internal_model, failover_provider) = if auto_routed {
-        let has_images = body
-            .attachments
-            .iter()
-            .any(|a| a.mime.starts_with("image/"));
+        let (has_images, file_tokens) = attachment_budget(&body.attachments);
+        let history_chars = if let Some(cid) = body.conversation_id {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COALESCE(SUM(length(m.content)), 0) FROM messages m
+                 JOIN conversations c ON c.id = m.conversation_id WHERE c.id = ? AND c.user_id = ?",
+            ).bind(cid).bind(user.id).fetch_one(&state.db).await.map_err(|_| ApiError::internal())? as usize
+        } else { 0 };
         let resolution = resolve_auto_candidates(
             &state,
             &providers,
@@ -964,24 +949,10 @@ async fn stream_chat(
             body.thinking_level.as_deref(),
             body.auto_variant.as_deref(),
             &body.content,
-            Some(estimate_prompt_tokens(body.content.chars().count())),
+            Some(estimate_prompt_tokens(body.content.chars().count() + history_chars) + file_tokens),
         )
         .await?;
-        // Build the silent failover chain: when one candidate's upstream fails
-        // before streaming, the next is tried transparently — the user never sees
-        // a hard error for a single bad model.
-        let failover = if resolution.candidates.len() > 1 {
-            Some(Arc::new(
-                crate::providers::rotate::FailoverProvider::new(
-                    "auto",
-                    resolution.candidates.clone(),
-                )
-                .with_db(state.db.clone()),
-            ) as crate::providers::ProviderBox)
-        } else {
-            None
-        };
-        (resolution.primary_ref, failover)
+        resolution.into_route(&state)
     } else {
         // Manual selection preserved: resolve the named model normally.
         let (internal_ref, _model) =
@@ -1210,49 +1181,27 @@ async fn infer_chat(
     }
 
     // Resolve the model (server-authoritative; never trust client-supplied access).
-    // "auto" is a real router: pick the best available granted+enabled model for
+    // "auto" is a real router: pick the best available approved model for
     // this turn (effort + modality aware). Manual selection is preserved.
     // The registry is built once and shared with the generator (see stream_chat).
     let auto_routed = body.model == "auto";
     let providers = Arc::new(crate::providers::build_registry_db(&state.config, &state.db).await);
     let (internal_model, failover_provider) = if auto_routed {
-        let has_images = body
-            .attachments
-            .iter()
-            .any(|a| a.mime.starts_with("image/"));
-        // The stateless path knows the full turn prompt (client-supplied history +
-        // the current message), so the context-limit gate can judge accurately.
-        let full_prompt_chars: usize = body.content.chars().count()
-            + context
-                .iter()
-                .map(|m| m.content.chars().count())
-                .sum::<usize>();
-        let resolution = resolve_auto_candidates(
-            &state,
-            &providers,
-            user.id,
+        let (has_images, file_tokens) = attachment_budget(&body.attachments);
+        let prompt_chars = body.content.chars().count();
+        let history_tokens = context.iter().map(crate::chat::context::message_tokens).sum::<u64>() as i64;
+        let needs_tools = body.tools_enabled && user.role != "guest" && verification_sensitive_features_allowed(&user)
+            && context.iter().any(|m| m.content.contains("[Desktop workspace open:"));
+        let resolution = resolve_auto_turn(&state, &providers, user.id, crate::auto_router::AutoContext {
             has_images,
-            body.thinking_level.as_deref(),
-            body.auto_variant.as_deref(),
-            &body.content,
-            Some(estimate_prompt_tokens(full_prompt_chars)),
-        )
-        .await?;
-        // Build the silent failover chain: when one candidate's upstream fails
-        // before streaming, the next is tried transparently — the user never sees
-        // a hard error for a single bad model.
-        let failover = if resolution.candidates.len() > 1 {
-            Some(Arc::new(
-                crate::providers::rotate::FailoverProvider::new(
-                    "auto",
-                    resolution.candidates.clone(),
-                )
-                .with_db(state.db.clone()),
-            ) as crate::providers::ProviderBox)
-        } else {
-            None
-        };
-        (resolution.primary_ref, failover)
+            effort: thinking_effort(body.thinking_level.as_deref()),
+            auto_variant: body.auto_variant.clone(),
+            prompt_chars,
+            looks_technical: crate::auto_router::looks_technical(&body.content),
+            estimated_prompt_tokens: Some(estimate_prompt_tokens(prompt_chars) + history_tokens + file_tokens),
+            ..Default::default()
+        }, needs_tools).await?;
+        resolution.into_route(&state)
     } else {
         let (internal_ref, _) = models::resolve_user_model(&state.db, user.id, &body.model).await?;
         (internal_ref, None)

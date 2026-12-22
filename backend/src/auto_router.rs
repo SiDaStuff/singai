@@ -1,7 +1,7 @@
 //! Deterministic "Auto" model router.
 //!
 //! Replaces the fixed `auto` alias from the frontend with a real, server-side
-//! selection: given the user's granted + enabled models and a light per-request
+//! selection: given the approved and enabled chat models and a light per-request
 //! context (did it ship image attachments? what effort mode?), pick the best
 //! available model WITHOUT any LLM classification call or provider round-trip.
 //!
@@ -12,8 +12,7 @@
 //!     prefer models that advertise tool support.
 //!   * Strengths are the primary axis — the DEFAULT variant is `auto`, which
 //!     ranks on the model's admin-set strength score and treats speed and
-//!     reliability as a BOUNDED bonus on top of it (see `variant_strength_mult`
-//!     and the weight defaults): speed can reorder models whose strengths are
+//!     reliability as a bounded bonus: speed can reorder models whose strengths are
 //!     close, but it can never invert a real strength gap. That is the whole
 //!     calibration — Auto should not pick a strength-15 model just because it is
 //!     quick when a strength-38 model that is nearly as fast is available.
@@ -24,11 +23,8 @@
 //!   * `fast` is speed + reliability first, strength nearly ignored.
 //!   * Deterministic tie-break — `is_default`, then `sort_order`, then id.
 //!
-//! Only models the user is authorized for AND enabled are ever considered (the
-//! caller must pass `models_for_user` output), and the async resolver additionally
-//! drops candidates whose provider is not `Configured`. The frontend is never shown
-//! the internal `provider/identifier`; `resolve` returns it only internally and the
-//! caller exposes the friendly `display_name` in any UI.
+//! Auto uses the enabled chat catalog narrowed by the administrator's list,
+//! independently of manual grants. Only configured providers serve requests.
 
 use crate::models::Model;
 use serde::{Deserialize, Serialize};
@@ -42,6 +38,7 @@ use sqlx::SqlitePool;
 /// and pure: given the same models + context + config it always picks the same
 /// model, so an administrator can reason about (and reproduce) any decision.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct AutoRouterConfig {
     /// Global auto variant: `auto` (default; strength-led with a bounded speed
     /// bonus) | `strong` (highest strength score that works, speed ignored) |
@@ -82,7 +79,7 @@ pub struct AutoRouterConfig {
     pub candidate_count: i64,
     /// Whether to try the next candidate when the top one fails.
     pub failover_enabled: bool,
-    /// Explicit `provider/identifier` used when nothing else is usable.
+    /// Eligible provider/identifier reserved for failover when slots are limited.
     pub fallback_model: String,
 
     // ---- Extended controls (all optional in stored JSON; defaults preserve
@@ -110,13 +107,13 @@ pub struct AutoRouterConfig {
     /// Hard cap on how many models may be considered at all (0 = no cap).
     #[serde(default)]
     pub max_candidates: i64,
-    /// When true, models whose provider is not currently configured are excluded
-    /// from ranking entirely (rather than merely skipped at selection time).
+    /// Legacy setting retained for stored configurations. Only configured
+    /// providers can participate in chat routing.
     #[serde(default = "default_true")]
     pub require_configured_provider: bool,
     /// When true, a turn with images may fall back to a text-only model if no
     /// vision model is available (otherwise it errors instead of degrading).
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub allow_text_fallback_for_images: bool,
     /// When true, the router prefers the model the user most recently used
     /// successfully (stability over re-optimising every turn).
@@ -339,28 +336,36 @@ impl AutoRouterConfig {
             || self.max_candidates < 0
             || self.context_reserve_output < 0
             || self.context_limit_tokens < 0
+            || self.strength_weight < 0
+            || self.speed_weight < 0
+            || self.reliability_weight < 0
+            || self.secondary_bonus_cap < 0
+            || self.min_samples_for_measured < 0
         {
-            return Err("scales, caps and thresholds must be non-negative".into());
+            return Err("weights, scales, caps and thresholds must be non-negative".into());
         }
         if !(1..=100).contains(&self.candidate_count) {
             return Err("candidate_count must be between 1 and 100".into());
         }
-        if !self.fallback_model.is_empty() && self.fallback_model.split_once('/').is_none() {
+        self.fallback_model = self.fallback_model.trim().to_owned();
+        if !self.fallback_model.is_empty()
+            && !self
+                .fallback_model
+                .split_once('/')
+                .is_some_and(|(p, id)| !p.trim().is_empty() && !id.trim().is_empty())
+        {
             return Err("fallback_model must be 'provider/identifier'".into());
         }
         // Per-effort overrides must be valid variant names when present.
         for (level, profile) in [
-            ("low", &self.effort_profiles.low),
-            ("medium", &self.effort_profiles.medium),
-            ("high", &self.effort_profiles.high),
-            ("ultra", &self.effort_profiles.ultra),
+            ("low", &mut self.effort_profiles.low),
+            ("medium", &mut self.effort_profiles.medium),
+            ("high", &mut self.effort_profiles.high),
+            ("ultra", &mut self.effort_profiles.ultra),
         ] {
             if let Some(p) = profile {
-                let p = p.trim().to_lowercase();
-                if !matches!(
-                    p.as_str(),
-                    "auto" | "strong" | "fast" | "balanced" | "reasoning"
-                ) {
+                *p = normalize_variant(p);
+                if !matches!(p.as_str(), "auto" | "strong" | "fast") {
                     return Err(format!(
                         "effort_profiles.{level} must be auto, strong, or fast"
                     ));
@@ -373,23 +378,20 @@ impl AutoRouterConfig {
     /// Load once per request.  Individual app_config rows are supported for
     /// migrations/operators; a complete JSON row takes precedence atomically.
     pub async fn load(db: &SqlitePool) -> Self {
-        let json: Option<String> =
-            sqlx::query_scalar("SELECT value FROM app_config WHERE key = 'auto_router_config'")
-                .fetch_optional(db)
-                .await
-                .ok()
-                .flatten();
-        let mut cfg = if let Some(json) = json {
-            serde_json::from_str::<Self>(&json).unwrap_or_default()
-        } else {
-            Self::default()
-        };
-
         let rows: Vec<(String, String)> =
-            sqlx::query_as("SELECT key, value FROM app_config WHERE key LIKE 'auto_%'")
+            sqlx::query_as("SELECT key, value FROM app_config WHERE key GLOB 'auto_*'")
                 .fetch_all(db)
                 .await
                 .unwrap_or_default();
+        if let Some(cfg) = rows
+            .iter()
+            .find(|(key, _)| key == "auto_router_config")
+            .and_then(|(_, json)| serde_json::from_str::<Self>(json).ok())
+            .and_then(|cfg| cfg.validated().ok())
+        {
+            return cfg;
+        }
+        let mut cfg = Self::default();
         for (key, value) in rows {
             match key.as_str() {
                 "auto_effort_profile" => cfg.effort_profile = value,
@@ -458,6 +460,8 @@ pub struct AutoContext {
     /// the context-limit eligibility gate; `0`/`None` means "unknown" and never
     /// excludes a model.
     pub estimated_prompt_tokens: Option<i64>,
+    /// Last successful model for this account when the admin enables affinity.
+    pub recent_model_id: Option<i64>,
     /// Measured benchmark scores keyed by `model_id`, loaded once per turn from
     /// `model_scores`. Empty when benchmarking has not run (the router then
     /// behaves exactly as before).
@@ -484,6 +488,8 @@ impl MeasuredScore {
     /// least one sample, and at least `min_samples` when that is positive.
     pub fn is_trusted(&self, min_samples: i64) -> bool {
         self.samples >= min_samples.max(1)
+            && (0.0..=100.0).contains(&self.speed)
+            && (0.0..=100.0).contains(&self.reliability)
     }
 }
 
@@ -566,7 +572,7 @@ fn tag_set(s: &str) -> Vec<String> {
         .collect()
 }
 
-/// Rank the given (already granted + enabled) models best-to-worst for this context.
+/// Rank the given eligible models best-to-worst for this context.
 /// Deterministic and pure (unit-testable).
 pub fn rank<'a>(models: &'a [Model], ctx: &AutoContext) -> Vec<&'a Model> {
     rank_with_config(models, ctx, &AutoRouterConfig::default())
@@ -577,7 +583,7 @@ pub fn rank_with_config<'a>(
     ctx: &AutoContext,
     cfg: &AutoRouterConfig,
 ) -> Vec<&'a Model> {
-    rank_ordered(models, ctx, cfg, &[])
+    rank_ordered(models.iter(), ctx, cfg, &[])
 }
 
 /// Rank, breaking ties by an administrator priority order (`priority` is the
@@ -594,141 +600,87 @@ pub fn rank_with_priority<'a>(
     cfg: &AutoRouterConfig,
     priority: &[i64],
 ) -> Vec<&'a Model> {
-    rank_ordered(models, ctx, cfg, priority)
+    rank_ordered(models.iter(), ctx, cfg, priority)
 }
 
 fn rank_ordered<'a>(
-    models: &'a [Model],
+    models: impl Iterator<Item = &'a Model>,
     ctx: &AutoContext,
     cfg: &AutoRouterConfig,
     priority: &[i64],
 ) -> Vec<&'a Model> {
-    let mut eligible: Vec<&Model> = models.iter().collect();
+    let mut eligible: Vec<&Model> = models
+        .filter(|model| {
+            model.enabled && model.supports_streaming && model.supports_operation("chat")
+        })
+        .collect();
 
-    // Hard cap on how many models may be considered (0 = no cap).
-    if cfg.max_candidates > 0 {
-        eligible.truncate(cfg.max_candidates as usize);
-    }
-
-    // Capability compatibility: a vision turn only accepts image-capable models.
     if ctx.has_images {
-        let vision: Vec<&Model> = eligible
-            .iter()
-            .copied()
-            .filter(|m| accepts_images(m))
-            .collect();
-        if !vision.is_empty() {
-            eligible = vision;
+        if eligible.iter().any(|m| accepts_images(m)) {
+            eligible.retain(|m| accepts_images(m));
         } else if !cfg.allow_text_fallback_for_images {
-            // No vision model available and degradation is disabled: return an
-            // empty ranking so the caller reports a clear capability error.
             return Vec::new();
         }
-        // Otherwise fall through with the whole list (degrade to whatever the
-        // user has — their provider will reject/handle it) rather than erroring
-        // out or exposing a hidden model.
     }
-
-    // Context limits: a model whose window cannot fit the turn (estimated prompt
-    // tokens + a reserved-output margin) is not eligible. A model with an unknown
-    // window is never excluded (it cannot be judged). If every model is too small,
-    // the gate degrades to the largest-window models rather than failing the turn
-    // — a too-small model is better than no model, and the provider will handle
-    // any overflow.
-    if cfg.enforce_context_limits {
-        if let Some(needed) = ctx.estimated_prompt_tokens.filter(|t| *t > 0) {
-            // The turn can never be larger than the automatic context budget cap
-            // (default 500k tokens). If the request needs more than that, cap the
-            // "required" window at the budget so routing still works sensibly.
-            let budget_limit = if cfg.context_limit_tokens > 0 {
-                cfg.context_limit_tokens
-            } else {
-                i64::MAX
-            };
-            let required = (needed + cfg.context_reserve_output).min(budget_limit);
-            // A model whose own window exceeds the budget is treated as fitting the
-            // whole budget (we never need more than the cap), and a model whose
-            // window is below `required` is excluded.
-            let fits: Vec<&Model> = eligible
-                .iter()
-                .copied()
-                .filter(|m| {
-                    m.context_window.is_none_or(|w| {
-                        let effective_window = w.min(budget_limit);
-                        effective_window >= required || w >= budget_limit
-                    })
-                })
-                .collect();
-            if !fits.is_empty() {
-                eligible = fits;
-            } else {
-                // Nothing fits: keep the largest-window model(s) so the turn can
-                // still run. Truncate-flagged behavior is handled downstream.
-                if let Some(largest) = eligible.iter().map(|m| m.context_window.unwrap_or(0)).max()
-                {
-                    let best_fit: Vec<&Model> = eligible
-                        .iter()
-                        .copied()
-                        .filter(|m| m.context_window.unwrap_or(0) == largest)
-                        .collect();
-                    if !best_fit.is_empty() {
-                        eligible = best_fit;
-                    }
-                }
-            }
+    // If no window fits, send the largest available window to the compactor.
+    // Unknown windows stay eligible; do not invent a capacity for them.
+    if let Some(needed) = ctx
+        .estimated_prompt_tokens
+        .filter(|t| cfg.enforce_context_limits && *t > 0)
+    {
+        let mut required = needed.saturating_add(cfg.context_reserve_output);
+        if cfg.context_limit_tokens > 0 {
+            required = required.min(cfg.context_limit_tokens);
+        }
+        let fits = |m: &Model| m.context_window.is_none_or(|w| w <= 0 || w >= required);
+        if eligible.iter().any(|m| fits(m)) {
+            eligible.retain(|m| fits(m));
+        } else if let Some(largest) = eligible.iter().filter_map(|m| m.context_window).max() {
+            eligible.retain(|m| m.context_window == Some(largest));
         }
     }
 
-    if eligible.is_empty() {
-        eligible = models.iter().collect();
-    }
-
-    // Sort by the deterministic comparison key (higher = preferred). Under
-    // `strong` the key's primary component is the raw strength score, so the
-    // highest-strength model that is eligible always wins.
-    eligible.sort_by(|a, b| {
-        let (pa, sa) = rank_key(a, ctx, cfg);
-        let (pb, sb) = rank_key(b, ctx, cfg);
-        pb.cmp(&pa)
-            .then_with(|| sb.cmp(&sa))
-            .then_with(|| {
-                if cfg.context_tiebreak {
-                    b.context_window
-                        .unwrap_or(0)
-                        .cmp(&a.context_window.unwrap_or(0))
-                } else {
-                    std::cmp::Ordering::Equal
-                }
-            })
-            .then_with(|| {
-                if cfg.order_tiebreak {
-                    a.sort_order.cmp(&b.sort_order)
-                } else {
-                    std::cmp::Ordering::Equal
-                }
-            })
-            // Administrator priority settles remaining ties (models the admin
-            // did not list sort after the listed ones, in id order).
-            .then_with(|| priority_rank(a, priority).cmp(&priority_rank(b, priority)))
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    eligible
-}
-
-/// Position of a model in the administrator priority list; unlisted models sort
-/// after every listed one.
-fn priority_rank(m: &Model, priority: &[i64]) -> usize {
-    priority
+    // Evaluate each model once, independent of how many sorting comparisons
+    // it takes. A catalog or approval order must never truncate the pool first.
+    let variant = effective_profile(cfg, ctx);
+    let order: std::collections::HashMap<_, _> = priority
         .iter()
-        .position(|id| *id == m.id)
-        .unwrap_or(usize::MAX)
+        .enumerate()
+        .map(|(index, &id)| (id, index))
+        .collect();
+    let mut scored: Vec<_> = eligible
+        .into_iter()
+        .map(|m| {
+            let (primary, secondary) = rank_key(m, ctx, cfg, &variant);
+            let tie_breaks = (
+                order.get(&m.id).copied().unwrap_or(usize::MAX),
+                std::cmp::Reverse(if cfg.context_tiebreak {
+                    m.context_window.unwrap_or(0)
+                } else {
+                    0
+                }),
+                if cfg.order_tiebreak { m.sort_order } else { 0 },
+                m.id,
+            );
+            (m, primary, secondary, tie_breaks)
+        })
+        .collect();
+    scored.sort_unstable_by(|a, b| {
+        b.1.total_cmp(&a.1)
+            .then_with(|| b.2.total_cmp(&a.2))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+    if cfg.max_candidates > 0 {
+        scored.truncate(cfg.max_candidates as usize);
+    }
+    scored.into_iter().map(|(model, ..)| model).collect()
 }
 
 /// The effective variant for this turn. Resolution order: a per-request
 /// `auto_variant` wins (the per-chat selector), then a per-effort override, then
 /// the global `effort_profile`. Normalizes legacy names to the three variants.
 fn effective_profile(cfg: &AutoRouterConfig, ctx: &AutoContext) -> String {
-    if let Some(v) = ctx.auto_variant.as_deref() {
+    if let Some(v) = ctx.auto_variant.as_deref().filter(|v| !v.trim().is_empty()) {
         return normalize_variant(v);
     }
     let override_profile = match ctx.effort.as_deref() {
@@ -782,32 +734,18 @@ fn manual_strength(m: &Model) -> f64 {
 /// decides. A capability penalty (`tool_missing_penalty` on a high/ultra effort
 /// turn) is applied after the clamp because it is a functional requirement, not
 /// a preference.
-fn score_with_config(m: &Model, ctx: &AutoContext, cfg: &AutoRouterConfig) -> i64 {
-    let variant = effective_profile(cfg, ctx);
+fn rank_key(m: &Model, ctx: &AutoContext, cfg: &AutoRouterConfig, variant: &str) -> (f64, f64) {
     let fast_profile = variant == "fast";
-
-    // --- 1. Strength axis = admin-set manual strength (0 when unset). ---
     let strength = manual_strength(m);
-    let strength_contrib =
-        (strength / 100.0 * cfg.strength_weight as f64 * variant_strength_mult(&variant)) as i64;
-
-    // --- 2. Speed + reliability from probes (trusted once enough samples). ---
-    let (speed_contrib, rel_contrib) = if cfg.use_measured_scores {
-        match ctx.measured.get(&m.id) {
-            Some(ms) if ms.is_trusted(cfg.min_samples_for_measured) => {
-                let spd = (ms.speed / 100.0
-                    * cfg.speed_weight as f64
-                    * variant_speed_mult(&variant)) as i64;
-                let rel = (ms.reliability / 100.0
-                    * cfg.reliability_weight as f64
-                    * variant_reliability_mult(&variant)) as i64;
-                (spd, rel)
-            }
-            _ => (0, 0),
-        }
-    } else {
-        (0, 0)
-    };
+    let strength_score = strength / 100.0 * cfg.strength_weight as f64;
+    let measured = ctx
+        .measured
+        .get(&m.id)
+        .filter(|ms| cfg.use_measured_scores && ms.is_trusted(cfg.min_samples_for_measured));
+    let performance = measured.map_or(0.0, |ms| {
+        (ms.speed * cfg.speed_weight as f64 + ms.reliability * cfg.reliability_weight as f64)
+            / 100.0
+    });
 
     // --- 3. Preferences (bounded, see `secondary_bonus_cap`). ---
     let mut pref = 0i64;
@@ -824,7 +762,10 @@ fn score_with_config(m: &Model, ctx: &AutoContext, cfg: &AutoRouterConfig) -> i6
             pref += cfg.reasoning_bonus;
         }
         if let Some(w) = m.context_window {
-            pref += ((w / 1024).max(0) * cfg.context_window_scale).min(cfg.context_window_cap);
+            pref += (w / 1024)
+                .max(0)
+                .saturating_mul(cfg.context_window_scale)
+                .min(cfg.context_window_cap);
         }
         if is_fast(m) {
             pref += cfg.fast_bonus;
@@ -837,7 +778,10 @@ fn score_with_config(m: &Model, ctx: &AutoContext, cfg: &AutoRouterConfig) -> i6
             pref += cfg.reasoning_bonus;
         }
         if let Some(w) = m.context_window {
-            pref += ((w / 1024).max(0) * cfg.context_window_scale).min(cfg.context_window_cap);
+            pref += (w / 1024)
+                .max(0)
+                .saturating_mul(cfg.context_window_scale)
+                .min(cfg.context_window_cap);
         }
     }
     // Long-context preference (independent of variant).
@@ -856,6 +800,9 @@ fn score_with_config(m: &Model, ctx: &AutoContext, cfg: &AutoRouterConfig) -> i6
     if ctx.has_images && accepts_images(m) {
         pref += cfg.vision_bonus;
     }
+    if cfg.prefer_recent_model && ctx.recent_model_id == Some(m.id) {
+        pref += cfg.recent_model_bonus;
+    }
     // Default + sort-order tie-breakers.
     if cfg.default_tiebreak && m.is_default {
         pref += cfg.default_bonus;
@@ -863,19 +810,27 @@ fn score_with_config(m: &Model, ctx: &AutoContext, cfg: &AutoRouterConfig) -> i6
     if cfg.sort_tiebreak {
         pref -= m.sort_order.min(cfg.sort_order_cap).max(0) * cfg.sort_order_scale;
     } else if cfg.soft_sort_penalty != 0 {
-        pref -= m.sort_order.max(0) * cfg.soft_sort_penalty;
+        pref = pref.saturating_sub(m.sort_order.max(0).saturating_mul(cfg.soft_sort_penalty));
     }
-    let cap = (cfg.secondary_bonus_cap.max(0) as f64 * variant_preference_mult(&variant)) as i64;
-    let pref = soft_cap(pref, cap);
-
-    let mut s = strength_contrib + speed_contrib + rel_contrib + pref;
-
-    // Tooling matters most for high-effort agentic turns; this one is a hard
-    // functional penalty rather than a preference, so it sits outside the cap.
-    if effort_is_high(ctx.effort.as_deref()) && !m.supports_tools {
-        s -= cfg.tool_missing_penalty;
+    let preference = soft_cap(pref, cfg.secondary_bonus_cap) as f64;
+    let missing_tools = effort_is_high(ctx.effort.as_deref()) && !m.supports_tools;
+    let penalty = if missing_tools {
+        cfg.tool_missing_penalty as f64
+    } else {
+        0.0
+    };
+    match variant {
+        // Retain even fractional strength differences. A tool-less model cannot
+        // outrank a tool-capable one on a high-effort Strong turn.
+        "strong" => (
+            strength - if missing_tools { 101.0 } else { 0.0 },
+            performance + preference,
+        ),
+        // Measured performance wins outright. With no reliable samples, use the
+        // speed tag and preference layer, then strength to settle a close tie.
+        "fast" => (performance - penalty, preference + strength_score * 0.01),
+        _ => (strength_score + performance + preference - penalty, 0.0),
     }
-    s
 }
 
 /// Compress a raw preference sum into `[-cap, cap]` while staying strictly
@@ -901,78 +856,12 @@ fn soft_cap(raw: i64, cap: i64) -> i64 {
     }
 }
 
-/// The comparison key used to order candidates, highest first:
-/// `(primary, secondary)`.
-///
-/// * `strong` is **lexicographic**: the primary key is the model's own strength
-///   score, so the highest-strength model that is eligible always wins and speed
-///   can never buy a strength gap back. A model that is missing a capability the
-///   turn requires (no tool calling on a high/ultra effort turn) is demoted out
-///   of the top tier, because "works" includes "can actually serve this turn".
-///   Speed/reliability/preferences only separate models of *equal* strength.
-/// * `auto` and `fast` use the blended score from [`score_with_config`] as the
-///   primary key (strength-led for `auto`, speed-led for `fast`).
-fn rank_key(m: &Model, ctx: &AutoContext, cfg: &AutoRouterConfig) -> (i64, i64) {
-    let score = score_with_config(m, ctx, cfg);
-    if effective_profile(cfg, ctx) == "strong" {
-        // Strength in 1/1000ths so the blended score remains a finer tie-break.
-        let mut strength_key = (manual_strength(m) * 1_000.0).round() as i64;
-        if effort_is_high(ctx.effort.as_deref()) && !m.supports_tools {
-            // Functional demotion: a tool-less model cannot serve an agentic
-            // high/ultra turn, so it drops below every tool-capable candidate
-            // regardless of strength.
-            strength_key -= 1_000_000;
-        }
-        (strength_key, score)
-    } else {
-        (score, 0)
-    }
-}
-
-/// Variant multiplier on the strength axis. `fast` discounts strength hard so
-/// throughput dominates there; `auto` and `strong` keep it at full weight
-/// (`strong` ranks by strength lexicographically, see [`rank_key`]).
-fn variant_strength_mult(variant: &str) -> f64 {
-    match variant {
-        "fast" => 0.15,
-        _ => 1.0,
-    }
-}
-
-/// Variant multiplier on the speed axis: `fast` doubles it, others keep it at
-/// weight. Under the `auto` default the speed axis is bounded by
-/// `speed_weight`, so this cannot turn a much weaker model into the pick.
-fn variant_speed_mult(variant: &str) -> f64 {
-    match variant {
-        "fast" => 2.0,
-        _ => 1.0,
-    }
-}
-
-/// Variant multiplier on the reliability axis (mirrors the speed multiplier).
-fn variant_reliability_mult(variant: &str) -> f64 {
-    match variant {
-        "fast" => 2.0,
-        _ => 1.0,
-    }
-}
-
-/// Variant multiplier on the preference-layer cap: `fast` doubles the room the
-/// tag/tooling/window nudges get, `auto` and `strong` keep the default.
-fn variant_preference_mult(variant: &str) -> f64 {
-    match variant {
-        "fast" => 2.0,
-        _ => 1.0,
-    }
-}
-
 /// Resolve the single best internal model reference for this Auto turn, given the
-/// user's granted+enabled models and a provider-availability filter (closure).
+/// approved models and a provider-availability filter (closure).
 ///
 /// `provider_available: fn(&str) -> bool` reports whether a provider key is usable
 /// right now (Configured). Candidates whose provider is unavailable are skipped.
-/// Returns `None` if nothing is usable — the caller then falls back to the user's
-/// fixed default model (today's behavior).
+/// Returns None when no provider is available.
 pub fn best<'a>(
     models: &'a [Model],
     ctx: &AutoContext,
@@ -992,15 +881,14 @@ pub fn best_with_config<'a>(
     provider_available: &dyn Fn(&str) -> bool,
     cfg: &AutoRouterConfig,
 ) -> Option<&'a Model> {
-    let limit = if cfg.failover_enabled {
-        cfg.candidate_count as usize
-    } else {
-        1
-    };
-    rank_with_config(models, ctx, cfg)
-        .into_iter()
-        .take(limit)
-        .find(|m| provider_available(&m.provider))
+    rank_ordered(
+        models.iter().filter(|m| provider_available(&m.provider)),
+        ctx,
+        cfg,
+        &[],
+    )
+    .into_iter()
+    .next()
 }
 
 /// The ranked list of internal `provider/identifier` refs for this Auto turn,
@@ -1747,6 +1635,39 @@ mod tests {
         let cfg = AutoRouterConfig::default(); // context_limit_tokens = 500_000
         let ranked = rank_with_config(&models, &ctx, &cfg);
         assert_eq!(ranked.len(), 1);
+    }
+
+    #[test]
+    fn ranking_keeps_fractional_strength_and_fast_uses_trusted_speed() {
+        let mut a = fast(1, 1);
+        let mut b = fast(2, 1);
+        a.manual_strength = Some(75.0001);
+        b.manual_strength = Some(75.0002);
+        let mut ctx = AutoContext {
+            measured: measured(1, 85.0, 100.0, 10),
+            auto_variant: Some("strong".into()),
+            ..Default::default()
+        };
+        ctx.measured.extend(measured(2, 65.0, 100.0, 10));
+        let mut models = [a, b];
+        assert_eq!(rank(&models, &ctx)[0].id, 2);
+        models[0].manual_strength = Some(5.0);
+        ctx.auto_variant = Some("fast".into());
+        assert_eq!(rank(&models, &ctx)[0].id, 1);
+        ctx.measured.get_mut(&1).unwrap().samples = 1;
+        assert_eq!(rank(&models, &ctx)[0].id, 2);
+        let cfg = AutoRouterConfig {
+            failover_enabled: false,
+            max_candidates: 1,
+            ..Default::default()
+        };
+        models[1].provider = "offline".into();
+        assert_eq!(
+            best_with_config(&models, &ctx, &|p| p != "offline", &cfg)
+                .unwrap()
+                .id,
+            1
+        );
     }
 
     #[test]

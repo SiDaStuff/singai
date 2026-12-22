@@ -96,6 +96,7 @@ export function ChatPage() {
   // The effort level the user last chose, inherited by follow-up turns
   // (regenerate/continue) instead of silently dropping to the default.
   const lastEffortRef = useRef<string>('low')
+  const lastVariantRef = useRef<string>('auto')
   activeRef.current = activeId
 
   // Load conversations, models, limits on mount.
@@ -170,6 +171,7 @@ export function ChatPage() {
 
   const sendMessage = async (content: string, level: string, autoVariant?: string, attachments?: PendingAttachment[]) => {
     lastEffortRef.current = level
+    lastVariantRef.current = autoVariant ?? 'auto'
     const convId = activeRef.current
     // Image-only sends have no text: give the message a placeholder so the bubble
     // and the model's context aren't blank.
@@ -203,7 +205,7 @@ export function ChatPage() {
     const appendUser = opts?.appendUser ?? true
     // Follow-up turns inherit the user's selected effort (never silently Medium).
     const thinkingLevel = opts?.thinking_level ?? lastEffortRef.current
-    const autoVariant = opts?.auto_variant
+    const autoVariant = opts?.auto_variant ?? lastVariantRef.current
     const attachments = opts?.attachments
     setError(null)
     setStreaming(true)

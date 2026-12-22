@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::stream::BoxStream;
+use futures::StreamExt;
 use sqlx::SqlitePool;
 
 use crate::providers::logfare::{EndpointConfig, OpenAiCompatProvider};
@@ -249,6 +250,20 @@ impl FailoverProvider {
         }
     }
 
+    // Keep tool follow-ups on the model that just answered. Retry the other
+    // candidates in original ranking order if that model also becomes unavailable.
+    fn in_turn_order(&self) -> impl Iterator<Item = &(String, ProviderBox)> {
+        let served = self.last_served_ref();
+        let preferred = self
+            .candidates
+            .iter()
+            .position(|(model, _)| Some(model) == served.as_ref());
+        preferred
+            .into_iter()
+            .chain((0..self.candidates.len()).filter(move |&i| Some(i) != preferred))
+            .map(|i| &self.candidates[i])
+    }
+
     /// Record a failed candidate as a reliability miss (fire and forget).
     fn record_miss(&self, model_ref: &str, latency_ms: Option<i64>, err: &anyhow::Error) {
         let Some(db) = self.db.clone() else {
@@ -315,7 +330,7 @@ impl Provider for FailoverProvider {
 
     async fn complete(&self, request: ChatRequest) -> anyhow::Result<ChatCompletion> {
         let mut last_err: Option<anyhow::Error> = None;
-        for (model_ref, provider) in &self.candidates {
+        for (model_ref, provider) in self.in_turn_order() {
             let mut req = request.clone();
             req.model = model_ref.clone();
             let started = std::time::Instant::now();
@@ -342,11 +357,44 @@ impl Provider for FailoverProvider {
         cancellation: tokio::sync::watch::Receiver<bool>,
     ) -> anyhow::Result<BoxStream<'static, anyhow::Result<StreamEvent>>> {
         let mut last_err: Option<anyhow::Error> = None;
-        for (model_ref, provider) in &self.candidates {
+        for (model_ref, provider) in self.in_turn_order() {
             let mut req = request.clone();
             req.model = model_ref.clone();
             let started = std::time::Instant::now();
-            match provider.stream(req, cancellation.clone()).await {
+            // Some adapters return a stream before their first upstream read.
+            // Check that read before committing to a model. Once any content,
+            // thinking, or tool call is exposed, never replay it on a fallback.
+            let mut cancel = cancellation.clone();
+            let open = async {
+                let mut events = provider.stream(req, cancellation.clone()).await?;
+                loop {
+                    match events.next().await {
+                        Some(Ok(StreamEvent::Delta(s) | StreamEvent::Thinking(s)))
+                            if s.is_empty() =>
+                        {
+                            continue
+                        }
+                        Some(Ok(event)) => {
+                            let first = futures::stream::iter([Ok(event)]);
+                            return Ok(first.chain(events).boxed());
+                        }
+                        Some(Err(error)) => return Err(error),
+                        None => {
+                            return Err(anyhow::anyhow!(
+                                "provider closed before sending any events"
+                            ))
+                        }
+                    }
+                }
+            };
+            let opened = tokio::select! {
+                biased;
+                _ = crate::providers::traits::wait_for_cancellation(&mut cancel) => {
+                    return Err(anyhow::anyhow!("cancelled"));
+                }
+                result = open => result,
+            };
+            match opened {
                 Ok(stream) => {
                     self.all_failed.store(false, Ordering::Relaxed);
                     self.mark_served(model_ref);
@@ -356,10 +404,10 @@ impl Provider for FailoverProvider {
                     // A single candidate failing before streaming is retried on the
                     // next candidate — never surfaced as a hard error to the user.
                     tracing::warn!(candidate = %model_ref, error = %e, "auto candidate failed (stream), trying next");
-                    self.record_miss(model_ref, Some(started.elapsed().as_millis() as i64), &e);
                     if *cancellation.borrow() {
-                        break;
+                        return Err(anyhow::anyhow!("cancelled"));
                     }
+                    self.record_miss(model_ref, Some(started.elapsed().as_millis() as i64), &e);
                     last_err = Some(e);
                 }
             }
@@ -403,7 +451,18 @@ mod tests {
             _request: ChatRequest,
             _cancellation: tokio::sync::watch::Receiver<bool>,
         ) -> anyhow::Result<BoxStream<'static, anyhow::Result<StreamEvent>>> {
-            Err(anyhow::anyhow!("upstream 503"))
+            match _request.model.as_str() {
+                "mock/early" => {
+                    Ok(futures::stream::iter([Err(anyhow::anyhow!("early error"))]).boxed())
+                }
+                "mock/partial" => Ok(futures::stream::iter([
+                    Ok(StreamEvent::Delta("partial".into())),
+                    Err(anyhow::anyhow!("late error")),
+                ])
+                .boxed()),
+                "mock/empty" => Ok(futures::stream::empty().boxed()),
+                _ => Err(anyhow::anyhow!("upstream 503")),
+            }
         }
     }
 
@@ -484,6 +543,40 @@ mod tests {
             "the served ref must name the candidate that actually answered"
         );
         assert!(!provider.last_failure_rejected());
+    }
+
+    #[tokio::test]
+    async fn auto_stream_rotates_only_before_output_and_keeps_the_serving_model_first() {
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        for bad in ["mock/error", "mock/early", "mock/empty", "mock/partial"] {
+            let provider = FailoverProvider::new(
+                "auto",
+                vec![
+                    (bad.into(), Arc::new(AlwaysFails)),
+                    ("mock/working".into(), Arc::new(AlwaysSucceeds)),
+                ],
+            );
+            let mut events = provider.stream(a_request(), rx.clone()).await.unwrap();
+            let Some(Ok(StreamEvent::Delta(first))) = events.next().await else {
+                panic!("missing first delta")
+            };
+            if bad == "mock/partial" {
+                assert_eq!(first, "partial");
+                assert!(events.next().await.unwrap().is_err());
+                assert_eq!(provider.last_served_ref().as_deref(), Some(bad));
+            } else {
+                assert_eq!(first, "ok");
+                assert_eq!(provider.in_turn_order().next().unwrap().0, "mock/working");
+            }
+            assert!(events.next().await.is_none());
+        }
+        let (_tx, stopped) = tokio::sync::watch::channel(true);
+        let provider = FailoverProvider::new(
+            "auto",
+            vec![("mock/working".into(), Arc::new(AlwaysSucceeds))],
+        );
+        assert!(provider.stream(a_request(), stopped).await.is_err());
+        assert_eq!(provider.last_served_ref(), None);
     }
 
     /// A failover chain whose candidates ALL fail surfaces the error and records

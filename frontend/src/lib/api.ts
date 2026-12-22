@@ -778,7 +778,8 @@ export const adminApi = {
     onProbe?: (p: { model_ref: string; probe_id: string; responded: boolean; passed: boolean }) => void
     onComplete?: (r: {
       summary: BenchmarkRunSummary
-      ranking: Array<{ model_id: number; strength: number; speed: number; reliability: number; samples: number; avg_latency_ms: number | null; avg_tokens_per_sec: number | null }>
+      auto_pick_id?: number | null
+      ranking: Array<{ model_id: number; speed: number; reliability: number; samples: number; avg_latency_ms: number | null; avg_tokens_per_sec: number | null }>
     }) => void
     onError?: (e: Error) => void
   }): () => void {
@@ -987,7 +988,7 @@ export function streamChat(
       model,
       content,
       thinking_level: opts?.thinking_level,
-      auto_variant: opts?.auto_variant,
+      auto_variant: model === 'auto' && opts?.auto_variant !== 'auto' ? opts?.auto_variant : undefined,
       think_more: opts?.think_more ?? false,
       attachments: opts?.attachments?.length ? opts.attachments : undefined,
       platform: clientPlatform(),
@@ -1035,7 +1036,7 @@ export function inferChat(
       model,
       content,
       thinking_level: opts?.thinking_level,
-      auto_variant: opts?.auto_variant,
+      auto_variant: model === 'auto' && opts?.auto_variant !== 'auto' ? opts?.auto_variant : undefined,
       context: prior,
       tools_enabled: opts?.tools_enabled,
       max_output_tokens: opts?.max_output_tokens,
@@ -1061,7 +1062,8 @@ function handleStreamFrame(
     onProbe?: (p: { model_ref: string; probe_id: string; responded: boolean; passed: boolean }) => void
     onComplete?: (r: {
       summary: BenchmarkRunSummary
-      ranking: Array<{ model_id: number; strength: number; speed: number; reliability: number; samples: number; avg_latency_ms: number | null; avg_tokens_per_sec: number | null }>
+      auto_pick_id?: number | null
+      ranking: Array<{ model_id: number; speed: number; reliability: number; samples: number; avg_latency_ms: number | null; avg_tokens_per_sec: number | null }>
     }) => void
     onError?: (e: Error) => void
   },
@@ -1088,6 +1090,7 @@ function handleStreamFrame(
     } else if (event === 'complete' && handlers.onComplete) {
       handlers.onComplete({
         summary: json.summary,
+        auto_pick_id: json.auto_pick_id ?? null,
         ranking: json.ranking ?? [],
       })
     } else if (event === 'error' && handlers.onError) {

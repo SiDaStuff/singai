@@ -83,18 +83,20 @@ describe('AutoTab — live benchmark', () => {
     // Model answered both probes, passed 1, got 1 wrong → live progress line.
     expect(screen.getByText('✓ 1 passed · ✗ 1 wrong · — 0 no reply')).toBeInTheDocument()
 
-    // complete: ranked result, model 1 is the pick.
+    // Auto chooses model 2 even though model 1 tops the reliability list.
     act(() =>
       handlers.onComplete({
         summary: { models: 1, probes: 2, responded: 2, passed: 1, failures: 0 },
+        auto_pick_id: 2,
         ranking: [
           { model_id: 1, speed: 80, reliability: 100, samples: 2, avg_latency_ms: 1200, avg_tokens_per_sec: null },
+          { model_id: 2, speed: 60, reliability: 91, samples: 7, avg_latency_ms: 1350, avg_tokens_per_sec: null },
         ],
       }),
     )
 
     await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith('Benchmark complete'))
-    expect(screen.getByText('Auto pick')).toBeInTheDocument()
+    expect(screen.getByText('Auto pick').parentElement).toHaveTextContent('Mistral MoE')
     expect(screen.getByText('180/200 · 2 samples')).toBeInTheDocument()
     expect(screen.getAllByText('Logfare Auto').length).toBeGreaterThan(0)
     expect(screen.getByText('1 models · 2 probes · 1 passed · 0 failed')).toBeInTheDocument()

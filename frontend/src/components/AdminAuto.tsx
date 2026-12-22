@@ -1,9 +1,7 @@
 // Admin → Auto: full control over how Auto mode picks a model.
 //
-// Auto is a deterministic server-side router: it scores every model the user is
-// granted and enabled for, then picks the best one. Nothing here calls a model.
-// Every weight, tie-break and eligibility rule the router uses is editable here,
-// plus per-effort profiles so Low can prefer speed while Ultra prefers reasoning.
+// Auto ranks the approved catalog. The benchmark badge uses the server's
+// saved configuration for a short, low-effort text request.
 import { useEffect, useRef, useState } from 'react'
 import {
   adminApi,
@@ -49,6 +47,7 @@ export function AutoTab() {
     { model_id: number; passed: number; wrong: number; noReply: number; done: boolean }[]
   >([])
   /** The ranked, per-model result from the most recent streaming sweep. */
+  const [autoPickId, setAutoPickId] = useState<number | null>(null)
   const [ranking, setRanking] = useState<
     Array<{ model_id: number; speed: number; reliability: number; samples: number; avg_latency_ms: number | null; avg_tokens_per_sec: number | null }>
   >([])
@@ -92,6 +91,7 @@ export function AutoTab() {
         }),
       onComplete: (r) => {
         setProbeSummary(r.summary)
+        setAutoPickId(r.auto_pick_id ?? null)
         setRanking(r.ranking)
         refreshScores()
         toast.success('Benchmark complete')
@@ -205,10 +205,8 @@ export function AutoTab() {
   return (
     <div className="space-y-6">
       <p className="text-sm text-ink-500">
-        Auto mode is a deterministic server-side router: it scores every model the
-        user is granted and enabled for, then picks the best one. Nothing here calls
-        a model. Eligibility (granted + enabled + provider configured) is always
-        enforced regardless of these weights.
+        Auto ranks enabled chat models with configured providers. Every account can use
+        Auto. Manual model access is managed separately. Ranking makes no model calls.
       </p>
 
       <section className="space-y-3">
@@ -216,9 +214,9 @@ export function AutoTab() {
         <p className="text-[12px] text-ink-400">
           Pick a model from the catalog to add it to Auto's candidate list. The list
           narrows which models Auto may pick, and its order settles ties between
-          models of equal score; the variant above still decides the ranking, so a
+          models of equal score; the selected variant still decides the ranking, so a
           weaker model cannot win just by being listed first. Use the arrows to
-          rearrange. An empty list means Auto may use any model the account is granted.
+          rearrange. An empty list allows all eligible chat models.
         </p>
 
         {approved.length > 0 && (
@@ -303,8 +301,7 @@ export function AutoTab() {
       <section className="space-y-3">
         <h3 className="text-sm font-semibold text-ink-900">Auto variant</h3>
         <p className="text-[12px] text-ink-400">
-          The global default weighting Auto uses when a chat does not override it.
-          Users can also switch it per chat in the model selector.
+          Auto uses this default unless an effort override is set. Selecting Fast or Strong in chat takes priority over both.
         </p>
         <div className="grid gap-4 sm:grid-cols-2">
           <label className="block text-sm">
@@ -319,7 +316,7 @@ export function AutoTab() {
               <option value="fast">Fast — prioritizes speed &amp; reliability</option>
             </select>
           </label>
-          {num('candidate_count', 'Candidate count', 'How many ranked models to consider for failover.')}
+          {num('candidate_count', 'Candidate count', 'Total models to try, including the first choice.')}
         </div>
       </section>
 
@@ -366,7 +363,6 @@ export function AutoTab() {
           {check('context_tiebreak', 'Context-window tie-break')}
           {check('order_tiebreak', 'Order tie-break')}
           {check('failover_enabled', 'Enable failover', 'Try the next candidate when the top one fails.')}
-          {check('require_configured_provider', 'Require a configured provider')}
           {check('allow_text_fallback_for_images', 'Allow text fallback for image turns')}
           {check('prefer_recent_model', 'Prefer the recently used model')}
         </div>
@@ -488,7 +484,7 @@ export function AutoTab() {
         {ranking.length > 0 && (
           <div className="rounded-lg border border-surface-2" data-testid="benchmark-ranking">
             <div className="border-b border-surface-2 px-3 py-2 text-sm font-semibold text-ink-900">
-              Auto's measured ranking
+              Benchmark results · Auto pick shown for a short text chat at Low effort
             </div>
             {ranking.map((r, i) => {
               const m = models.find((x) => x.id === r.model_id)
@@ -499,11 +495,11 @@ export function AutoTab() {
                   className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b border-surface-2 px-3 py-2 text-sm last:border-0"
                 >
                   <span className="w-6 shrink-0 text-center text-[11px] tabular-nums text-ink-400">
-                    {i === 0 ? '★' : i + 1}
+                    {r.model_id === autoPickId ? '★' : i + 1}
                   </span>
                   <span className="min-w-0 flex-1 truncate text-ink-700">
                     {m ? m.display_name : `model #${r.model_id}`}
-                    {i === 0 && (
+                    {r.model_id === autoPickId && (
                       <span className="ml-2 rounded-full bg-brand-500/15 px-2 py-px text-[10px] font-semibold text-brand-600">
                         Auto pick
                       </span>
@@ -544,6 +540,7 @@ export function AutoTab() {
 
       <label className="block text-sm">
         <span className="mb-1 block font-medium text-ink-700">Fallback model (provider/identifier)</span>
+        <span className="mb-1 block text-xs text-ink-500">Reserves a retry slot for an eligible model from the Auto list. Requires failover and at least two candidates.</span>
         <input
           value={config.fallback_model}
           onChange={(e) => setConfig({ ...config, fallback_model: e.target.value })}

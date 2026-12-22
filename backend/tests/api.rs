@@ -683,6 +683,206 @@ async fn grant_image_model(srv: &TestServer, uid: i64) -> i64 {
     mid
 }
 
+/// Controlled model catalog using the in-process provider. No real endpoint or key.
+async fn route_model(srv: &TestServer, name: &str, strength: f64, speed: f64, window: i64) -> i64 {
+    let db = &srv.state.db;
+    let id = sqlx::query(
+        r#"INSERT INTO models (provider, model_identifier, display_name, enabled, capabilities,
+           endpoint_operation, input_modalities, output_modalities, supports_streaming,
+           supports_tools, is_default, sort_order, created_at, updated_at, endpoint_operations,
+           manual_strength, context_window)
+           VALUES ('logfare', ?, ?, 1, 'chat', 'chat', '["text"]', '["text"]', 1, 1,
+                   0, 0, 0, 0, '["chat"]', ?, ?)"#,
+    )
+    .bind(name)
+    .bind(name)
+    .bind(strength)
+    .bind(window)
+    .execute(db)
+    .await
+    .unwrap()
+    .last_insert_rowid();
+    sqlx::query("INSERT INTO model_scores(model_id, speed, reliability, samples, updated_at) VALUES (?, ?, 99, 20, unixepoch())")
+        .bind(id).bind(speed).execute(db).await.unwrap();
+    id
+}
+
+#[tokio::test]
+async fn auto_resolver_honors_profiles_eligibility_and_failover_limits() {
+    use sing_ai_backend::models::set_auto_model_ids;
+    let srv = TestServer::new().await;
+    let (token, uid) = make_admin(&srv, "routeprofiles").await;
+    let registry = providers::build_registry(&srv.state.config);
+    let db = &srv.state.db;
+    let fast = route_model(&srv, "speedy", 15.0, 99.0, 16_384).await;
+    let strong = route_model(&srv, "strongest", 95.0, 10.0, 32_768).await;
+    let balanced = route_model(&srv, "balanced", 94.0, 88.0, 65_536).await;
+    let offline = route_model(&srv, "offline", 100.0, 100.0, 1_000_000).await;
+    sqlx::query("UPDATE models SET provider='not-configured' WHERE id=?")
+        .bind(offline)
+        .execute(db)
+        .await
+        .unwrap();
+    set_auto_model_ids(db, &[offline, fast, balanced, strong])
+        .await
+        .unwrap();
+    let resolve = |variant, images, tokens| {
+        routes::chat::resolve_auto_candidates(
+            &srv.state,
+            &registry,
+            uid,
+            images,
+            Some("low"),
+            variant,
+            "hello",
+            Some(tokens),
+        )
+    };
+    for (variant, name) in [
+        ("auto", "balanced"),
+        ("fast", "speedy"),
+        ("strong", "strongest"),
+    ] {
+        let result = resolve(Some(variant), false, 500).await.unwrap();
+        assert_eq!(result.primary_ref, format!("logfare/{name}"));
+        assert_eq!(result.candidates.len(), 3);
+    }
+    assert!(resolve(Some("invalid"), false, 500).await.is_err());
+    assert!(resolve(None, true, 500).await.is_err());
+    sqlx::query(r#"UPDATE models SET input_modalities='["text","image"]' WHERE id=?"#)
+        .bind(fast)
+        .execute(db)
+        .await
+        .unwrap();
+    let image = resolve(Some("strong"), true, 500).await.unwrap();
+    assert_eq!(image.primary_ref, "logfare/speedy");
+    assert_eq!(image.candidates.len(), 1);
+    assert_eq!(
+        resolve(Some("strong"), false, 80_000)
+            .await
+            .unwrap()
+            .primary_ref,
+        "logfare/balanced"
+    );
+    sqlx::query(
+        "INSERT INTO app_config(key, value, updated_at) VALUES ('auto_candidate_count','1',0)",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    let mut cfg = serde_json::json!({"candidate_count": 2, "effort_profiles": {"low": "fast"},
+        "fallback_model": "logfare/strongest"});
+    let patch = |v| {
+        srv.json(
+            reqwest::Method::PATCH,
+            "/api/admin/auto",
+            Some(&token),
+            Some(v),
+        )
+    };
+    assert_eq!(patch(cfg.clone()).await.0, StatusCode::OK);
+    let result = resolve(None, false, 500).await.unwrap();
+    assert_eq!(result.primary_ref, "logfare/speedy");
+    assert_eq!(result.candidates.len(), 2);
+    assert_eq!(result.candidates[1].0, "logfare/strongest");
+    assert_eq!(
+        resolve(Some("strong"), false, 500)
+            .await
+            .unwrap()
+            .primary_ref,
+        "logfare/strongest"
+    );
+    cfg["failover_enabled"] = false.into();
+    assert_eq!(patch(cfg.clone()).await.0, StatusCode::OK);
+    assert_eq!(resolve(None, false, 500).await.unwrap().candidates.len(), 1);
+    cfg["failover_enabled"] = true.into();
+    cfg["max_candidates"] = 1.into();
+    assert_eq!(patch(cfg.clone()).await.0, StatusCode::OK);
+    let result = resolve(Some("strong"), false, 500).await.unwrap();
+    assert_eq!(result.primary_ref, "logfare/strongest");
+    assert_eq!(result.candidates.len(), 1);
+    cfg["speed_weight"] = (-1).into();
+    assert_eq!(patch(cfg).await.0, StatusCode::BAD_REQUEST);
+    // With equal candidates and no extra preferences the saved approval order
+    // wins. Account-specific affinity must only override it when enabled.
+    sqlx::query("UPDATE models SET manual_strength=50, context_window=16384 WHERE id IN (?,?)")
+        .bind(balanced)
+        .bind(strong)
+        .execute(db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO usage_events (user_id, model_id, request_status) VALUES (?, ?, 'success')",
+    )
+    .bind(uid)
+    .bind(strong)
+    .execute(db)
+    .await
+    .unwrap();
+    set_auto_model_ids(db, &[balanced, strong]).await.unwrap();
+    for (prefer, name) in [(false, "balanced"), (true, "strongest")] {
+        let cfg = serde_json::json!({"prefer_recent_model": prefer, "recent_model_bonus": 500,
+                                     "use_measured_scores": false});
+        assert_eq!(patch(cfg).await.0, StatusCode::OK);
+        assert_eq!(
+            resolve(None, false, 500).await.unwrap().primary_ref,
+            format!("logfare/{name}")
+        );
+    }
+    set_auto_model_ids(db, &[offline]).await.unwrap();
+    assert!(
+        resolve(None, false, 500).await.is_err(),
+        "no silent bypass of the approved list"
+    );
+}
+
+#[tokio::test]
+async fn auto_infer_routes_the_real_request_by_variant_history_and_workspace_tools() {
+    let srv = TestServer::new().await;
+    let (token, uid) = make_admin(&srv, "routesurface").await;
+    let db = &srv.state.db;
+    let fast = route_model(&srv, "quick", 2.0, 100.0, 65_536).await;
+    let strong = route_model(&srv, "quality", 97.0, 5.0, 8192).await;
+    sqlx::query("UPDATE models SET supports_tools=0 WHERE id=?")
+        .bind(strong)
+        .execute(db)
+        .await
+        .unwrap();
+    sing_ai_backend::models::set_auto_model_ids(db, &[strong, fast])
+        .await
+        .unwrap();
+    let (status, models) = srv
+        .json(reqwest::Method::GET, "/api/models", Some(&token), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(models[0]["full_id"], "auto");
+    assert_eq!(models[0]["context_window"], 65_536);
+    for (variant, history, expected) in [
+        ("fast", "".to_string(), fast),
+        ("strong", "".to_string(), strong),
+        ("auto", "".to_string(), strong),
+        ("strong", "x".repeat(20_000), fast),
+        ("strong", "[Desktop workspace open: demo]".to_string(), fast),
+    ] {
+        let frames = infer_frames(&srv, &token, serde_json::json!({
+            "conversation_id": "routing-fixture", "content": "Hello", "thinking_level": "low",
+            "model": "auto", "auto_variant": variant, "context": [{"role":"user", "content": history}],
+        })).await;
+        assert!(
+            frames.iter().any(|(e, _)| e == "done"),
+            "turn failed for {variant}: {frames:?}"
+        );
+        let served: i64 = sqlx::query_scalar("SELECT model_id FROM usage_events WHERE user_id=? AND request_status='initiated' ORDER BY id DESC LIMIT 1")
+            .bind(uid).fetch_one(db).await.unwrap();
+        assert_eq!(
+            served,
+            expected,
+            "misrouted {variant} with {} history characters",
+            history.len()
+        );
+    }
+}
+
 #[tokio::test]
 async fn auto_routing_never_selects_an_image_generation_model() {
     let srv = TestServer::new().await;
@@ -4997,6 +5197,8 @@ async fn benchmark_stream_emits_start_probe_and_complete_for_admin() {
     let srv = TestServer::new().await;
     let (token, _admin) = make_admin(&srv, "benchstream").await;
 
+    let eligible = route_model(&srv, "approved-pick", 50.0, 2.0, 16384).await;
+    sing_ai_backend::models::set_auto_model_ids(&srv.state.db, &[eligible]).await.unwrap();
     // GET /api/admin/auto/probe returns the live SSE sweep.
     let resp = srv
         .client
@@ -5053,6 +5255,7 @@ async fn benchmark_stream_emits_start_probe_and_complete_for_admin() {
         complete_json["summary"].is_object(),
         "complete has a summary"
     );
+    assert_eq!(complete_json["auto_pick_id"], eligible);
     let ranking = complete_json["ranking"].as_array().expect("ranking array");
     let probe_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM model_probe_results")
         .fetch_one(&srv.state.db)
