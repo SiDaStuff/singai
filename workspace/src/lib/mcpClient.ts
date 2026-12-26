@@ -219,7 +219,7 @@ export async function discoverClientServers(): Promise<McpSnapshot> {
     try {
       const session = getSession(cfg.name, cfg)
       const initResp = (await mcpPost(session, { jsonrpc: '2.0', id: nextId(), method: 'initialize', params: {
-        protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'sing-ai', version: '0.1.0' },
+        protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'sing-ai', version: '0.1.3' },
       } })) as Record<string, unknown>
       const initResult = (initResp?.result as Record<string, unknown>) ?? {}
       const version = initResult.protocolVersion
