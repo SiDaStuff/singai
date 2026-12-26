@@ -121,7 +121,7 @@ function CodeBlock({
         </div>
       </div>
       <div className={`overflow-x-auto ${long && collapsed ? 'max-h-40 overflow-hidden' : ''}`}>
-        <Suspense
+        {code.length > 8192 ? <pre className="m-0 bg-surface-1 p-3 text-[0.85rem] text-ink-700"><code>{code}</code></pre> : <Suspense
           fallback={
             <pre className="m-0 bg-surface-1 p-3 text-[0.85rem] text-ink-700 [overflow-wrap:anywhere]">
               <code>{code}</code>
@@ -129,7 +129,7 @@ function CodeBlock({
           }
         >
           <SyntaxBlock lang={lang} code={code} />
-        </Suspense>
+        </Suspense>}
       </div>
     </div>
   )

@@ -13,7 +13,7 @@
 // while remaining unable to reach anything real.
 import { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { X, Trash2, ExternalLink, Play, Download, Pencil, Maximize2, Minimize2, RotateCcw } from 'lucide-react'
-import { artifactTitle, previewSectionLinks } from '../lib/artifactPreview'
+import { artifactTitle, binarySource, previewSectionLinks } from '../lib/artifactPreview'
 import { methodForKind } from '../lib/fileKinds'
 import type { DocumentKind } from '../lib/storage/documents'
 import { Markdown } from './Markdown'
@@ -152,11 +152,14 @@ export function HtmlPreviewModal({
   const [runState, setRunState] = useState<{ name: string; kind: string; content: string; count: number } | null>(null)
   const runCount = runState?.name === name && runState.kind === kind && runState.content === content ? runState.count : 0
   const javascript = isJavaScript(kind)
+  const binary = methodForKind(kind) === 'binary'
+  const media = useMemo(() => binarySource({ name, kind, content }), [name, kind, content])
   const [expanded, setExpanded] = useState(false)
   const [navigated, setNavigated] = useState(false)
   const split = docked && !expanded
   const title = useMemo(() => artifactTitle({ name, content, kind }), [name, content, kind])
   const srcDoc = useMemo(() => {
+    if (binary) return ''
     if (methodForKind(kind) === 'html') {
       const html = withLocalAssets(previewSectionLinks(content, name), assets)
       // Static pages need no executable bootstrap under the site's script policy.
@@ -168,7 +171,7 @@ export function HtmlPreviewModal({
     return '<!doctype html><meta charset="utf-8"><pre style="font:12px/1.5 ui-monospace,monospace;white-space:pre-wrap;word-break:break-word;padding:16px">'
       + escapeHtml(text)
       + '</pre>'
-  }, [kind, name, content, javascript, assets])
+  }, [kind, name, content, javascript, assets, binary])
   const previewFrame = useRef<HTMLIFrameElement>(null)
   const loaded = useRef(false)
   function restore() {
@@ -232,16 +235,16 @@ export function HtmlPreviewModal({
             {docked && <div className="truncate text-[11px] text-ink-500">Preview · Saved on this device</div>}
           </div>
           {onExport && <button type="button" onClick={onExport} className="inline-flex items-center gap-1.5 rounded-lg border border-surface-3 px-2.5 py-1.5 text-xs font-medium text-ink-800 hover:bg-surface-2" title={`Export ${name}`} data-testid="preview-export"><Download size={14} /> Export</button>}
-          {onEdit && <button type="button" onClick={() => { setExpanded(false); onEdit() }} className="rounded-lg p-2 text-ink-500 hover:bg-surface-2" title="Edit source" aria-label="Edit source"><Pencil size={15} /></button>}
+          {!binary && onEdit && <button type="button" onClick={() => { setExpanded(false); onEdit() }} className="rounded-lg p-2 text-ink-500 hover:bg-surface-2" title="Edit source" aria-label="Edit source"><Pencil size={15} /></button>}
           {javascript && <button type="button" onClick={() => setRunState((current) => ({ name, kind, content, count: current?.name === name && current.kind === kind && current.content === content ? current.count + 1 : 1 }))} className="inline-flex items-center gap-1 rounded-lg bg-brand-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-brand-700" data-testid="artifact-run"><Play size={12} /> Run</button>}
-          <button
+          {!binary && <button
             onClick={openInTab}
             className="rounded-lg p-2 text-ink-500 hover:bg-surface-2" aria-label="Open in a new tab"
             title="Open in a new tab"
             data-testid="preview-open-tab"
           >
             <ExternalLink size={16} />
-          </button>
+          </button>}
           {docked && <button type="button" onClick={() => setExpanded((value) => !value)} className="rounded-lg p-2 text-ink-500 hover:bg-surface-2" title={expanded ? 'Return to chat' : 'Expand preview'} aria-label={expanded ? 'Return to chat' : 'Expand preview'}>
             {expanded ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
           </button>}
@@ -258,8 +261,14 @@ export function HtmlPreviewModal({
           <span>The preview opened a link.</span>
           <button type="button" className="flex items-center gap-1 rounded-md px-2 py-1 font-medium text-ink-900 hover:bg-surface-2" onClick={restore}><RotateCcw size={14} /> Restore preview</button>
         </div>}
-        <div className={`min-h-0 flex-1 overflow-auto ${isMarkdown(kind) ? 'bg-surface-0 p-5 sm:p-8' : 'bg-white'}`}>
-          {isMarkdown(kind) ? <div className="md mx-auto max-w-3xl text-ink-800"><Markdown content={content} /></div> : javascript && runCount === 0 ? <div className="flex h-full items-center justify-center text-sm text-ink-500">Run this JavaScript file in an isolated preview sandbox.</div> : <iframe
+        <div className={`min-h-0 flex-1 overflow-auto ${binary || isMarkdown(kind) ? 'bg-surface-0 p-5 sm:p-8' : 'bg-white'}`}>
+          {binary ? <div data-testid="binary-preview" className="flex h-full flex-col items-center justify-center gap-4 text-center text-sm text-ink-700">
+            {media?.type.startsWith('image/') ? <img alt={name} src={media.src} className="max-h-[75%] max-w-full object-contain" />
+              : media?.type.startsWith('audio/') ? <audio controls src={media.src} className="max-w-full" />
+                : media?.type.startsWith('video/') ? <video controls src={media.src} className="max-h-[75%] max-w-full" />
+                  : <span>Export this file to open it in a compatible application.</span>}
+            <span className="max-w-full break-all text-xs text-ink-500">{name} · {(media?.bytes.length ?? new Blob([content]).size).toLocaleString()} bytes</span>
+          </div> : isMarkdown(kind) ? <div className="md mx-auto max-w-3xl text-ink-800"><Markdown content={content} /></div> : javascript && runCount === 0 ? <div className="flex h-full items-center justify-center text-sm text-ink-500">Run this JavaScript file in an isolated preview sandbox.</div> : <iframe
             title={name}
             // Scripts run (ordinary pages need them) but the frame stays an
             // opaque origin: no same-origin access to the app. Forms, modals,

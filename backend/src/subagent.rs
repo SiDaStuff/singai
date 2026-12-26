@@ -143,8 +143,8 @@ pub struct SubagentStatus {
     /// Incremental content delta (live answer text).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delta: Option<String>,
-    /// Incremental thinking delta (live reasoning text).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Public provider summary. The old thinking field had no provenance.
+    #[serde(rename = "thinking_summary", skip_serializing_if = "Option::is_none")]
     pub thinking: Option<String>,
     /// Tool call start/update (name, arguments, status).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -574,7 +574,7 @@ impl SubagentRunner {
                         emit_thinking(&t);
                         thinking_buf.push_str(&t);
                     }
-                    Ok(StreamEvent::DraftingArtifact { .. }) => {}
+                    Ok(StreamEvent::ThinkingStarted | StreamEvent::ToolProgress { .. }) => {}
                     Ok(StreamEvent::ToolCall(c)) => {
                         emit_tool(SubagentToolCall {
                             id: c.id.clone(),

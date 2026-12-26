@@ -20,6 +20,7 @@ export interface ChatUiPreferences {
   largerText: boolean
   /** Show a "typing"/"generating" indicator when the model is producing output. */
   showTypingIndicator: boolean
+  showGenerationSpeed: boolean
   /** Render code blocks with a dark background even when the app theme is light. */
   darkCodeBlocks: boolean
   /** Show a subtle response border separating consecutive assistant messages. */
@@ -47,9 +48,10 @@ export const DEFAULT_CHAT_UI: ChatUiPreferences = {
   showTimestamps: false,
   compactMode: false,
   showAvatar: true,
-  autoOpenThinking: false,
+  autoOpenThinking: true,
   largerText: false,
   showTypingIndicator: true,
+  showGenerationSpeed: false,
   darkCodeBlocks: false,
   messageSeparators: false,
   alignUserRight: true,

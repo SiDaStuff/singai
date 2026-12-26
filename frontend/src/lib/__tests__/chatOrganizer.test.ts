@@ -87,3 +87,16 @@ it('cancels obsolete work and ignores malformed and sensitive outputs', async ()
   expect(parseOrganization('oops')).toEqual({ memories: [] })
   expect(parseOrganization('{"title":"private@example.org","memories":[{"key":"api_key","value":"123456"}]}')).toEqual({ memories: [] })
 })
+
+it('rejects one-off projects even when the organizer offers a summary', async () => {
+  const project = { key: 'website project', value: 'Building an AI website named Neura (neura-ai.html). The user wants the chat demo to respond.' }
+  expect(parseOrganization(JSON.stringify({ memories: [project, { ...project, key: 'design_preference' }] })).memories).toEqual([])
+  const task = { ...turn, text: 'Build a dark website called Neura.' }
+  await putMessage('7', { accountId: '7', conversationId: 'thread', role: 'user', content: task.text, id: 'u', createdAt: 2 })
+  const done = organizeTurn(task)
+  await vi.waitFor(() => expect(inferChat).toHaveBeenCalledOnce())
+  expect(vi.mocked(inferChat).mock.calls[0][6]?.organize).toEqual({ title: true, memories: false })
+  reply('The user likes dark websites.')
+  await done
+  expect(await listMemories('7')).toEqual([])
+})

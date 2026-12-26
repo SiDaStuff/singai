@@ -45,6 +45,7 @@ export function useSmartScroll<T extends HTMLElement>({
 
   const [detached, setDetached] = useState(false)
   const detachedRef = useRef(false)
+  const openingRef = useRef(0)
   const pinHistoryRef = useRef<{ top: number; at: number }[]>([])
 
   const pinToBottom = useCallback(() => {
@@ -64,6 +65,7 @@ export function useSmartScroll<T extends HTMLElement>({
   const scrollToBottom = useCallback((_behavior: ScrollBehavior = 'auto') => {
     const el = ref.current
     if (!el) return
+    openingRef.current = 0
     detachedRef.current = false
     setDetached(false)
     pinToBottom()
@@ -79,6 +81,7 @@ export function useSmartScroll<T extends HTMLElement>({
     pinHistoryRef.current = history
 
     if (isAtBottom(el)) {
+      if (openingRef.current) return
       if (detachedRef.current) {
         detachedRef.current = false
         setDetached(false)
@@ -91,6 +94,27 @@ export function useSmartScroll<T extends HTMLElement>({
       detachedRef.current = true
       setDetached(true)
     }
+  }, [])
+
+  // Opening history is a deliberate request to read above the live edge.
+  // Pause bottom pins before the fold grows, so the clicked row stays in view.
+  // Native scroll anchoring handles layout changes above detached readers.
+  const onClickCapture = useCallback((event: React.MouseEvent<T>) => {
+    if (!(event.target instanceof Element) || !event.target.closest(':is(.turn-progress, .activity-stream) button[aria-expanded="false"]')) return
+    detachedRef.current = true
+    pinHistoryRef.current = []
+    const el = ref.current
+    const key = ++openingRef.current
+    const group = event.target.closest('.turn-progress, .activity-stream')
+    requestAnimationFrame(async () => {
+      const animations = group?.getAnimations?.({ subtree: true }) ?? []
+      await Promise.allSettled(animations.filter(a => a.effect?.getTiming().iterations === 1).map(a => a.finished))
+      if (openingRef.current !== key) return
+      openingRef.current = 0
+      if (!el || el !== ref.current || !detachedRef.current) return
+      detachedRef.current = !isAtBottom(el)
+      setDetached(detachedRef.current)
+    })
   }, [])
 
   // ---- Content change (new message, nav, regenerate, streamed segments): pin if not detached.
@@ -112,7 +136,7 @@ export function useSmartScroll<T extends HTMLElement>({
       const el = ref.current
       if (!el) return
       if (detachedRef.current) {
-        if (isAtBottom(el)) {
+        if (!openingRef.current && isAtBottom(el)) {
           detachedRef.current = false
           setDetached(false)
         }
@@ -131,5 +155,5 @@ export function useSmartScroll<T extends HTMLElement>({
     scrollToBottom('auto')
   }, [scrollToBottom])
 
-  return { ref, contentRef, onScroll, detached, jumpToLatest, scrollToBottom, pinToBottom }
+  return { ref, contentRef, onScroll, onClickCapture, detached, jumpToLatest, scrollToBottom, pinToBottom }
 }

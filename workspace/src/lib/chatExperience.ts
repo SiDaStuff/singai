@@ -8,7 +8,7 @@ export interface WebsiteRequest {
 }
 
 function shortLabel(text: string, limit: number): string {
-  const chars = Array.from(text)
+  const chars = Array.from(text.slice(0, limit * 2 + 1))
   if (chars.length <= limit) return text
   const cut = chars.slice(0, limit - 1).join('')
   const boundary = cut.search(/\s+\S*$/)
@@ -37,7 +37,7 @@ export function websiteRequest(prompt: string): WebsiteRequest | undefined {
 }
 
 export function conversationTitle(prompt: string): string {
-  const label = prompt.trim().replace(/\s+/g, ' ')
+  const label = prompt.slice(0, 1400).trim().replace(/\s+/g, ' ')
   const site = websiteRequest(label)
   if (site?.name) return shortLabel(`${site.name} ${site.onePage ? 'one-page ' : ''}website`, 60)
   // Short prompts often double as a user-chosen title. Preserve them verbatim.
@@ -45,22 +45,16 @@ export function conversationTitle(prompt: string): string {
   return shortLabel(title, 60) || 'New conversation'
 }
 
-export function websitePlan(site: WebsiteRequest): string {
-  const task = site.edit ? 'update' : 'draft'
-  const subject = site.name ? `the ${site.onePage ? 'one-page ' : ''}site for ${site.name}` : `your ${site.onePage ? 'one-page ' : ''}site`
-  return `I’ll ${task} ${subject}${site.business ? ' and mark any missing details, like prices or contact info, for you to fill in' : ''}.`
-}
-
 /** Only tidy the unfinished tail while streaming. Persist, copy and render the
  * exact provider text at completion. Never rewrite fenced or inline code. */
 export function streamingMarkdown(text: string): string {
-  if (!text) return text
+  if (!text || text.length > 8192) return text
   const fences = text.match(/^ {0,3}(?:```+|~~~+)/gm)
   if (fences && fences.length % 2 !== 0) return text
   const start = text.lastIndexOf('\n') + 1
   let tail = text.slice(start)
   if (/^\s*(?:[-+*]|\d+[.)]|#{1,6}|\*\*|__)\s*$/.test(tail)) return text.slice(0, start).trimEnd()
-  if (/`/.test(tail) || /^ {4}/.test(tail)) return text
+  if (tail.length > 2048 || /`/.test(tail) || /^ {4}/.test(tail)) return text
   // Partial links are plain labels until the closing parenthesis arrives.
   tail = tail.replace(/!?\[([^\]\n]*)\](?:\([^)]*)?$/, '$1')
   for (const token of ['**', '__', '~~']) {

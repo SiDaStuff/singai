@@ -31,3 +31,37 @@ pub fn verify_password(password: &str, stored_hash: &str) -> bool {
 pub fn valid_password_length(len: usize) -> bool {
     (8..=128).contains(&len)
 }
+
+// Keep costly Argon2 operations off the HTTP worker pool. The blocking task
+// owns the permit, so disconnects do not release memory capacity prematurely.
+static PASSWORD_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+async fn password_work<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, crate::errors::ApiError> {
+    let permit = PASSWORD_SLOTS
+        .acquire()
+        .await
+        .map_err(|_| crate::errors::ApiError::internal())?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    })
+    .await
+    .map_err(|_| crate::errors::ApiError::internal())
+}
+
+pub(super) async fn hash_async(password: &str) -> Result<String, crate::errors::ApiError> {
+    let password = password.to_owned();
+    password_work(move || hash_password(&password))
+        .await?
+        .map_err(|_| crate::errors::ApiError::internal())
+}
+
+pub(super) async fn verify_async(
+    password: &str,
+    stored: String,
+) -> Result<bool, crate::errors::ApiError> {
+    let password = password.to_owned();
+    password_work(move || verify_password(&password, &stored)).await
+}

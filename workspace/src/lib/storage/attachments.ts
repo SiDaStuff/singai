@@ -39,14 +39,10 @@ export async function listConversationAttachments(
     'byConversation',
     conversationId,
   )) as string[]
-  const out: LocalAttachment[] = []
-  const prefix = `${aid}:`
-  for (const k of keys) {
-    if (!String(k).startsWith(prefix)) continue
-    const row = (await db.get('attachments', k)) as LocalAttachment | undefined
-    if (row && row.accountId === aid) out.push(row)
-  }
-  return out
+  const tx = db.transaction('attachments', 'readonly')
+  const rows = await Promise.all(keys.filter(k => String(k).startsWith(`${aid}:`)).map(k => tx.store.get(k)))
+  await tx.done
+  return rows.filter((row): row is LocalAttachment => row?.accountId === aid && row.conversationId === conversationId)
 }
 
 export async function deleteAttachment(

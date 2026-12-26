@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
 import { FileText, FolderOpen, Plus, Search, X } from 'lucide-react'
 import { listLibraryFiles, type LibraryFile } from '../lib/storage/documents'
 import type { LocalConversation } from '../lib/storage/interface'
@@ -19,6 +19,10 @@ export function ChatLibrary({ accountId, chats, view, onClose, onSelect, onFile,
 }) {
   const dialog = useRef<HTMLDialogElement>(null)
   const [query, setQuery] = useState('')
+  const search = useDeferredValue(query.trim().toLowerCase())
+  const [order, setOrder] = useState(() => {
+    try { return localStorage.getItem(`singai:library-sort:${accountId}`) || 'recent' } catch { return 'recent' }
+  })
   const [files, setFiles] = useState<LibraryFile[]>()
   const [error, setError] = useState('')
   const [saving, setSaving] = useState(false)
@@ -43,9 +47,22 @@ export function ChatLibrary({ accountId, chats, view, onClose, onSelect, onFile,
   for (const chat of chats) {
     if (chat.projectGroup) projects.set(chat.projectGroup, [...(projects.get(chat.projectGroup) ?? []), chat])
   }
-  const titles = new Map(chats.map((chat) => [chat.id, chat.title]))
-  const matching = files?.filter((file) => titles.has(file.conversationId) &&
-    `${file.name} ${titles.get(file.conversationId)}`.toLowerCase().includes(query.trim().toLowerCase()))
+  const titles = useMemo(() => new Map(chats.filter(c => c.accountId === accountId && !c.deletedAt).map(c => [c.id, c.title])), [accountId, chats])
+  const matching = useMemo(() => {
+    const { compare } = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' })
+    return files?.filter(file => titles.has(file.conversationId) &&
+      `${file.name} ${file.kind} ${titles.get(file.conversationId)}`.toLowerCase().includes(search)).sort((a, b) => {
+        const byName = compare(a.name, b.name)
+        switch (order) {
+          case 'name': return byName || b.updatedAt - a.updatedAt
+          case 'reverse': return -byName || b.updatedAt - a.updatedAt
+          case 'type': return compare(a.kind, b.kind) || byName
+          case 'chat': return compare(titles.get(a.conversationId)!, titles.get(b.conversationId)!) || byName
+          case 'oldest': return a.updatedAt - b.updatedAt || byName
+          default: return b.updatedAt - a.updatedAt || byName
+        }
+      })
+  }, [files, titles, search, order])
   const choose = async (value: string) => {
     if (!moving) { if (value) onNew(value); return }
     setSaving(true)
@@ -64,6 +81,19 @@ export function ChatLibrary({ accountId, chats, view, onClose, onSelect, onFile,
           <label className="flex items-center gap-2 rounded-xl border border-surface-3 px-3 focus-within:ring-2 focus-within:ring-brand-400">
             <Search size={15} /><input type="search" aria-label="Search files" placeholder="Search files or chats" value={query} onChange={(event) => setQuery(event.target.value)} className="min-w-0 flex-1 bg-transparent py-2 text-sm outline-none" />
           </label>
+          <div className="flex items-center justify-between gap-2 text-xs text-ink-500">
+            <span>{matching && `${matching.length} ${matching.length === 1 ? 'file' : 'files'}`}</span>
+            <label className="flex items-center gap-2">Sort by
+              <select aria-label="Sort files" className="rounded-lg border border-surface-3 bg-surface-0 px-2 py-1.5 text-ink-800" value={order} onChange={event => {
+                setOrder(event.target.value)
+                try { localStorage.setItem(`singai:library-sort:${accountId}`, event.target.value) } catch { /* session only */ }
+              }}>
+                <option value="recent">Recently updated</option><option value="oldest">Oldest updated</option>
+                <option value="name">Name A–Z</option><option value="reverse">Name Z–A</option>
+                <option value="type">File type</option><option value="chat">Conversation</option>
+              </select>
+            </label>
+          </div>
           <div className="min-h-0 overflow-y-auto">
             {!files && !error && <p role="status" className="py-3 text-sm text-ink-500">Loading files…</p>}
             {matching?.length === 0 && <p className="py-3 text-sm text-ink-500">{query ? 'No matching files.' : 'Files you create in chats on this device will appear here.'}</p>}

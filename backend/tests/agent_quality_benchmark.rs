@@ -281,7 +281,11 @@ async fn run_infer(
             if metrics.ttft_ms.is_none()
                 && matches!(
                     event.as_str(),
-                    "delta" | "thinking" | "tool" | "client_tool_request"
+                    "delta"
+                        | "thinking_start"
+                        | "thinking_summary"
+                        | "tool"
+                        | "client_tool_request"
                 )
             {
                 metrics.ttft_ms = Some(started.elapsed().as_millis());

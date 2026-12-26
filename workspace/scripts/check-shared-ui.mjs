@@ -28,7 +28,7 @@ const workspaceOnly = new Set([
   'components/UpdateBanner.tsx', 'components/WorkspaceExplorer.tsx',
   'lib/agentMode.ts', 'lib/agentTools.ts', 'lib/androidBack.ts',
   'lib/editReview.ts', 'lib/externalLinks.ts', 'lib/mcpClient.ts',
-  'lib/mcpTools.ts', 'lib/projectTools.ts', 'lib/safeArea.ts',
+  'lib/mcpTools.ts', 'lib/projectScope.ts', 'lib/projectTools.ts', 'lib/safeArea.ts',
   'lib/updateCheck.ts', 'lib/workspaceBridge.ts',
 ])
 const webOnly = new Set(['pages/DownloadPage.tsx'])

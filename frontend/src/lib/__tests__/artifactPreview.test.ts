@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { artifactTitle, isWebsite, previewSectionLinks, sitesByTurn, watchWebsiteWrites } from '../artifactPreview'
+import { binarySource, artifactTitle, isWebsite, previewSectionLinks, artifactsByTurn, watchArtifactWrites } from '../artifactPreview'
 
 const site = { accountId: 'a', conversationId: 'c', id: '1', name: 'folder/my-site.html', kind: 'html', content: '<title>Miriams Bees &amp; Co.</title><main>Hello</main>', createdAt: 14, updatedAt: 21 }
 
@@ -24,12 +24,12 @@ describe('isolated website preview', () => {
     expect(artifactTitle({ ...site, content: '<svg><title>icon</title></svg>' })).toBe('my site')
     expect(isWebsite({ ...site, kind: 'md' })).toBe(false)
     expect(isWebsite({ ...site, content: 'draft only' })).toBe(false)
-    const cards = sitesByTurn([site], [{ id: 'a', role: 'assistant', createdAt: 12 }, { id: 'b', role: 'assistant', createdAt: 16 }])
+    const cards = artifactsByTurn([site], [{ id: 'a', role: 'assistant', createdAt: 12 }, { id: 'b', role: 'assistant', createdAt: 16 }])
     expect(cards.get('a')).toEqual([site])
     expect(cards.has('b')).toBe(false)
   })
   it('ignores reads, failures, stale files and repeated writes', () => {
-    const accept = watchWebsiteWrites(20)
+    const accept = watchArtifactWrites(20)
     const tool = { name: 'create_artifact', id: 'x', status: 'success' }
     expect(accept({ ...tool, name: 'read_artifact' })).toBeUndefined()
     expect(accept({ ...tool, status: 'error' })).toBeUndefined()
@@ -39,4 +39,21 @@ describe('isolated website preview', () => {
     expect(resolve([site])).toBe(site)
     expect(accept({ ...tool, name: 'edit_artifact_section' })!([site])).toBeUndefined()
   })
+})
+
+it.each(['md', 'txt', 'tsx', 'json', 'csv', 'py', 'js', 'svg', 'png', 'pdf', 'zip'])('embeds and opens %s on the first successful write', (kind) => {
+  const doc = { ...site, name: `report.${kind}`, kind, content: 'draft' }
+  const watch = watchArtifactWrites(20)
+  const event = { id: 'x', name: 'create_artifact', args: { name: doc.name } }
+  expect(watch({ ...event, status: 'start' })).toBeUndefined()
+  expect(watch({ ...event, status: 'success' })!([doc])).toBe(doc)
+  expect(artifactsByTurn([doc], [{ id: 'first', role: 'assistant', createdAt: 10 }]).get('first')).toEqual([doc])
+})
+
+it('decodes explicit binary data without trusting the supplied content type', () => {
+  const binary = { name: 'picture.png', kind: 'png', content: 'data:text/html;base64,AQID' }
+  expect(binarySource(binary)?.src).toBe('data:image/png;base64,AQID')
+  expect([...binarySource(binary)!.bytes]).toEqual([1, 2, 3])
+  expect(binarySource({ ...binary, content: 'bad binary' })).toBeUndefined()
+  expect(binarySource({ ...binary, kind: 'js' })).toBeUndefined()
 })

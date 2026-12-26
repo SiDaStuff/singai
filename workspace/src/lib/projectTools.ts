@@ -1,3 +1,4 @@
+import { inWorkspace } from './projectScope'
 // Project intelligence bridge (Stage 2).
 //
 // When a project folder is open, this module:
@@ -74,10 +75,8 @@ export async function setProject(ws: WorkspaceInfo | null): Promise<void> {
     void (async () => {
       try {
         const { invoke } = await import('@tauri-apps/api/core')
-        const env = await invoke<{ ok: boolean; result?: unknown; error?: string }>('run_project_tool', {
-          name: 'get_project_info',
-          args: {},
-        })
+        const env = await inWorkspace(ws.path, () => currentProject?.path === ws.path,
+          () => invoke<{ ok: boolean; result?: unknown; error?: string }>('run_project_tool', { name: 'get_project_info', args: {} }))
         if (currentProject?.path === ws.path && env.ok && env.result) {
           cachedInfo = env.result as Record<string, unknown>
         }
@@ -148,6 +147,7 @@ export async function runProjectTool(
  *  project tool (letting other handlers take it). */
 export async function handleProjectToolRequest(
   req: { request_id: string; tool_call_id?: string; tool_id: string; args: Record<string, unknown> },
+  onResult = resultListener,
 ): Promise<unknown | null> {
   if (!isProjectTool(req.tool_id)) return null
   if (!currentProject) {
@@ -212,7 +212,7 @@ export async function handleProjectToolRequest(
     }
   }
   const result = await runProjectTool(req.tool_id, args)
-  try { resultListener?.(req.tool_id, args, result, req.tool_call_id) } catch { /* view errors never block tool results */ }
+  try { onResult?.(req.tool_id, args, result, req.tool_call_id) } catch { /* view errors never block tool results */ }
   return result
 }
 
@@ -269,7 +269,8 @@ export function projectContextLines(): { role: 'user'; content: string } | null 
  * local-data tools use. The previous local-data handler is preserved and
  * chained: non-project tool ids fall through to it.
  */
-export function enableProjectToolBridge(onActivity?: (activity: string) => void): void {
+export function enableProjectToolBridge(onActivity?: (activity: string) => void, path?: string, current = () => true): void {
+  const onResult = resultListener
   setProjectActivityListener((activity) => {
     try {
       onActivity?.(activity)
@@ -282,7 +283,8 @@ export function enableProjectToolBridge(onActivity?: (activity: string) => void)
   const previous = getLocalToolHandler()
   setLocalToolHandler(async (req) => {
     if (isProjectTool(req.tool_id)) {
-      const result = await handleProjectToolRequest(req)
+      const result = await inWorkspace(path, current, () => handleProjectToolRequest(req, onResult))
+        .catch(error => ({ ok: false, error: String(error) }))
       await postToolResult(req.request_id, result)
       return
     }

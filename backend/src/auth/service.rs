@@ -175,16 +175,13 @@ impl AuthService {
     ) -> Result<User, ApiError> {
         let username = validate_username(username)?;
         let email = normalize_email(email)?;
-        if email.len() > 254 {
-            return Err(ApiError::unprocessable("email address is too long"));
-        }
         if !password_valid(password) {
             return Err(ApiError::unprocessable(
                 "password must be between 8 and 128 characters",
             ));
         }
 
-        let password_hash = password::hash_password(password).map_err(|_| ApiError::internal())?;
+        let password_hash = password::hash_async(password).await?;
 
         let now = now_unix();
 
@@ -282,6 +279,24 @@ impl AuthService {
         Ok(user)
     }
 
+    async fn promote_guest_limits(&self, user_id: i64) -> Result<(), ApiError> {
+        let mut tx = self.db.begin().await.map_err(|_| ApiError::internal())?;
+        sqlx::query("UPDATE user_limits SET max_concurrent_generations = ?
+            WHERE user_id = ? AND max_concurrent_generations = 1 AND unlimited = 0
+            AND NOT EXISTS (SELECT 1 FROM admin_audit_logs a WHERE a.target_user_id = user_limits.user_id
+              AND a.action = 'user.limits_updated')")
+            .bind(self.config.trial.max_concurrent_generations)
+            .bind(user_id).execute(&mut *tx).await.map_err(|_| ApiError::internal())?;
+        sqlx::query(
+            "DELETE FROM credit_allowances WHERE user_id = ? AND weekly_amount = 0 AND enabled = 0",
+        )
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| ApiError::internal())?;
+        tx.commit().await.map_err(|_| ApiError::internal())
+    }
+
     /// Create a server-side guest identity for rate-limited, account-free chat.
     /// Conversation content is never written to the backend for this identity.
     pub async fn create_guest(&self, personality: &str) -> Result<(User, String), ApiError> {
@@ -289,8 +304,7 @@ impl AuthService {
         let guest_id = uuid::Uuid::new_v4().simple().to_string();
         let username = format!("guest-{}", &guest_id[..16]);
         let email = format!("guest+{guest_id}@guest.singai.invalid");
-        let password_hash =
-            password::hash_password(&tokens::generate_token()).map_err(|_| ApiError::internal())?;
+        let password_hash = password::hash_async(&tokens::generate_token()).await?;
         let now = now_unix();
         let mut tx = self.db.begin().await.map_err(|_| ApiError::internal())?;
 
@@ -344,9 +358,6 @@ impl AuthService {
         password: &str,
     ) -> Result<User, ApiError> {
         let email = normalize_email(email)?;
-        if email.len() > 254 {
-            return Err(ApiError::unprocessable("email address is too long"));
-        }
         if !password_valid(password) {
             return Err(ApiError::unprocessable(
                 "password must be between 8 and 128 characters",
@@ -366,7 +377,7 @@ impl AuthService {
             prefix.chars().take(64).collect()
         };
         let username = current.username;
-        let password_hash = password::hash_password(password).map_err(|_| ApiError::internal())?;
+        let password_hash = password::hash_async(password).await?;
         let now = now_unix();
         let result = sqlx::query(
             "UPDATE users
@@ -399,13 +410,7 @@ impl AuthService {
             Err(_) => return Err(ApiError::internal()),
         }
 
-        sqlx::query(
-            "DELETE FROM credit_allowances WHERE user_id = ? AND weekly_amount = 0 AND enabled = 0",
-        )
-        .bind(user_id)
-        .execute(&self.db)
-        .await
-        .map_err(|_| ApiError::internal())?;
+        self.promote_guest_limits(user_id).await?;
         if let Err(e) = self.send_verification(user_id).await {
             tracing::warn!(error = %e, user_id, "could not send initial verification email");
         }
@@ -460,7 +465,7 @@ impl AuthService {
         // first would let an unauthenticated caller distinguish "suspended
         // (exists)" from "unknown email" without knowing the password.
         let stored_hash = self.password_hash_for(user.id).await?;
-        if !password::verify_password(password, &stored_hash) {
+        if !password::verify_async(password, stored_hash).await? {
             return Err(ApiError::unauthorized("invalid email or password"));
         }
 
@@ -553,8 +558,7 @@ impl AuthService {
                     "An account with this Google email already exists. Sign in instead; guest chats stay with this guest profile."));
             }
 
-            let password_hash = password::hash_password(&tokens::generate_token())
-                .map_err(|_| ApiError::internal())?;
+            let password_hash = password::hash_async(&tokens::generate_token()).await?;
             let result = sqlx::query(
                 "UPDATE users
                  SET name = ?, email = ?, password_hash = ?, google_subject = ?,
@@ -594,8 +598,7 @@ impl AuthService {
                     "this guest session has already been claimed",
                 ));
             }
-            sqlx::query("DELETE FROM credit_allowances WHERE user_id = ? AND weekly_amount = 0 AND enabled = 0")
-                .bind(guest_id).execute(&self.db).await.map_err(|_| ApiError::internal())?;
+            self.promote_guest_limits(guest_id).await?;
             return self.user_by_id(guest_id).await;
         }
 
@@ -658,8 +661,7 @@ impl AuthService {
             "google-{}",
             &uuid::Uuid::new_v4().simple().to_string()[..16]
         );
-        let password_hash =
-            password::hash_password(&tokens::generate_token()).map_err(|_| ApiError::internal())?;
+        let password_hash = password::hash_async(&tokens::generate_token()).await?;
         let mut tx = self.db.begin().await.map_err(|_| ApiError::internal())?;
         let row = sqlx::query(
             "INSERT INTO users
@@ -1055,7 +1057,7 @@ impl AuthService {
         .ok_or_else(|| ApiError::bad_request("invalid or expired reset token"))?;
 
         let (user_id,) = row;
-        let new_hash = password::hash_password(new_password).map_err(|_| ApiError::internal())?;
+        let new_hash = password::hash_async(new_password).await?;
 
         let mut tx = self.db.begin().await.map_err(|_| ApiError::internal())?;
         sqlx::query("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?")
@@ -1191,7 +1193,16 @@ pub fn now_datetime() -> OffsetDateTime {
 
 fn normalize_email(email: &str) -> Result<String, ApiError> {
     let trimmed = email.trim().to_lowercase();
-    if trimmed.is_empty() || !trimmed.contains('@') {
+    let (local, domain) = trimmed.split_once('@').unwrap_or_default();
+    if local.is_empty()
+        || domain.is_empty()
+        || domain.contains('@')
+        || trimmed.len() > 254
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        || domain.starts_with('.')
+        || domain.ends_with('.')
+        || domain.contains("..")
+    {
         return Err(ApiError::unprocessable("a valid email address is required"));
     }
     Ok(trimmed)

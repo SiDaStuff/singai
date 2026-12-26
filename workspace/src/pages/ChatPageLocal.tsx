@@ -1,7 +1,10 @@
+import { useConversationRun } from '../lib/conversationRun'
+import { MessageQueue } from '../components/MessageQueue'
+import { branchRows, linkMedia } from '../lib/storage/branch'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { lazy, Suspense } from 'react'
 import { Menu, AlertTriangle, FolderTree, MoreHorizontal, Eye, EyeOff } from 'lucide-react'
-import { metaApi, ApiError, inferChat, transcribeAudio, feedbackApi, postToolResult, type LimitInfo, type ModelInfo, type ToolActivity, type AttachmentInput } from '../lib/api'
+import { metaApi, ApiError, getLocalToolHandler, inferChat, transcribeAudio, feedbackApi, postToolResult, type LimitInfo, type ModelInfo, type ToolActivity, type AttachmentInput } from '../lib/api'
 import { Composer, type PendingAttachment } from '../components/Composer'
 import { AskUserPanel } from '../components/AskUserPanel'
 import { MessageBubble } from '../components/MessageBubble'
@@ -25,6 +28,7 @@ import {
   setProjectSettleListener,
   setProjectResultListener,
   setProject,
+  currentWorkspace,
   projectContextLines,
 } from '../lib/projectTools'
 import { useAuth } from '../lib/auth'
@@ -47,15 +51,16 @@ import { newId, type LocalConversation, type LocalMessage, type LocalMessageAtta
 import { saveMediaContext, selectMediaForTurn, storedToAttachment } from '../lib/mediaContext'
 import { buildStickyAttachments } from '../lib/attachmentContext'
 import { messageViewCache } from '../lib/chatViewCache'
-import { saveTextFile } from '../lib/nativeSave'
-import { enableLocalToolBridge, disableLocalToolBridge, type ExecutionContract } from '../lib/localTools'
+import { saveImageSource, saveTextFile } from '../lib/nativeSave'
+import { enableLocalToolBridge, disableLocalToolBridge } from '../lib/localTools'
 // Desktop agent tools (Codex-style file editing + command execution).
 import { beginAgentRun, enableAgentToolBridge, disableAgentToolBridge, setApprovalResolver, setAgentSettleListener, setAgentResultListener } from '../lib/agentTools'
 import { EditReviewBar } from '../components/EditReviewBar'
-import { conversationTitle, websiteRequest } from '../lib/chatExperience'
+import { conversationTitle } from '../lib/chatExperience'
+import { precedingCommentary, subToolArguments } from '../lib/activityDisplay'
 import { TurnProgress } from '../components/TurnProgress'
 import { ArtifactCard } from '../components/ArtifactCard'
-import { isWebsite, sitesByTurn, watchWebsiteWrites } from '../lib/artifactPreview'
+import { binarySource, artifactsByTurn, watchArtifactWrites } from '../lib/artifactPreview'
 import { HtmlPreviewModal } from '../components/HtmlPreviewModal'
 import { SubagentDetailModal, type SubagentFeedEvent } from '../components/SubagentDetailModal'
 import { createLatestThrottle, createCoalescedPersist } from '../lib/streaming'
@@ -66,7 +71,7 @@ import { conversationToolContext } from '../lib/turnContext'
 import { RecoveryNotice } from '../components/RecoveryNotice'
 import { ReturnNudge } from '../components/ReturnNudge'
 import { WorkspacePanel } from '../components/WorkspacePanel'
-import { DevStatsPanel, type TurnStats } from '../components/DevStatsPanel'
+import { DevStatsPanel } from '../components/DevStatsPanel'
 import { useDevMode } from '../lib/devMode'
 import {
   groupTrace,
@@ -85,15 +90,12 @@ import {
   resetTextSegments,
   reconcileTextSegments,
   type ActivityKind,
-  type ActivityGroup,
   type ActivityStatus,
-  type ActivityTrace,
   type TurnSegment,
 } from '../lib/activity'
 import { buildContextForTurn, indicatorEstimate } from '../lib/contextManager'
 import { compactConversation, prepareContextForTurn } from '../lib/compaction'
 import { inputBudget } from '../lib/contextBudget'
-import type { ContextIndicatorData } from '../components/ContextIndicator'
 import { commandErrorPreview, toolPresentation } from '../lib/toolPresentation'
 import { VerificationBanner } from '../components/VerificationBanner'
 import { memoryContext, organizeTurn } from '../lib/chatOrganizer'
@@ -103,16 +105,6 @@ import { getAgentMode } from '../lib/agentMode'
 
 /** Lifecycle kinds that are internal plumbing and never rendered in the transcript. */
 const HIDDEN_ACTIVITY_KINDS = new Set(['request', 'saving', 'capability'])
-
-/**
- * Cap on how many assistant messages have their generated images eagerly
- * base64-encoded on a cold load. Re-encoding a full-resolution image is
- * main-thread work, so a very large chat must not block the first paint. Older
- * images beyond this bound keep their media ids (still cached in the LRU list)
- * and are interpolated lazily; the newest N are always eager so the visible tail
- * of the conversation renders immediately.
- */
-const MAX_EAGER_IMAGE_MESSAGES = 12
 
 /**
  * A message in the local-first view: the persisted `LocalMessage` plus transient
@@ -127,6 +119,8 @@ interface ViewMessage extends LocalMessage {
   thinking?: string
   thinkingActive?: boolean
   thinkingTitle?: string
+  toolDraft?: string
+  passRate?: number
   toolActivity?: ToolActivity[]
   /** Live per-subagent status keyed by delegate tool-call id (Phase 4D). */
   subagents?: Record<string, {
@@ -195,19 +189,7 @@ export function ChatPageLocal() {
   const accountId = String(user?.id ?? 'guest')
   const personalized = user?.personalization_enabled === true
   const allowMemory = useRef(personalized)
-  const organizer = useRef<AbortController | null>(null)
-  useLayoutEffect(() => {
-    allowMemory.current = personalized
-    const invalidate = (event: Event) => {
-      if ((event as CustomEvent).detail === accountId) organizer.current?.abort()
-    }
-    window.addEventListener(MEMORY_CHANGE, invalidate)
-    return () => {
-      allowMemory.current = false
-      organizer.current?.abort()
-      window.removeEventListener(MEMORY_CHANGE, invalidate)
-    }
-  }, [accountId, personalized])
+  const [workspaceOpen, setWorkspaceOpen] = useState(false)
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false)
   useEffect(() => {
@@ -233,14 +215,8 @@ export function ChatPageLocal() {
   const [deletedConversations, setDeletedConversations] = useState<LocalConversation[]>([])
   const [lastDeleted, setLastDeleted] = useState<string | null>(null)
   const [continuityId, setContinuityId] = useState(activeId)
-  const [messages, setMessages] = useState<ViewMessage[]>([])
   const [firstVisible, setFirstVisible] = useState(0)
   const scrollAnchor = useRef<{ height: number; top: number } | null>(null)
-  // Mirror of `messages` for synchronous reads inside async turn callbacks.
-  const messagesRef = useRef<ViewMessage[]>([])
-  useEffect(() => {
-    messagesRef.current = messages
-  }, [messages])
   const [models, setModels] = useState<ModelInfo[]>([])
   const [limits, setLimits] = useState<LimitInfo | null>(null)
   const [model, setModel] = useState('')
@@ -250,25 +226,31 @@ export function ChatPageLocal() {
   const drafts = useRef(new Map<string, { text: string }>())
   const draftId = activeId ?? newChatId
   if (!drafts.current.has(draftId)) drafts.current.set(draftId, { text: '' })
-  const preparing = useRef(false)
-  const [preparingChat, setPreparingChat] = useState(false)
-  const [pendingSubmission, setPendingSubmission] = useState<{ conversationId: string; text: string; startedAt: number } | null>(null)
-  const [streaming, setStreaming] = useState(false)
-  useScreenWakeLock(streaming)
-  /** The conversation that owns the in-flight turn. Lets the composer show the
-   *  correct state per chat: switching to another chat must not leave its input
-   *  stuck in the generating state. */
-  const [streamingConv, setStreamingConv] = useState<string | null>(null)
-  const [unreadIds, setUnreadIds] = useState<string[]>([])
-  const completedTurnConv = useRef<string | null>(null)
-  useEffect(() => { if (streamingConv) completedTurnConv.current = streamingConv }, [streamingConv])
-  useEffect(() => { if (!activeId) return; setUnreadIds((ids) => ids.filter((id) => id !== activeId)) }, [activeId])
-  useEffect(() => {
-    if (streaming) return
-    const id = completedTurnConv.current
-    if (id && id !== activeRef.current) setUnreadIds((ids) => ids.includes(id) ? ids : [...ids, id])
-    completedTurnConv.current = null
-  }, [streaming])
+  const { run, state, sessions, generatingIds, unreadIds } = useConversationRun<ViewMessage>(draftId)
+  const { messages, streaming, preparingChat, pendingSubmission, attachmentEmbedding, activityGroups,
+    turnSegments, reconnectNotice, incompleteExecution, devStats, contextInfo, queue, paused } = state
+  const { setMessages, setStreaming, setPreparingChat, setPendingSubmission, setAttachmentEmbedding,
+    setActivityGroups, setTurnSegments, setReconnectNotice, setIncompleteExecution, setDevStats, setContextInfo,
+    preparing, turnConvRef, stopRef, streamingAssistantId, userCancelledRef, activityTrace,
+    turnSegmentsRef, activityOwnerRef, thinkingPhaseRef, thinkingPhaseSeq, lastEventAtRef,
+    executionContractRef, planToolsTouchedRef, lastEffortRef, lastVariantRef, turnFlushRef,
+    turnFinalizationRef, streamTargetRef, organizer, answeringRef, liveQuestionsRef } = run
+  useScreenWakeLock(generatingIds.length > 0)
+  const selectedDraft = useRef(draftId)
+  useLayoutEffect(() => { selectedDraft.current = draftId }, [draftId])
+  useLayoutEffect(() => {
+    const cancelOrganizers = () => { for (const item of sessions.values()) item.organizer.current?.abort() }
+    allowMemory.current = personalized
+    const invalidate = (event: Event) => {
+      if ((event as CustomEvent).detail === accountId) cancelOrganizers()
+    }
+    window.addEventListener(MEMORY_CHANGE, invalidate)
+    return () => {
+      allowMemory.current = false
+      cancelOrganizers()
+      window.removeEventListener(MEMORY_CHANGE, invalidate)
+    }
+  }, [accountId, personalized, sessions])
   const [showSettings, setShowSettings] = useState(false)
   const [library, setLibrary] = useState<LibraryView | null>(null)
   const [newProjectGroup, setNewProjectGroup] = useState('')
@@ -284,64 +266,20 @@ export function ChatPageLocal() {
   /** Full-screen image lightbox state, when a viewer is open. */
   const [lightbox, setLightbox] = useState<{ images: string[]; index: number } | null>(null)
   const [reusableImage, setReusableImage] = useState<{ src: string; name: string; mime: string } | undefined>()
-  const [attachmentEmbedding, setAttachmentEmbedding] = useState(false)
   /** An image the user chose to edit/use-as-reference; forwarded on the next send. */
   const pendingImageRef = useRef<{ name: string; mime: string; dataUrl: string } | null>(null)
-  /** Latest context-usage estimate for the subtle indicator (Part 5). */
-  const [contextInfo, setContextInfo] = useState<ContextIndicatorData | null>(null)
   const [compactingId, setCompactingId] = useState<string | null>(null)
-  /** Epoch ms of the most recent stream event for the live turn. A REF (not
-   *  state) so a token burst never triggers a render; the timeline's own ticker
-   *  reads it to decide whether the turn has gone silent. */
-  const lastEventAtRef = useRef(0)
-  const getLastEventAt = useCallback(() => lastEventAtRef.current, [])
-
+  const getLastEventAt = useCallback(() => lastEventAtRef.current, [lastEventAtRef])
   const activeRef = useRef<string | null>(null)
-  activeRef.current = activeId
-  const stopRef = useRef<(() => void) | null>(null)
-  /** Conversation captured by the currently in-flight turn. Local-tool requests
-   *  must stay bound to this chat even if the user switches chats mid-stream. */
-  const turnConvRef = useRef<string | null>(null)
-  const streamingAssistantId = useRef<string | null>(null)
-  const userCancelledRef = useRef(false)
-  // Unified live-activity trace for the current assistant turn (ephemeral UI state,
-  // never persisted). Built from the same SSE events that drive the other systems.
-  const activityTrace = useRef<ActivityTrace>(emptyTrace())
-  const [activityGroups, setActivityGroups] = useState<ActivityGroup[]>([])
-  /** The interleaved transcript for the live turn: answer text, reasoning phases,
-   *  and tool steps in the order they happened. This is what renders inline in the
-   *  conversation (Copilot-style), instead of a summary block above the answer. */
-  const [turnSegments, setTurnSegments] = useState<TurnSegment[]>([])
-  const turnSegmentsRef = useRef<TurnSegment[]>([])
-  /** The assistant message id this turn's activity timeline belongs to. */
-  const activityOwnerRef = useRef<string | null>(null)
-  /** The id of the CURRENT reasoning phase's activity line. Cleared when the
-   *  phase ends (answer text or a tool call), so a later reasoning phase gets a
-   *  NEW "Thinking" line instead of overwriting the earlier one. */
-  const thinkingPhaseRef = useRef<string | null>(null)
-  /** Monotonic counter for reasoning-phase ids (unique per turn). */
-  const thinkingPhaseSeq = useRef(0)
-  /** Live messages of the conversation that is currently streaming. Switching
-   *  away must not lose them: the persisted snapshot lags the stream, so we keep
-   *  the in-memory list and restore it when the user comes back. */
-  const liveMessagesRef = useRef<{ convId: string; messages: ViewMessage[] } | null>(null)
-  /** Turn-scoped execution contract registered by `begin_task_execution` (if any). */
-  const executionContractRef = useRef<ExecutionContract | null>(null)
-  // The effort level the user last chose in the composer. Follow-up turns
-  // (continue / regenerate / reconnect-resume / ask_user resume / edit-regen)
-  // inherit it instead of silently dropping to the default — High effort must stay
-  // High across a turn's whole lifecycle, not just its first request.
-  const lastEffortRef = useRef<string>('low')
-  /** Latest per-turn dev-stats (Developer mode panel). */
-  const [devStats, setDevStats] = useState<TurnStats | null>(null)
+  useLayoutEffect(() => { activeRef.current = activeId }, [activeId])
   const devMode = useDevMode()
   /** Persistent documents for the active conversation (agent/subagent file workspace). */
   const [documents, setDocuments] = useState<LocalDocument[]>([])
   const [selectedDoc, setPreviewingDoc] = useState<LocalDocument | null>(null)
   const previewingDoc = selectedDoc?.conversationId === activeId && selectedDoc.accountId === String(accountId)
     ? documents.find((doc) => doc.id === selectedDoc.id || doc.name === selectedDoc.name) : undefined
-  const previewDocked = !!previewingDoc && isWebsite(previewingDoc)
-  const siteCards = useMemo(() => sitesByTurn(documents, messages), [documents, messages])
+  const previewDocked = !!previewingDoc
+  const artifactCards = useMemo(() => artifactsByTurn(documents, messages), [documents, messages])
   const documentRequest = useRef(0)
   /** Subagent currently open in its detail popup (from a message's subagents map). */
   const [viewingSubagent, setViewingSubagent] = useState<{
@@ -393,11 +331,11 @@ export function ChatPageLocal() {
       if (requested?.conversationId === convId) {
         requestedFile.current = null
         const file = docs.find((doc) => doc.id === requested.id && doc.name === requested.name)
-        if (file && methodForKind(file.kind) !== 'binary') setPreviewingDoc(file)
+        if (file) setPreviewingDoc(file)
         return
       }
-      const site = autoOpen?.(docs)
-      if (site) setPreviewingDoc((current) => current ?? site)
+      const fileToOpen = autoOpen?.(docs)
+      if (fileToOpen) setPreviewingDoc((current) => current ?? fileToOpen)
     } catch {
       /* storage may be unavailable in private mode */
     }
@@ -425,28 +363,21 @@ export function ChatPageLocal() {
       await docStore.putDocument(doc)
     }
     if (cid) await refreshDocs(cid)
+    if (activeRef.current !== cid) return
     setEditingDoc(null)
-  }, [accountId, editingDoc, refreshDocs])
-  /** True if this turn actually called a task-engine/plan-advancing tool. Used as a
-   *  reliable (model-independent) false-completion guard: a plan with outstanding
-   *  work returned from a turn that touched NOTHING is a false completion. */
-  const planToolsTouchedRef = useRef(false)
-  /** Outstanding remaining tasks from the last execution contract (for the UI). */
-  const [incompleteExecution, setIncompleteExecution] = useState<{ remaining: { id: string; title: string; status: string }[] } | null>(null)
+    if (previewingDoc) setWorkspaceOpen(false)
+  }, [accountId, editingDoc, previewingDoc, refreshDocs])
   /** An assistant turn that was STILL STREAMING when the page refreshed (persisted
    *  `generation.pending`). Set on mount reconcile so a "Continue" affordance can
    *  resume it in the same bubble after reconnect. */
   const [reconnectContinue, setReconnectContinue] = useState<{ assistantId: string; content: string } | null>(null)
-
-  /** A live "Connection lost" banner while a network blip is being handled. */
-  const [reconnectNotice, setReconnectNotice] = useState<string | null>(null)
 
   /** Update the activity trace and refresh its grouped view (imperative, turn-scoped). */
   /** Replace the live turn's segments (ref first so the stream never reads stale). */
   const applySegments = useCallback((fn: (s: TurnSegment[]) => TurnSegment[]) => {
     turnSegmentsRef.current = fn(turnSegmentsRef.current)
     setTurnSegments(turnSegmentsRef.current)
-  }, [])
+  }, [turnSegmentsRef, setTurnSegments])
   const pushActivity = useCallback((a: Parameters<typeof upsertActivity>[1]) => {
     const t = upsertActivity(activityTrace.current, a)
     activityTrace.current = collapseDuplicateFailures(t)
@@ -462,12 +393,14 @@ export function ChatPageLocal() {
           detail: a.detail,
           output: a.output,
           subagentCallId: a.subagentCallId,
+          modelLabel: a.modelLabel,
+          changeId: a.changeId,
           status: a.status ?? 'active',
           startedAt: a.startedAt,
         }),
       )
     }
-  }, [applySegments])
+  }, [applySegments, activityTrace, setActivityGroups])
   const settleActivity = useCallback((id: string, status: ActivityStatus) => {
     // No-op when the row is absent or already terminal: this is called on every
     // streamed token to close the "Continuing the work" stage, and re-rendering
@@ -478,21 +411,17 @@ export function ChatPageLocal() {
     activityTrace.current = t
     setActivityGroups(groupTrace(t))
     applySegments((s) => settleActivitySegment(s, id, status))
-  }, [applySegments])
+  }, [applySegments, activityTrace, setActivityGroups])
   /** Mark every running activity terminal (done, cancelled, or failed). */
   const settleCurrentActivity = useCallback((status: ActivityStatus) => {
     const t = settleAll(activityTrace.current, status)
     activityTrace.current = t
     setActivityGroups(groupTrace(t))
     applySegments((s) => settleAllSegments(s, status))
-  }, [applySegments])
-  /** Per-turn flush of partial assistant content (Stop/cancel durability). */
-  const turnFlushRef = useRef<(() => void) | null>(null)
-  const turnFinalizationRef = useRef<Promise<void>>(Promise.resolve())
-
+  }, [applySegments, activityTrace, setActivityGroups])
   const lastMsgContentLen = messages[messages.length - 1]?.content?.length ?? 0
   const scroll = useSmartScroll<HTMLDivElement>({
-    follow: streaming && streamingConv === activeId,
+    follow: streaming,
     contentKey: `${activeId ?? ''}:${messages.length}:${lastMsgContentLen}:${turnSegments.length}:${activityGroups.length}`,
   })
   const scrollRef = scroll.ref
@@ -507,10 +436,6 @@ export function ChatPageLocal() {
     if (container) scrollAnchor.current = { height: container.scrollHeight, top: container.scrollTop }
     setFirstVisible((current) => Math.max(0, current - HISTORY_BATCH))
   }
-
-  // Identify the inference request, not the reusable assistant bubble, so late
-  // events cannot mutate a continuation that extends the same message id.
-  const streamTargetRef = useRef<string | null>(null)
 
   useEffect(() => {
     const syncAssistantSetup = () => {
@@ -573,10 +498,11 @@ export function ChatPageLocal() {
     // the open preview popup and the inline editor must all reset so a previous
     // conversation's documents never leak into the current view.
     setDocuments([])
+    setWorkspaceOpen(false)
     setPreviewingDoc(null)
     setEditingDoc(null)
     setReconnectContinue(null)
-    setIncompleteExecution(null)
+    setReusableImage(undefined)
     setTaskPlan(undefined)
     setLightbox(null)
     pendingImageRef.current = null
@@ -598,22 +524,11 @@ export function ChatPageLocal() {
     }
     void refreshDocs(activeId)
     scroll.jumpToLatest()
-    // A turn that is STILL STREAMING in this session owns the live message list.
-    // Reloading from IndexedDB would show a stale snapshot (persistence is
-    // coalesced ~500ms) and drop the in-flight bubble, so keep the live state and
-    // only refresh the document list. This is what makes switching away and back
-    // mid-stream seamless instead of showing a "resume" banner.
-    if (streamingAssistantId.current !== null && turnConvRef.current === activeId) {
+    // In-flight and queued turns already own a complete, live snapshot. A
+    // coalesced IndexedDB read could roll back the last several token chunks.
+    if (run.retained) {
       setLoadingMessages(false)
-      // Restore the LIVE list captured while streaming (the persisted snapshot
-      // lags by up to ~500ms and would drop the in-flight bubble).
-      const cached = liveMessagesRef.current
-      if (cached && cached.convId === activeId) {
-        setFirstVisible(Math.max(0, cached.messages.length - HISTORY_BATCH))
-        setMessages(cached.messages.map((m) =>
-          String(m.id) === streamingAssistantId.current ? { ...m, streaming: true } : m,
-        ))
-      }
+      setFirstVisible(Math.max(0, run.state.messages.length - HISTORY_BATCH))
       return
     }
     // Fast path: this conversation's fully-loaded (hydrated) list is already in
@@ -637,7 +552,11 @@ export function ChatPageLocal() {
     setMessages([])
     void (async () => {
       try {
-        const rows = await msgStore.listMessages(accountId, activeId)
+        const [stored, media] = await Promise.all([
+          msgStore.listMessages(accountId, activeId),
+          attStore.listConversationAttachments(accountId, activeId).catch(() => []),
+        ])
+        const rows = linkMedia(stored, media)
         if (cancelled) return
         // Include legacy answers in context but keep them out of the transcript.
         let view = rows.filter((m) => !isQuestionAnswer(m)).map((m) => {
@@ -660,42 +579,7 @@ export function ChatPageLocal() {
             })),
           }
         })
-        // Hydrate generated/edited images back into the visible message on load:
-        // the raw data URLs aren't persisted in the message row (only the media
-        // ids are), so reload them from the attachments store so images survive a
-        // refresh without being re-sent. Bounded to the newest assistant messages
-        // so a huge chat never blocks first paint; older ids stay in the list and
-        // interpolate lazily.
-        try {
-          const assistantIdx: number[] = []
-          view.forEach((m, i) => {
-            if (m.role === 'assistant') assistantIdx.push(i)
-          })
-          // Only the last MAX_EAGER_IMAGE_MESSAGES assistant rows get eager images.
-          const eager = new Set(assistantIdx.slice(-MAX_EAGER_IMAGE_MESSAGES))
-          const hydrated = await Promise.all(
-            view.map(async (m, i) => {
-              const mediaIds = (m as { outputMediaIds?: string[] }).outputMediaIds
-              if (m.role !== 'assistant' || !mediaIds || mediaIds.length === 0) return m
-              if (!eager.has(i)) return m // keep ids; lazy display interpolates later
-              const urls: string[] = []
-              for (const mid of mediaIds) {
-                const att = await attStore.getAttachment(accountId, mid)
-                if (att) {
-                  try {
-                    urls.push(await attStore.blobToDataUrl(att))
-                  } catch {
-                    /* skip a missing/corrupt media record */
-                  }
-                }
-              }
-              return { ...m, outputImages: urls }
-            }),
-          )
-          view = hydrated
-        } catch {
-          /* non-fatal: images restore best-effort */
-        }
+        // The gallery lazily resolves media IDs as visible Blob URLs.
         // Restore any paused ask_user question for this conversation (survives
         // refresh / navigation): attach it to the last assistant message.
         const pending = await pqStore.listPendingQuestions(accountId)
@@ -783,7 +667,7 @@ export function ChatPageLocal() {
         unknown: !budget.contextWindow, summarized: false, approximate: true })
       return
     }
-    if (streamingConv === activeId && streaming) return
+    if (streaming) return
     if (compactingId === activeId) return
     let cancelled = false
     const timer = setTimeout(async () => {
@@ -807,7 +691,7 @@ export function ChatPageLocal() {
     }, 350)
     return () => { cancelled = true; clearTimeout(timer) }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [messages, activeId, accountId, model, models, streaming, streamingConv, compactingId])
+  }, [messages, activeId, accountId, model, models, streaming, compactingId])
 
   // New chat: show the "Welcome, {name} / Start a new conversation" empty state.
   // We do NOT create a placeholder conversation: activeId is null, so the empty
@@ -823,9 +707,8 @@ export function ChatPageLocal() {
     setError(null)
     setActiveId(null)
     setPendingProject(null)
-    setMessages([])
-    setIncompleteExecution(null)
     setDocuments([])
+    setWorkspaceOpen(false)
     setPreviewingDoc(null)
     setEditingDoc(null)
     scroll.jumpToLatest()
@@ -1030,6 +913,8 @@ export function ChatPageLocal() {
     } catch {
       /* storage unavailable */
     }
+    for (const item of sessions.values()) item.dispose()
+    sessions.clear()
     setConversations([])
     setDeletedConversations([])
     setLastDeleted(null)
@@ -1039,12 +924,13 @@ export function ChatPageLocal() {
     setActiveId(null)
     setMessages([])
     setDocuments([])
+    setWorkspaceOpen(false)
     setPreviewingDoc(null)
     setEditingDoc(null)
     setTaskPlan(undefined)
     setLightbox(null)
     messageViewCache.clear(accountId)
-  }, [accountId])
+  }, [accountId, sessions, setMessages])
 
   /** Re-read the live task plan for the active conversation from IndexedDB. */
   const refreshPlan = async (convId: string | null) => {
@@ -1065,7 +951,7 @@ export function ChatPageLocal() {
   const handleDeleted = async (id: string | number) => {
     const cid = String(id)
     // Retain the full local record so Trash and Undo can recover it.
-    if (turnConvRef.current === cid || preparing.current) throw new Error('Wait for generation to finish or stop it before deleting this chat.')
+    if (sessions.get(cid)?.retained) throw new Error('Wait for generation to finish or stop it before deleting this chat.')
     await convStore.setDeleted(accountId, cid, true)
     setLastDeleted(cid)
     messageViewCache.invalidate(accountId, cid)
@@ -1101,7 +987,6 @@ export function ChatPageLocal() {
       if (activeRef.current !== cid) return
       await msgStore.restoreMessageVersion(accountId, cid, id)
       messageViewCache.invalidate(accountId, cid)
-      liveMessagesRef.current = null
       setHistoryRevision((value) => value + 1)
       toast.success('Messages restored')
     } finally {
@@ -1136,19 +1021,27 @@ export function ChatPageLocal() {
   // ----------------------------------------------------------------------
   // Sending a turn: save user message + media, build context, infer, stream.
   // ----------------------------------------------------------------------
-  const lastVariantRef = useRef<string>('auto')
 
-  const sendMessage = async (content: string, level: string, variant?: string, attachments?: PendingAttachment[]) => {
-    if (preparing.current || turnConvRef.current || streaming || !navigator.onLine) return false
+  const sendMessage = async (content: string, level: string, variant?: string, attachments?: PendingAttachment[], steer = false) => {
+    if (!navigator.onLine || run.disposed) return false
+    if (run.state.streaming || run.preparing.current || run.state.queue.length || run.busy) {
+      const input = { text: content.trim() || '[attachment]', level, variant, attachments }
+      run.enqueue(input, item => sendIn(run.id, item.text, {
+        submittedAt: Date.now(), thinkingLevel: item.level, autoVariant: item.variant, attachments: item.attachments,
+      }), steer)
+      if (steer && run.state.streaming) stop(true)
+      return true
+    }
     preparing.current = true
     setPreparingChat(true)
     setContinuityId(null)
     const submittedAt = Date.now()
     scroll.jumpToLatest()
-    setPendingSubmission({ startedAt: submittedAt, conversationId: activeRef.current ?? newChatId, text: content.trim() || attachments?.[0]?.name || 'your attachment' })
+    setPendingSubmission({ startedAt: submittedAt, conversationId: run.id, text: content.trim() || attachments?.[0]?.name || 'your attachment' })
     setAttachmentEmbedding(hasEmbeddableAttachment(attachments))
     try {
       await turnFinalizationRef.current
+      if (run.disposed) return false
       return await startMessage(submittedAt, content, level, variant, attachments)
     } catch (error) {
       toast.error(errorMessage(error))
@@ -1172,13 +1065,14 @@ export function ChatPageLocal() {
       combined = combined ? [...combined, refAtt] : [refAtt]
       pendingImageRef.current = null
     }
-    let convId = activeRef.current
-    if (convId === null) {
-      convId = newChatId
+    const convId = run.id
+    if (activeId === null) {
       await ensureConv(convId, chatTitle(text, combined))
-      if (activeRef.current !== null) return false
-      activeRef.current = convId
-      setActiveId(convId)
+      if (run.disposed) return false
+      if (selectedDraft.current === convId) {
+        activeRef.current = convId
+        setActiveId(convId)
+      }
       // Show the new conversation in the sidebar IMMEDIATELY (titled from the
       // first message) instead of only after the turn completes. Otherwise a
       // user who switches chats mid-stream cannot navigate back to it.
@@ -1188,23 +1082,6 @@ export function ChatPageLocal() {
     if (variant) lastVariantRef.current = variant
     return await sendIn(convId, text, { submittedAt, thinkingLevel: level, autoVariant: variant, attachments: combined })
   }
-
-  // Persist whatever content was actively streaming when the user navigates away
-  // / refreshes, so a mid-stream refresh does not lose the text already written
-  // and the persisted `generation.pending` marker lets a reconnect offer Continue.
-  // Best-effort: any IndexedDB write that commits before the tab unloads survives;
-  // pagehide/beforeunload are the last chance to force a drain.
-  useEffect(() => {
-    const onHiding = () => {
-      void turnFlushRef.current?.()
-    }
-    window.addEventListener('pagehide', onHiding)
-    window.addEventListener('beforeunload', onHiding)
-    return () => {
-      window.removeEventListener('pagehide', onHiding)
-      window.removeEventListener('beforeunload', onHiding)
-    }
-  }, [])
 
   const sendIn = async (
     convId: string,
@@ -1220,11 +1097,11 @@ export function ChatPageLocal() {
       continuePartial?: { assistantId: string; priorContent: string }
     },
   ) => {
-    if (streaming || turnConvRef.current || !navigator.onLine) return false
+    if (run.disposed || convId !== run.id || run.state.streaming || turnConvRef.current || !navigator.onLine) return false
+    if (opts?.thinkingLevel) lastEffortRef.current = opts.thinkingLevel
+    if (opts?.autoVariant) lastVariantRef.current = opts.autoVariant
     // The foreground response always has priority over optional bookkeeping.
     organizer.current?.abort()
-    const background = new AbortController()
-    organizer.current = background
     turnConvRef.current = convId
     // This turn will write to the conversation; drop any stale cached list so a
     // later switch-back reloads the real (newer) state instead of the snapshot.
@@ -1239,7 +1116,13 @@ export function ChatPageLocal() {
         if (streamTargetRef.current !== null) executionContractRef.current = contract
       },
       () => allowMemory.current,
+      content,
     )
+    const streamId = newId()
+    const projectPath = activeProject?.path
+    const ownsProject = () => !run.disposed && streamTargetRef.current === streamId &&
+      selectedDraft.current === convId && currentWorkspace()?.path === projectPath
+    const projectHeader = isDesktop() && projectPath && currentWorkspace()?.path === projectPath ? projectContextLines() : null
     // Project intelligence (desktop only): route project-tool requests through
     // the same local tool bridge so the model's calls execute against the
     // opened project. Registered per-turn alongside the local-data tools.
@@ -1247,12 +1130,10 @@ export function ChatPageLocal() {
       // SSE owns row identity/status; bridge results enrich that SAME row rather
       // than fabricating a duplicate successful "Editing file" entry.
       beginAgentRun(accountId, convId)
-      enableProjectToolBridge()
-      enableAgentToolBridge()
-      enableMcpToolBridge()
       setProjectSettleListener(null)
       setAgentSettleListener(null)
       const enrich = (toolId: string, args: Record<string, unknown>, result: Record<string, unknown>, toolCallId?: string) => {
+        if (streamTargetRef.current !== streamId) return
         const expectedLabel = toolNarrative(toolId, args)
         const row =
           (toolCallId ? activityTrace.current.items.find((a) => a.id === `tool-${toolCallId}`) : undefined) ??
@@ -1264,6 +1145,9 @@ export function ChatPageLocal() {
       }
       setAgentResultListener(({ tool_call_id, tool_id, args, result }) => enrich(tool_id, args, result, tool_call_id))
       setProjectResultListener((toolId, args, result, toolCallId) => enrich(toolId, args, result, toolCallId))
+      enableProjectToolBridge(undefined, projectPath, ownsProject)
+      enableAgentToolBridge(undefined, projectPath, ownsProject)
+      enableMcpToolBridge(ownsProject)
       // Install the approval resolver: a window.confirm fallback (a polished
       // modal can replace it later; confirm is reliable and blocking).
       setApprovalResolver(async ({ kind, title, detail }) =>
@@ -1272,7 +1156,10 @@ export function ChatPageLocal() {
         ),
       )
     }
-    scroll.jumpToLatest()
+    // Capture this handler chain before the first await. Registering another
+    // conversation later cannot redirect a local tool request into that chat.
+    const toolHandler = getLocalToolHandler()
+    if (activeRef.current === convId) scroll.jumpToLatest()
     const appendUser = opts?.appendUser ?? true
     // Follow-up turns inherit the user's selected effort (never silently Medium).
     const thinkingLevel = opts?.thinkingLevel ?? lastEffortRef.current
@@ -1280,9 +1167,8 @@ export function ChatPageLocal() {
     const attachments = opts?.attachments
     const continuePartial = opts?.continuePartial
 
-    setError(null)
+    if (activeRef.current === convId) setError(null)
     setStreaming(true)
-    setStreamingConv(convId)
     userCancelledRef.current = false
     lastEventAtRef.current = Date.now()
 
@@ -1293,7 +1179,7 @@ export function ChatPageLocal() {
     turnSegmentsRef.current = initialSegments
     setTurnSegments(initialSegments)
     const contextStartedAt = opts?.submittedAt ?? Date.now()
-    const websiteWrite = watchWebsiteWrites(contextStartedAt)
+    const artifactWrite = watchArtifactWrites(contextStartedAt)
     pushActivity({ id: 'context-prep', kind: 'context', label: 'Preparing conversation context', status: 'active', startedAt: contextStartedAt })
     thinkingPhaseRef.current = null
     thinkingPhaseSeq.current = 0
@@ -1310,8 +1196,6 @@ export function ChatPageLocal() {
     // Continuation reuses the prior partial assistant message's id/row so the
     // appended text lands in the same bubble and the same IndexedDB message.
     const assistantId = continuePartial?.assistantId ?? newId()
-    // Continuations reuse the bubble id, never the stream-ownership token.
-    const streamId = newId()
     streamingAssistantId.current = assistantId
     activityOwnerRef.current = assistantId
     streamTargetRef.current = streamId
@@ -1380,7 +1264,7 @@ export function ChatPageLocal() {
       }
       if (preparation.signal.aborted || streamTargetRef.current !== streamId) return
       const next = [
-          ...messages.filter((message) => message.conversationId === convId),
+          ...run.state.messages.filter((message) => message.conversationId === convId),
           {
             ...userMsg,
             images: userImgs.length ? userImgs : undefined,
@@ -1388,8 +1272,7 @@ export function ChatPageLocal() {
           },
           { ...blankAssistant(assistantId, convId), pending: true, streaming: true },
         ]
-      liveMessagesRef.current = { convId, messages: next }
-      if (activeRef.current === convId) setMessages(next)
+      setMessages(next)
       setPendingSubmission(null)
     } else {
       // Regenerate or continuation: only an assistant bubble (no new user message).
@@ -1486,14 +1369,13 @@ export function ChatPageLocal() {
     if (isDesktop()) {
       const mcp = mcpContextLines()
       if (mcp) context.unshift(mcp)
-      const proj = projectContextLines()
-      if (proj) context.unshift(proj)
+      if (projectHeader) context.unshift(projectHeader)
     }
     pushActivity({ id: 'context-prep', kind: 'context', label: 'Conversation context ready', detail: toolContext.detail, status: 'completed', startedAt: contextStartedAt, endedAt: Date.now() })
     if (trace) trace.contextEndMs = performance.now()
     // Surface the approximate usage in the subtle indicator.
     const est = indicatorEstimate(build)
-    if (activeRef.current === convId) setContextInfo({
+    setContextInfo({
       used: est.used,
       capacity: est.capacity,
       reservedOutput: est.reservedOutput,
@@ -1510,10 +1392,13 @@ export function ChatPageLocal() {
     let assistantContent = priorContent
     let thinkingChars = 0
     let turnPassCount = 0
+    const outputMediaIds = [...(previousAssistant?.outputMediaIds ?? [])]
+    let mediaWrites = Promise.resolve()
+    let receivedOutputImage = false
     let hasTurnImage = (forwardedAttachments ?? []).some((a) => a.mime.startsWith('image/'))
 
     // ---- Streaming optimizations -----------------------------------------
-    // Coalesce React UI updates (—°ˆ50—100ms) and IndexedDB persistence (—°ˆ500ms,
+    // Coalesce React UI updates (~64ms) and IndexedDB persistence (~500ms,
     // single in-flight, order-preserving) so a burst of deltas doesn't do a full
     // render + write per token. `assistantContent` (a `let` in this scope) is the
     // single source of truth; the throttled UI run reads the LATEST value, and
@@ -1524,12 +1409,19 @@ export function ChatPageLocal() {
     let persistWrites = 0
     let persistMsTotal = 0
 
-    // Build the persisted turn trace (reasoning + activity rows) so a reload can
+    // Build the persisted turn trace (public summaries + activity rows) so a reload can
     // show the full working narrative, not just the final answer. Bounded so a
     // long turn never bloats the stored row.
     const buildTrace = (): import('../lib/storage/interface').LocalMessage['trace'] => {
-      const liveMsg = messagesRef.current.find((m) => m.id === assistantId)
-      const thinking = (liveMsg?.thinking ?? '').slice(0, 20000)
+      const liveMsg = run.state.messages.find((m) => m.id === assistantId)
+      const commentary = precedingCommentary(turnSegmentsRef.current, assistantContent)
+      let summaryBudget = 20_000
+      const publicSummary = (text?: string) => {
+        if (!text || summaryBudget <= 0) return undefined
+        const summary = text.slice(-summaryBudget)
+        summaryBudget -= summary.length
+        return summary
+      }
       const thinkingTitle = liveMsg?.thinkingTitle
       const activities = activityTrace.current.items
         .filter((a) => a.kind !== 'request')
@@ -1538,6 +1430,8 @@ export function ChatPageLocal() {
           id: a.id,
           kind: a.kind,
           label: a.label,
+          modelLabel: a.modelLabel,
+          summary: a.kind === 'thinking' ? publicSummary(a.text) : undefined,
           detail: a.detail,
           status: a.status,
           // Bound tool output so a huge result never bloats the row.
@@ -1545,8 +1439,8 @@ export function ChatPageLocal() {
           startedAt: a.startedAt,
           endedAt: a.endedAt,
         }))
-      if (!thinking && !thinkingTitle && activities.length === 0) return undefined
-      return { thinking: thinking || undefined, thinkingTitle, activities, elapsedMs: Math.max(0, Date.now() - contextStartedAt) }
+      if (!thinkingTitle && activities.length === 0) return undefined
+      return { commentary, thinkingTitle, activities, elapsedMs: Math.max(0, Date.now() - contextStartedAt) }
     }
 
     const persist = createCoalescedPersist(
@@ -1562,6 +1456,7 @@ export function ChatPageLocal() {
           // Persist an in-flight marker with every streaming write so a refresh
           // mid-stream can detect the interrupted turn and offer Continue.
           generation: { pending: true },
+          outputMediaIds: outputMediaIds.length ? [...outputMediaIds] : undefined,
         })
         if (trace) {
           persistMsTotal += performance.now() - t0
@@ -1571,27 +1466,43 @@ export function ChatPageLocal() {
       500,
     )
     const uiThrottle = createLatestThrottle(64)
-    const patchAssistant = (m: ViewMessage): ViewMessage =>
-      m.id === assistantId
-        ? { ...m, content: assistantContent, streaming: true, pending: false, thinkingActive: false }
-        : m
+    // Publish a single snapshot per burst. A phase boundary drains the
+    // previous burst synchronously so a timer cannot revive an old tool or
+    // swallow the last lines on Stop. The buffers belong to this turn only.
+    let pendingText = ''
+    let pendingThinking = ''
+    let textDirty = false
+    let draftActive = false
+    const draftThrottle = createLatestThrottle(64)
+    const clearDraft = () => {
+      if (!draftActive) return
+      draftThrottle.stop()
+      draftActive = false
+      setMessages(prev => prev.map(m => m.id === assistantId ? { ...m, toolDraft: undefined } : m))
+    }
     const applyAssistantUI = () => {
-      if (uiUpdates < Infinity && trace) uiUpdates += 1
-      // The cached list is the AUTHORITATIVE view of this turn while it streams:
-      // it keeps updating even after the user switches to another chat, so coming
-      // back shows the live answer instead of a stale snapshot. React state is only
-      // touched while this conversation is the one on screen (otherwise `prev`
-      // belongs to a different chat and patching it would corrupt that view).
-      const cached = liveMessagesRef.current
-      if (cached && cached.convId === convId) {
-        liveMessagesRef.current = { convId, messages: cached.messages.map(patchAssistant) }
+      if (!textDirty && !pendingThinking) return
+      if (trace) uiUpdates += 1
+      const thinking = !!pendingThinking && !!thinkingPhaseRef.current
+      if (thinking) {
+        const id = thinkingPhaseRef.current!
+        const prev = activityTrace.current.items.find(a => a.id === id)
+        pushActivity({ id, kind: 'thinking', label: 'Thinking', status: 'active',
+          startedAt: prev?.startedAt ?? Date.now(), text: (prev?.text ?? '') + pendingThinking })
+        applySegments(s => appendThinking(s, id, pendingThinking, Date.now()))
       }
-      if (activeRef.current !== convId) return
-      setMessages((prev) => {
-        const next = prev.map(patchAssistant)
-        liveMessagesRef.current = { convId, messages: next }
-        return next
-      })
+      if (pendingText) applySegments(s => appendText(s, pendingText))
+      setMessages(prev => prev.map(m => m.id === assistantId
+        ? { ...m, content: assistantContent, streaming: true, pending: false,
+            thinkingActive: thinking, thinkingTitle: undefined }
+        : m))
+      pendingThinking = pendingText = ''
+      textDirty = false
+    }
+    const flushUI = () => {
+      uiThrottle.stop()
+      applyAssistantUI()
+      clearDraft()
     }
 
     /** Persist the CURRENT content immediately and flush queued writes (drain). */
@@ -1611,21 +1522,27 @@ export function ChatPageLocal() {
     // saving pending:false. Snapshot trace/content now; another turn may start
     // while IndexedDB finishes this one.
     let terminalSave: Promise<void> | undefined
-    const saveTerminalAssistant = (generation: NonNullable<LocalMessage['generation']>) => {
+    const saveTerminalAssistant = (generation: NonNullable<LocalMessage['generation']>, stopped = false) => {
       if (terminalSave) return terminalSave
       uiThrottle.stop()
       const content = assistantContent
+      // For a partial turn, content already includes any prose preceding tools.
+      // Reconcile before storing so expanding history cannot repeat that prose.
+      if (content) applySegments(s => reconcileTextSegments(s, content))
       const trace = buildTrace()
+      if (stopped && trace) trace.stopped = true
+      setMessages(prev => prev.map(m => m.id === assistantId ? { ...m, trace } : m))
       terminalSave = (async () => {
         await flushAssistantNow()
+        await mediaWrites
         const saved = await msgStore.getMessage(accountId, assistantId)
         await msgStore.putMessage(accountId, {
           ...saved, id: assistantId, accountId, conversationId: convId,
           role: 'assistant', content, createdAt: assistantCreatedAt,
-          generation, trace,
+          generation, trace, outputMediaIds: outputMediaIds.length ? [...outputMediaIds] : undefined,
         })
         persist.dispose()
-      })().catch((error) => toast.error(`Could not save the response locally: ${errorMessage(error)}`))
+      })().catch((error) => { run.pause(); toast.error(`Could not save the response locally: ${errorMessage(error)}`) })
       turnFinalizationRef.current = terminalSave
       void terminalSave.then(() => metaApi.limits()).then(setLimits).catch(() => undefined)
       return terminalSave
@@ -1659,6 +1576,7 @@ export function ChatPageLocal() {
 
     const memories = personalized && allowMemory.current
       ? await memoryContext(accountId, content).catch(() => []) : []
+    if (preparation.signal.aborted || streamTargetRef.current !== streamId || run.disposed) return
     const cancelFn = inferChat(
       convId,
       model,
@@ -1677,19 +1595,59 @@ export function ChatPageLocal() {
           // the backend records the choice in its own logs. Acknowledge and drop.
           return
         }
+        if (u.type === 'pass_rate') {
+          setMessages(prev => prev.map(m => m.id === assistantId ? { ...m, passRate: u.tokensPerSecond } : m))
+          return
+        }
         if (u.type === 'heartbeat') {
           // Keep-alive only: do not reset `lastEventAtRef` so silence detection still
-          // surfaces the live Working… spinner during long provider passes.
+          // keeps the live status accurate during long provider passes.
           return
         }
         lastEventAtRef.current = Date.now()
+        if ((textDirty && u.type !== 'delta') || (pendingThinking && u.type !== 'thinking')) {
+          uiThrottle.stop()
+          applyAssistantUI()
+        }
+        if (u.type === 'thinking_start') {
+          settleStageRows()
+          if (!thinkingPhaseRef.current) {
+            const id = `thinking-${++thinkingPhaseSeq.current}`
+            thinkingPhaseRef.current = id
+            const startedAt = Date.now()
+            pushActivity({ id, kind: 'thinking', label: 'Thinking', status: 'active', startedAt })
+            applySegments(s => appendThinking(s, id, '', startedAt))
+          }
+          return
+        }
+        if (u.type === 'tool_progress' && u.progress) {
+          settleStageRows()
+          if (thinkingPhaseRef.current) {
+            const phase = thinkingPhaseRef.current
+            settleActivity(phase, 'completed')
+            applySegments(s => settleThinking(s, phase, 'completed'))
+            thinkingPhaseRef.current = null
+          }
+          const { name, file, lines } = u.progress
+          const publish = () => {
+            if (streamTargetRef.current !== streamId) return
+            const label = toolPresentation(name, { name: file, path: file }).label
+            const toolDraft = lines == null ? label : `${label} · ${lines.toLocaleString()} ${lines === 1 ? 'line' : 'lines'}`
+            setMessages(prev => prev.map(m => m.id === assistantId ? { ...m, toolDraft, pending: false } : m))
+          }
+          if (draftActive) draftThrottle.schedule(publish)
+          else { draftActive = true; publish() }
+          return
+        }
+        clearDraft()
         if (u.type === 'answer_reset') {
           // A reset supersedes this request's output, never the saved answer
           // that a continuation is extending. Clear this separate progress banner too.
           setReconnectNotice(null)
           assistantContent = priorContent
+          textDirty = true
           applySegments((s) => continuePartial
-            ? [...appendText([], priorContent), ...s.filter((segment) => segment.kind !== 'text')]
+            ? appendText(s.filter(segment => segment.kind !== 'text'), priorContent)
             : resetTextSegments(s))
           persist.schedule(assistantContent)
           uiThrottle.schedule(applyAssistantUI)
@@ -1709,7 +1667,8 @@ export function ChatPageLocal() {
           settleStageRows()
           const rawDelta = (u.text ?? '').replace(/<[｜|]DSML[｜|][\s\S]*$/g, '')
           assistantContent += rawDelta
-          applySegments((s) => appendText(s, rawDelta))
+          pendingText += rawDelta
+          textDirty = true
           if (trace) deltas += 1
           // Streamlined UI: the streamed text itself IS the progress; no separate
           // "Generating your answer · N chars" line (reads as noise).
@@ -1718,46 +1677,18 @@ export function ChatPageLocal() {
           persist.schedule(assistantContent)
           uiThrottle.schedule(applyAssistantUI)
         } else if (u.type === 'thinking') {
-          // Visible reasoning: the "Thinking" line is live (never leak the text).
+          // A provider-designated public summary can be shown in the active phase.
           // Each reasoning PHASE gets its own line, so a second thinking phase
           // after a tool call appears as a new "Thinking" entry instead of
           // overwriting the first one (Copilot-style narrative).
           thinkingChars += (u.text ?? '').length
           // Reasoning resumed: the "Continuing the work" / review stage is over.
           settleStageRows()
-          if (!thinkingPhaseRef.current) {
-            thinkingPhaseRef.current = `thinking-${++thinkingPhaseSeq.current}`
-            pushActivity({
-              id: thinkingPhaseRef.current,
-              kind: 'thinking',
-              label: 'Thinking',
-              status: 'active',
-              startedAt: Date.now(),
-              text: u.text ?? '',
-            })
-          } else {
-            // Accumulate this phase's reasoning so the row can show what the model
-            // is thinking about and expand to the full streamed text.
-            const id = thinkingPhaseRef.current
-            const prev = activityTrace.current.items.find((a) => a.id === id)
-            pushActivity({
-              id,
-              kind: 'thinking',
-              label: 'Thinking',
-              status: 'active',
-              text: (prev?.text ?? '') + (u.text ?? ''),
-            })
-          }
-          applySegments((s) =>
-            appendThinking(s, thinkingPhaseRef.current!, u.text ?? '', Date.now()),
-          )
-          setMessages((prev) =>
-            prev.map((m) =>
-              m.id === assistantId
-                ? { ...m, thinking: (m.thinking ?? '') + (u.text ?? ''), thinkingActive: true, streaming: true, pending: false }
-                : m,
-            ),
-          )
+          const first = !thinkingPhaseRef.current
+          if (first) thinkingPhaseRef.current = `thinking-${++thinkingPhaseSeq.current}`
+          pendingThinking += u.text ?? ''
+          if (first) applyAssistantUI()
+          else uiThrottle.schedule(applyAssistantUI)
         } else if (u.type === 'activity' && u.activity) {
           if (['Continuing the work', 'Verifying the answer', 'Reviewing the answer'].includes(u.activity) && thinkingPhaseRef.current) {
             const phase = thinkingPhaseRef.current
@@ -1791,7 +1722,7 @@ export function ChatPageLocal() {
           } else if (u.activity === 'Continuing the work') {
             // The backend is starting another internal pass (it nudged the model
             // to finish or continue). Show it as a new latest progress row so the
-            // animated spinner is always on the latest line at the bottom.
+            // active label follows the latest operation.
             settleStageRows()
             pushActivity({
               id: `progress-${++thinkingPhaseSeq.current}`,
@@ -1838,9 +1769,10 @@ export function ChatPageLocal() {
               id: `subagent-${sub.call_id}`,
               kind: 'subagent',
               label: sub.role || 'Agent task',
-              detail: sub.message,
+              detail: sub.tool_call ? toolPresentation(sub.tool_call.name, subToolArguments(sub.tool_call.arguments)).label : sub.message,
+              modelLabel: models.find(item => item.full_id === model)?.display_name,
               subagentCallId: sub.call_id,
-                output: sub.output,
+              output: sub.output,
               status: sub.status === 'cancelled' ? 'cancelled' : sub.status === 'queued' ? 'queued' : isTerminal ? (sub.status === 'completed' ? 'completed' : 'failed') : 'active',
               startedAt: Date.now(),
             })
@@ -1880,9 +1812,9 @@ export function ChatPageLocal() {
           const docTools = ['create_document', 'read_document', 'edit_document', 'create_artifact', 'read_artifact', 'edit_artifact', 'list_artifact_sections', 'view_artifact_section', 'edit_artifact_section']
           const localDataTools = ['personal_memory', 'conversation_search', 'historical_message_retrieval', 'create_task_plan', 'get_task_plan', 'update_task', 'complete_task', 'revise_task_plan', 'cancel_task_plan', 'begin_task_execution', ...docTools]
           const kind = localDataTools.includes(tool.name) ? 'local' : 'tool'
-          // Open a real, freshly saved site once. Reads, unsuccessful writes and
+          // Open a real, freshly saved artifact once. Reads, unsuccessful writes and
           // background chats never steal the user's current workspace.
-          const written = websiteWrite(tool)
+          const written = artifactWrite(tool)
           if (written) void refreshDocs(convId, previewingDoc ? undefined : written)
           // Track whether the turn actually advanced/declared the task engine, so the
           // false-completion guard can tell "work was done" from "only promised".
@@ -1927,46 +1859,27 @@ export function ChatPageLocal() {
             }),
           )
         } else if (u.type === 'image' && u.image) {
-          // A generated/edited image arrived. Show it now; persist it locally with
-          // the correct source + parent (the current working image of this branch).
-          setMessages((prev) =>
-            prev.map((m) => {
-              if (m.id !== assistantId) return m
-              const outputImages = [...(m.outputImages ?? []), u.image!]
-              // The media id for this image is appended once saved below.
-              void (async () => {
-                const kind: 'generated' | 'edited' = hasTurnImage ? 'edited' : 'generated'
-                const parent = await currentWorkingId(accountId, convId)
-                const dataUrl = u.image!
-                const mime = dataUrl.startsWith('data:') ? dataUrl.split(';')[0].slice(5) : 'image/png'
-                const blob = dataUrlToBlob(dataUrl, mime)
-                const mediaId = await saveMediaContext(accountId, convId, assistantId, {
-                  blob,
-                  name: `${kind}-${Date.now()}.png`,
-                  mime,
-                  source: kind,
-                  parentMediaId: parent,
-                  opPrompt: content,
-                })
-                hasTurnImage = true // subsequent edits/iterations target this new image
-                setMessages((p2) =>
-                  p2.map((m2) =>
-                    m2.id === assistantId
-                      ? { ...m2, outputMediaIds: [...(m2.outputMediaIds ?? []), mediaId], imageLabels: buildLabels(outputImages.length) }
-                      : m2,
-                  ),
-                )
-              })()
-              return {
-                ...m,
-                outputImages,
-                imageLabels: buildLabels(outputImages.length),
-                imaging: false,
-                streaming: true,
-                pending: false,
-              }
-            }),
-          )
+          const dataUrl = u.image
+          const kind = hasTurnImage ? 'edited' : 'generated'
+          hasTurnImage = true
+          receivedOutputImage = true
+          setMessages(prev => prev.map(m => {
+            if (m.id !== assistantId) return m
+            const outputImages = [...(m.outputImages ?? []), dataUrl]
+            return { ...m, outputImages, imageLabels: buildLabels(outputImages.length), imaging: false, streaming: true, pending: false }
+          }))
+          // Keep I/O out of React updaters. Serialize versions so a fast second
+          // edit links to the first one, even when the terminal event is immediate.
+          mediaWrites = mediaWrites.then(async () => {
+            const mime = dataUrl.startsWith('data:') ? dataUrl.split(';')[0].slice(5) : 'image/png'
+            const parent = outputMediaIds.at(-1) ?? await currentWorkingId(accountId, convId)
+            const mediaId = await saveMediaContext(accountId, convId, assistantId, {
+              blob: dataUrlToBlob(dataUrl, mime), name: `${kind}-${Date.now()}.${mime.split('/')[1] || 'png'}`,
+              mime, source: kind, parentMediaId: parent, opPrompt: content,
+            })
+            outputMediaIds.push(mediaId)
+            setMessages(prev => prev.map(m => m.id === assistantId ? { ...m, outputMediaIds: [...outputMediaIds] } : m))
+          }).catch(error => toast.error(`Could not save the image locally: ${errorMessage(error)}`))
         } else if (u.type === 'ask_user' && u.askUser) {
           // The assistant asked the user a genuine question. Show it and persist a
           // PendingQuestion so it survives refresh; do NOT guess an answer.
@@ -1989,7 +1902,7 @@ export function ChatPageLocal() {
                   if (upd.ok) {
                     planId = upd.plan!.id
                     taskId = target.id
-                    setTaskPlan(upd.plan)
+                    if (activeRef.current === convId) setTaskPlan(upd.plan)
                   }
                 }
               }
@@ -2041,8 +1954,8 @@ export function ChatPageLocal() {
           setReconnectNotice(null)
           // Surface the backend's explanation instead of a generic failure, and
           // settle the turn so no spinner is left running.
+          run.pause()
           setStreaming(false)
-          setStreamingConv(null)
           turnConvRef.current = null
           streamingAssistantId.current = null
           streamTargetRef.current = null
@@ -2062,9 +1975,10 @@ export function ChatPageLocal() {
           )
           return
         } else if (u.type === 'done') {
+          const mediaOnly = receivedOutputImage && u.status === 'empty'
+          if (u.status && u.status !== 'success' && u.status !== 'completed' && !mediaOnly) run.pause()
           setStreaming(false)
           setReconnectNotice(null)
-          setStreamingConv(null)
           turnConvRef.current = null
           streamingAssistantId.current = null
           streamTargetRef.current = null
@@ -2093,7 +2007,7 @@ export function ChatPageLocal() {
             return
           }
           stopRef.current = null
-          const ok = u.status === undefined || u.status === 'success'
+          const ok = mediaOnly || u.status === undefined || u.status === 'success' || u.status === 'completed'
           // An explicit empty completion: the turn finished normally but produced
           // no user-facing text AND no tool/subagent work. Only show the
           // "finished without generating a response" recoverable state when the turn
@@ -2128,7 +2042,8 @@ export function ChatPageLocal() {
             )
             return
           }
-          if (u.status === 'empty' || (ok && (u.content ?? '').trim().length === 0 && assistantContent.trim().length === 0 && !ranToolWork)) {
+          if (!receivedOutputImage && (u.status === 'empty' || (ok && (u.content ?? '').trim().length === 0 && assistantContent.trim().length === 0 && !ranToolWork))) {
+            run.pause()
             settleCurrentActivity('completed')
             uiThrottle.stop()
             turnFlushRef.current = null
@@ -2156,7 +2071,7 @@ export function ChatPageLocal() {
               settleCurrentActivity('cancelled')
               settleActivity('req', 'cancelled')
               turnFlushRef.current = null
-              void saveTerminalAssistant({ pending: false, truncated: false })
+              void saveTerminalAssistant({ pending: false, truncated: false }, true)
               setMessages((prev) => prev.map((m) =>
                 m.id === assistantId
                   ? { ...m, streaming: false, pending: false }
@@ -2182,7 +2097,7 @@ export function ChatPageLocal() {
           // Only protocol metadata can mark output interrupted. Neither wording
           // nor task state may veto the endpoint's clean stop or rewrite its text.
           const deliveredText = finalContent
-          if (u.input_tokens != null && activeRef.current === convId) {
+          if (u.input_tokens != null) {
             setContextInfo((prev) => prev ? { ...prev, used: u.input_tokens!, approximate: u.input_usage_source !== 'provider' } : prev)
           }
           const interruptedReason = interruptionReason(u.finish_reason)
@@ -2195,6 +2110,7 @@ export function ChatPageLocal() {
           // The answer is done; everything else settles to completed.
           settleActivity('thinking', 'completed')
           settleCurrentActivity('completed') // any remaining active tool/req → done
+          if (interruptedReason) run.pause()
           const finishedTrace = buildTrace()
           // Streamlined UI: no "Saving your response" stage — persistence is
           // instant from the user's point of view and the answer is already on
@@ -2208,6 +2124,7 @@ export function ChatPageLocal() {
             // redundant write when the newest snapshot already equals it.
             // flushAssistantNow records its own flush duration/call in the trace.
             await flushAssistantNow()
+            await mediaWrites
             const lastPersisted = persist.lastPersisted
             if (lastPersisted !== deliveredText) {
               const t1 = performance.now()
@@ -2229,6 +2146,7 @@ export function ChatPageLocal() {
                 role: 'assistant',
                 content: deliveredText,
                 model,
+                outputMediaIds: outputMediaIds.length ? [...outputMediaIds] : undefined,
                 inputTokens: u.input_tokens,
                 outputTokens: u.output_tokens,
                 usageSource: u.input_usage_source,
@@ -2243,6 +2161,7 @@ export function ChatPageLocal() {
                 trace: finishedTrace,
               })
             } catch (error) {
+              run.pause()
               toast.error(`Could not save the completed response: ${errorMessage(error)}`)
             }
             // Update local conversation title/metadata.
@@ -2251,14 +2170,16 @@ export function ChatPageLocal() {
               conversation.updatedAt = now
             })
             await refreshList()
-            if (ok && !interruptedReason && appendUser && !continuePartial && typeof user?.personalization_enabled === 'boolean') {
+            if (!run.disposed && !run.state.queue.length && ok && !interruptedReason && appendUser && !continuePartial && typeof user?.personalization_enabled === 'boolean') {
+              const background = new AbortController()
+              organizer.current = background
               void organizeTurn({
                 accountId, conversationId: convId, userId: userMsgId, assistantId,
                 text: content, answer: deliveredText, personalize: personalized,
                 signal: background.signal,
               }).then(async renamed => {
                 if (renamed) await refreshList()
-              }).catch(() => { /* Keep the immediate title and original memories on failure. */ })
+              }).catch(() => { /* Keep the immediate title on failure. */ }).finally(() => { if (organizer.current === background) organizer.current = null })
             }
             void metaApi.limits().then(setLimits).catch(() => undefined)
             // (Streamlined UI: the "Saving response" stage was removed — nothing to
@@ -2284,7 +2205,7 @@ export function ChatPageLocal() {
                 const declaredExecution = contract != null
                 const stillActionable = remaining.length > 0
                 if (ok && stopNotTruncated && declaredExecution && stillActionable) {
-                  if (activeRef.current === convId) setIncompleteExecution({ remaining })
+                  setIncompleteExecution({ remaining })
                 }
               }
             }
@@ -2300,19 +2221,7 @@ export function ChatPageLocal() {
                   `finalize=${trace.finalizeRuns}x${trace.finalizeRuns > 1 ? ' (re-finalized)' : ''}`,
               )
             }
-            // If the terminal text was upgraded to a synthesized summary (empty
-            // tool-work turn), push that into the visible message so the bubble is
-            // never silently blank.
-            if (deliveredText.trim() !== '') {
-              setMessages((prev) =>
-                prev.map((m) =>
-                  m.id === assistantId && (m.content ?? '').trim() === ''
-                    ? { ...m, content: deliveredText }
-                    : m,
-                ),
-              )
-            }
-          })().catch((error) => toast.error(errorMessage(error)))
+          })().catch((error) => { run.pause(); toast.error(errorMessage(error)) })
           // Persisted flags and visible state use the same protocol metadata.
           if (devMode && trace) {
             // Content-free dev-stats for the Developer-mode panel (never contents).
@@ -2356,9 +2265,10 @@ export function ChatPageLocal() {
       (err) => {
         // A late abort/error from an older turn must not clear a newer turn.
         if (streamTargetRef.current !== streamId) return
+        flushUI()
         setReconnectNotice(null)
+        run.pause()
         setStreaming(false)
-        setStreamingConv(null)
         turnConvRef.current = null
         streamingAssistantId.current = null
         streamTargetRef.current = null
@@ -2369,7 +2279,7 @@ export function ChatPageLocal() {
           // User deliberately stopped → cancel, never failed/truncated.
           settleCurrentActivity('cancelled')
           settleActivity('req', 'cancelled')
-          void saveTerminalAssistant({ pending: false, truncated: false })
+          void saveTerminalAssistant({ pending: false, truncated: false }, true)
           setMessages((prev) => prev.map((m) => (m.id === assistantId ? { ...m, streaming: false, pending: false } : m)))
           return
         }
@@ -2380,16 +2290,18 @@ export function ChatPageLocal() {
         void saveTerminalAssistant({ pending: false, truncated: !!assistantContent.trim(), incompleteReason: 'incomplete', failed: true, errorMessage: msg, errorCode: err instanceof ApiError ? err.code : 'network_error' })
         setMessages((prev) => prev.map((m) => (m.id === assistantId ? { ...m, content: assistantContent, streaming: false, pending: false, failed: true, outputTruncated: !!assistantContent.trim(), incompleteReason: 'incomplete', errorMessage: msg, errorCode: err instanceof ApiError ? err.code : 'network_error' } : m)))
       },
-      { account_id: user?.id, memories: allowMemory.current ? memories : undefined, thinking_level: thinkingLevel, auto_variant: autoVariant, attachments: forwardedAttachments, workspace_agent_mode: isDesktop() ? getAgentMode() : undefined },
+      { toolHandler, account_id: user?.id, memories: allowMemory.current ? memories : undefined, thinking_level: thinkingLevel, auto_variant: autoVariant, attachments: forwardedAttachments, workspace_agent_mode: isDesktop() ? getAgentMode() : undefined },
     )
 
     stopRef.current = () => {
       preparation.abort()
+      flushUI()
+      settleCurrentActivity('cancelled')
       turnFlushRef.current = null
-      void saveTerminalAssistant({ pending: false, truncated: false })
+      void saveTerminalAssistant({ pending: false, truncated: false }, true)
       cancelFn()
     }
-    scroll.jumpToLatest()
+    if (activeRef.current === convId) scroll.jumpToLatest()
     return true
     } catch (error) {
       if (streamTargetRef.current !== streamId) return
@@ -2397,20 +2309,18 @@ export function ChatPageLocal() {
       turnConvRef.current = null
       streamingAssistantId.current = null
       streamTargetRef.current = null
+      run.pause()
       setStreaming(false)
-      setStreamingConv(null)
       if (!preparation.signal.aborted) {
         const message = errorMessage(error)
         setMessages((prev) => prev.map((m) => String(m.id) === assistantId ? { ...m, errorMessage: message, errorCode: error instanceof ApiError ? error.code : undefined } : m))
       }
       setMessages((prev) => prev.map((m) => String(m.id) === assistantId
         ? { ...m, streaming: false, pending: false, failed: !preparation.signal.aborted } : m))
-      return messagesRef.current.some((message) => message.id === userMsgId)
+      return run.state.messages.some((message) => message.id === userMsgId)
     }
   }
 
-  const answeringRef = useRef<string | null>(null)
-  const liveQuestionsRef = useRef(new Map<string, { requestId?: string; stored: Promise<void> }>())
 
   /** Resume a paused `ask_user` generation with the user's answer (exactly once). */
   const handleAskUserAnswer = async (
@@ -2458,7 +2368,7 @@ export function ChatPageLocal() {
           const task = plan?.tasks.find((t) => t.id === pendingBefore.taskId)
           if (plan && task && (task.status === 'waiting_user' || task.status === 'queued')) {
             const upd = await taskEngine.updateTask(accountId, plan.id, task.id, 'in_progress')
-            if (upd.ok) setTaskPlan(upd.plan)
+            if (upd.ok && activeRef.current === conversationId) setTaskPlan(upd.plan)
           }
         } catch {
           /* non-fatal: not a task paused on this question */
@@ -2489,24 +2399,22 @@ export function ChatPageLocal() {
     }
   }
 
-  const stop = () => {
+  const stop = (steering = false) => {
+    if (!steering) run.pause()
     turnConvRef.current = null
     userCancelledRef.current = true
     const pid = streamingAssistantId.current
     streamTargetRef.current = null
-    // Settle before the cancellation closure snapshots the persisted trace.
-    settleCurrentActivity('cancelled')
-    settleActivity('req', 'cancelled')
     stopRef.current?.()
+    settleCurrentActivity('cancelled')
     stopRef.current = null
     streamingAssistantId.current = null
     setStreaming(false)
-    setStreamingConv(null)
     // Persist whatever partial content streamed so a stopped turn is recoverable.
     turnFlushRef.current?.()
     turnFlushRef.current = null
     if (pid) {
-      setMessages((prev) => prev.map((m) => (m.id === pid ? { ...m, streaming: false, pending: false, imaging: false } : m)))
+      setMessages((prev) => prev.map((m) => (m.id === pid ? { ...m, streaming: false, pending: false, imaging: false, thinkingActive: false, toolDraft: undefined } : m)))
     }
   }
 
@@ -2565,6 +2473,8 @@ export function ChatPageLocal() {
     if (!sourceId || streaming || preparing.current || turnConvRef.current) return
     let createdForkId: string | undefined
     try {
+      await turnFinalizationRef.current
+      if (activeRef.current !== sourceId) return
       const sourceConversation = await convStore.getConversation(accountId, sourceId)
       const sourceMessages = await msgStore.listMessages(accountId, sourceId)
       const selectedIndex = sourceMessages.findIndex((message) => message.id === assistantId && message.role === 'assistant')
@@ -2576,54 +2486,25 @@ export function ChatPageLocal() {
       const forkId = newId()
       createdForkId = forkId
       const now = Date.now()
-      const messageIds = new Map(branchMessages.map((message) => [message.id, newId()]))
       const mediaRows = await attStore.listConversationAttachments(accountId, sourceId)
-      const mediaById = new Map(mediaRows.map((media) => [media.id, media]))
-      const neededMedia = new Set(branchMessages.flatMap((message) => {
-        const extra = message as LocalMessage & { outputMediaIds?: string[] }
-        return [...(message.attachmentIds ?? []), ...(message.attachments ?? []).flatMap((file) => file.mediaId ? [file.mediaId] : []), ...(extra.outputMediaIds ?? [])]
-      }))
-      const pendingMedia = [...neededMedia]
-      while (pendingMedia.length) {
-        const parent = mediaById.get(pendingMedia.pop()!)?.parentMediaId
-        if (parent && !neededMedia.has(parent)) { neededMedia.add(parent); pendingMedia.push(parent) }
-      }
-      const mediaIds = new Map(mediaRows.filter((media) => neededMedia.has(media.id)).map((media) => [media.id, newId()]))
-      const mediaMessageIds = new Map([...messageIds].map(([oldId, newMessageId]) => [oldId, newMessageId]))
+      const copied = branchRows(accountId, sourceId, forkId, branchMessages, mediaRows)
       await convStore.putConversation(accountId, {
         ...(sourceConversation ?? { pinned: false, archived: false, createdAt: now }),
-        id: forkId, accountId, title: `Fork: ${sourceConversation?.title || 'Conversation'}`,
+        id: forkId, accountId, title: `Fork: ${sourceConversation?.title || 'Conversation'}`, titleSource: 'manual',
         pinned: false, archived: false, createdAt: now, updatedAt: now,
       })
-      for (const media of mediaRows) {
-        const newMediaId = mediaIds.get(media.id)
-        if (!newMediaId) continue
-        await attStore.putAttachment(accountId, {
-          ...media, id: newMediaId, accountId, conversationId: forkId,
-          ...(media.messageId ? { messageId: mediaMessageIds.get(media.messageId) } : {}),
-          ...(media.parentMediaId ? { parentMediaId: mediaIds.get(media.parentMediaId) } : {}),
-        })
+      for (const media of copied.media) await attStore.putAttachment(accountId, media)
+      for (const message of copied.messages) {
+        await msgStore.putMessage(accountId, isQuestionAnswer(message) ? { ...message, role: 'tool' } : message)
       }
-      for (const message of branchMessages) {
-        const extra = message as LocalMessage & { outputMediaIds?: string[] }
-        const copied = {
-          ...message,
-          id: messageIds.get(message.id)!,
-          role: isQuestionAnswer(message) ? 'tool' : message.role,
-          accountId,
-          conversationId: forkId,
-          attachmentIds: message.attachmentIds?.flatMap((id) => mediaIds.has(id) ? [mediaIds.get(id)!] : []),
-          attachments: message.attachments?.map((file) => ({ ...file, ...(file.mediaId ? { mediaId: mediaIds.get(file.mediaId) } : {}) })),
-          ...(extra.outputMediaIds ? { outputMediaIds: extra.outputMediaIds.flatMap((id) => mediaIds.has(id) ? [mediaIds.get(id)!] : []) } : {}),
-        } as LocalMessage
-        await msgStore.putMessage(accountId, copied)
-      }
+      const nextTurn = sourceMessages[end]?.createdAt
       for (const doc of await docStore.listConversationDocuments(accountId, sourceId)) {
+        if (nextTurn != null && doc.createdAt >= nextTurn) continue
         await docStore.putDocument({ ...doc, id: newId(), accountId, conversationId: forkId })
       }
       await refreshList()
       setNewChatId(newId())
-      setActiveId(forkId)
+      if (activeRef.current === sourceId) setActiveId(forkId)
       setContinuityId(null)
       setSidebarOpen(false)
       toast.success('Fork created')
@@ -2649,7 +2530,6 @@ export function ChatPageLocal() {
       if (activeRef.current !== conversationId) return
       const versionId = await msgStore.deleteMessagesAfter(accountId, conversationId, prompt.id)
       messageViewCache.invalidate(accountId, conversationId)
-      liveMessagesRef.current = null
       setLastRevert({ conversationId, versionId })
       setHistoryRevision((value) => value + 1)
       setIncompleteExecution(null)
@@ -2740,7 +2620,6 @@ export function ChatPageLocal() {
       const content = newContent ?? messages[index].content
       const next = [...messages.slice(0, index), { ...messages[index], content }]
       setFirstVisible((current) => Math.min(current, index))
-      liveMessagesRef.current = { convId: activeId, messages: next }
       setMessages(next)
       activityOwnerRef.current = null
       turnSegmentsRef.current = []
@@ -2783,6 +2662,7 @@ export function ChatPageLocal() {
     if (!attachment) { toast.error('This image is no longer available.'); return }
     if (!(attachment.isImage ?? attachment.mime.startsWith('image/'))) return
     const src = await attStore.blobToDataUrl(attachment)
+    if (activeRef.current !== attachment.conversationId) return
     setReusableImage({ src, name: attachment.name, mime: attachment.mime })
     toast.success('Image added to the composer.')
   }
@@ -2798,15 +2678,16 @@ export function ChatPageLocal() {
       attachmentIds: nextIds.length ? nextIds : undefined,
     })
     await attStore.deleteAttachment(accountId, mediaId)
+    messageViewCache.invalidate(accountId, message.conversationId)
     setMessages((prev) => prev.map((item) => item.id === messageId
       ? { ...item, attachments: nextAttachments.length ? nextAttachments : undefined, attachmentIds: nextIds.length ? nextIds : undefined, images: undefined }
       : item))
     toast.success('Attachment removed from the message.')
   }
 
-  const openLightbox = (assistantId: string, index: number) => {
+  const openLightbox = (assistantId: string, index: number, restored?: string[]) => {
     const msg = messages.find((m) => m.id === assistantId)
-    const imgs = msg?.outputImages ?? []
+    const imgs = restored ?? msg?.outputImages ?? []
     if (imgs[index]) setLightbox({ images: imgs, index })
   }
 
@@ -2817,7 +2698,7 @@ export function ChatPageLocal() {
     (assistantId: string, rating: 'like' | 'dislike') => {
       const convId = String(activeRef.current ?? activeId ?? '')
       if (!convId) return
-      const current = messagesRef.current.find((m) => m.id === assistantId)?.feedback
+      const current = run.state.messages.find((m) => m.id === assistantId)?.feedback
       const next = current === rating ? undefined : rating
       messageViewCache.invalidate(accountId, convId)
       setMessages((prev) =>
@@ -2841,7 +2722,7 @@ export function ChatPageLocal() {
         }
       })()
     },
-    [accountId, activeId, model, toast],
+    [accountId, activeId, model, toast, run, setMessages],
   )
 
 
@@ -2875,7 +2756,7 @@ export function ChatPageLocal() {
     <div className={`flex h-full flex-col overflow-hidden ${chatUi.darkCodeBlocks ? 'md-code-dark' : ''} ${chatUi.reduceMotion ? 'md-reduce-motion' : ''}`}>
       <UpdateBanner />
       <div className="chat-layout flex h-full min-h-0 overflow-hidden">
-        <div className={chatUi.focusMode || previewDocked ? 'hidden' : 'contents'}>
+        <div className={chatUi.focusMode || (previewDocked && !workspaceOpen) ? 'hidden' : 'contents'}>
         <Sidebar
           open={sidebarOpen}
           onClose={() => setSidebarOpen(false)}
@@ -2883,7 +2764,7 @@ export function ChatPageLocal() {
           onOpen={() => setSidebarOpen(true)}
           searchAccount={accountId}
           activeId={activeId}
-        generatingId={streaming ? streamingConv : null}
+        generatingIds={generatingIds}
         unreadIds={unreadIds}
           onSelect={(id) => { setDraftPrompt(''); setActiveId(String(id)) }}
           onNew={() => void newConversation()}
@@ -2893,6 +2774,12 @@ export function ChatPageLocal() {
           onRenamed={handleRenamed}
           onPin={handlePinned}
           onArchive={handleArchived}
+        workspaceOpen={workspaceOpen}
+        onWorkspace={() => {
+          window.dispatchEvent(new Event('sing:undock-review-panel'))
+          setSidebarOpen(false)
+          setWorkspaceOpen(!workspaceOpen)
+        }}
         onLibrary={(view) => { setSidebarOpen(false); setLibrary(view) }}
           onOpenSettings={() => setShowSettings(true)}
           onOpenProject={isDesktop() ? () => setShowProject(true) : undefined}
@@ -2902,7 +2789,7 @@ export function ChatPageLocal() {
 
       <main data-empty={showEmpty} className="chat-main flex h-full min-h-0 min-w-0 flex-1 flex-col bg-surface-0">
         <header className="sticky top-0 z-20 flex min-h-14 shrink-0 items-center gap-2 bg-surface-0/90 px-3 py-2 pt-[max(var(--safe-top),0.5rem)] backdrop-blur-md sm:px-4">
-          <button aria-label="Open sidebar" onClick={() => { setPreviewingDoc(null); setSidebarOpen(true) }} className="inline-flex h-12 w-12 shrink-0 items-center justify-center rounded-lg text-ink-500 transition-colors hover:bg-surface-2 hover:text-ink-800 lg:hidden"><Menu size={19} /></button>
+          <button aria-label="Open sidebar" onClick={() => { setPreviewingDoc(null); setSidebarOpen(true) }} className={`inline-flex h-12 w-12 shrink-0 items-center justify-center rounded-lg text-ink-500 transition-colors hover:bg-surface-2 hover:text-ink-800 ${previewDocked ? '' : 'lg:hidden'}`}><Menu size={19} /></button>
           <div className="min-w-0 flex-1 truncate text-sm font-medium text-ink-800">
             {activeId ? conversations.find((conversation) => String(conversation.id) === activeId)?.title ?? (pending ? conversationTitle(pending.text) : 'Conversation') : newProjectGroup}
           </div>
@@ -2912,7 +2799,7 @@ export function ChatPageLocal() {
           <details className="relative shrink-0">
             <summary aria-label="Chat controls" title="Chat controls" className="flex h-9 w-9 cursor-pointer list-none items-center justify-center rounded-lg text-ink-500 hover:bg-surface-2 hover:text-ink-800"><MoreHorizontal size={18} /></summary>
             <div className="absolute right-0 top-full z-30 mt-1.5 w-56 rounded-xl border border-surface-3 bg-surface-0 p-1.5 shadow-xl">
-              <div role="status" aria-live="polite" title={streaming && streamingConv === activeId ? 'Sing AI is responding' : 'Sing AI is ready'} className="flex items-center gap-2 rounded-lg px-2.5 py-2 text-xs text-ink-600"><span aria-hidden="true" className={`h-2 w-2 rounded-full ${streaming && streamingConv === activeId ? 'animate-pulse bg-brand-500' : 'bg-emerald-500'}`} />{streaming && streamingConv === activeId ? 'Replying' : 'Ready'}</div>
+              <div role="status" aria-live="polite" title={streaming ? 'Sing AI is responding' : 'Sing AI is ready'} className="flex items-center gap-2 rounded-lg px-2.5 py-2 text-xs text-ink-600"><span className={streaming && chatUi.showTypingIndicator ? 'thinking-shimmer-text' : ''}>{streaming ? 'Replying' : 'Ready'}</span></div>
               {isDesktop() && <button type="button" onClick={(event) => { setShowProject(true); event.currentTarget.closest('details')?.removeAttribute('open') }} className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-ink-700 hover:bg-surface-2"><FolderTree size={14} /> Project files</button>}
               <button type="button" onClick={(event) => { setChatUi({ focusMode: !chatUi.focusMode }); event.currentTarget.closest('details')?.removeAttribute('open') }} className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-ink-700 hover:bg-surface-2">{chatUi.focusMode ? <EyeOff size={14} /> : <Eye size={14} />}{chatUi.focusMode ? 'Exit focus mode' : 'Focus mode'}</button>
             </div>
@@ -2939,8 +2826,8 @@ export function ChatPageLocal() {
         )}
 
         <div className={showEmpty ? 'hidden' : 'relative min-h-0 flex-1'}>
-          <div ref={scrollRef} onScroll={scroll.onScroll} className="absolute inset-0 overflow-y-auto [overflow-anchor:none]">
-            {reconnectNotice && streamingConv === activeId && (
+          <div ref={scrollRef} onScroll={scroll.onScroll} onClickCapture={scroll.onClickCapture} className="absolute inset-0 overflow-y-auto" data-chat-scroll="true">
+            {reconnectNotice && (
               <div className="sticky top-2 z-10 mx-auto mb-1 flex w-[calc(100%-2rem)] max-w-3xl items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[12px] text-amber-700">
                 <span>{reconnectNotice}</span>
                 <button
@@ -2969,7 +2856,11 @@ export function ChatPageLocal() {
                     message={{ ...m, isGuest: user?.role === 'guest' }}
                     prompt={turnPrompts.get(m.id)}
                     detailedActivity={devMode}
-                    artifactCards={siteCards.get(m.id)?.map((file) => (
+                    previewFile={(name) => {
+                      const doc = documents.find(file => file.name === name && file.conversationId === activeId && file.accountId === String(accountId))
+                      return doc ? () => setPreviewingDoc(doc) : undefined
+                    }}
+                    artifactCards={artifactCards.get(m.id)?.map((file) => (
                       <ArtifactCard key={file.id} file={file} active={file.id === previewingDoc?.id} onOpen={setPreviewingDoc} />
                     ))}
                     mediaAccountId={accountId}
@@ -2993,8 +2884,8 @@ export function ChatPageLocal() {
                     }
                     canRegenerate={m.role === 'assistant' && !streaming}
                     onRegenerate={() => regenerate(m.id)}
-                    onFork={m.role === 'assistant' ? () => void forkConversationAt(String(m.id)) : undefined}
-                    onRevert={m.role === 'assistant' ? () => void revertResponse(String(m.id)) : undefined}
+                    onFork={m.role === 'assistant' && !streaming ? () => void forkConversationAt(String(m.id)) : undefined}
+                    onRevert={m.role === 'assistant' && !streaming ? () => void revertResponse(String(m.id)) : undefined}
                     onContinue={m.outputTruncated && m === messages.at(-1) ? continueGenerating : undefined}
                     onAskUserAnswer={
                       m.pendingQuestion
@@ -3004,7 +2895,7 @@ export function ChatPageLocal() {
                     showPendingQuestion={false}
                     onThinkMore={m.role === 'assistant' && !streaming ? () => regenerate(m.id, 'high') : undefined}
                     onEditMessage={streaming ? undefined : editMessage}
-                    onOpenLightbox={(i) => openLightbox(m.id, i)}
+                    onOpenLightbox={(i, images) => openLightbox(m.id, i, images)}
                     onOpenAttachment={openAttachment}
                     onRemoveAttachment={removeAttachment}
                     onReuseAttachment={m.role === 'user' ? reuseAttachment : undefined}
@@ -3022,7 +2913,7 @@ export function ChatPageLocal() {
                 ))}
                 {pending && <div className="space-y-6 px-2" data-testid="send-acknowledgment">
                   <div dir="auto" className="user-prompt ml-auto w-fit max-w-[90%] whitespace-pre-wrap rounded-2xl bg-surface-2 px-4 py-2.5 text-ink-900 [overflow-wrap:anywhere]">{pending.text}</div>
-                  <TurnProgress site={websiteRequest(pending.text)} startedAt={pending.startedAt} streaming />
+                  <TurnProgress startedAt={pending.startedAt} streaming />
                 </div>}
               </div>
             )}
@@ -3057,8 +2948,7 @@ export function ChatPageLocal() {
 
         {attachmentEmbedding && (
           <div role="status" aria-live="polite" className="mx-auto flex w-full max-w-3xl items-center gap-2 px-4 py-1.5 text-xs text-brand-700 dark:text-brand-300" data-testid="attachment-embedding-status">
-            <span className="h-2 w-2 animate-pulse rounded-full bg-brand-500" aria-hidden="true" />
-            <span>Indexing supported documents with the configured embedding model…</span>
+            <span className={chatUi.showTypingIndicator ? 'thinking-shimmer-text' : ''}>Indexing supported documents with the configured embedding model…</span>
           </div>
         )}
 
@@ -3140,7 +3030,7 @@ export function ChatPageLocal() {
           <EditReviewBar
             accountId={accountId}
             conversationId={activeId}
-            streaming={streaming && streamingConv === activeId}
+            streaming={streaming}
           />
         )}
 
@@ -3152,26 +3042,10 @@ export function ChatPageLocal() {
           />
         )}
 
-        {/* Workspace sits directly above the input so files and tasks stay
-            within reach without taking space below the composer. */}
-        {(editingDoc || (!chatUi.focusMode && (!previewDocked || documents.length > 1 || taskPlan))) && <WorkspacePanel
-          compact={previewDocked || siteCards.size > 0}
-          plan={taskPlan}
-          onCancelPlan={(id) => void handleCancelPlan(id)}
-          onClearPlan={(id) => void handleClearPlan(id)}
-          artifacts={documents}
-          onPreview={(d) => setPreviewingDoc(d)}
-          onEdit={(d) => setEditingDoc({ name: d.name, content: d.content })}
-          onDownload={downloadDocument}
-          onDelete={(name) => void deleteDoc(name)}
-          editing={editingDoc}
-          onEditingContent={(name, content) => setEditingDoc({ name, content })}
-          onSaveEditing={() => void saveEditedDoc()}
-          onCancelEditing={() => setEditingDoc(null)}
-          defaultTab={taskPlan ? 'tasks' : 'artifacts'}
-        />}
+
 
         {showEmpty && <ChatGreeting displayName={!personalized || user?.role === 'guest' ? '' : user?.name?.trim() || user?.username || ''} assistantName={assistantSetup.name} />}
+        {queue.length > 0 && <MessageQueue items={queue} paused={paused} onRemove={run.remove} onResume={run.resume} />}
         <Composer
           key={draftId}
           draft={drafts.current.get(draftId)}
@@ -3208,10 +3082,10 @@ export function ChatPageLocal() {
             setDraftPrompt('')
             return sendMessage(c, t, v, a)
           }}
-          onStop={stop}
+          onStop={() => stop()}
+          onSteer={(c, t, v, a) => sendMessage(c, t, v, a, true)}
           reusableImage={reusableImage}
-          streaming={streaming && streamingConv === activeId}
-          busyElsewhere={streaming && streamingConv !== activeId}
+          streaming={streaming}
           limits={limits}
           initialPrompt={draftPrompt}
           firstMessage={showEmpty}
@@ -3226,7 +3100,7 @@ export function ChatPageLocal() {
                     audio,
                     `recording-${Date.now()}.${mime.includes('ogg') ? 'ogg' : mime.includes('mp4') ? 'm4a' : 'webm'}`,
                     mime,
-                    user.preferred_language && user.preferred_language !== 'en'
+                    user.preferred_language
                       ? user.preferred_language.split('-')[0]
                       : undefined,
                   )
@@ -3242,6 +3116,7 @@ export function ChatPageLocal() {
           onFile={(file) => {
             setLibrary(null)
             setDraftPrompt('')
+            setWorkspaceOpen(false)
             requestedFile.current = file
             if (file.conversationId === activeId) void refreshDocs(activeId)
             else setActiveId(file.conversationId)
@@ -3261,6 +3136,14 @@ export function ChatPageLocal() {
         {showSettings && (
           <SettingsModal
             onClose={() => setShowSettings(false)}
+            beforeClear={async () => {
+              const all = [...sessions.values()]
+              if (all.some(item => item.busy) || compactingId) {
+                throw new Error('Stop the active replies or let them finish before clearing local data.')
+              }
+              for (const item of all) item.organizer.current?.abort()
+              await Promise.all(all.map(item => item.turnFinalizationRef.current))
+            }}
             onLocalDataCleared={handleLocalDataCleared}
             onSaveRequired={user?.role === 'guest' ? () => { window.location.hash = '#/save' } : undefined}
           />
@@ -3287,7 +3170,23 @@ export function ChatPageLocal() {
           )}
         </Suspense>
       </main>
-      {previewingDoc && (
+      {workspaceOpen && <WorkspacePanel
+          onClose={() => setWorkspaceOpen(false)}
+          plan={taskPlan}
+          onCancelPlan={(id) => void handleCancelPlan(id)}
+          onClearPlan={(id) => void handleClearPlan(id)}
+          artifacts={documents}
+          onPreview={(d) => { setWorkspaceOpen(false); setPreviewingDoc(d) }}
+          onEdit={(d) => setEditingDoc({ name: d.name, content: d.content })}
+          onDownload={downloadDocument}
+          onDelete={(name) => void deleteDoc(name)}
+          editing={editingDoc}
+          onEditingContent={(name, content) => setEditingDoc({ name, content })}
+          onSaveEditing={() => void saveEditedDoc()}
+          onCancelEditing={() => { setEditingDoc(null); if (previewingDoc) setWorkspaceOpen(false) }}
+          defaultTab={taskPlan ? 'tasks' : 'artifacts'}
+        />}
+      {previewingDoc && !workspaceOpen && (
         <HtmlPreviewModal
           key={previewingDoc.id}
           docked={previewDocked}
@@ -3297,8 +3196,8 @@ export function ChatPageLocal() {
           assets={documents}
           onClose={() => setPreviewingDoc(null)}
           onExport={() => downloadDocument(previewingDoc)}
-          onEdit={() => {
-            if (!previewDocked) setPreviewingDoc(null)
+          onEdit={methodForKind(previewingDoc.kind) === 'binary' ? undefined : () => {
+            setWorkspaceOpen(true)
             setEditingDoc({ name: previewingDoc.name, content: previewingDoc.content })
           }}
           onDelete={() => void deleteDoc(previewingDoc.name)}
@@ -3330,7 +3229,9 @@ function toolErrorDetail(toolName: string, result: string): string {
  *  native OS save dialog (webview downloads are silent/unreliable there). */
 function downloadDocument(doc: Pick<LocalDocument, 'name' | 'kind' | 'content'>): void {
   const type = mimeForExtension(doc.name, doc.kind)
-  void saveTextFile(doc.content, doc.name, type)
+  const binary = binarySource(doc)
+  if (binary) void saveImageSource(binary.src, doc.name)
+  else void saveTextFile(doc.content, doc.name, type)
 }
 
 /** Finality comes from the endpoint, never a prose heuristic. */
@@ -3361,18 +3262,20 @@ function restoredGroups(m: ViewMessage): import('../lib/activity').ActivityGroup
 }
 
 function _restoredGroupsCompute(m: ViewMessage): import('../lib/activity').ActivityGroup[] {
-  if (m.trace?.activities?.length) return groupTrace({
-    items: m.trace.activities.map((a) => {
+  if (m.trace?.activities?.length) return [{
+    label: 'Activity', done: true,
+    entries: m.trace.activities.map((a) => {
       const output = typeof a.output === 'string' ? a.output : undefined
       // Older traces saved the first 160 characters of the shell envelope as detail.
       const legacyCommand = a.status === 'failed' && a.detail?.includes('"change_tracking"')
       return {
         ...a, kind: a.kind as ActivityKind, status: a.status as ActivityStatus, output,
+        text: a.kind === 'thinking' ? a.summary : undefined,
         detail: legacyCommand ? commandErrorPreview(output ?? '') : a.detail,
         subagentCallId: a.kind === 'subagent' && a.id.startsWith('subagent-') ? a.id.slice(9) : undefined,
       }
-    }), groups: [],
-  })
+    }),
+  }]
   const items = (m.toolActivity ?? []).map((t) => ({
     id: String(t.id),
     kind: 'tool' as const,

@@ -883,7 +883,10 @@ export interface StreamUpdate {
     | 'delta'
     | 'answer_reset'
     | 'thinking'
+    | 'thinking_start'
+    | 'pass_rate'
     | 'activity'
+    | 'tool_progress'
     | 'tool'
     | 'image'
     | 'done'
@@ -915,6 +918,8 @@ export interface StreamUpdate {
   image?: string
   /** A model-generated "what am I doing" progress title. */
   activity?: string
+  tokensPerSecond?: number
+  progress?: { name: string; file?: string; lines?: number; index: number }
   /** ask_user pause: the assistant asked the user a question and is waiting. */
   askUser?: {
     pending_id: string
@@ -955,7 +960,7 @@ export interface ToolActivity {
     output?: string
     /** Incremental content delta (live answer text). */
     delta?: string
-    /** Incremental thinking delta (live reasoning text). */
+    /** Incremental public summary supplied by the provider. */
     thinking?: string
     /** Tool call start/update. */
     tool_call?: {
@@ -1035,6 +1040,8 @@ export function inferChat(
     account_id?: number
     memories?: { key: string; value: string }[]
     organize?: { title: boolean; memories: boolean }
+    /** Client-only capability bound synchronously before async preparation. */
+    toolHandler?: LocalToolHandler | null
   },
 ): () => void {
   // The endpoint appends `content`. Older context builders include it last too.
@@ -1060,6 +1067,7 @@ export function inferChat(
     },
     onEvent,
     onError,
+    opts?.toolHandler,
   )
 }
 
@@ -1120,10 +1128,11 @@ function streamSse(
   body: Record<string, unknown>,
   onEvent: (u: StreamUpdate) => void,
   onError: (e: Error) => void,
+  captured: LocalToolHandler | null = localToolHandler,
 ): () => void {
   const controller = new AbortController()
   let done = false
-  const turnToolHandler = body.organize ? null : localToolHandler
+  const turnToolHandler = body.organize ? null : captured
   const pendingToolIds = new Set<string>()
   const cleanupTools = () => {
     for (const id of pendingToolIds) localToolDeliveryFailures.delete(id)
@@ -1216,20 +1225,17 @@ function streamSse(
           const { value, done: streamDone } = await reader.read()
           if (done || streamDone || terminalSeen) break
           diag.bytes += value.byteLength
+          // Start at the possible split delimiter. Repeated indexOf searches
+          // for a missing CRLF delimiter rescan a whole LF-only burst per token.
+          const boundary = /\r?\n\r?\n/g
+          boundary.lastIndex = Math.max(0, buffer.length - 3)
           buffer += decoder.decode(value, { stream: true })
-          // Parse either LF or CRLF frame boundaries in arrival order. A single
-          // scanner avoids leaving a complete CRLF frame buffered when a later LF
-          // boundary is also present in the same network chunk (or vice versa).
+          let offset = 0
           while (!terminalSeen) {
-            const lfEnd = buffer.indexOf('\n\n')
-            const crlfEnd = buffer.indexOf('\r\n\r\n')
-            if (lfEnd === -1 && crlfEnd === -1) break
-
-            const useCrlf = crlfEnd !== -1 && (lfEnd === -1 || crlfEnd <= lfEnd)
-            const frameEnd = useCrlf ? crlfEnd : lfEnd
-            const delimiterLength = useCrlf ? 4 : 2
-            const frame = buffer.slice(0, frameEnd)
-            buffer = buffer.slice(frameEnd + delimiterLength)
+            const match = boundary.exec(buffer)
+            if (!match) break
+            const frame = buffer.slice(offset, match.index)
+            offset = boundary.lastIndex
             const emitted = handleFrame(frame, emit, dispatchTool)
             if (emitted && firstDeltaAt === 0 && import.meta.env.DEV) {
               firstDeltaAt = performance.now()
@@ -1238,6 +1244,7 @@ function streamSse(
               )
             }
           }
+          buffer = buffer.slice(offset)
         }
         // Final frame if the stream ended without a trailing blank line.
         if (!done && !terminalSeen && buffer.trim()) handleFrame(buffer, emit, dispatchTool)
@@ -1387,7 +1394,18 @@ function handleFrame(frame: string, onEvent: (u: StreamUpdate) => void, dispatch
     // Everything streamed so far is superseded, so the client must replace it.
     onEvent({ type: 'answer_reset' })
     return false
+  } else if (event === 'thinking_start') {
+    onEvent({ type: 'thinking_start' })
+    return true
+  } else if (event === 'pass_rate') {
+    const rate = Number(payload)
+    if (Number.isFinite(rate) && rate > 0) onEvent({ type: 'pass_rate', tokensPerSecond: rate })
+    return false
   } else if (event === 'thinking') {
+    // Older servers mixed reasoning with summaries. Keep the phase, drop its text.
+    onEvent({ type: 'thinking_start' })
+    return true
+  } else if (event === 'thinking_summary') {
     onEvent({ type: 'thinking', text: payload })
     return true
   } else if (event === 'model') {
@@ -1403,6 +1421,17 @@ function handleFrame(frame: string, onEvent: (u: StreamUpdate) => void, dispatch
   } else if (event === 'activity') {
     onEvent({ type: 'activity', activity: payload })
     return false
+  } else if (event === 'tool_progress') {
+    try {
+      const { name, file, lines, index } = JSON.parse(payload)
+      if (typeof name !== 'string' || !/^[a-z0-9_-]{1,96}$/i.test(name)) return false
+      onEvent({ type: 'tool_progress', progress: {
+        name, index: Number.isSafeInteger(index) ? index : 0,
+        file: typeof file === 'string' && !/\p{Cc}/u.test(file) ? file.slice(0, 128) : undefined,
+        lines: Number.isSafeInteger(lines) && lines >= 0 ? lines : undefined,
+      } })
+    } catch { /* Progress is advisory and cannot execute a tool. */ }
+    return true
   } else if (event === 'tool') {
     try {
       const parsed = JSON.parse(payload)
@@ -1415,7 +1444,7 @@ function handleFrame(frame: string, onEvent: (u: StreamUpdate) => void, dispatch
             retryable: typeof parsed.subagent.retryable === 'boolean' ? parsed.subagent.retryable : undefined,
             output: parsed.subagent.output ? String(parsed.subagent.output) : undefined,
             delta: parsed.subagent.delta ? String(parsed.subagent.delta) : undefined,
-            thinking: parsed.subagent.thinking ? String(parsed.subagent.thinking) : undefined,
+            thinking: typeof parsed.subagent.thinking_summary === 'string' ? parsed.subagent.thinking_summary : undefined,
             tool_call: parsed.subagent.tool_call ? {
               id: String(parsed.subagent.tool_call.id ?? ''),
               name: String(parsed.subagent.tool_call.name ?? ''),

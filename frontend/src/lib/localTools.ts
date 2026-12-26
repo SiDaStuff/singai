@@ -1,3 +1,4 @@
+import { preferenceTurn, unsafeMemory } from './memoryPolicy'
 // Local-data tool executor (Part 1 bridge). Given a backend `client_tool_request`
 // for a local-data tool (personal memory / conversation search / historical
 // message retrieval), it executes the operation against the authenticated user's
@@ -112,10 +113,17 @@ export function enableLocalToolBridge(
   onTaskPlanChanged?: (conversationId: string) => void,
   onExecutionContract?: (contract: ExecutionContract) => void,
   memoryAllowed: () => boolean = () => true,
+  sourceTurn = '',
 ): void {
   setLocalToolHandler(async (req: LocalToolRequest) => {
     if (req.tool_id === 'personal_memory' && !memoryAllowed()) {
       await postToolResult(req.request_id, { error: 'Personalization is off.' })
+      return
+    }
+    // A tool call is model output. Require evidence from this turn before
+    // allowing it to turn a one-off request into cross-chat context.
+    if (req.tool_id === 'personal_memory' && ['save', 'set', 'edit'].includes(String(req.args?.operation)) && !preferenceTurn(sourceTurn)) {
+      await postToolResult(req.request_id, { error: 'Only save a lasting preference stated by the user in this turn.' })
       return
     }
     const result = await executeLocalTool(accountId, conversationId ?? undefined, req, {
@@ -169,6 +177,7 @@ export async function executeLocalTool(
           const key = String(args['key'] ?? '')
           const value = String(args['value'] ?? '')
           if (!key) return { error: 'key is required' }
+          if (unsafeMemory(key, value)) return { error: 'Keep project and task details in this conversation. Only durable, non-sensitive personal preferences can be saved.' }
           await mem.putMemory(accountId, key, value.slice(0, 4096))
           return { ok: true, saved: key }
         }
@@ -186,6 +195,7 @@ export async function executeLocalTool(
           if (!key) return { error: 'key is required' }
           const existing = await mem.getMemory(accountId, key)
           if (!existing) return { found: false, key }
+          if (unsafeMemory(key, value)) return { error: 'Keep project and task details in this conversation. Only durable, non-sensitive personal preferences can be saved.' }
           await mem.putMemory(accountId, key, value.slice(0, 4096))
           return { ok: true, edited: key, value: value.slice(0, MAX_PREVIEW_CHARS) }
         }

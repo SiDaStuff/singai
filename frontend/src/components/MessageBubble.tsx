@@ -1,4 +1,4 @@
-import { streamingMarkdown, websiteRequest } from '../lib/chatExperience'
+import { streamingMarkdown } from '../lib/chatExperience'
 import { TurnProgress } from './TurnProgress'
 import { RecoveryNotice } from './RecoveryNotice'
 import { AlertTriangle, BrainCircuit, Check, Copy, ExternalLink, FileText, GitBranch, Pencil, RefreshCw, RotateCcw, ThumbsDown, ThumbsUp, Trash2 } from 'lucide-react'
@@ -6,7 +6,7 @@ import { useMemo, useState } from 'react'
 import { useCopy } from '../lib/useCopy'
 import { Markdown } from './Markdown'
 import { SingAIMark } from './SingAILogo'
-import { ActivityTimeline, TurnTimeline } from './ActivityTimeline'
+import { ActivityTimeline, TurnTimeline, type FilePreview } from './ActivityTimeline'
 import { AssistantThinkingSkeleton, ImageGeneratingSkeleton } from './ChatSkeleton'
 import type { ToolActivity } from '../lib/api'
 import { formatRelativeTime } from '../lib/api'
@@ -43,7 +43,8 @@ interface BubbleMessage {
   /** When the message was sent. Local path: epoch ms; server path: epoch s.
    *  Shown only when the "Message timestamps" chat setting is on. */
   createdAt?: number
-  trace?: { elapsedMs?: number }
+  trace?: { stopped?: boolean; elapsedMs?: number; commentary?: Array<{ before: string; text: string }> }
+  passRate?: number
   pending?: boolean
   failed?: boolean
   /** A specific, user-facing failure reason (e.g. a provider error message). */
@@ -56,6 +57,7 @@ interface BubbleMessage {
   thinking?: string
   thinkingActive?: boolean
   thinkingTitle?: string
+  toolDraft?: string
   toolActivity?: ToolActivity[]
   /** Live per-subagent status keyed by delegate tool-call id (Phase 4D). */
   subagents?: Record<string, { role: string; status: string; message?: string; retryable?: boolean; output?: string }>
@@ -83,6 +85,7 @@ interface BubbleMessage {
 interface MessageBubbleProps {
   prompt?: string
   detailedActivity?: boolean
+  previewFile?: FilePreview
   artifactCards?: React.ReactNode
   message: BubbleMessage
   mediaAccountId?: string
@@ -111,7 +114,7 @@ interface MessageBubbleProps {
   /** Keep the legacy inline renderer available for isolated consumers/tests. */
   showPendingQuestion?: boolean
   /** Open the full-screen image viewer for the assistant's output image at index. */
-  onOpenLightbox?: (index: number) => void
+  onOpenLightbox?: (index: number, images?: string[]) => void
   /** Open a stored user attachment. */
   onOpenAttachment?: (mediaId: string) => void
   /** Remove a stored user attachment from this message. */
@@ -146,7 +149,7 @@ function CollapsibleText({ text }: { text: string }) {
   )
 }
 
-function MessageBubbleInner({ message, prompt, detailedActivity, artifactCards, mediaAccountId, streaming, activityGroups, turnSegments, lastEventAt, onViewSubagent, onRegenerate, canRegenerate, onFork, onRevert, onThinkMore, onEditMessage, onContinue, onAskUserAnswer, showPendingQuestion = true, onOpenLightbox, onOpenAttachment, onRemoveAttachment, onReuseAttachment, onFeedback, feedback }: MessageBubbleProps) {
+function MessageBubbleInner({ message, prompt, detailedActivity, previewFile, artifactCards, mediaAccountId, streaming, activityGroups, turnSegments, lastEventAt, onViewSubagent, onRegenerate, canRegenerate, onFork, onRevert, onThinkMore, onEditMessage, onContinue, onAskUserAnswer, showPendingQuestion = true, onOpenLightbox, onOpenAttachment, onRemoveAttachment, onReuseAttachment, onFeedback, feedback }: MessageBubbleProps) {
   const { copied, copy, label } = useCopy(message.content)
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState('')
@@ -157,7 +160,7 @@ function MessageBubbleInner({ message, prompt, detailedActivity, artifactCards, 
     file.mime.startsWith('image/') && file.mediaId ? [file.mediaId] : [],
   ) ?? [], [message.attachments])
   const isUser = message.role === 'user'
-  const storedImages = useStoredImages(mediaAccountId, isUser ? uploadedIds : message.outputMediaIds, isUser ? message.images : message.outputImages)
+  const { ref: galleryRef, images: galleryImages, loading: loadingImages } = useStoredImages(mediaAccountId, isUser ? uploadedIds : message.outputMediaIds, isUser ? message.images : message.outputImages, message.conversationId == null ? undefined : String(message.conversationId))
   // Normalized send-time for the (optional) timestamp row.
   const sentAt = message.createdAt != null && message.createdAt > 0
     ? (message.createdAt > 1e12 ? message.createdAt / 1000 : message.createdAt)
@@ -167,16 +170,21 @@ function MessageBubbleInner({ message, prompt, detailedActivity, artifactCards, 
   // both roles. All read from the chat-appearance settings (lib/chatUi).
   const rowGap = ui.compactMode ? 'gap-2' : 'gap-3'
   const assistantAvatar = ui.showAvatar ? <AssistantAvatar /> : null
-  const site = prompt ? websiteRequest(prompt) : undefined
-  // Preserve the full workflow for code, searches and multi-agent tasks. The
-  // common reply and website paths use one summary with inspectable details.
-  const detailedWork = activityGroups?.some((group) => group.entries.some((entry) => !['context', 'request', 'saving', 'thinking', 'capability'].includes(entry.kind)))
-  const compactTurn = prompt !== undefined && !detailedActivity && (!!site || !!artifactCards || !detailedWork)
-  const progress = compactTurn ? (
-    <TurnProgress site={site} groups={activityGroups} streaming={!!streaming} startedAt={message.createdAt}
-      elapsedMs={message.trace?.elapsedMs} hasText={!!message.content.trim()} hasSite={!!artifactCards}
-      stage={message.thinkingTitle} lastEventAt={lastEventAt} onViewSubagent={onViewSubagent} />
-  ) : null
+  const local = prompt !== undefined
+  const tail = turnSegments?.at(-1)
+  // During a multi-pass turn, earlier prose belongs at its original position.
+  // Only the last text is rendered as the answer outside the collapsible history.
+  const answer = local && streaming && turnSegments?.some(step => step.kind !== 'text' && step.id !== 'context-prep')
+    ? tail?.kind === 'text' ? tail.text : ''
+    : message.content
+  const progress = (children?: React.ReactNode) => (
+    <TurnProgress groups={activityGroups} segments={turnSegments} streaming={!!streaming} startedAt={message.createdAt}
+      elapsedMs={message.trace?.elapsedMs} draft={message.toolDraft} rate={message.passRate} answer={answer}
+      interrupted={message.trace?.stopped || message.outputTruncated || message.failed || message.emptyResponse} detailed={detailedActivity}
+      stage={message.thinkingTitle} onViewSubagent={onViewSubagent} preview={previewFile} commentary={message.trace?.commentary}>
+      {children}
+    </TurnProgress>
+  )
   const textSize = ui.largerText ? 'text-base' : 'text-[0.95rem]'
   const userAlign = ui.alignUserRight ? 'ml-auto' : ''
   const respBorder = ui.messageSeparators ? 'border-b border-surface-2 pb-4' : ''
@@ -195,8 +203,8 @@ function MessageBubbleInner({ message, prompt, detailedActivity, artifactCards, 
       <div className={`group animate-fade-in flex ${rowGap} px-2`}>
         <div className={`flex min-w-0 max-w-[90%] flex-col items-end gap-1 sm:max-w-[85%] ${userAlign}`}>
           {imageCount > 0 && (
-            <div ref={storedImages.ref} className="flex min-h-8 max-w-full flex-wrap justify-end gap-1.5">
-              {storedImages.images.map((src, i) => src ? (
+            <div ref={galleryRef} className="flex min-h-8 max-w-full flex-wrap justify-end gap-1.5">
+              {galleryImages.map((src, i) => src ? (
                 <div key={`${i}`} className="group/attachment relative">
                   <button
                     type="button"
@@ -317,18 +325,19 @@ function MessageBubbleInner({ message, prompt, detailedActivity, artifactCards, 
   }
 
   // ----- Assistant placeholder / pending (no tokens yet) -----
-  if (message.pending && !(compactTurn && message.content)) {
+  if (message.pending && !local) {
     return (
       <div className={`animate-fade-in flex ${rowGap} px-2`} role="status" aria-live="polite" data-testid="assistant-loading">
         {assistantAvatar}
         <div className="min-w-0 max-w-full flex-1">
-          {compactTurn ? progress : turnSegments && turnSegments.length > 0 ? (
+          {turnSegments && turnSegments.length > 0 ? (
             <TurnTimeline segments={turnSegments} streaming={streaming} lastEventAt={lastEventAt} onViewSubagent={onViewSubagent} autoOpenThinking={ui.autoOpenThinking} />
           ) : activityGroups && activityGroups.length > 0 ? (
             <ActivityTimeline groups={activityGroups} streaming={streaming} lastEventAt={lastEventAt} onViewSubagent={onViewSubagent} autoOpenThinking={ui.autoOpenThinking} />
           ) : (
             <AssistantThinkingSkeleton />
           )}
+          {!local && streaming && message.toolDraft && <TurnProgress streaming draft={message.toolDraft} />}
           {artifactCards}
         </div>
       </div>
@@ -339,11 +348,14 @@ function MessageBubbleInner({ message, prompt, detailedActivity, artifactCards, 
   // A distinct, recoverable terminal: the model finished its turn without writing
   // any user-facing text, and no tool work was produced. Show a targeted message
   // rather than a blank success bubble. (Hard generation errors use `failed`.)
-  if (message.failed || message.emptyResponse) {
+  // A file or image is a real result, even when no prose followed it.
+  const hasImages = !!message.outputMediaIds?.length || galleryImages.length > 0
+  if (!hasImages && (message.failed || message.emptyResponse)) {
     return (
       <div className={`animate-fade-in flex ${rowGap} px-2`}>
         {assistantAvatar}
         <div className="min-w-0 w-full max-w-3xl space-y-3">
+          {local && progress()}
           {message.content && <div className={`md text-ink-700 [overflow-wrap:anywhere] ${textSize}`}><Markdown content={message.content} /></div>}
           {artifactCards}
           <RecoveryNotice message={message.errorMessage || (message.emptyResponse ? 'The assistant finished without generating a response. Please try again.' : undefined)} code={message.errorCode} guest={message.isGuest} onRetry={canRegenerate && onRegenerate ? onRegenerate : undefined}>
@@ -356,39 +368,46 @@ function MessageBubbleInner({ message, prompt, detailedActivity, artifactCards, 
   }
 
   // ----- Completed: normal, empty, or interrupted -----
-  const isEmpty = !message.content.trim()
+  const isEmpty = !/\S/.test(message.content)
 
   return (
-    <div className={`group flex items-start ${rowGap} px-2`}>
+    <div className={`group flex items-start ${rowGap} px-2`} data-testid={message.pending ? 'assistant-loading' : undefined}>
       {assistantAvatar}
       <div className="min-w-0 max-w-full flex-1">
-        {compactTurn ? progress : turnSegments && turnSegments.length > 0 ? (
+        {!local && (turnSegments && turnSegments.length > 0 ? (
           <TurnTimeline segments={turnSegments} streaming={streaming} lastEventAt={lastEventAt} onViewSubagent={onViewSubagent} autoOpenThinking={ui.autoOpenThinking} />
         ) : activityGroups && activityGroups.length > 0 ? (
           <ActivityTimeline groups={activityGroups} streaming={streaming} lastEventAt={lastEventAt} onViewSubagent={onViewSubagent} autoOpenThinking={ui.autoOpenThinking} />
-        ) : null}
-        {artifactCards}
+        ) : null)}
+        {!local && streaming && message.toolDraft && <TurnProgress streaming draft={message.toolDraft} />}
         {/* Legacy (server-backed) path has no activity trace: show the same
             streamlined "Thinking" line the local path renders, never the raw
             chain-of-thought text. */}
-        {!compactTurn && (!activityGroups || activityGroups.length === 0) && message.thinkingActive && (
+        {!local && (!activityGroups || activityGroups.length === 0) && message.thinkingActive && (
           <div className="mb-2 flex items-center gap-2 text-[12px] font-medium" data-testid="thinking-line">
             <span className="thinking-shimmer-text">Thinking</span>
           </div>
         )}
-        {message.imaging && (message.outputImages ?? []).length === 0 && (
+        {!local && message.imaging && (message.outputImages ?? []).length === 0 && (
           <ImageGeneratingSkeleton />
         )}
-        {((message.outputMediaIds?.length ?? 0) > 0 || storedImages.images.length > 0) && (
-          <div ref={storedImages.ref} className="mb-2 flex min-h-12 flex-wrap gap-2">
-            {storedImages.loading && <span className="text-xs text-ink-400">Loading images…</span>}
-            {storedImages.images.map((src, i) => {
+        {local && progress(<>
+          {artifactCards}
+          {answer && <div className={`md chat-prose text-ink-800 [overflow-wrap:anywhere] ${ui.largerText ? 'chat-prose-large' : ''} ${respBorder}`}>
+            {ui.collapseLongResponses && !streaming && answer.length > 8000 ? <CollapsibleText text={answer} /> : <Markdown streaming={streaming} content={streaming ? streamingMarkdown(answer) : answer} />}
+          </div>}
+        </>)}
+        {!local && artifactCards}
+        {hasImages && (
+          <div ref={galleryRef} className="mb-2 flex min-h-12 flex-wrap gap-2">
+            {loadingImages && <span className="text-xs text-ink-400">Loading images…</span>}
+            {galleryImages.map((src, i) => {
               if (!src) return null
               const label = message.imageLabels?.[i]
               return (
                 <figure key={`${i}`} className="relative group">
                   <button
-                    onClick={() => onOpenLightbox?.(i)}
+                    onClick={() => onOpenLightbox?.(i, galleryImages)}
                     title="Open viewer"
                     className="block rounded-xl border border-surface-3 shadow-sm focus:outline-none focus:ring-2 focus:ring-brand-400"
                   >
@@ -431,13 +450,8 @@ function MessageBubbleInner({ message, prompt, detailedActivity, artifactCards, 
             })}
           </div>
         )}
-        {!compactTurn && turnSegments && turnSegments.length > 0 ? null : isEmpty ? (
-          // Completed but empty: keep the narrative empty once done; never surface
-          // "No response was generated" —
-          // that only belongs to the real-error (failed) branch above.
-          <div className="text-sm text-ink-400 [overflow-wrap:anywhere]">
-            {!compactTurn && message.thinkingActive === true && ui.showTypingIndicator ? <span className="text-ink-400">Working…</span> : null}
-          </div>
+        {local || (turnSegments && turnSegments.length > 0) || isEmpty ? (
+          null
         ) : (
           // Render live Markdown while streaming too (bold, code, lists, math),
           // so the stream looks styled as it arrives. rehype-katex/remark are
@@ -446,10 +460,11 @@ function MessageBubbleInner({ message, prompt, detailedActivity, artifactCards, 
             {ui.collapseLongResponses && !streaming && message.content.length > 8000 ? (
               <CollapsibleText text={message.content} />
             ) : (
-              <Markdown content={streaming ? streamingMarkdown(message.content) : message.content} />
+              <Markdown streaming={streaming} content={streaming ? streamingMarkdown(message.content) : message.content} />
             )}
           </div>
         )}
+        {message.failed && hasImages && <RecoveryNotice message={message.errorMessage} code={message.errorCode} guest={message.isGuest} onRetry={canRegenerate ? onRegenerate : undefined} />}
         {message.outputTruncated && !streaming && (
           <div
             className="mt-2.5 flex flex-wrap items-center gap-2.5 rounded-xl border border-amber-500/25 bg-amber-500/[0.06] px-3 py-2 text-[12px] text-amber-700 dark:text-amber-300"
@@ -574,12 +589,12 @@ function MessageBubbleInner({ message, prompt, detailedActivity, artifactCards, 
               </button>
             </>
           )}
-          {onFork && !streaming && !isEmpty && (
+          {onFork && !streaming && (!isEmpty || hasImages || artifactCards) && (
             <button type="button" onClick={onFork} className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[11px] font-medium text-ink-400 transition-colors hover:bg-surface-2 hover:text-ink-700" title="Fork conversation from this response" data-testid="message-fork">
               <GitBranch size={12} /> Fork
             </button>
           )}
-          {onRevert && !streaming && !isEmpty && (
+          {onRevert && !streaming && (!isEmpty || hasImages || artifactCards) && (
             <button type="button" onClick={onRevert} className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[11px] font-medium text-ink-400 transition-colors hover:bg-surface-2 hover:text-ink-700" title="Revert chat to before this response" data-testid="message-revert">
               <RotateCcw size={12} /> Revert
             </button>

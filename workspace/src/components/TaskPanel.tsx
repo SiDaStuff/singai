@@ -25,7 +25,7 @@ import {
   ChevronRight,
   CheckCircle2,
   Circle,
-  Loader2,
+  Play,
   PauseCircle,
   AlertTriangle,
   Ban,
@@ -64,7 +64,7 @@ const PLAN_META: Record<TaskPlanRecord['status'], string> = {
 function StatusIcon({ status }: { status: TaskRecord['status'] }) {
   switch (status) {
     case 'completed': return <CheckCircle2 size={14} className="text-emerald-500" />
-    case 'in_progress': return <Loader2 size={14} className="animate-spin text-brand-500" />
+    case 'in_progress': return <Play size={14} className="text-ink-500" />
     case 'waiting_user': return <PauseCircle size={14} className="text-amber-500" />
     case 'failed':
     case 'blocked': return <AlertTriangle size={14} className="text-red-500" />
@@ -108,7 +108,7 @@ const TaskRow = memo(function TaskRow({
       <div className="flex items-center gap-2">
         <StatusIcon status={status} />
         <span className={`flex-1 truncate text-[12px] ${status === 'completed' ? 'text-ink-400 line-through' : 'text-ink-800'}`}>
-          {title}
+          <span className={status === 'in_progress' ? 'thinking-shimmer-text' : ''}>{title}</span>
         </span>
         <span className="inline-flex items-center gap-1 rounded-full px-1.5 py-px text-[9px] font-medium">
           <span className={`h-1.5 w-1.5 rounded-full ${meta.dot}`} />

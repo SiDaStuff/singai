@@ -90,7 +90,8 @@ The API listens on `http://127.0.0.1:8080`. Configuration is via environment var
 | `SING_TRIAL_TOTAL_LIMIT` | `10` | Trial request allowance per new account |
 | `SING_TRIAL_DAILY_LIMIT` | `5` | Daily allowance |
 | `SING_TRIAL_MAX_OUTPUT_TOKENS` | `1024` | |
-| `SING_TRIAL_MAX_CONCURRENT` | `1` | |
+| `SING_TRIAL_MAX_CONCURRENT` | `3` | Simultaneous replies per registered account. Guest accounts keep one slot. |
+| `SING_TRUSTED_PROXY_IPS` | empty | Comma-separated socket peer IPs permitted to supply `X-Real-IP` for authentication throttles. Only list proxies that overwrite this header and restrict direct access. The bundled systemd unit sets `127.0.0.1` for the bundled nginx config. Without this setting, all clients behind one reverse proxy share its throttle. |
 | `SING_ALLOWED_ORIGINS` | `http://localhost:5173,...` | Credentialed CORS allow-list |
 | `SING_CREDENTIAL_MASTER_KEY` | — | 64 hex chars; encrypts provider credentials when live providers are used |
 | `SING_SMTP_*` | — | Production email delivery |

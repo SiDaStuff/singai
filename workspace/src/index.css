@@ -325,7 +325,6 @@ body {
 
 /* "Reduce motion" app setting: calm the pulsing/shimmer indicators. */
 .md-reduce-motion .thinking-shimmer-text,
-.md-reduce-motion .activity-ring-spin,
 .md-reduce-motion .animate-fade-in,
 .md-reduce-motion .animate-pulse {
   animation: none !important;
@@ -415,8 +414,7 @@ body {
   .animate-fade-in,
   .message-fade,
   .skeleton-shimmer,
-  .thinking-shimmer-text,
-  .activity-ring-spin {
+  .thinking-shimmer-text {
     animation: none !important;
   }
   .streaming-cursor::after {
@@ -482,16 +480,6 @@ body {
   background-clip: text;
   color: transparent;
   animation: skeleton-sweep 2.1s ease-in-out infinite;
-}
-
-/* Understated monochrome arc indicator for active activity rows. */
-.activity-ring-spin {
-  animation: activity-ring-rotate 1.05s linear infinite;
-}
-@keyframes activity-ring-rotate {
-  to {
-    transform: rotate(360deg);
-  }
 }
 
 /* Compact, calm markdown styling inside collapsible thinking blocks. */
@@ -629,6 +617,14 @@ body {
 
 /* Keeping the frame mounted lets the user compare an edit with the chat or
    expand it without losing their place in the generated page. */
+.workspace-drawer { width: clamp(20rem, 30vw, 32rem); }
+@media (max-width: 1080px) {
+  .workspace-drawer { position: fixed; inset: 0 0 0 auto; width: min(100%, 26rem); z-index: 45; box-shadow: -8px 0 32px #00000012; padding-block: var(--safe-top, 0) var(--safe-bottom, 0); }
+}
+@media (min-width: 860px) {
+  .chat-layout:has(> .artifact-dock) .chat-main { padding-inline-end: clamp(.75rem, 1.6vw, 1.75rem); }
+  .artifact-dock { padding-inline-start: .75rem; }
+}
 .artifact-dock {
   flex: 0 0 clamp(48%, 55vw, calc(100% - 24rem));
   border-inline-start: 1px solid var(--color-surface-3);
@@ -671,13 +667,62 @@ body {
   .group:not(:hover):not(:focus-within) > div > .message-actions { opacity: .45; }
   .group:not(:hover):not(:focus-within) > div > .message-actions button { border-color: transparent; }
 }
-.turn-status { display: flex; align-items: center; gap: .5rem; max-width: 100%; color: var(--color-ink-500); font: 500 .85rem/1.6 var(--font-sans); text-align: start; padding-block: .125rem; }
-.turn-dot { width: .5rem; height: .5rem; border-radius: 50%; flex-shrink: 0; margin: 0 .25rem; background: currentColor; }
-@keyframes chat-breathe { 0%,100% { opacity: .45; transform: scale(.85); } 50% { opacity: 1; transform: scale(1); } }
+/* Timeline rows share one narrow icon rail. A prose block breaks the rail. */
+.turn-progress { min-width: 0; overflow-wrap: anywhere; }
+.turn-status, .activity-stream { font-size: .828125rem; line-height: 1.6; color: var(--color-ink-500); }
+.turn-status, .activity-heading, .activity-action { display: flex; align-items: center; gap: .5rem; min-width: 0; text-align: start; }
+.turn-status { padding-block: .18rem; min-height: 1.65rem; }
+.activity-stream:not(:empty), .activity-disclosure { margin-bottom: .7rem; }
+.activity-stream > .chat-prose { margin-block: .8rem; }
+.activity-stream > .chat-prose:first-child { margin-top: 0; }
+.activity-step { position: relative; min-width: 0; padding-block: .22rem; }
+.activity-heading { min-height: 1.5rem; }
+.activity-action { padding-block: .1rem; align-items: baseline; overflow-wrap: anywhere; border-radius: .25rem; }
+.activity-action > svg { align-self: flex-start; margin-top: .23rem; flex: none; color: var(--color-ink-500); }
+.activity-action:disabled { cursor: default; }
+.activity-action:enabled:hover, .activity-disclosure:hover, .activity-link:hover { color: var(--color-ink-900); }
+.activity-link { padding: .25rem; flex: none; }
+.activity-disclosure { font-weight: 500; }
+.activity-chevron { flex: none; transition: transform 150ms ease; }
+.activity-chevron.open { transform: rotate(90deg); }
+.activity-fold { min-width: 0; display: flow-root; overflow-clip-margin: 3px; }
+.activity-step[data-status="failed"], .activity-step[data-status="failed"] .activity-action > svg { color: #b42318; }
+.dark .activity-step[data-status="failed"], .dark .activity-step[data-status="failed"] .activity-action > svg { color: #fda29b; }
+.activity-detail, .activity-summary, .activity-result { margin-inline-start: 1.375rem; overflow-wrap: anywhere; }
+.activity-detail, .activity-model, .activity-time { font-size: .75rem; color: var(--color-ink-500); }
+.activity-time { flex: none; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.activity-time::before { content: '·'; padding-inline-end: .5rem; }
+.activity-detail { margin-block: .1rem .25rem; }
+.activity-summary { padding: .2rem .7rem .3rem; border-inline-start: 1px solid var(--color-surface-3); font-size: .8125rem; line-height: 1.6; }
+.activity-result { margin-block: .45rem; background: var(--color-surface-1); border: 1px solid var(--color-surface-3); border-radius: .65rem; padding: .75rem; }
+.activity-arg { border-radius: .3rem; padding: .05rem .28rem; background: var(--color-surface-2); color: var(--color-ink-700); font: .94em/1.45 var(--font-mono); box-decoration-break: clone; }
+.activity-action:enabled:hover .activity-arg { background: var(--color-surface-3); }
+.activity-group { padding-block: .3rem; }
+.activity-nested { margin-inline-start: .42rem; padding-inline-start: .8rem; border-inline-start: 1px solid var(--color-surface-3); }
+.activity-step:not(:last-child)::after, .activity-list:has(+ .activity-list) .activity-run:not(.activity-grouped) .activity-step:last-child::after {
+  content: ''; position: absolute; inset-inline-start: 6.5px; width: 1px; top: 1.64rem; bottom: -.12rem; background: var(--color-surface-3); pointer-events: none;
+}
+.activity-footer { font-weight: 500; }
+.turn-progress > .chat-prose + .activity-footer { margin-top: .65rem; }
+.activity-footer > :first-child { overflow-wrap: anywhere; min-width: 0; }
+.activity-brand { display: inline-flex; }
+@keyframes activity-arrival { from { opacity: .5; transform: translateY(2px); } to { opacity: 1; transform: none; } }
+@keyframes activity-glint { 0%,100% { opacity: .54; } 50% { opacity: 1; } }
+@media (prefers-reduced-motion: no-preference) {
+  .activity-step, .activity-group, .activity-disclosure { animation: activity-arrival 160ms ease-out; }
+  .activity-brand { animation: activity-glint 1.9s ease-in-out infinite; }
+}
+@media (prefers-reduced-motion: reduce) { .activity-chevron { transition: none; } }
+@media (forced-colors: active) { .thinking-shimmer-text { background: none; color: CanvasText; } }
+@container chat (max-width: 29rem) {
+  .activity-heading, .activity-action, .activity-footer { gap: .36rem; }
+  .activity-heading:has(.activity-model) { flex-wrap: wrap; }
+  .activity-time::before { padding-inline-end: .36rem; }
+  .activity-footer { flex-wrap: wrap; }
+}
 @keyframes welcome-float { 0%,100% { transform: translate(0,0); } 50% { transform: translate(-2px,-4px); } }
 @media (prefers-reduced-motion: no-preference) {
   .welcome-fleck { animation-name: welcome-float; animation-timing-function: ease-in-out; animation-duration: 5s; animation-iteration-count: infinite; }
-  .turn-dot { animation: chat-breathe 1.8s ease-in-out infinite; }
 }
 @container chat (max-width: 33rem) {
   .composer-accuracy { flex-basis: 100%; order: 5; }
@@ -702,3 +747,8 @@ body {
   .chat-greeting { flex-direction: column; gap: .9rem; }
   .chat-greeting h1 { font-size: clamp(1.5rem, 7.25cqw, 1.9rem); }
 }
+
+/* Defer layout and paint outside the visible part of large answers. */
+.md-section { content-visibility: auto; contain-intrinsic-block-size: auto 24rem; }
+.md-section + .md-section { margin-top: 0.85em; }
+@media print { .md-section { content-visibility: visible; } }

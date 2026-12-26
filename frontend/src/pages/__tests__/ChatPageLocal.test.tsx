@@ -9,7 +9,8 @@ import userEvent from '@testing-library/user-event'
 import { ThemeProvider } from '../../lib/theme'
 import { ToastProvider } from '../../lib/toast'
 import { ConfirmProvider } from '../../lib/confirm'
-import { metaApi } from '../../lib/api'
+import { getDocument } from '../../lib/storage/documents'
+import { metaApi, type LocalToolRequest } from '../../lib/api'
 import { ChatPageLocal } from '../ChatPageLocal'
 import { closeDB, openDB, DB_NAME } from '../../lib/storage/database'
 import * as msgs from '../../lib/storage/messages'
@@ -25,6 +26,7 @@ vi.mock('../../lib/auth', () => ({
 type StreamHandlers = {
   onEvent: (u: Record<string, unknown>) => void
   onError: (e: Error) => void
+  toolHandler?: (req: LocalToolRequest) => Promise<unknown>
   cancel: () => void
 }
 let latest: StreamHandlers | null = null
@@ -38,10 +40,10 @@ vi.mock('../../lib/api', async (importOriginal) => {
       models: vi.fn().mockResolvedValue([{ id: 1, display_name: 'auto', full_id: 'auto', input_modalities: ['text'] }]),
       limits: vi.fn().mockResolvedValue({ unlimited: true, max_concurrent_generations: 1 }),
     },
-    inferChat: vi.fn((convId: string, model: string, content: string, context: { role: string; content: string }[], onEvent: StreamHandlers['onEvent'], onError: StreamHandlers['onError']): (() => void) => {
+    inferChat: vi.fn((convId: string, model: string, content: string, context: { role: string; content: string }[], onEvent: StreamHandlers['onEvent'], onError: StreamHandlers['onError'], opts: Pick<StreamHandlers, 'toolHandler'>): (() => void) => {
       inferCalls.push({ convId, model, content, context })
-      latest = { onEvent, onError, cancel: () => onError(new Error('aborted')) }
-      return () => latest?.cancel()
+      latest = { onEvent, onError, toolHandler: opts?.toolHandler, cancel: () => onError(new Error('aborted')) }
+      return latest.cancel
     }),
   }
 })
@@ -68,6 +70,13 @@ beforeEach(async () => {
   await openDB()
   localStorage.clear()
 })
+
+async function showProgress(user: ReturnType<typeof userEvent.setup>) {
+  const toggle = await screen.findByTestId('turn-summary')
+  expect(toggle).toHaveAttribute('aria-expanded', 'false')
+  await user.click(toggle)
+  expect(toggle).toHaveAttribute('aria-expanded', 'true')
+}
 
 function renderPage() {
   return render(
@@ -130,7 +139,7 @@ describe('ChatPageLocal — local-first lifecycle', () => {
     renderPage()
     await user.type(screen.getByLabelText('Message Sing AI'), 'Own thread{Enter}')
     await waitFor(() => expect(inferCalls).toHaveLength(1))
-    await user.type(screen.getByLabelText('Message Sing AI'), 'Next turn{Enter}')
+    await user.type(screen.getByLabelText('Message Sing AI'), 'Next turn')
     await user.click(screen.getByRole('button', { name: 'New chat' }))
     expect(screen.getByLabelText('Message Sing AI')).toHaveValue('')
     await user.upload(document.querySelector<HTMLInputElement>('input[type="file"]')!, new File(['hello'], 'isolated.txt', { type: 'text/plain' }))
@@ -689,13 +698,34 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
       latest!.onEvent({ type: 'tool', tool: { id: 'w1', name: 'web_search', status: 'success' } })
     })
     act(() => latest!.onEvent({ type: 'done', status: 'success', content: 'Here is the answer.' }))
-    // After completion the narrative stays visible (streamlined: no stage boxes,
-    // no 'N steps done' summary line); the named tool remains readable.
+    // The final disclosure restores the named operation, with one copy of the answer.
+    await showProgress(user)
     expect(await screen.findByText('Searching the web')).toBeInTheDocument()
     expect(screen.queryByText(/steps? . done/)).not.toBeInTheDocument()
     expect(screen.getByText('Here is the answer.')).toBeInTheDocument()
   })
 
+
+  it('restores the usage ring for a running chat after a parallel reply', async () => {
+    const user = userEvent.setup()
+    vi.mocked(metaApi.models).mockResolvedValueOnce([{ id: 1, display_name: 'Auto', full_id: 'auto', context_window: 16000, input_modalities: ['text'] }] as Awaited<ReturnType<typeof metaApi.models>>)
+    renderPage()
+    await user.type(screen.getByLabelText('Message Sing AI'), 'First prompt{Enter}')
+    await waitFor(() => expect(inferCalls).toHaveLength(1))
+    const first = latest!
+    const usage = () => screen.getByRole('button', { name: /Context usage/ }).getAttribute('aria-label')
+    const before = usage()
+    expect(before).toContain('%')
+    await user.click(screen.getByRole('button', { name: /New chat/i }))
+    await user.type(screen.getByLabelText('Message Sing AI'), 'Second prompt{Enter}')
+    await waitFor(() => expect(inferCalls).toHaveLength(2))
+    act(() => latest!.onEvent({ type: 'done', status: 'success', content: 'Done.', input_tokens: 8000, input_usage_source: 'provider' }))
+    await screen.findByRole('button', { name: /Context usage.*50%/ })
+    await user.click(screen.getByRole('button', { name: 'First prompt' }))
+    await screen.findByTitle('Stop generating')
+    expect(usage()).toBe(before)
+    act(() => first.onEvent({ type: 'done', status: 'success', content: 'One.' }))
+  })
 
   it('uses the composer ring to compact a finished turn and refresh the reported usage', async () => {
     const user = userEvent.setup()
@@ -723,7 +753,7 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
     await waitFor(() => expect(latest).not.toBeNull())
     const call = { id: 'cmd-1', name: 'run_command', args: { command: 'python -' } }
     act(() => latest!.onEvent({ type: 'tool', tool: { ...call, status: 'start' } }))
-    expect(screen.getByText('Running: python -')).toBeVisible()
+    expect(screen.getByText('python -', { selector: 'code' })).toBeVisible()
     const result = JSON.stringify({ change_tracking: 'outside review', ok: false, exit_code: 1, stderr: 'File "<stdin>", line 1\nSyntaxError: unterminated string literal' })
     act(() => latest!.onEvent({ type: 'tool', tool: { ...call, status: 'error', result, display_result: result } }))
     expect(screen.getByText('SyntaxError: unterminated string literal')).toBeVisible()
@@ -745,7 +775,7 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
       id: 'read-1', name: 'read_project_file_page', status: 'start',
       args: { path: 'src/page.ts', start_line: 240, end_line: 300 },
     } }))
-    expect(screen.getByText('Reading src/page.ts')).toBeInTheDocument()
+    expect(screen.getByText('src/page.ts', { selector: 'code' })).toBeInTheDocument()
     act(() => latest!.onEvent({ type: 'tool', tool: {
       id: 'read-1', name: 'read_project_file_page', status: 'success',
       args: { path: 'src/page.ts', start_line: 240, end_line: 300 },
@@ -769,9 +799,11 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
     await waitFor(() => expect(latest).not.toBeNull())
 
     act(() => latest!.onEvent({ type: 'thinking', text: '**Preparing frontend review**' }))
+    expect(screen.getByTestId('thinking-text')).toHaveTextContent('Preparing frontend review')
+    await user.click(screen.getByRole('button', { name: 'Thinking', expanded: true }))
     expect(screen.getByTestId('thinking-topic')).toHaveTextContent('Preparing frontend review')
     act(() => latest!.onEvent({ type: 'thinking', text: '\n\n**Capturing command output**' }))
-    expect(screen.getByTestId('thinking-topic')).toHaveTextContent('Capturing command output')
+    await waitFor(() => expect(screen.getByTestId('thinking-topic')).toHaveTextContent('Capturing command output'))
     expect(screen.getByTestId('thinking-topic')).not.toHaveTextContent('Preparing frontend review')
     act(() => latest!.onEvent({ type: 'done', status: 'success', content: 'Done.' }))
   })
@@ -801,6 +833,7 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
     // The review stages surface in the streamlined timeline (one entry - never
     // one per pass) and stay readable after completion.
     act(() => latest!.onEvent({ type: 'done', status: 'success', content: 'The verified answer.' }))
+    await showProgress(user)
     expect((await screen.findAllByText('Reviewing the answer')).length).toBeGreaterThan(0)
     expect(screen.queryByText(/steps? . done/)).not.toBeInTheDocument()
   })
@@ -1140,6 +1173,41 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
     expect(forkMessages.map((message) => message.content)).toEqual(['Question to branch', 'Branch answer'])
   })
 
+  it.each([['success', 'Both versions.'], ['success', ''], ['empty', '']] as const)('keeps images and edit ancestry when forking an immediate %s completion with caption %j', async (status, content) => {
+    const user = userEvent.setup()
+    renderPage()
+    // jsdom has no object URL implementation. Exercise the lazy gallery
+    // with a browser-like URL registry, including cleanup after switching.
+    const revoke = vi.fn()
+    const OriginalURL = globalThis.URL
+    vi.stubGlobal('URL', class extends OriginalURL {
+      static createObjectURL = vi.fn(() => `blob:local/${crypto.randomUUID()}`)
+      static revokeObjectURL = revoke
+    })
+    try {
+      await user.type(screen.getByLabelText('Message Sing AI'), 'Paint a sky{Enter}')
+      await waitFor(() => expect(inferCalls).toHaveLength(1))
+      act(() => {
+        latest!.onEvent({ type: 'image', image: 'data:image/png;base64,AQID' })
+        latest!.onEvent({ type: 'image', image: 'data:image/png;base64,BAUG' })
+        latest!.onEvent({ type: 'done', status, content })
+      })
+      await user.click(screen.getByTestId('message-fork'))
+      await screen.findByText('Fork created')
+      const fork = (await conv.listConversations('7')).find(c => c.title.startsWith('Fork:'))!
+      const rows = await msgs.listMessages('7', fork.id)
+      const ids = rows[1].outputMediaIds!
+      expect(ids).toHaveLength(2)
+      const copies = await att.listConversationAttachments('7', fork.id)
+      expect(copies).toHaveLength(2)
+      expect(copies.every(m => m.messageId === rows[1].id && m.size === 3)).toBe(true)
+      expect(copies.find(m => m.id === ids[1])?.parentMediaId).toBe(ids[0])
+      await waitFor(() => expect(document.querySelectorAll('img[src^="blob:"]')).toHaveLength(2))
+      await user.click(screen.getByRole('button', { name: 'New chat' }))
+      expect(revoke).toHaveBeenCalledTimes(2)
+    } finally { vi.unstubAllGlobals() }
+  })
+
   it('switching chats while a turn streams leaves the other chat input usable', async () => {
     const user = userEvent.setup()
     renderPage()
@@ -1153,15 +1221,97 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
     // Start a new chat while the first is still generating.
     await user.click(screen.getByRole('button', { name: /New chat/i }))
 
-    // The new chat's composer must be usable (not stuck in the generating state)
-    // even though the original conversation is still streaming in the background.
-    // Typing is enabled; Send is disabled with an explanation because only one
-    // turn may run at a time.
-    await waitFor(() =>
-      expect(screen.getByTitle(/Another chat is still generating/i)).toBeInTheDocument(),
-    )
+    const first = latest!
     expect(screen.queryByTitle(/Stop generating/i)).toBeNull()
-    expect(screen.getByLabelText('Message Sing AI')).not.toBeDisabled()
+    await user.type(screen.getByLabelText('Message Sing AI'), 'Another question{Enter}')
+    await waitFor(() => expect(inferCalls).toHaveLength(2))
+    const second = latest!
+    expect(inferCalls[0].convId).not.toBe(inferCalls[1].convId)
+    expect(inferCalls[1].context).not.toContainEqual(expect.objectContaining({ content: 'Streaming question' }))
+    expect(screen.getAllByLabelText('Generating')).toHaveLength(2)
+    const post = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 204 }))
+    try {
+      await first.toolHandler!({ request_id: 'f1', tool_id: 'create_document', args: { name: 'background.md', kind: 'markdown', content: 'Original project' } })
+      expect((await getDocument('7', 'background.md', inferCalls[0].convId))?.content).toBe('Original project')
+      expect(await getDocument('7', 'background.md', inferCalls[1].convId)).toBeUndefined()
+    } finally { post.mockRestore() }
+    act(() => {
+      first.onEvent({ type: 'tool', tool: { name: 'create_document', status: 'success' } })
+      first.onEvent({ type: 'delta', text: 'First answer' })
+      second.onEvent({ type: 'delta', text: 'Other answer' })
+    })
+    await screen.findByText('Other answer')
+    expect(screen.queryByText('First answer')).toBeNull()
+    expect(screen.queryByTestId('artifact-card')).toBeNull()
+    await user.click(screen.getByRole('button', { name: 'Streaming question' }))
+    await screen.findByText('First answer')
+    expect(screen.queryByText('Other answer')).toBeNull()
+    act(() => second.onEvent({ type: 'done', status: 'success', content: 'Other answer' }))
+    await screen.findByLabelText('Unread reply')
+    expect(screen.getByTitle('Stop generating')).toBeInTheDocument()
+    await user.click(screen.getByTitle('Stop generating'))
+    act(() => first.onEvent({ type: 'done', status: 'success', content: 'Late' }))
+    await waitFor(async () => {
+      expect((await msgs.listMessages('7', inferCalls[0].convId)).map(m => m.content)).toEqual(['Streaming question', 'First answer'])
+      expect((await msgs.listMessages('7', inferCalls[1].convId)).map(m => m.content)).toEqual(['Another question', 'Other answer'])
+    })
+  })
+
+  it('queues several turns, removes an item and waits for the prior final write', async () => {
+    const user = userEvent.setup()
+    renderPage()
+    const input = screen.getByLabelText('Message Sing AI')
+    await user.type(input, 'First{Enter}')
+    await waitFor(() => expect(inferCalls).toHaveLength(1))
+    await user.type(input, 'Second{Enter}Discard{Enter}Third')
+    await user.click(screen.getByRole('button', { name: 'Queue message' }))
+    expect(screen.getByLabelText('Queued messages')).toHaveTextContent('3 queued')
+    await user.click(screen.getByLabelText('Remove queued message 2'))
+    expect(inferCalls).toHaveLength(1)
+    act(() => latest!.onEvent({ type: 'done', status: 'success', content: 'A1' }))
+    await waitFor(() => expect(inferCalls).toHaveLength(2))
+    expect(inferCalls[1].context).toContainEqual(expect.objectContaining({ role: 'assistant', content: 'A1' }))
+    act(() => latest!.onEvent({ type: 'done', status: 'success', content: 'A2' }))
+    await waitFor(() => expect(inferCalls.map(c => c.content)).toEqual(['First', 'Second', 'Third']))
+    expect(screen.queryByLabelText('Queued messages')).toBeNull()
+    act(() => latest!.onEvent({ type: 'done', status: 'success', content: 'A3' }))
+    await waitFor(async () => expect((await msgs.listMessages('7', inferCalls[0].convId)).map(m => m.content)).toEqual(['First', 'A1', 'Second', 'A2', 'Third', 'A3']))
+  })
+
+  it('steers a live turn first, saves unpainted text and pauses the rest after an error', async () => {
+    const user = userEvent.setup()
+    renderPage()
+    const input = screen.getByLabelText('Message Sing AI')
+    await user.type(input, 'Begin{Enter}')
+    await waitFor(() => expect(inferCalls).toHaveLength(1))
+    const first = latest!
+    await user.type(input, 'Later{Enter}Change direction')
+    act(() => first.onEvent({ type: 'delta', text: 'Partial response' }))
+    await user.click(screen.getByRole('button', { name: 'Steer' }))
+    await waitFor(() => expect(inferCalls.map(c => c.content)).toEqual(['Begin', 'Change direction']))
+    expect(inferCalls[1].context).toContainEqual(expect.objectContaining({ role: 'assistant', content: 'Partial response' }))
+    expect(screen.getByText('Partial response')).toBeInTheDocument()
+    act(() => { first.onError(new Error('old')); latest!.onError(new Error('interrupted')) })
+    await user.click(await screen.findByRole('button', { name: 'Resume queue' }))
+    await waitFor(() => expect(inferCalls[2]?.content).toEqual('Later'))
+    act(() => latest!.onEvent({ type: 'done', status: 'success', content: 'Final response' }))
+    await screen.findByText('Final response')
+  })
+
+  it('shows real 8 to 9 line progress, with no website filler or stale draft on completion', async () => {
+    renderPage()
+    await userEvent.type(screen.getByLabelText('Message Sing AI'), 'Make a website{Enter}')
+    await waitFor(() => expect(inferCalls).toHaveLength(1))
+    expect(screen.getByTestId('turn-progress')).toHaveTextContent('Thinking')
+    expect(document.body.textContent).not.toMatch(/waiting for a response|draft your site|writing the website/i)
+    const progress = (lines: number) => latest!.onEvent({ type: 'tool_progress', progress: { name: 'edit_document', file: 'index.html', lines } })
+    act(() => progress(8))
+    expect(screen.getByTestId('tool-progress')).toHaveTextContent(/index.html.*8 lines/)
+    act(() => progress(9))
+    await waitFor(() => expect(screen.getByTestId('tool-progress')).toHaveTextContent('9 lines'))
+    act(() => { progress(10); latest!.onEvent({ type: 'done', status: 'success', content: 'Edit complete' }) })
+    await screen.findByText('Edit complete')
+    expect(screen.queryByTestId('tool-progress')).toBeNull()
   })
 })
 
@@ -1346,7 +1496,12 @@ describe('ChatPageLocal — persistent document workspace (open/edit/delete)', (
     })
     expect((res as { ok: boolean }).ok).toBe(true)
     // The streaming tool event drives the page's refreshDocs(convId).
-    latest!.onEvent({ type: 'tool', tool: { name: 'create_document', status: 'success' } })
+    act(() => latest!.onEvent({ type: 'tool', tool: { name: 'create_document', status: 'success' } }))
+    await screen.findByTestId('artifact-preview')
+    expect(screen.getByTestId('artifact-card')).toBeInTheDocument()
+    expect(screen.queryByTestId('workspace-panel')).not.toBeInTheDocument()
+    await user.click(screen.getByTestId('preview-close'))
+    await user.click(screen.getByRole('button', { name: 'Workspace' }))
     await waitFor(() => expect(screen.getByTestId('documents-panel')).toBeInTheDocument())
     return convId
   }
@@ -1357,10 +1512,11 @@ describe('ChatPageLocal — persistent document workspace (open/edit/delete)', (
 
     const panel = screen.getByTestId('documents-panel')
     const composer = screen.getByLabelText('Message Sing AI')
-    expect(panel.compareDocumentPosition(composer) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(composer.closest('main')).not.toContainElement(panel)
+    expect(screen.getByTestId('workspace-panel')).toContainElement(panel)
 
     // The workspace row names the file; Preview/Edit/Delete are available.
-    expect(screen.getByText('report.html')).toBeInTheDocument()
+    expect(within(panel).getByText('report.html')).toBeInTheDocument()
     const preview = screen.getByTestId('preview-report.html')
     await user.click(preview)
 
@@ -1423,6 +1579,7 @@ describe('ChatPageLocal — persistent document workspace (open/edit/delete)', (
 
     // New chat → welcome empty state; the previous chat's documents (panel AND
     // preview popup) must hide immediately.
+    await user.click(screen.getByLabelText('Open sidebar'))
     await user.click(screen.getByRole('button', { name: 'New chat' }))
     await waitFor(() => expect(screen.queryByTestId('documents-panel')).not.toBeInTheDocument())
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
@@ -1436,6 +1593,8 @@ describe('ChatPageLocal — persistent document workspace (open/edit/delete)', (
     await waitFor(() => expect(screen.getAllByText('make a report').length).toBeGreaterThan(0))
     const sidebarItem = screen.getAllByText('make a report').pop()!
     await user.click(sidebarItem.closest('button') ?? sidebarItem)
+    expect(screen.queryByTestId('workspace-panel')).toBeNull()
+    await user.click(screen.getByRole('button', { name: 'Workspace' }))
     await waitFor(() => expect(screen.getByTestId('documents-panel')).toBeInTheDocument())
     const scoped = await listConversationDocuments('7', firstConv)
     expect(scoped.map((d) => d.name)).toContain('report.html')

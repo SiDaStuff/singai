@@ -21,6 +21,7 @@ import {
   PanelLeftOpen,
   Monitor,
   FolderTree,
+  FolderOpen,
   X,
 } from 'lucide-react'
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
@@ -54,6 +55,7 @@ interface SidebarProps {
   conversations: SidebarConversation[]
   activeId: number | string | null
   generatingId?: number | string | null
+  generatingIds?: string[]
   unreadIds?: Array<number | string>
   onSelect: (id: number | string) => void
   onNew: () => void
@@ -66,6 +68,8 @@ interface SidebarProps {
   onOpenSettings: () => void
   /** True while conversations are hydrating from local storage. */
   loading?: boolean
+  onWorkspace?: () => void
+  workspaceOpen?: boolean
   onLibrary?: (view: LibraryView) => void
   onOpenProject?: () => void
 }
@@ -78,6 +82,7 @@ export function Sidebar({
   conversations,
   activeId,
   generatingId,
+  generatingIds,
   unreadIds = [],
   onSelect,
   onNew,
@@ -90,6 +95,8 @@ export function Sidebar({
   onOpenSettings,
   loading,
   onLibrary,
+  onWorkspace,
+  workspaceOpen,
   onOpenProject,
 }: SidebarProps) {
   const { user, logout } = useAuth()
@@ -291,6 +298,10 @@ export function Sidebar({
               <span className={collapsed ? 'lg:hidden' : ''}>{label}</span>
             </button>
           })}
+          {onWorkspace && <button type="button" onClick={onWorkspace} title="Workspace" aria-label="Workspace" aria-expanded={!!workspaceOpen}
+            className={`flex h-9 w-full items-center gap-2.5 rounded-lg px-3 text-sm text-ink-700 hover:bg-surface-2 ${workspaceOpen ? 'bg-surface-2' : ''} ${collapsed ? 'lg:justify-center lg:px-0' : ''}`}>
+            <FolderOpen size={16} /><span className={collapsed ? 'lg:hidden' : ''}>Workspace</span>
+          </button>}
           {onOpenProject && <button type="button" onClick={() => { onOpenProject(); if (window.innerWidth < 1024) onClose() }} title={collapsed ? 'Project files' : undefined} className={`flex h-10 w-full items-center justify-center gap-2 rounded-lg px-3 text-sm text-ink-600 transition-colors hover:bg-surface-2 hover:text-ink-900 ${collapsed ? 'lg:px-0' : ''}`}><FolderTree size={15} /><span className={collapsed ? 'lg:hidden' : ''}>Project files</span></button>}
         </nav>
 
@@ -349,7 +360,7 @@ export function Sidebar({
               c.pinned ? 'text-ink-700' : ''
                 } ${c.id === activeId ? 'bg-surface-3/70 text-ink-900' : 'text-ink-700 hover:bg-surface-2/60'}`}
               >
-                {String(generatingId) === String(c.id) ? <span aria-label="Generating" title="Generating" className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-brand-500 border-t-transparent" /> : unreadIds.some((id) => String(id) === String(c.id)) && activeId !== c.id ? <span aria-label="Unread reply" title="Unread reply" className="h-2 w-2 shrink-0 rounded-full bg-brand-500" /> : null}
+                {generatingIds?.includes(String(c.id)) || String(generatingId) === String(c.id) ? <span aria-label="Generating" title="Generating" className="activity-brand shrink-0"><SingAIMark size={15} /></span> : unreadIds.some((id) => String(id) === String(c.id)) && activeId !== c.id ? <span aria-label="Unread reply" title="Unread reply" className="h-2 w-2 shrink-0 rounded-full bg-brand-500" /> : null}
                 <div className="min-w-0 flex-1">
                   {renamingId === c.id ? (
                     <input

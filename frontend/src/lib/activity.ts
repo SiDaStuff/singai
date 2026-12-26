@@ -39,6 +39,7 @@ export interface Activity {
   /** Optional detail (e.g. a subagent role / a tool's result preview). */
   detail?: string
   output?: string
+  modelLabel?: string
   changeId?: string
   /** Subagent call id, when this line can open the detailed stream. */
   subagentCallId?: string
@@ -121,7 +122,7 @@ export function upsertActivity(
               status: x.kind === 'subagent' && x.status !== 'active' && x.status !== 'queued' ? x.status : a.status ?? x.status,
               startedAt: x.startedAt ?? a.startedAt,
               // Never clear a recorded end time by omission.
-              endedAt: a.endedAt ?? x.endedAt,
+              endedAt: a.endedAt ?? x.endedAt ?? (a.status && !['active', 'queued'].includes(a.status) ? Date.now() : undefined),
             }
           : x,
       ),
@@ -134,6 +135,7 @@ export function upsertActivity(
     label: a.label,
     detail: a.detail,
     output: a.output,
+    modelLabel: a.modelLabel,
     changeId: a.changeId,
     subagentCallId: a.subagentCallId,
     status: a.status ?? 'active',
@@ -356,6 +358,7 @@ export type TurnSegment =
       label: string
       detail?: string
       output?: string
+      modelLabel?: string
       changeId?: string
       status: ActivityStatus
       startedAt?: number
@@ -412,6 +415,7 @@ export function pushActivitySegment(
     label: string
     detail?: string
     output?: string
+    modelLabel?: string
     changeId?: string
     status: ActivityStatus
     startedAt?: number
@@ -428,6 +432,7 @@ export function pushActivitySegment(
         label: a.label,
         detail: a.detail,
         output: a.output,
+        modelLabel: a.modelLabel,
         changeId: a.changeId,
         status: a.status,
         startedAt: a.startedAt ?? Date.now(),
@@ -442,6 +447,7 @@ export function pushActivitySegment(
     label: a.label,
     detail: a.detail ?? cur.detail,
     output: a.output ?? cur.output,
+    modelLabel: a.modelLabel ?? cur.modelLabel,
     changeId: a.changeId ?? cur.changeId,
     status: cur.subagentCallId && cur.status !== 'active' && cur.status !== 'queued' ? cur.status : a.status,
     endedAt: a.status === 'active' || a.status === 'queued' ? cur.endedAt : cur.endedAt ?? Date.now(),

@@ -42,7 +42,7 @@ for (const [surface, convert, Modal, Timeline, setPreferences] of [
       const live = dialog.getByTestId('turn-timeline')
       expect(live.innerHTML).toBe(main.innerHTML)
       expect(dialog.getAllByTestId('thinking-row')).toHaveLength(2)
-      expect(dialog.getByTestId('turn-timeline').querySelectorAll('li')).toHaveLength(3)
+      expect(dialog.getByTestId('turn-timeline').querySelectorAll('li.activity-step')).toHaveLength(3)
       await user.click(dialog.getByRole('button', { name: /Reading src\/main.rs/ }))
       expect(dialog.getByLabelText('Tool response')).toHaveTextContent('File contents')
       expect(dialog.queryByTestId('working-row')).not.toBeInTheDocument()
@@ -52,9 +52,10 @@ for (const [surface, convert, Modal, Timeline, setPreferences] of [
       setPreferences({ autoOpenThinking: true })
       const sub = { callId: 'assignment', role: 'Check source', status: 'running', feed: feed.slice(0, 3) }
       const { rerender } = render(<ThemeProvider><Modal sub={sub} onClose={() => {}} /></ThemeProvider>)
-      expect(screen.getByTestId('thinking-text')).toHaveTextContent('I should read the file first.')
+      expect(screen.getByTestId('thinking-topic')).toHaveTextContent('I should read the file first')
+      expect(screen.queryByTestId('thinking-text')).toBeNull()
       // Before the result arrives, web renders this non-inspectable row as text.
-      expect(screen.getAllByText('Reading src/main.rs')).toHaveLength(1)
+      expect(screen.getAllByText('src/main.rs', { selector: 'code' })).toHaveLength(1)
       expect(screen.getAllByTestId('activity-active')).toHaveLength(1)
       rerender(<ThemeProvider><Modal sub={{ ...sub, status: 'completed', feed }} onClose={() => {}} /></ThemeProvider>)
       expect(screen.getAllByRole('button', { name: /Reading src\/main.rs/ })).toHaveLength(1)

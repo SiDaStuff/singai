@@ -57,6 +57,7 @@ pub async fn run() -> anyhow::Result<()> {
 
     let db = database::init(&config.database.url).await?;
     database::run_migrations(&db).await?;
+    usage::upgrade_parallel_defaults(&db, config.trial.max_concurrent_generations).await?;
     // Lightweight maintenance on each boot: WAL checkpoint + PRAGMA optimize.
     // (Full VACUUM to reclaim pages after a cleanup migration is operator-invoked.)
     let _ = database::run_maintenance(&db).await;
@@ -152,9 +153,12 @@ pub async fn run() -> anyhow::Result<()> {
     });
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
     Ok(())
 }
 

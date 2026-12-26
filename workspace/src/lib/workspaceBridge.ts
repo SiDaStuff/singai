@@ -1,3 +1,4 @@
+import { selectWorkspace } from './projectScope'
 // Workspace extension bridge: typed wrappers around the Tauri commands that
 // power the coding-environment extensions (project folder + file explorer).
 // All filesystem access is scoped server-side to the selected workspace root;
@@ -82,15 +83,15 @@ export interface WriteResult { ok: boolean; path: string; bytes: number; change?
 export const workspaceApi = {
   async openFolder(): Promise<WorkspaceInfo | null> {
     const { invoke } = await import('@tauri-apps/api/core')
-    return invoke<WorkspaceInfo | null>('open_folder')
+    return selectWorkspace(() => invoke<WorkspaceInfo | null>('open_folder'))
   },
   async setWorkspace(path: string): Promise<WorkspaceInfo> {
     const { invoke } = await import('@tauri-apps/api/core')
-    return invoke<WorkspaceInfo>('set_workspace', { path })
+    return selectWorkspace(() => invoke<WorkspaceInfo>('set_workspace', { path }))
   },
   async getWorkspace(): Promise<WorkspaceInfo | null> {
     const { invoke } = await import('@tauri-apps/api/core')
-    return invoke<WorkspaceInfo | null>('get_workspace')
+    return selectWorkspace(() => invoke<WorkspaceInfo | null>('get_workspace'))
   },
   /** Read one regular file delivered by Tauri's native user drag/drop event. */
   async readDroppedFile(path: string): Promise<DroppedFile> {

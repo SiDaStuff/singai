@@ -16,6 +16,19 @@ afterEach(() => {
 
 for (const [name, api] of [['web', web], ['workspace', workspace]] as const) {
   describe(`${name} shared API behavior`, () => {
+    it('accepts private phase signals without text and only valid measured rates', async () => {
+      const body = 'event: thinking_start\ndata: {}\n\nevent: thinking\ndata: legacy private text\n\nevent: thinking_summary\ndata: Public overview\n\nevent: pass_rate\ndata: NaN\n\nevent: pass_rate\ndata: -5\n\nevent: pass_rate\ndata: 23.8\n\nevent: done\ndata: {"status":"success","content":"ok"}\n\n'
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(body)))
+      const updates: web.StreamUpdate[] = []
+      await new Promise<void>((resolve, reject) => {
+        api.inferChat('fixture', 'auto', 'hello', [], u => { updates.push(u); if (u.type === 'done') resolve() }, reject)
+      })
+      expect(updates.slice(0, -1)).toEqual([
+        { type: 'thinking_start' }, { type: 'thinking_start' },
+        { type: 'thinking', text: 'Public overview' }, { type: 'pass_rate', tokensPerSecond: 23.8 },
+      ])
+    })
+
     it('uses saved Auto defaults and sends Fast or Strong only for Auto requests', async () => {
       const bodies: Record<string, unknown>[] = []
       vi.stubGlobal('fetch', vi.fn(async (_: string, init: RequestInit) => {
@@ -34,6 +47,25 @@ for (const [name, api] of [['web', web], ['workspace', workspace]] as const) {
           expect(bodies.at(-1)?.auto_variant).toBe(model === 'auto' && variant !== 'auto' ? variant : undefined)
         }
       }
+    })
+
+    it('handles split CRLF, UTF-8 and bursts of file progress without ever executing a preview', async () => {
+      const execute = vi.fn()
+      const encoder = new TextEncoder()
+      const body = new ReadableStream<Uint8Array>({ start(c) {
+        const progress = (lines: number) => `event: tool_progress\r\ndata: ${JSON.stringify({ index: 1, name: 'edit_file', file: 'café.md', lines, content: 'private body' })}\r\n\r\n`
+        for (const byte of encoder.encode(progress(8))) c.enqueue(Uint8Array.of(byte))
+        c.enqueue(encoder.encode(progress(9) + 'event: tool_progress\ndata: {"name":"bad tool"}\n\n' + 'event: delta\ndata: next\n\n'.repeat(1000) + 'event: done\ndata: {"status":"success"}'))
+        c.close()
+      } })
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(body)))
+      const updates: web.StreamUpdate[] = []
+      await new Promise<void>((resolve, reject) => {
+        api.inferChat('fixture', 'auto', 'hello', [], u => { updates.push(u); if (u.type === 'done') resolve() }, reject, { toolHandler: execute })
+      })
+      expect(updates.filter(u => u.type === 'tool_progress').map(u => u.progress)).toEqual([8, 9].map(lines => ({ index: 1, name: 'edit_file', file: 'café.md', lines })))
+      expect(updates.filter(u => u.type === 'delta')).toHaveLength(1000)
+      expect(execute).not.toHaveBeenCalled()
     })
 
     it('does not read again after an explicit terminal even when the socket stays open', async () => {

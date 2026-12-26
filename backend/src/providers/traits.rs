@@ -158,12 +158,17 @@ pub async fn wait_for_cancellation(cancellation: &mut tokio::sync::watch::Receiv
 pub enum StreamEvent {
     /// A text delta (the final response content).
     Delta(String),
-    /// A reasoning/"thinking" delta (the model's visible chain-of-thought text),
-    /// distinct from the final content.
+    /// Provider signalled reasoning without a public summary. Contains no text.
+    ThinkingStarted,
+    /// Public reasoning summary, separate from the final answer.
     Thinking(String),
-    /// Non-executable progress marker. No streamed arguments, names or IDs
-    /// leave the adapter until a complete tool call is available.
-    DraftingArtifact { editing: bool },
+    /// Activity metadata only. This event must never trigger tool execution.
+    ToolProgress {
+        index: usize,
+        name: String,
+        file: Option<String>,
+        lines: Option<usize>,
+    },
     /// The model proposed a tool call (fully assembled by the adapter from the
     /// streamed fragments). The caller is expected to run it and feed the result
     /// back in a follow-up request.

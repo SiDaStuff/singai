@@ -1,4 +1,3 @@
-import { SingAIMark } from './SingAILogo'
 
 /** A single directional-shimmer skeleton bar. */
 export function SkeletonBar({ className = '' }: { className?: string }) {
@@ -10,24 +9,8 @@ export function SkeletonBar({ className = '' }: { className?: string }) {
   )
 }
 
-/**
- * Shown inside a pending assistant bubble before the first token or activity
- * arrives. Replaces bare "Working…" text with a Claude/ChatGPT-grade shimmer
- * preview while preserving accessible status semantics.
- */
-export function AssistantThinkingSkeleton({ label = 'Thinking…' }: { label?: string }) {
-  return (
-    <div className="flex flex-col gap-2.5 py-0.5" data-testid="assistant-skeleton">
-      <div className="text-[12.5px] font-medium">
-        <span className="thinking-shimmer-text">{label}</span>
-      </div>
-      <div className="flex flex-col gap-2 pt-0.5">
-        <SkeletonBar className="h-3 w-56 max-w-full" />
-        <SkeletonBar className="h-3 w-44 max-w-full" />
-        <SkeletonBar className="h-3 w-32 max-w-full" />
-      </div>
-    </div>
-  )
+export function AssistantThinkingSkeleton({ label = 'Thinking' }: { label?: string }) {
+  return <span className="thinking-shimmer-text text-sm" data-testid="assistant-skeleton">{label}</span>
 }
 
 /**
@@ -85,17 +68,6 @@ export function SidebarSkeleton({ rows = 5 }: { rows?: number }) {
   )
 }
 
-/** Shimmering frame shown while an image generation/edit tool is running. */
 export function ImageGeneratingSkeleton() {
-  return (
-    <div
-      className="skeleton-shimmer relative mb-2.5 flex h-52 w-52 flex-col items-center justify-center gap-3 overflow-hidden rounded-2xl border border-surface-3/80"
-      role="status"
-      aria-label="Generating image"
-      data-testid="image-generating-skeleton"
-    >
-      <SingAIMark size={34} variant="generating" />
-      <span className="text-[12px] font-medium text-ink-500">Generating image…</span>
-    </div>
-  )
+  return <span role="status" className="thinking-shimmer-text text-sm" data-testid="image-generating-skeleton">Generating image</span>
 }

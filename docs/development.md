@@ -35,7 +35,7 @@ SING_DATA_DIR=./data
 SING_TRIAL_TOTAL_LIMIT=10
 SING_TRIAL_DAILY_LIMIT=5
 SING_TRIAL_MAX_OUTPUT_TOKENS=1024
-SING_TRIAL_MAX_CONCURRENT=1
+SING_TRIAL_MAX_CONCURRENT=3
 SING_ALLOWED_ORIGINS=http://localhost:5173,http://127.0.0.1:5173
 SING_ADMIN_EMAIL=you@example.com
 SING_ADMIN_PASSWORD=your-local-admin-password
@@ -162,6 +162,38 @@ cd ..\backend
 $env:CARGO_TARGET_DIR = 'C:\tmp\singai-test-target2'
 cargo test --test api local_tool_bridge
 cargo test --lib chat::stream::tests
+```
+
+### Streaming activity and parallel chat
+
+Each tab keeps a separate run for each open conversation. The run owns its
+stream, queue, stop handle and local tool handler. A queued follow-up waits for
+the previous local write. Steering puts a direction first and stops the active
+reply. Reloading the page clears unsent items. Runtime session state is separate
+from the message history saved in IndexedDB.
+
+| SSE event | Contract |
+| --- | --- |
+| `thinking_start` | Signals a reasoning phase without disclosing text. |
+| `thinking_summary` | Carries a provider-designated public summary. The equivalent field on a delegated tool event is `subagent.thinking_summary`. Clients discard text from the old `thinking` event and field. |
+| `tool_progress` | Reports a permitted tool's index and name with an optional file and streamed line count. It has no execution or authorization effect. |
+| `tool` | Starts or settles the actual operation. Its result determines success. |
+| `pass_rate` | Reports positive output tokens per second using a provider count and the elapsed model pass, including startup. Omitted for unmeasured or very short passes. |
+
+Ship the server and the two interfaces together for full activity support.
+Configure `SING_TRIAL_MAX_CONCURRENT` to change the signup default of three.
+Guest accounts start with one slot. The authentication throttle is per process.
+Only add a socket peer to `SING_TRUSTED_PROXY_IPS` when that proxy overwrites
+`X-Real-IP` and the backend is protected from direct access.
+
+Run these browser checks from `frontend` after building both interfaces. They
+use local servers with simulated events and a temporary browser profile.
+
+```powershell
+node e2e/parallel-chat.mjs --activity --production
+node e2e/parallel-chat.mjs --production
+node e2e/website-workflow.mjs --production --existing
+node e2e/audit-smoke.mjs
 ```
 
 ## 8. Database admin (CLI)

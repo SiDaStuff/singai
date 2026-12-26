@@ -85,10 +85,12 @@ export async function handleMcpRequest(req: { tool_id: string; args: Record<stri
     return result
   } catch (e) { return { error: String(e) } }
 }
-export function enableMcpToolBridge(): void {
+export function enableMcpToolBridge(current = () => true): void {
+  const mode = getAgentMode()
   const previous = getLocalToolHandler()
   setLocalToolHandler(async (req) => {
     if (req.tool_id !== 'discover_mcp' && req.tool_id !== 'mcp_request') return previous?.(req)
+    if (!current() || getAgentMode() !== mode) return postToolResult(req.request_id, { error: 'The active workspace or permissions changed. The MCP request was not sent.' })
     return postToolResult(req.request_id, await handleMcpRequest(req))
   })
 }

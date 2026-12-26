@@ -1,3 +1,4 @@
+import { inWorkspace } from './projectScope'
 // AgentTools bridge (desktop): registers the WRITE/EXEC tools into the Sing AI
 // `client_tool_request` handler so the model can create/edit files and run
 // commands inside the opened project, governed by the agent permission mode
@@ -53,8 +54,8 @@ export function beginAgentRun(accountId: string, conversationId: string): string
   currentTerminalOwner = accountId + ':' + conversationId
   return currentRunId
 }
-function emitResult(toolId: string, args: Record<string, unknown>, result: Record<string, unknown>, toolCallId?: string): void {
-  try { resultListener?.({ run_id: currentRunId ?? '', tool_call_id: toolCallId, tool_id: toolId, args, result }) } catch { /* UI must not break tool result */ }
+function agentContext() {
+  return { currentRunId, currentTerminalOwner, resultListener }
 }
 /** Approval prompt: the UI renders a card and resolves with the user's choice. */
 export type ApprovalResolver = (request: {
@@ -209,6 +210,7 @@ export function commandResultForModel(result: Record<string, unknown>): Record<s
 async function runAgentTool(
   toolId: AgentToolId,
   args: Record<string, unknown>,
+  { currentRunId, currentTerminalOwner }: ReturnType<typeof agentContext>,
 ): Promise<Record<string, unknown>> {
   const mode: AgentMode = getAgentMode()
   const label = toolLabel(toolId, args)
@@ -424,6 +426,7 @@ async function runAgentTool(
  *  tool id belongs to another handler (project/local-data tools). */
 export async function handleAgentToolRequest(
   req: { request_id: string; tool_call_id?: string; tool_id: string; args: Record<string, unknown> },
+  owner = agentContext(),
 ): Promise<Record<string, unknown> | null> {
   if (!isAgentTool(req.tool_id)) return null
   // The backend validates first; normalize ONLY explicit transport wrappers,
@@ -483,15 +486,19 @@ export async function handleAgentToolRequest(
       }
     }
   }
-  const result = await runAgentTool(req.tool_id, normalized)
-  emitResult(req.tool_id, normalized, result, req.tool_call_id)
+  const result = await runAgentTool(req.tool_id, normalized, owner)
+  try {
+    owner.resultListener?.({ run_id: owner.currentRunId ?? '', tool_call_id: req.tool_call_id, tool_id: req.tool_id, args: normalized, result })
+  } catch { /* An unavailable view must not break result delivery. */ }
   return result
 }
 
 /** Enable the agent bridge: agent-tool requests arriving over the existing
  *  `client_tool_request` SSE event execute through Tauri. Project tools and
  *  local-data tools fall through to their handlers. */
-export function enableAgentToolBridge(onActivity?: (activity: string) => void): void {
+export function enableAgentToolBridge(onActivity?: (activity: string) => void, path?: string, current = () => true): void {
+  const owner = agentContext()
+  const mode = getAgentMode()
   setAgentActivityListener((activity) => {
     try {
       onActivity?.(activity)
@@ -502,7 +509,9 @@ export function enableAgentToolBridge(onActivity?: (activity: string) => void): 
   const previous = getLocalToolHandler()
   setLocalToolHandler(async (req) => {
     if (isAgentTool(req.tool_id)) {
-      const result = await handleAgentToolRequest(req)
+      const result: Record<string, unknown> | null = await inWorkspace(path,
+        () => current() && mode === getAgentMode(), () => handleAgentToolRequest(req, owner))
+        .catch(error => ({ ok: false, error: String(error) }))
       await postToolResult(req.request_id, req.tool_id === 'run_command' && result ? commandResultForModel(result) : result)
       return
     }

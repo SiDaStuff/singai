@@ -10,13 +10,15 @@ export function useStoredImages(
   accountId: string | undefined,
   mediaIds: string[] | undefined,
   suppliedImages: string[] | undefined,
+  conversationId?: string,
 ) {
   const ref = useRef<HTMLDivElement>(null)
   const [images, setImages] = useState<string[]>(EMPTY_IMAGES)
   const [loading, setLoading] = useState(false)
   useEffect(() => {
     setImages(EMPTY_IMAGES)
-    if (!accountId || !mediaIds?.length || suppliedImages?.length) return
+    setLoading(false)
+    if (!accountId || !mediaIds?.length || (suppliedImages?.length ?? 0) >= mediaIds.length) return
     const target = ref.current
     if (!target) return
     let cancelled = false
@@ -29,7 +31,7 @@ export function useStoredImages(
       try {
         const restored = await Promise.all(mediaIds.map(async (id) => {
           const attachment = await getAttachment(accountId, id)
-          if (cancelled || !attachment) return ''
+          if (cancelled || !attachment || (conversationId && attachment.conversationId !== conversationId)) return ''
           const url = URL.createObjectURL(attachment.blob)
           urls.push(url)
           return url
@@ -58,6 +60,6 @@ export function useStoredImages(
       observer?.disconnect()
       urls.forEach((url) => URL.revokeObjectURL(url))
     }
-  }, [accountId, mediaIds, suppliedImages])
-  return { ref, images: suppliedImages?.length ? suppliedImages : images, loading }
+  }, [accountId, mediaIds, suppliedImages, conversationId])
+  return { ref, images: suppliedImages?.length && suppliedImages.length >= images.length ? suppliedImages : images, loading }
 }

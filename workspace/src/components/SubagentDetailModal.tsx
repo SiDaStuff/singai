@@ -1,9 +1,10 @@
 // Responsive task inspector using the main conversation's exact feed renderer.
-import { useEffect, useId, useMemo, useRef } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { GitBranch, Sparkles, X } from 'lucide-react'
 import { subagentFeedSegments, type SubagentFeedEvent } from '../lib/subagentFeed'
 import { useChatUi } from '../lib/chatUi'
+import { useSmartScroll } from '../lib/useSmartScroll'
 import { TurnTimeline } from './ActivityTimeline'
 import { Markdown } from './Markdown'
 
@@ -26,12 +27,13 @@ const statusLabels: Record<string, string> = { queued: 'Queued', active: 'Workin
 export function SubagentDetailModal({ sub, onClose }: { sub: SubagentDetail; onClose: () => void }) {
   const id = useId()
   const panel = useRef<HTMLDivElement>(null)
-  const feedEnd = useRef<HTMLDivElement>(null)
-  const openedAt = useRef(Date.now())
+  const [openedAt] = useState(() => Date.now())
   const close = useRef(onClose)
   const ui = useChatUi()
-  const segments = useMemo(() => subagentFeedSegments(sub), [sub.feed, sub.thinking, sub.content, sub.status])
-  const lastEventAt = () => sub.feed?.[sub.feed.length - 1]?.at ?? openedAt.current
+  const { feed, thinking, content, status } = sub
+  const segments = useMemo(() => subagentFeedSegments({ feed, thinking, content, status }), [feed, thinking, content, status])
+  const scroll = useSmartScroll<HTMLDivElement>({ contentKey: segments })
+  const lastEventAt = () => sub.feed?.[sub.feed.length - 1]?.at ?? openedAt
   const isWorking = sub.status === 'running' || sub.status === 'active' || sub.status === 'queued'
 
   useEffect(() => { close.current = onClose }, [onClose])
@@ -45,10 +47,6 @@ export function SubagentDetailModal({ sub, onClose }: { sub: SubagentDetail; onC
     return () => { document.removeEventListener('keydown', keydown); if (previous?.isConnected) previous.focus({ preventScroll: true }) }
   }, [])
 
-  useEffect(() => {
-    if (isWorking) feedEnd.current?.scrollIntoView?.({ behavior: 'smooth', block: 'end' })
-  }, [sub.feed?.length, sub.content?.length, sub.thinking?.length, isWorking])
-
   return createPortal(<div className="pointer-events-none fixed inset-0 z-[60] flex justify-end">
     <aside ref={panel} role="dialog" aria-labelledby={`${id}-title`} tabIndex={-1}
       className="pointer-events-auto flex h-full w-full min-w-0 flex-col border-l border-surface-3 bg-surface-0 shadow-2xl outline-none sm:max-w-xl"
@@ -57,40 +55,41 @@ export function SubagentDetailModal({ sub, onClose }: { sub: SubagentDetail; onC
         <GitBranch size={18} className="text-ink-500" aria-hidden="true" /><h2 id={`${id}-title`} className="flex-1 text-sm font-semibold text-ink-900">Agent task</h2>
         <button type="button" onClick={onClose} aria-label="Close task details" className="flex h-12 w-12 items-center justify-center rounded-xl text-ink-500 hover:bg-surface-2" data-testid="subagent-close"><X size={20} /></button>
       </header>
-      <div className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain p-4 sm:p-6">
-        <section className="space-y-2">
-          <p className="text-xs text-ink-500">Assigned and coordinated by the main agent</p>
-          <h3 className="text-lg font-semibold text-ink-900 [overflow-wrap:anywhere]">{sub.role || 'Agent assignment'}</h3>
-          <p role="status" className="flex items-center gap-2 text-sm font-medium text-ink-600">
-            {isWorking && <span aria-hidden="true" className="inline-block h-2 w-2 animate-pulse rounded-full bg-brand-500 motion-reduce:animate-none" />}
-            {statusLabels[sub.status] ?? 'Status unavailable'}
-          </p>
-          {sub.message && <p className="whitespace-pre-wrap text-sm text-ink-600 [overflow-wrap:anywhere]">{sub.message}</p>}
-        </section>
-
-        {(isWorking || segments.length > 0) && (
-          <section className="space-y-3 border-t border-surface-3 pt-4">
-            <h3 className="flex items-center gap-2 text-sm font-semibold text-ink-900">
-              <Sparkles size={14} className="text-brand-500" />
-              Live activity
-            </h3>
-            <TurnTimeline segments={segments} streaming={isWorking} lastEventAt={lastEventAt} autoOpenThinking={ui.autoOpenThinking} />
-            <div ref={feedEnd} />
-          </section>
-        )}
-
-        <section className="min-w-0 border-t border-surface-3 pt-4">
-          <h3 className="mb-3 text-sm font-semibold text-ink-900">Result preview</h3>
-          {sub.output ? (
-            <div className="md text-sm text-ink-700 [overflow-wrap:anywhere]"><Markdown content={sub.output} /></div>
-          ) : (
-            <p className="text-sm text-ink-500">
-              {isWorking
-                ? 'The agent is working. Its result will appear here when it returns to the main agent.'
-                : 'No written result was returned. The main agent can continue the work.'}
+      <div ref={scroll.ref} onScroll={scroll.onScroll} onClickCapture={scroll.onClickCapture}
+        className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-4 sm:p-6">
+        <div ref={scroll.contentRef} className={ui.reduceMotion ? 'md-reduce-motion space-y-4' : 'space-y-4'}>
+          <section className="space-y-2">
+            <p className="text-xs text-ink-500">Assigned and coordinated by the main agent</p>
+            <h3 className="text-lg font-semibold text-ink-900 [overflow-wrap:anywhere]">{sub.role || 'Agent assignment'}</h3>
+            <p role="status" className="flex items-center gap-2 text-sm font-medium text-ink-600">
+              <span className={isWorking && ui.showTypingIndicator ? 'thinking-shimmer-text' : ''}>{statusLabels[sub.status] ?? 'Status unavailable'}</span>
             </p>
+            {sub.message && <p className="whitespace-pre-wrap text-sm text-ink-600 [overflow-wrap:anywhere]">{sub.message}</p>}
+          </section>
+
+          {(isWorking || segments.length > 0) && (
+            <section className="space-y-3 border-t border-surface-3 pt-4">
+              <h3 className="flex items-center gap-2 text-sm font-semibold text-ink-900">
+                <Sparkles size={14} className="text-brand-500" />
+                Live activity
+              </h3>
+              <TurnTimeline segments={segments} streaming={isWorking} lastEventAt={lastEventAt} autoOpenThinking={ui.autoOpenThinking} />
+            </section>
           )}
-        </section>
+
+          <section className="min-w-0 border-t border-surface-3 pt-4">
+            <h3 className="mb-3 text-sm font-semibold text-ink-900">Result preview</h3>
+            {sub.output ? (
+              <div className="md text-sm text-ink-700 [overflow-wrap:anywhere]"><Markdown content={sub.output} /></div>
+            ) : (
+              <p className="text-sm text-ink-500">
+                {isWorking
+                  ? 'The agent is working. Its result will appear here when it returns to the main agent.'
+                  : 'No written result was returned. The main agent can continue the work.'}
+              </p>
+            )}
+          </section>
+        </div>
       </div>
     </aside>
   </div>, document.body)

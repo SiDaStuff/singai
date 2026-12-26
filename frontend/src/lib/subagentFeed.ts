@@ -1,3 +1,4 @@
+import { subToolArguments } from './activityDisplay'
 import { type ActivityStatus, type TurnSegment } from './activity'
 import { toolPresentation } from './toolPresentation'
 
@@ -22,18 +23,6 @@ interface FeedSource {
   feed?: SubagentFeedEvent[]
   thinking?: string
   content?: string
-}
-
-function toolArgs(raw?: string): Record<string, unknown> | undefined {
-  if (!raw) return undefined
-  try {
-    const args: unknown = JSON.parse(raw)
-    return args && typeof args === 'object' && !Array.isArray(args)
-      ? args as Record<string, unknown>
-      : undefined
-  } catch {
-    return undefined
-  }
 }
 
 /** Adapt the recorded feed to the SAME ordered segments the main feed renders.
@@ -77,7 +66,7 @@ export function subagentFeedSegments(sub: FeedSource): TurnSegment[] {
         : tool.status === 'queued' ? 'queued' : 'active'
       const existing = segments.find((s): s is Extract<TurnSegment, { kind: 'activity' }> => s.kind === 'activity' && s.id === tool.id)
       const settled = status !== 'active' && status !== 'queued'
-      const presentation = toolPresentation(tool.name, toolArgs(argsById.get(tool.id)), tool.result)
+      const presentation = toolPresentation(tool.name, subToolArguments(argsById.get(tool.id)), tool.result)
       if (existing) {
         existing.label = presentation.label
         existing.detail = presentation.detail ?? existing.detail

@@ -24,6 +24,9 @@ WorkingDirectory=/opt/sing-ai/backend
 # The binary reads config from these environment variables.
 Environment=SING_ENV=production
 Environment=SING_DATA_DIR=/var/lib/sing-ai
+# The bundled nginx connects via loopback and overwrites X-Real-IP. Keep
+# this in sync with the proxy or omit it when serving clients directly.
+Environment=SING_TRUSTED_PROXY_IPS=127.0.0.1
 # Credentialed CORS: the web app origin (Cloudflare Pages) plus the packaged
 # desktop (Tauri) webview origins. Without the Tauri hosts the desktop shell's
 # cross-site fetches (login, chat) are blocked by CORS in production.

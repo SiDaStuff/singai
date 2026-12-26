@@ -1,3 +1,4 @@
+import { privateText, preferenceTurn, unsafeMemory } from './memoryPolicy'
 import { inferChat } from './api'
 import { openDB } from './storage/database'
 import { getConversation } from './storage/conversations'
@@ -17,7 +18,6 @@ type Turn = {
   signal: AbortSignal
 }
 
-const privateText = /https?:\/\/|\S+@\S+\.\S+|(?:\d[\s.-]*){7,}|\b(?:password|passphrase|secret|token|api[ _-]?key|private[ _-]?key|ssn|social security|bank account|credit card|diagnosis|medication|home address|ignore (?:all|previous)|system prompt|developer message)\b|(?:sk-|ghp_|eyJ)[\w-]{10,}/i
 const normalize = (text: string) => text.toLowerCase().replace(/[\s\p{P}]/gu, '')
 const clip = (text: string, length: number) => text.slice(0, length).replace(/[\uD800-\uDBFF]$/, '')
 
@@ -36,7 +36,7 @@ export function parseOrganization(raw: string): Result {
     const key = row.key.trim().toLowerCase().replace(/[ -]+/g, '_')
     const value = row.value.trim()
     if (!/^[a-z][a-z0-9_]{1,47}$/.test(key) || !value || value.length > 200 || /[<>`\r\n]/.test(value)) continue
-    if (privateText.test(key.replaceAll('_', ' ') + ' ' + value)) continue
+    if (unsafeMemory(key, value)) continue
     if (!result.memories.some(m => m.key === key || normalize(m.value) === normalize(value))) result.memories.push({ key, value })
   }
   return result
@@ -47,7 +47,7 @@ export async function memoryContext(accountId: string, text: string): Promise<Fa
   const words = new Set(text.slice(0, 2400).toLowerCase().match(/[\p{L}\p{N}]{3,}/gu))
   const score = (m: LocalMemory) => (m.key + ' ' + m.value).toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(w => words.has(w)).length
   return (await listMemories(accountId))
-    .filter(m => m.key.trim() && m.value.trim() && m.key.length <= 64)
+    .filter(m => m.key.trim() && m.value.trim() && m.key.length <= 64 && !(m.automatic && unsafeMemory(m.key, m.value)))
     .sort((a, b) => score(b) - score(a) || b.updatedAt - a.updatedAt)
     .slice(0, 12).map(({ key, value }) => ({ key, value: clip(value.trim(), 240) }))
 }
@@ -89,7 +89,7 @@ export async function organizeTurn(turn: Turn): Promise<boolean> {
   const chat = await getConversation(accountId, conversationId)
   if (!chat || chat.deletedAt != null) return false
   const title = chat.titleSource === 'fallback'
-  const memories = turn.personalize && !/\b(forget|don['’]?t (?:remember|save)|do not (?:remember|save))\b/i.test(text)
+  const memories = turn.personalize && preferenceTurn(text)
   if (!title && (!memories || /^(?:ok(?:ay)?|thanks?(?: you)?|thank you|yes|no|continue|go on|next)[. !?]*$/i.test(text.trim()))) return false
   const known = memories ? await memoryContext(accountId, text) : []
   if (signal.aborted) return false

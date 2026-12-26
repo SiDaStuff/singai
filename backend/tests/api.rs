@@ -65,7 +65,12 @@ impl TestServer {
             .layer(axum::extract::DefaultBodyLimit::max(body_limit_bytes))
             .with_state(state.clone());
         tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
         });
 
         let client = reqwest::Client::builder().build().unwrap();
@@ -1249,6 +1254,13 @@ async fn guest_identity_can_be_claimed_without_changing_its_local_data_owner() {
     let (guest, token) = svc.create_guest("creative").await.unwrap();
     assert_eq!(guest.role, "guest");
     assert_eq!(guest.personality, "creative");
+    assert_eq!(
+        usage::get_limits(&srv.state.db, guest.id)
+            .await
+            .unwrap()
+            .max_concurrent_generations,
+        1
+    );
     assert!(guest.onboarding_completed_at.is_none());
     let accepted: Option<i64> =
         sqlx::query_scalar("SELECT terms_accepted_at FROM users WHERE id = ?")
@@ -1268,6 +1280,13 @@ async fn guest_identity_can_be_claimed_without_changing_its_local_data_owner() {
     assert_eq!(claimed.id, guest.id);
     assert_eq!(claimed.role, "user");
     assert_eq!(claimed.email, "maker@test.dev");
+    assert_eq!(
+        usage::get_limits(&srv.state.db, claimed.id)
+            .await
+            .unwrap()
+            .max_concurrent_generations,
+        srv.state.config.trial.max_concurrent_generations
+    );
     assert_eq!(claimed.name, "maker");
     assert!(claimed.email_verified_at.is_none());
 
@@ -3336,7 +3355,7 @@ async fn ultra_and_high_both_honor_the_endpoint_stop_without_extra_stages() {
     let thinking_passes = |frames: &[(String, String)]| {
         frames
             .iter()
-            .filter(|(e, _)| e == "thinking")
+            .filter(|(e, _)| e == "thinking_summary")
             .map(|(_, d)| d.as_str())
             .collect::<String>()
             .matches("Let me think about your request.")
@@ -3448,7 +3467,7 @@ async fn low_medium_high_effort_are_unchanged() {
         // Exactly one execute pass: no ULTRA verification/review stages.
         let thinking = frames
             .iter()
-            .filter(|(e, _)| e == "thinking")
+            .filter(|(e, _)| e == "thinking_summary")
             .map(|(_, d)| d.as_str())
             .collect::<String>()
             .matches("Let me think about your request.")
@@ -4319,7 +4338,7 @@ async fn failed_upstream_settles_without_refund_bookkeeping() {
 
 #[tokio::test]
 async fn concurrent_requests_cannot_exceed_quota() {
-    let srv = TestServer::new().await;
+    let srv = TestServer::with_config(|cfg| cfg.trial.max_concurrent_generations = 1).await;
     let svc = auth::service::AuthService::new(
         srv.state.db.clone(),
         srv.state.config.clone(),
@@ -6365,4 +6384,92 @@ async fn organizer_binds_the_account_uses_auto_fast_and_respects_opt_out() {
         .await
         .unwrap();
     assert_eq!(count, 0);
+}
+
+#[tokio::test]
+async fn parallel_chat_upgrades_only_previous_signup_defaults_and_keeps_atomic_cap() {
+    let srv = TestServer::with_config(|cfg| cfg.trial.max_concurrent_generations = 1).await;
+    let db = &srv.state.db;
+    let svc = auth::service::AuthService::new(
+        db.clone(),
+        srv.state.config.clone(),
+        srv.state.email.clone(),
+    );
+    let member = svc
+        .register("member", "member@example.test", "example-password1")
+        .await
+        .unwrap()
+        .id;
+    let explicit = svc
+        .register("explicit", "explicit@example.test", "example-password2")
+        .await
+        .unwrap()
+        .id;
+    let (guest, _) = svc.create_guest("balanced").await.unwrap();
+    sqlx::query("INSERT INTO admin_audit_logs (admin_user_id, target_user_id, action) VALUES (?, ?, 'user.limits_updated')")
+        .bind(member).bind(explicit).execute(db).await.unwrap();
+    assert_eq!(usage::upgrade_parallel_defaults(db, 1).await.unwrap(), 0);
+    assert_eq!(usage::upgrade_parallel_defaults(db, 3).await.unwrap(), 1);
+    assert_eq!(usage::upgrade_parallel_defaults(db, 3).await.unwrap(), 0);
+    assert_eq!(
+        usage::get_limits(db, guest.id)
+            .await
+            .unwrap()
+            .max_concurrent_generations,
+        1
+    );
+    assert_eq!(
+        usage::get_limits(db, explicit)
+            .await
+            .unwrap()
+            .max_concurrent_generations,
+        1
+    );
+    let (a, b, c, d) = tokio::join!(
+        usage::begin_generation(db, member),
+        usage::begin_generation(db, member),
+        usage::begin_generation(db, member),
+        usage::begin_generation(db, member)
+    );
+    let attempts = [a, b, c, d];
+    assert_eq!(attempts.iter().filter(|a| a.is_ok()).count(), 3);
+    assert_eq!(
+        attempts
+            .iter()
+            .filter_map(|a| a.as_ref().err())
+            .next()
+            .unwrap()
+            .status,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    for reservation in attempts.into_iter().flatten() {
+        usage::settle_generation(
+            db,
+            member,
+            &reservation.request_id,
+            usage::Outcome::Completed,
+        )
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn network_auth_limit_is_shared_across_signups_with_retry_after() {
+    let srv = TestServer::new().await;
+    for i in 0..9 {
+        let response = srv.client.post(format!("{}/api/auth/register", srv.base))
+            .json(&serde_json::json!({ "username": "test", "email": format!("invalid-{i}"), "password": "example-password1" }))
+            .send().await.unwrap();
+        if i < 8 {
+            assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        } else {
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert!(response.headers().contains_key("retry-after"));
+        }
+    }
+    let (status, _) = srv
+        .json(reqwest::Method::GET, "/api/auth/session", None, None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
 }

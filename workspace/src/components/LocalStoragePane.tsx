@@ -31,9 +31,11 @@ async function clearStoresStandalone(accountId: string): Promise<void> {
 export function LocalStoragePane({
   accountId,
   onClearAll,
+  beforeClear,
   onSaveRequired,
 }: {
   accountId: string
+  beforeClear?: () => void | Promise<void>
   onClearAll?: () => void
   onSaveRequired?: () => void
 }) {
@@ -130,6 +132,7 @@ export function LocalStoragePane({
     if (!ok) return
     setBusy(true)
     try {
+      await beforeClear?.()
       await convStore.clearConversations(accountId)
       // Conversation-scoped stores beyond conversations/messages/attachments are
       // wiped too, matching what the confirmation text promises ("ALL local

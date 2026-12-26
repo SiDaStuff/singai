@@ -49,6 +49,8 @@ export interface LocalMessage {
   createdAt: number
   /** Uploaded/generated images associated with this message (attachment ids). */
   attachmentIds?: string[]
+  /** Ordered, account-local image outputs. Pixels live only in attachments. */
+  outputMediaIds?: string[]
   /** Files uploaded with this message, rendered above the message text. */
   attachments?: LocalMessageAttachment[]
   /**
@@ -67,22 +69,28 @@ export interface LocalMessage {
     incompleteReason?: 'length' | 'incomplete' | 'thinking_only'
   }
   /**
-   * Persisted turn trace (optional → backwards compatible): the reasoning text
+   * Persisted turn trace (optional → backwards compatible): public summary text
    * and the tool/subagent activity rows so a reload shows the full working
    * narrative, not just the final answer. Bounded when written.
    */
   trace?: {
     /** Total time from submit to terminal response, including preparation. */
     elapsedMs?: number
-    /** The full streamed reasoning for the turn (bounded). */
+    /** User stopped or redirected the generation, including during final prose. */
+    stopped?: boolean
+    /** Legacy aggregate. New turns save only provider summaries per phase. */
     thinking?: string
     /** The model-generated one-line "what I'm doing" title. */
     thinkingTitle?: string
+    /** Bounded commentary in chronological order, indexed by the following activity. */
+    commentary?: Array<{ before: string; text: string }>
     /** The ordered activity rows (tools, subagents, stages) for the turn. */
     activities?: Array<{
       id: string
       kind: string
       label: string
+      summary?: string
+      modelLabel?: string
       detail?: string
       status: string
       output?: unknown

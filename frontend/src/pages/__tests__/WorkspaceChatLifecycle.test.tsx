@@ -6,11 +6,15 @@ import { ThemeProvider } from '../../../../workspace/src/lib/theme'
 import { ToastProvider } from '../../../../workspace/src/lib/toast'
 import { ConfirmProvider } from '../../../../workspace/src/lib/confirm'
 import { closeDB, openDB, DB_NAME } from '../../../../workspace/src/lib/storage/database'
+import { listConversationDocuments } from '../../../../workspace/src/lib/storage/documents'
 import { putConversation } from '../../../../workspace/src/lib/storage/conversations'
 import * as messages from '../../../../workspace/src/lib/storage/messages'
 import { putMessage } from '../../../../workspace/src/lib/storage/messages'
 import { inferChat, metaApi, getLocalToolHandler, type StreamUpdate } from '../../../../workspace/src/lib/api'
 
+// jsdom has no native event loop. Leave the chat and tool bridge real.
+vi.mock('../../../../workspace/node_modules/@tauri-apps/api/event.js', () => ({ listen: vi.fn(async () => () => {}) }))
+vi.mock('../../../../workspace/node_modules/@tauri-apps/api/webview.js', () => ({ getCurrentWebview: () => ({ onDragDropEvent: async () => () => {} }) }))
 vi.mock('../../../../workspace/src/lib/auth', () => ({
   useAuth: () => ({ user: { id: 7, username: 'fixture', role: 'user' }, logout: vi.fn() }),
 }))
@@ -27,6 +31,7 @@ vi.mock('../../../../workspace/src/lib/api', async (original) => ({
   metaApi: { models: vi.fn(), limits: vi.fn() },
   convApi: { list: vi.fn().mockResolvedValue([]) },
   inferChat: vi.fn(() => vi.fn()),
+  postToolResult: vi.fn().mockResolvedValue(true),
 }))
 // The app owns the actual bridge and IndexedDB lifecycle; keep unrelated UI light.
 vi.mock('../../../../workspace/src/components/Markdown', () => ({ Markdown: ({ content }: { content: string }) => <span>{content}</span> }))
@@ -116,6 +121,29 @@ describe('desktop chat startup and bridge ownership', () => {
       release()
       spy.mockRestore()
     }
+  })
+
+  it('keeps both active chats and identically named documents separate on desktop', async () => {
+    mount()
+    fireEvent.click(screen.getByText('Send fixture'))
+    await waitFor(() => expect(inferChat).toHaveBeenCalledOnce())
+    fireEvent.click(screen.getByText('New fixture'))
+    fireEvent.click(screen.getByText('Send fixture'))
+    await waitFor(() => expect(inferChat).toHaveBeenCalledTimes(2))
+    const [a, b] = vi.mocked(inferChat).mock.calls
+    expect(a[0]).not.toBe(b[0])
+    expect(a[6]?.toolHandler).not.toBe(b[6]?.toolHandler)
+    await act(async () => {
+      await Promise.all([a, b].map(([id, , , , , , opts]) => opts!.toolHandler!({
+        request_id: id, tool_id: 'create_document', args: { name: 'notes.md', kind: 'markdown', content: 'Notes for ' + id },
+      })))
+    })
+    for (const call of [b, a]) {
+      expect(await listConversationDocuments('7', call[0])).toMatchObject([{ name: 'notes.md', content: 'Notes for ' + call[0] }])
+      act(() => call[4]({ type: 'done', status: 'success', content: 'Answer for ' + call[0] }))
+    }
+    await screen.findByText('Answer for ' + b[0])
+    expect(screen.queryByText('Answer for ' + a[0])).toBeNull()
   })
 
   it('keeps the complete per-turn tool handler after a new chat gets its id and after navigation', async () => {

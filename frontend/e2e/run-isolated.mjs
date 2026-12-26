@@ -68,6 +68,7 @@ function startBackend() {
       SING_BIND_ADDR: `127.0.0.1:${PORT}`,
       DATABASE_URL: `sqlite:${DB}`,
       SING_ALLOWED_ORIGINS: `http://127.0.0.1:${FE_PORT},http://localhost:${FE_PORT}`,
+      SING_ENV_FILE: path.join(path.dirname(DB), 'no-local-config-' + PORT),
       ENVIRONMENT: 'development',
       SING_ENV: 'development',
       // Exercise only the dev provider, even if this machine has a live key.
@@ -90,6 +91,7 @@ function startFrontend() {
   const cfg = `import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 export default {
+  envFile: false,
   plugins: [react(), tailwindcss()],
   server: {
     port: ${FE_PORT},

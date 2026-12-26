@@ -40,11 +40,9 @@ interface ComposerProps {
   thinkingLevel?: string
   onThinkingLevelChange?: (level: string) => void
   onSend: (content: string, thinkingLevel: string, autoVariant: string, attachments?: PendingAttachment[]) => void | Promise<boolean | undefined>
+  onSteer?: ComposerProps['onSend']
   onStop: () => void
   streaming: boolean
-  /** Another conversation is generating. Sending is blocked (one turn at a time),
-   *  but the composer stays usable for typing so the user is never stuck. */
-  busyElsewhere?: boolean
   limits: LimitInfo | null
   disabled?: boolean
   /** A prompt chosen from the empty-state examples; pre-fills the composer. */
@@ -200,9 +198,9 @@ export function Composer({
   thinkingLevel,
   onThinkingLevelChange,
   onSend,
+  onSteer,
   onStop,
   streaming,
-  busyElsewhere,
   limits,
   disabled,
   reusableImage,
@@ -378,9 +376,10 @@ export function Composer({
   }
 
 
-  const available = !disabled && !streaming
+  const queuing = streaming && !!onSteer && chatUi.queueWhileBusy
+  const available = !disabled && (!streaming || queuing)
   // Sending is blocked while another chat generates, but typing stays enabled.
-  const canSend = available && !compacting && !busyElsewhere && !offline && !preparingChat && !transcribing && !recording
+  const canSend = available && !compacting && !offline && !preparingChat && !transcribing && !recording
 
   // Release the microphone if the composer unmounts mid-recording.
   useEffect(() => () => {
@@ -398,6 +397,10 @@ export function Composer({
     const ta = taRef.current
     if (!ta) return
     const resize = () => {
+      if (ta.value.length > 2000) {
+        if (ta.style.height !== '200px') ta.style.height = '200px'
+        return
+      }
       ta.style.height = 'auto'
       ta.style.height = Math.min(ta.scrollHeight, 200) + 'px'
     }
@@ -567,11 +570,11 @@ export function Composer({
   }, [available])
 
   const submitting = useRef(false)
-  const submit = async () => {
+  const submit = async (steer = false) => {
     if (submitting.current) return
     if (pendingBatches.current > 0 || recording || transcribing) return
     const value = text.trim()
-    const command = CMD_LIST.find((entry) => entry.id === value.toLowerCase())
+    const command = value.length <= 40 ? CMD_LIST.find((entry) => entry.id === value.toLowerCase()) : undefined
     if (command?.action && onCommand && attachments.length === 0) {
       onCommand({ kind: command.action })
       setText('')
@@ -588,7 +591,8 @@ export function Composer({
     submitting.current = true
     let sent
     try {
-      sent = onSend(value, currentThinkingLevel, autoVariant, normalized.length ? normalized : undefined)
+      const send = steer && queuing ? onSteer : onSend
+      sent = send(value, currentThinkingLevel, autoVariant, normalized.length ? normalized : undefined)
     } catch {
       submitting.current = false
       setFileErr('Could not send. Please try again.')
@@ -624,7 +628,7 @@ export function Composer({
       const sends = e.ctrlKey || e.metaKey || (chatUi.enterToSend ? !e.shiftKey : e.shiftKey)
       if (sends) {
         e.preventDefault()
-        if (!e.repeat) submit()
+        if (!e.repeat) void submit(queuing && (e.ctrlKey || e.metaKey))
         return
       }
     }
@@ -643,7 +647,7 @@ export function Composer({
     }
     if (e.key.toLowerCase() === 'a' && (e.ctrlKey || e.metaKey) && e.shiftKey) {
       e.preventDefault()
-      if (!streaming && !atFileLimit) fileRef.current?.click()
+      if (available && !atFileLimit) fileRef.current?.click()
       return
     }
     // '/' opens the command menu (only when the composer is empty/at start).
@@ -661,7 +665,6 @@ export function Composer({
         </div>
       )}
       {offline && <p role="status" className="mb-2 text-center text-sm text-ink-700">You’re offline. Reconnect to send your draft.</p>}
-      {busyElsewhere && <p role="status" className="mb-2 text-center text-xs text-ink-500">Another chat is generating. You can draft your next message here.</p>}
       {preparingFiles && <p role="status" className="mb-1 text-center text-xs text-ink-500">Preparing attachments...</p>}
       <div className="mx-auto max-w-3xl">
         <div className="composer-box rounded-[1.45rem] border border-surface-3 bg-surface-0 transition-shadow">
@@ -754,7 +757,7 @@ export function Composer({
             </div>
           )}
           <div className="relative flex min-w-0 items-end gap-0.5 p-1 sm:gap-1 sm:px-1.5">
-              {!streaming && (
+              {(!streaming || queuing) && (
                 <div ref={addMenuRef} className="relative" onKeyDown={(event) => {
                   if (event.key === 'Escape') {
                     setAddMenuOpen(false)
@@ -828,11 +831,12 @@ export function Composer({
           <textarea
             ref={taRef}
             data-chat-input="true"
+            spellCheck={text.length > 4000 ? false : undefined}
             rows={1}
             value={text}
-            onChange={(e) => { const value = e.target.value; setText(value); setCmdOpen(/^\/[a-z]*$/i.test(value)); setMentionOpen(/^[#@][a-z]*$/i.test(value)) }}
+            onChange={(e) => { const value = e.target.value; setText(value); setCmdOpen(value.length < 40 && /^\/[a-z]*$/i.test(value)); setMentionOpen(value.length < 40 && /^[#@][a-z]*$/i.test(value)) }}
             onKeyDown={onKeyDown}
-            placeholder={firstMessage === false ? 'Reply…' : 'Message Sing AI…'}
+            placeholder={queuing ? 'Queue a message or steer…' : firstMessage === false ? 'Reply…' : 'Message Sing AI…'}
             aria-label="Message Sing AI"
             disabled={disabled || (streaming && !chatUi.queueWhileBusy)}
             className="self-center block min-h-10 max-h-[min(200px,30dvh)] min-w-0 flex-1 resize-none bg-transparent px-1 py-2 text-base leading-6 text-ink-900 outline-none placeholder:text-ink-500 disabled:cursor-not-allowed"
@@ -904,6 +908,20 @@ export function Composer({
                   {recording ? <Square size={14} /> : <Mic size={16} />}
                 </button>
               )}
+            {queuing && (text.trim() || attachments.length > 0) && (
+              <>
+                <button type="button" onClick={() => void submit(true)} disabled={!canSend || preparingFiles}
+                  aria-keyshortcuts="Control+Enter Meta+Enter" title="Stop this reply and send your direction now (Ctrl/⌘ + Enter)"
+                  className="shrink-0 rounded-lg px-2 py-2.5 text-xs font-medium text-ink-700 hover:bg-surface-2 disabled:opacity-50">
+                  Steer
+                </button>
+                <button type="button" onClick={() => void submit()} disabled={!canSend || preparingFiles}
+                  aria-label="Queue message" title="Queue after this reply"
+                  className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-surface-2 text-ink-800 hover:bg-surface-3 disabled:opacity-50 lg:mb-0.5 lg:h-9 lg:w-9">
+                  <ArrowUp size={18} />
+                </button>
+              </>
+            )}
             {streaming ? (
               <button
                 onClick={onStop}
@@ -914,10 +932,10 @@ export function Composer({
               </button>
             ) : (
               <button
-                onClick={submit}
+                onClick={() => void submit()}
                 disabled={(!text.trim() && attachments.length === 0) || !canSend || preparingFiles}
                 aria-label="Send"
-                aria-keyshortcuts="Control+Enter Meta+Enter" title={busyElsewhere ? 'Another chat is still generating' : 'Send'}
+                aria-keyshortcuts="Control+Enter Meta+Enter" title="Send"
                 className="inline-flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-brand-600 text-white transition-colors hover:bg-brand-500 disabled:cursor-not-allowed disabled:bg-surface-3 disabled:text-ink-400 lg:mb-0.5 lg:h-9 lg:w-9"
               >
                 <ArrowUp size={18} />
@@ -1061,7 +1079,7 @@ export function Composer({
             {contextInfo !== undefined && onCommand && (
               <div className="ml-auto flex shrink-0">
                 <ContextIndicator data={contextInfo} onCompact={() => onCommand({ kind: 'compact' })}
-                  compacting={compacting} disabled={!canCompact || streaming || busyElsewhere || preparingChat || offline} />
+                  compacting={compacting} disabled={!canCompact || streaming || preparingChat || offline} />
               </div>
             )}
         </div>

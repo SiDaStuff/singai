@@ -784,11 +784,11 @@ fn stream_openai_events(
         let mut usage_deadline = None;
         let mut tool_assembler = ToolCallAssembler::default();
         let mut response_tool_assembler = ResponseToolCallAssembler::default();
-        let mut reported_draft = false;
         let mut dsml_filter = DsmlContentFilter::default();
         let mut saw_response_text_delta = false;
         let mut first_upstream_bytes = true;
         let mut first_content_event = true;
+        let mut sent_thinking_start = false;
         let stream_started = std::time::Instant::now();
         let mut received_bytes: u64 = 0;
 
@@ -809,6 +809,8 @@ fn stream_openai_events(
             };
 
             let eof = next.is_none();
+            // The buffered prefix was already scanned and contains no newline.
+            let mut search = line_buf.len();
             if let Some(chunk) = next {
                 let chunk = match chunk {
                     Ok(c) => c,
@@ -856,12 +858,15 @@ fn stream_openai_events(
             if eof && !line_buf.is_empty() && !line_buf.ends_with(b"\n") {
                 line_buf.push(b'\n');
             }
-            // Process every complete line; hold trailing bytes for the next chunk.
-            while let Some(end) = find_line_end(&line_buf) {
-                let mut line: Vec<u8> = line_buf.drain(..end).collect();
-                if line.last() == Some(&b'\r') {
-                    line.pop(); // CRLF
-                }
+            // Moving the full tail for every short delta makes bursts quadratic.
+            // Borrow each line in place, compacting the partial tail only once.
+            let mut consumed = 0;
+            while let Some(size) = find_line_end(&line_buf[search..]) {
+                let end = search + size;
+                let line = &line_buf[consumed..end - 1];
+                let line = line.strip_suffix(b"\r").unwrap_or(line);
+                consumed = end;
+                search = end;
                 let parsed = match protocol {
                     ChatProtocol::ChatCompletions => {
                         if let Some(data) = line.strip_prefix(b"data:") {
@@ -871,18 +876,15 @@ fn stream_openai_events(
                                 }
                             }
                         }
-                        parse_data_line(&line, &mut output_tokens, &mut reasoning_tokens, &mut cached_input_tokens, &mut tool_assembler)
+                        parse_data_line(line, &mut output_tokens, &mut reasoning_tokens, &mut cached_input_tokens, &mut tool_assembler)
                     },
-                    ChatProtocol::Responses => parse_response_data_line(&line, &mut input_tokens, &mut output_tokens, &mut reasoning_tokens, &mut cached_input_tokens, &mut response_tool_assembler, &mut saw_response_text_delta),
+                    ChatProtocol::Responses => parse_response_data_line(line, &mut input_tokens, &mut output_tokens, &mut reasoning_tokens, &mut cached_input_tokens, &mut response_tool_assembler, &mut saw_response_text_delta),
                 };
-                // A large HTML argument may stream silently for many seconds.
-                // Announce the first real write once, without exposing partial
-                // JSON or triggering a tool before assembly is complete.
-                if !reported_draft {
-                    if let Some(editing) = pending_artifact_write(&tool_assembler, &response_tool_assembler) {
-                        reported_draft = true;
-                        yield StreamEvent::DraftingArtifact { editing };
-                    }
+                for (index, call) in tool_assembler.calls.iter_mut().enumerate() {
+                    if let Some(event) = call.progress.update(index, &call.name, &call.arguments) { yield event; }
+                }
+                for call in &mut response_tool_assembler.calls {
+                    if let Some(event) = call.progress.update(call.output_index, &call.name, &call.arguments) { yield event; }
                 }
                 for outcome in parsed.events {
                 match outcome {
@@ -900,7 +902,14 @@ fn stream_openai_events(
                         }
                     }
                     LineOutcome::Thinking(text) => {
-                        yield StreamEvent::Thinking(text);
+                        // Only the Responses summary events carry public-facing text.
+                        // A Chat Completions reasoning delta never leaves this adapter.
+                        if matches!(protocol, ChatProtocol::Responses) {
+                            yield StreamEvent::Thinking(text);
+                        } else if !sent_thinking_start && !text.trim().is_empty() {
+                            sent_thinking_start = true;
+                            yield StreamEvent::ThinkingStarted;
+                        }
                     }
                     LineOutcome::ToolCalls(calls) => {
                         for call in calls {
@@ -939,6 +948,8 @@ fn stream_openai_events(
                 }
                 }
             }
+
+            if consumed > 0 { line_buf.drain(..consumed); }
 
             // Responses carries usage in its semantic terminal event. Chat
             // Completions may send a separate choices:[] usage chunk afterwards.
@@ -1027,6 +1038,7 @@ struct ToolCallAssembler {
 
 #[derive(Debug, Default)]
 struct InProgressCall {
+    progress: super::tool_progress::Progress,
     id: String,
     name: String,
     arguments: String,
@@ -1075,7 +1087,11 @@ impl ToolCallAssembler {
                     }
                 } else {
                     let last = self.calls.last().unwrap();
-                    let last_args_complete = !last.arguments.trim().is_empty()
+                    let last_args_complete = entry_name.is_some()
+                        && matches!(
+                            last.arguments.trim_end().as_bytes().last(),
+                            Some(b'}' | b']')
+                        )
                         && serde_json::from_str::<serde_json::Value>(last.arguments.trim())
                             .map(|v| v.is_object() || v.is_array())
                             .unwrap_or(false);
@@ -1091,6 +1107,9 @@ impl ToolCallAssembler {
                 }
             }
         };
+        if index >= 256 {
+            return;
+        }
         while self.calls.len() <= index {
             self.calls.push(InProgressCall::default());
         }
@@ -1372,27 +1391,12 @@ struct ResponseToolCallAssembler {
 
 #[derive(Debug, Default)]
 struct ResponseInProgressCall {
+    progress: super::tool_progress::Progress,
     item_id: String,
     call_id: String,
     name: String,
     arguments: String,
     output_index: usize,
-}
-
-fn pending_artifact_write(
-    chat: &ToolCallAssembler,
-    responses: &ResponseToolCallAssembler,
-) -> Option<bool> {
-    chat.calls
-        .iter()
-        .map(|c| (&c.name, &c.arguments))
-        .chain(responses.calls.iter().map(|c| (&c.name, &c.arguments)))
-        .filter(|(_, arguments)| !arguments.is_empty())
-        .find_map(|(name, _)| match name.as_str() {
-            "create_artifact" | "create_document" => Some(false),
-            "edit_artifact" | "edit_document" | "edit_artifact_section" => Some(true),
-            _ => None,
-        })
 }
 
 impl ResponseToolCallAssembler {
@@ -1474,6 +1478,9 @@ impl ResponseToolCallAssembler {
             call.name = value.to_string();
         }
         if let Some(value) = item.get("arguments").and_then(|v| v.as_str()) {
+            if !value.starts_with(&call.arguments) {
+                call.progress = Default::default();
+            }
             call.arguments = value.to_string();
         }
     }
@@ -1495,6 +1502,9 @@ impl ResponseToolCallAssembler {
 
     fn set_arguments(&mut self, item_id: &str, arguments: &str) {
         if let Some(call) = self.calls.iter_mut().find(|call| call.item_id == item_id) {
+            if !arguments.starts_with(&call.arguments) {
+                call.progress = Default::default();
+            }
             call.arguments = arguments.to_string();
         }
     }
@@ -2103,16 +2113,26 @@ mod tests {
             &serde_json::json!({"type":"function_call","id":"a","name":"edit_artifact_section"}),
             0,
         );
-        assert_eq!(pending_artifact_write(&chat, &responses), None);
-        responses.append_arguments("a", "{");
-        assert_eq!(pending_artifact_write(&chat, &responses), Some(true));
+        let c = &mut responses.calls[0];
+        assert!(c.progress.update(0, &c.name, &c.arguments).is_none());
+        responses.append_arguments("a", r#"{"name":"a.md","replace":"one\ntwo"#);
+        let c = &mut responses.calls[0];
+        assert!(matches!(
+            c.progress.update(0, &c.name, &c.arguments),
+            Some(StreamEvent::ToolProgress { lines: Some(2), .. })
+        ));
         chat.absorb(
             &serde_json::json!({"index":1,"function":{"name":"create_artifact","arguments":"{"}}),
         );
-        assert_eq!(
-            pending_artifact_write(&chat, &ResponseToolCallAssembler::default()),
-            Some(false)
-        );
+        let c = &mut chat.calls[1];
+        assert!(matches!(
+            c.progress.update(1, &c.name, &c.arguments),
+            Some(StreamEvent::ToolProgress {
+                index: 1,
+                lines: None,
+                ..
+            })
+        ));
         assert_eq!(chat.calls[1].arguments, "{");
     }
 
@@ -2780,7 +2800,9 @@ mod http_tests {
             match ev.unwrap() {
                 StreamEvent::Delta(t) => out.push_str(&t),
                 StreamEvent::Thinking(t) => out.push_str(&t),
-                StreamEvent::ToolCall(_) | StreamEvent::DraftingArtifact { .. } => {}
+                StreamEvent::ThinkingStarted
+                | StreamEvent::ToolCall(_)
+                | StreamEvent::ToolProgress { .. } => {}
                 StreamEvent::Done { .. } => done = true,
             }
         }
@@ -2819,16 +2841,19 @@ mod http_tests {
         futures::pin_mut!(stream);
         let mut answer = String::new();
         let mut thinking = String::new();
+        let mut started = 0;
         let mut done = false;
         while let Some(ev) = stream.next().await {
             match ev.unwrap() {
                 StreamEvent::Delta(t) => answer.push_str(&t),
                 StreamEvent::Thinking(t) => thinking.push_str(&t),
-                StreamEvent::ToolCall(_) | StreamEvent::DraftingArtifact { .. } => {}
+                StreamEvent::ThinkingStarted => started += 1,
+                StreamEvent::ToolCall(_) | StreamEvent::ToolProgress { .. } => {}
                 StreamEvent::Done { .. } => done = true,
             }
         }
-        assert_eq!(thinking, "thinking", "reasoning channel intact");
+        assert_eq!(started, 1);
+        assert!(thinking.is_empty(), "raw reasoning should stay private");
         assert_eq!(
             answer, "The answer is 42.",
             "the FIRST answer token must not be dropped"
@@ -2967,7 +2992,9 @@ mod http_tests {
                     finish_reason,
                     ..
                 } => usage = Some((input_tokens, output_tokens, finish_reason)),
-                StreamEvent::Thinking(_) | StreamEvent::DraftingArtifact { .. } => {}
+                StreamEvent::ThinkingStarted
+                | StreamEvent::Thinking(_)
+                | StreamEvent::ToolProgress { .. } => {}
             }
         }
         assert_eq!(text, "Answer");
@@ -3018,7 +3045,9 @@ mod http_tests {
         while let Some(ev) = stream.next().await {
             match ev.unwrap() {
                 StreamEvent::Delta(t) | StreamEvent::Thinking(t) => out.push_str(&t),
-                StreamEvent::ToolCall(_) | StreamEvent::DraftingArtifact { .. } => {}
+                StreamEvent::ThinkingStarted
+                | StreamEvent::ToolCall(_)
+                | StreamEvent::ToolProgress { .. } => {}
                 StreamEvent::Done { .. } => done = true,
             }
         }
@@ -3243,6 +3272,95 @@ mod http_tests {
                 ..
             })
         )));
+    }
+
+    #[tokio::test]
+    async fn file_counts_arrive_before_the_tool_can_execute_on_both_protocols() {
+        use axum::body::Body;
+        use serde_json::json;
+        for protocol in [ChatProtocol::ChatCompletions, ChatProtocol::Responses] {
+            let first = r#"{"name":"notes.md","content":"1\n2\n3\n4\n5\n6\n7\n8"#;
+            let last = r#"\n9"}"#;
+            let full = format!("{first}{last}");
+            let second = std::sync::Arc::new(tokio::sync::Notify::new());
+            let finish = std::sync::Arc::new(tokio::sync::Notify::new());
+            let (path, begin, more, terminal) = match protocol {
+                ChatProtocol::ChatCompletions => (
+                    "/chat/completions",
+                    format!(
+                        "data: {}\r\n\r\n",
+                        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"create_document","arguments":first}}]}}]})
+                    ),
+                    json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":last}}]}}]}),
+                    json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+                ),
+                ChatProtocol::Responses => {
+                    let item = json!({"id":"fc","type":"function_call","call_id":"a","name":"create_document","arguments":""});
+                    let add =
+                        json!({"type":"response.output_item.added","output_index":0,"item":item});
+                    let start = json!({"type":"response.function_call_arguments.delta","item_id":"fc","delta":first});
+                    let mut completed = item;
+                    completed["arguments"] = full.clone().into();
+                    (
+                        "/responses",
+                        format!("data: {add}\r\n\r\ndata: {start}\r\n\r\n"),
+                        json!({"type":"response.function_call_arguments.delta","item_id":"fc","delta":last}),
+                        json!({"type":"response.completed","response":{"output":[completed]}}),
+                    )
+                }
+            };
+            let next_line = second.clone();
+            let end_call = finish.clone();
+            let app = Router::new().route(
+                path,
+                post(move || async move {
+                    let body = async_stream::stream! {
+                        yield Ok::<_, std::convert::Infallible>(begin);
+                        next_line.notified().await;
+                        yield Ok(format!("data: {more}\n\n"));
+                        end_call.notified().await;
+                        yield Ok(format!("data: {terminal}\n\ndata: [DONE]\n\n"));
+                    };
+                    (
+                        [("content-type", "text/event-stream")],
+                        Body::from_stream(body),
+                    )
+                }),
+            );
+            let base = start_server(app).await;
+            let provider = OpenAiCompatProvider::from_endpoint(EndpointConfig {
+                chat_protocol: protocol,
+                ..EndpointConfig::new("progress", "test-key", base)
+            });
+            let mut req = sample_request();
+            req.tools = Some(vec![ToolSpec {
+                name: "create_document".into(),
+                description: "Write".into(),
+                parameters: json!({"type":"object"}),
+            }]);
+            let mut events = provider.stream(req, watch::channel(false).1).await.unwrap();
+            for (expected, release) in [(8, second), (9, finish)] {
+                let event = tokio::time::timeout(Duration::from_secs(3), events.next())
+                    .await
+                    .expect("must publish before next frame")
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    matches!(event, StreamEvent::ToolProgress { file: Some(ref name), lines: Some(n), index: 0, .. } if n == expected && name == "notes.md")
+                );
+                release.notify_one();
+            }
+            let call = tokio::time::timeout(Duration::from_secs(3), events.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(matches!(call, StreamEvent::ToolCall(c) if c.arguments == full));
+            assert!(matches!(
+                events.next().await,
+                Some(Ok(StreamEvent::Done { .. }))
+            ));
+        }
     }
 
     #[tokio::test]

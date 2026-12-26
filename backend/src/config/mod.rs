@@ -70,7 +70,7 @@ pub struct TrialDefaults {
 impl TrialDefaults {
     pub fn load() -> Self {
         TrialDefaults {
-            max_concurrent_generations: env_int("SING_TRIAL_MAX_CONCURRENT", 1),
+            max_concurrent_generations: env_int("SING_TRIAL_MAX_CONCURRENT", 3),
             default_model: env::var("SING_TRIAL_DEFAULT_MODEL")
                 .unwrap_or_else(|_| "logfare/auto".to_string()),
         }
@@ -800,9 +800,13 @@ mod tests {
 
         std::env::remove_var("SING_TEST_FLAG");
         // Point the loader at our file and run it.
+        let saved = std::env::var_os("SING_ENV_FILE");
         std::env::set_var("SING_ENV_FILE", &path);
         load_env_for_any_bin();
-        std::env::remove_var("SING_ENV_FILE");
+        match saved {
+            Some(value) => std::env::set_var("SING_ENV_FILE", value),
+            None => std::env::remove_var("SING_ENV_FILE"),
+        }
 
         assert_eq!(
             std::env::var("SING_TEST_FLAG").as_deref(),

@@ -2,6 +2,7 @@
 
 pub mod admin;
 pub mod auth;
+mod auth_guard;
 pub mod chat;
 pub mod feedback;
 pub mod meta;

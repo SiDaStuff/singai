@@ -39,6 +39,10 @@ pub fn router() -> Router<AppState> {
         .route("/api/auth/username", patch(update_username))
         .route("/api/auth/profile", patch(update_profile))
         .route("/api/auth/onboarding", post(complete_onboarding))
+        .route_layer(axum::middleware::from_fn_with_state(
+            super::auth_guard::AuthGuard::configured(),
+            super::auth_guard::limit_auth,
+        ))
 }
 
 // ---------------------------------------------------------------------------
@@ -254,7 +258,9 @@ async fn register(
         .await?;
 
     // Auto-login: create a session and set the cookie.
-    let (token, _) = auth.login(&body.email, &body.password).await?;
+    // The validated account was created by this request. Issue a session
+    // directly and avoid repeating the expensive password hash.
+    let token = auth.create_session_token(user.id).await?;
     let cookie = session_cookie(&token, is_secure(&state));
     let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
 
@@ -321,7 +327,12 @@ async fn login(
 ) -> Result<Response, crate::errors::ApiError> {
     // Per-account throttle: refuse early if the account is locked out from recent
     // failed attempts, and record failures so repeated guesses trip a lockout.
-    let key = body.email.trim().to_ascii_lowercase();
+    let key = body.email.trim().to_lowercase();
+    if key.len() > 254 || body.password.len() > 512 {
+        return Err(crate::errors::ApiError::unauthorized(
+            "invalid email or password",
+        ));
+    }
     if let Err(retry_after) = state.login_throttle.check(&key) {
         return Err(crate::errors::ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,

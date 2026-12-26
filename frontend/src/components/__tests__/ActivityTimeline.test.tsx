@@ -103,9 +103,9 @@ describe('ActivityTimeline (inline narrative)', () => {
       ],
     }]
     renderTimeline(edits)
-    expect(screen.getByTestId('work-summary')).toHaveTextContent('Worked for 2m · updated 2 files')
-    expect(screen.getByText('src/a.ts, src/b.ts')).toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: /Worked for 2m/ }))
+    expect(screen.getByTestId('work-summary')).toHaveTextContent('Updated 2 files')
+    expect(screen.queryByText('src/a.ts')).not.toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: /Updated 2 files/ }))
     await user.click(screen.getByRole('button', { name: /Editing src[/]a[.]ts/ }))
     await user.click(screen.getByRole('button', { name: /Creating src[/]b[.]ts/ }))
     expect(screen.getByText('Updated the first file')).toBeInTheDocument()
@@ -124,7 +124,7 @@ describe('ActivityTimeline (inline narrative)', () => {
       ],
     }]
     const { unmount } = render(<ThemeProvider><ActivityTimeline groups={manyTools} /></ThemeProvider>)
-    expect(screen.getByTestId('work-summary')).toHaveTextContent('Worked · completed 5 steps')
+    expect(screen.getByTestId('work-summary')).toHaveTextContent('Read 5 items')
     unmount()
     render(<ThemeProvider><WorkingLine since={Date.now()} /></ThemeProvider>)
     expect(screen.getByTestId('working-row').querySelector('.skeleton-shimmer')).toBeNull()
@@ -167,7 +167,7 @@ describe('ActivityTimeline (inline narrative)', () => {
 
   it('labels a started tool call as in progress before its result arrives', () => {
     renderTimeline([{ label: 'Executing tools', done: false, entries: [{ id: 'file-1', kind: 'tool', label: 'Creating src/App.tsx', status: 'active', startedAt: Date.now() }] }])
-    expect(screen.getByText('Creating src/App.tsx')).toBeInTheDocument()
+    expect(screen.getByText('src/App.tsx', { selector: 'code' })).toBeInTheDocument()
     expect(screen.getByTestId('activity-in-progress')).toHaveTextContent('In progress')
   })
 })
@@ -252,7 +252,7 @@ describe('ActivityTimeline thinking row', () => {
 })
 
 describe('TurnTimeline (interleaved transcript)', () => {
-  it('folds settled thinking between tools while retaining failures, active work, and worker cards', async () => {
+  it('keeps separate phases, failures, active work, and worker cards in order', async () => {
     const user = userEvent.setup()
     const steps: TurnSegment[] = [
       { kind: 'activity', id: 'edit-1', label: 'Editing src/a.ts', status: 'completed', startedAt: 1_000, endedAt: 10_000 },
@@ -263,12 +263,14 @@ describe('TurnTimeline (interleaved transcript)', () => {
       { kind: 'activity', id: 'active', label: 'Reading src/c.ts', status: 'active' },
     ]
     render(<ThemeProvider><TurnTimeline segments={steps} streaming /></ThemeProvider>)
-    expect(screen.getByTestId('work-summary')).toHaveTextContent('updated 2 files')
-    expect(screen.queryByTestId('thinking-row')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('work-summary')).not.toBeInTheDocument()
+    expect(screen.getByTestId('thinking-row')).toBeInTheDocument()
     expect(screen.getByText('The build reported a missing import.')).toBeInTheDocument()
     expect(screen.getByTestId('agent-task-card')).toHaveAttribute('data-status', 'completed')
-    expect(screen.getByText('Reading src/c.ts')).toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: /Worked for/ }))
+    expect(screen.getByText('src/c.ts', { selector: 'code' })).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: /Check the related module/ }))
+    expect(screen.getByTestId('thinking-text')).toHaveTextContent('Check the related module next.')
+    await user.click(screen.getByRole('button', { name: 'Thinking' }))
     expect(screen.getByTestId('thinking-topic')).toHaveTextContent('Check the related module next')
   })
 
@@ -279,10 +281,10 @@ describe('TurnTimeline (interleaved transcript)', () => {
       { kind: 'activity', id: 'edit-2', label: 'Editing src/b.ts', status: 'completed', startedAt: 61_000, endedAt: 121_000 },
     ]
     render(<ThemeProvider><TurnTimeline segments={edits} /></ThemeProvider>)
-    expect(screen.getByTestId('work-summary')).toHaveTextContent('Worked for 2m · updated 2 files')
-    await user.click(screen.getByRole('button', { name: /Worked for 2m/ }))
-    expect(screen.getByText('Editing src/a.ts')).toBeInTheDocument()
-    expect(screen.getByText('Editing src/b.ts')).toBeInTheDocument()
+    expect(screen.getByTestId('work-summary')).toHaveTextContent('Updated 2 files')
+    await user.click(screen.getByRole('button', { name: /Updated 2 files/ }))
+    expect(screen.getByText('src/a.ts', { selector: 'code' })).toBeInTheDocument()
+    expect(screen.getByText('src/b.ts', { selector: 'code' })).toBeInTheDocument()
   })
   it('keeps parallel worker statuses and separates detail navigation from result expansion', async () => {
     const user = userEvent.setup()
@@ -339,7 +341,7 @@ describe('TurnTimeline (interleaved transcript)', () => {
     const root = container.querySelector('[data-testid="turn-timeline"]')!
     const text = root.textContent ?? ''
     const iText = text.indexOf('Let me check that.')
-    const iThink = text.indexOf('Thinking', iText)
+    const iThink = text.indexOf('I need the current weather', iText)
     const iTool = text.indexOf('Searching the web')
     const iAnswer = text.indexOf('It is 47F and clear.')
     expect(iText).toBeGreaterThanOrEqual(0)
@@ -377,7 +379,7 @@ describe('TurnTimeline (interleaved transcript)', () => {
     expect(screen.getByTestId('turn-timing')).toHaveTextContent('Thinking 2s')
     expect(screen.getByTestId('turn-timing')).toHaveTextContent('Working 3s')
     expect(screen.getByTestId('turn-timing')).not.toHaveTextContent('Setup')
-    expect(screen.getByText('Creating src/App.tsx')).toBeInTheDocument()
+    expect(screen.getByText('src/App.tsx', { selector: 'code' })).toBeInTheDocument()
     expect(screen.queryByTestId('context-activity-background')).not.toBeInTheDocument()
   })
 

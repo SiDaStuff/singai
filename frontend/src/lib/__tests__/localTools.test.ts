@@ -8,8 +8,8 @@ import * as msgs from '../storage/messages'
 import * as convs from '../storage/conversations'
 import * as mem from '../storage/memories'
 import { newId } from '../storage/interface'
-import type { LocalToolRequest } from '../api'
-import { executeLocalTool } from '../localTools'
+import { type LocalToolRequest, postToolResult, setLocalToolHandler } from '../api'
+import { enableLocalToolBridge, executeLocalTool } from '../localTools'
 import * as tp from '../storage/taskPlans'
 import * as docs from '../storage/documents'
 
@@ -624,4 +624,29 @@ describe('artifact tools', () => {
     expect(res.error).toContain('not found')
     expect(res.available_artifacts).toContain('exists.md')
   })
+})
+
+it('blocks project summaries from the explicit memory tool as well', async () => {
+  for (const operation of ['save', 'set']) {
+    expect(await executeLocalTool('profile', 'chat', { request_id: 'x', tool_id: 'personal_memory', args: { operation, key: 'website_project', value: 'Building Neura (neura-ai.html)' } })).toHaveProperty('error')
+  }
+})
+
+
+it('checks user intent per inference before a model can persist a plausible-looking preference', async () => {
+  const request = { request_id: 's', tool_id: 'personal_memory', args: { operation: 'save', key: 'theme', value: 'Likes dark interfaces' } }
+  const bridge = (text: string) => {
+    enableLocalToolBridge('profile', 'chat', undefined, undefined, () => true, text)
+    return vi.mocked(setLocalToolHandler).mock.calls.at(-1)![0]!
+  }
+  const project = bridge('Build a dark website called Neura')
+  const negative = bridge("I prefer dark interfaces, but don't save this.")
+  const explicit = bridge('I prefer dark interfaces. Please remember that.')
+  for (const handler of [project, negative]) {
+    await handler(request)
+    expect(postToolResult).toHaveBeenLastCalledWith('s', expect.objectContaining({ error: expect.any(String) }))
+    expect(await mem.getMemory('profile', 'theme')).toBeUndefined()
+  }
+  await explicit(request)
+  expect((await mem.getMemory('profile', 'theme'))?.value).toBe(request.args.value)
 })

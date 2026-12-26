@@ -5,7 +5,7 @@
 // refresh, and answering returns the task to `in_progress` exactly once.
 import 'fake-indexeddb/auto'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { render, screen, waitFor } from '@testing-library/react'
+import { act, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { ThemeProvider } from '../../lib/theme'
 import { ToastProvider } from '../../lib/toast'
@@ -176,9 +176,11 @@ describe('plan cancellation through the TaskPanel', () => {
     await taskEngine.updateTask(AID, plan.id, plan.tasks[1].id, 'in_progress') // live work
 
     // Signal the turn end so ChatPageLocal re-reads the (now-seeded) plan.
-    latest!.onEvent({ type: 'done', status: 'success', content: 'ok' })
+    act(() => latest!.onEvent({ type: 'done', status: 'success', content: 'ok' }))
+    expect(screen.queryByTestId('workspace-panel')).toBeNull()
+    await user.click(screen.getByRole('button', { name: 'Workspace' }))
 
-    // The TaskPanel appears for the active conversation.
+    // The task plan is available from the Workspace drawer.
     await waitFor(() => expect(screen.getByText('Launch')).toBeInTheDocument())
     // Click Cancel plan → confirm dialog appears.
     await user.click(screen.getByRole('button', { name: /Cancel plan/ }))
@@ -211,7 +213,9 @@ describe('plan cancellation through the TaskPanel', () => {
     await taskEngine.updateTask(AID, plan.id, plan.tasks[0].id, 'in_progress')
     await taskEngine.updateTask(AID, plan.id, plan.tasks[0].id, 'completed', { result: 'done' })
 
-    latest!.onEvent({ type: 'done', status: 'success', content: 'ok' })
+    act(() => latest!.onEvent({ type: 'done', status: 'success', content: 'ok' }))
+    expect(screen.queryByTestId('workspace-panel')).toBeNull()
+    await user.click(screen.getByRole('button', { name: 'Workspace' }))
 
     await waitFor(() => expect(screen.getByText('Shipped')).toBeInTheDocument())
     // Completed plan → no Cancel plan affordance.

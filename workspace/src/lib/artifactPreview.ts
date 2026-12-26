@@ -1,4 +1,4 @@
-import { methodForKind } from './fileKinds'
+import { methodForKind, mimeForExtension } from './fileKinds'
 import type { LocalDocument } from './storage/documents'
 
 type FileInfo = Pick<LocalDocument, 'name' | 'kind' | 'content'>
@@ -50,16 +50,15 @@ export function previewSectionLinks(source: string, name: string): string {
   })
 }
 
-/** Match persisted sites to their creating turn, including after a reload. A
+/** Match persisted artifacts to their creating turn, including after a reload. A
  * manual edit updates that same card instead of duplicating it at the bottom. */
-export function sitesByTurn(
+export function artifactsByTurn(
   documents: LocalDocument[],
   messages: { id: string; role: string; createdAt: number }[],
 ): Map<string, LocalDocument[]> {
   const cards = new Map<string, LocalDocument[]>()
   const turns = messages.filter((message) => message.role === 'assistant').reverse()
   for (const file of documents) {
-    if (!isWebsite(file)) continue
     const owner = turns.find((message) => message.createdAt <= file.createdAt)
     if (owner) cards.set(owner.id, [...(cards.get(owner.id) ?? []), file])
   }
@@ -67,7 +66,7 @@ export function sitesByTurn(
 }
 
 /** Tool start carries the filename. Terminal events can omit arguments. */
-export function watchWebsiteWrites(since: number) {
+export function watchArtifactWrites(since: number) {
   const writes = new Map<string, string>()
   let opened = false
   return (tool: { name: string; id: string; status: string; args?: Record<string, unknown> }) => {
@@ -80,7 +79,7 @@ export function watchWebsiteWrites(since: number) {
     // user closes a preview, later writes in this turn mustn't steal focus.
     return (files: LocalDocument[]) => {
       if (opened) return
-      const file = files.filter((item) => (!name || item.name === name) && item.updatedAt >= since && isWebsite(item))
+      const file = files.filter((item) => (!name || item.name === name) && item.updatedAt >= since)
         .sort((a, b) => b.updatedAt - a.updatedAt)[0]
       if (file) opened = true
       return file
@@ -107,4 +106,18 @@ export function brokenSectionLinks(html: string): number {
     for (const id of ids) targets.set(id, (targets.get(id) ?? 0) + 1)
   }
   return [...links].filter((link) => targets.get(link) !== 1).length
+}
+
+/** Only decode an explicitly encoded binary payload. Construct the MIME type
+ * from the file registry, never the untrusted data URL header. */
+export function binarySource(file: FileInfo) {
+  if (methodForKind(file.kind) !== 'binary') return
+  const body = /^data:[^,]{0,150};base64,([a-z\d+/=\s]+)$/i.exec(file.content.trim())?.[1]?.replace(/\s/g, '')
+  if (!body || body.length > 2_000_000) return
+  try {
+    const raw = atob(body)
+    const type = mimeForExtension('', file.kind)
+    const bytes = Uint8Array.from(raw, char => char.charCodeAt(0))
+    return { bytes, type, src: `data:${type};base64,${body}` }
+  } catch { return }
 }

@@ -1,3 +1,4 @@
+import { markdownBlocks } from '../../lib/markdownBlocks'
 import { beforeAll, describe, it, expect } from 'vitest'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { Markdown } from '../Markdown'
@@ -186,4 +187,25 @@ describe('Markdown', () => {
     expect(finalBoxes.length).toBe(1)
     expect(finalPres.length).toBe(1)
   })
+})
+
+it('renders long text in stable blocks without dropping or splitting fenced examples and equations', () => {
+  const first = 'Preface.\n\n'.repeat(510)
+  const code = '~~~ts\n' + 'console.log(1)\n\n'.repeat(410) + '~~~\n\n'
+  const math = '$$\n' + 'a+b\n\n'.repeat(950) + '$$\n\n'
+  const text = first + code + math + 'After.'
+  const blocks = markdownBlocks(text)
+  expect(blocks.join('')).toEqual(text)
+  expect(blocks.some(block => block.includes(code))).toBe(true)
+  expect(blocks.some(block => block.includes(math))).toBe(true)
+  expect(markdownBlocks(text + ' next').slice(0, -1)).toEqual(blocks.slice(0, -1))
+  expect(markdownBlocks(first + code.slice(0, -5)).at(-1)).toContain(code.slice(0, -5))
+})
+
+it('keeps a very large live paste literal, complete and selectable', () => {
+  const source = '<a>⚡</a>'.repeat(12000)
+  const { container } = render(<Markdown streaming content={source} />)
+  expect(container.textContent).toBe(source)
+  expect(container.querySelector('a')).toBeNull()
+  expect(container.querySelectorAll('*').length).toBeLessThan(8)
 })

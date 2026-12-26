@@ -28,8 +28,8 @@ beforeEach(() => {
 })
 
 describe('workspace edit review, command response viewer, and thinking defaults', () => {
-  it('defaults autoOpenThinking to false', () => {
-    expect(DEFAULT_CHAT_UI.autoOpenThinking).toBe(false)
+  it('opens public summaries while active by default', () => {
+    expect(DEFAULT_CHAT_UI.autoOpenThinking).toBe(true)
   })
 
   it('expands a command row when clicked to display the command response', async () => {
@@ -118,8 +118,8 @@ describe('workspace edit review, command response viewer, and thinking defaults'
       { id: 'one', kind: 'local', label: 'Editing src/holdings.ts', changeId: 'edit-1', status: 'completed' },
       { id: 'two', kind: 'local', label: 'Creating src/helper.ts', output: 'Created helper', status: 'completed' },
     ] }]} /></ThemeProvider>)
-    expect(screen.getByTestId('work-summary')).toHaveTextContent('updated 2 files')
-    await user.click(screen.getByRole('button', { name: /Worked/ }))
+    expect(screen.getByTestId('work-summary')).toHaveTextContent('Updated 2 files')
+    await user.click(screen.getByRole('button', { name: /Updated/ }))
     await user.click(screen.getByRole('button', { name: /Editing src[/]holdings[.]ts/ }))
     await waitFor(() => expect(screen.getByLabelText('Changes in src/holdings.ts')).toBeInTheDocument())
     await user.click(screen.getByRole('button', { name: 'Revert edit' }))

@@ -81,9 +81,11 @@ function ToggleRow({ label, hint, checked, disabled, onChange, testId }: {
 export function SettingsModal({
   onClose,
   onLocalDataCleared,
+  beforeClear,
   onSaveRequired,
 }: {
   onClose: () => void
+  beforeClear?: () => void | Promise<void>
   onLocalDataCleared?: () => void | Promise<void>
   onSaveRequired?: () => void
 }) {
@@ -340,7 +342,6 @@ export function SettingsModal({
                   <h4 className="mb-1 text-sm font-semibold text-ink-800">Comfort</h4>
                   <div className="divide-y divide-surface-2">
                     <ToggleRow testId="set-focus" label="Focus view" hint="Hide completed activity and collapse Workspace. Errors and live work remain visible." checked={chatUi.focusMode} onChange={(v) => setUi({ focusMode: v })} />
-                    <ToggleRow testId="set-compact-workspace" label="Compact Workspace" hint="Start with tasks and files collapsed; expand them when needed." checked={chatUi.compactWorkspace} onChange={(v) => setUi({ compactWorkspace: v })} />
                     <ToggleRow testId="set-compact" label="Compact messages" hint="Tighter spacing between messages." checked={chatUi.compactMode} onChange={(v) => setUi({ compactMode: v })} />
                     <ToggleRow testId="set-show-avatar" label="Assistant avatar" hint="Show the Sing AI mark next to responses." checked={chatUi.showAvatar} onChange={(v) => setUi({ showAvatar: v })} />
                     <ToggleRow testId="set-reduce-motion" label="Reduce motion" hint="Turn off pulses and transitions." checked={chatUi.reduceMotion} onChange={(v) => setUi({ reduceMotion: v })} />
@@ -356,9 +357,10 @@ export function SettingsModal({
                   <ToggleRow testId="set-timestamps" label="Message timestamps" hint="Show when each message was sent." checked={chatUi.showTimestamps} onChange={(v) => setUi({ showTimestamps: v })} />
                   <ToggleRow testId="set-enter-send" label="Enter to send" hint="Enter sends; Shift+Enter inserts a newline." checked={chatUi.enterToSend} onChange={(v) => setUi({ enterToSend: v })} />
                   <ToggleRow testId="set-typing-indicator" label="Show typing indicator" hint="Display a live indicator while generating." checked={chatUi.showTypingIndicator} onChange={(v) => setUi({ showTypingIndicator: v })} />
-                  <ToggleRow testId="set-auto-thinking" label="Auto-open latest thinking" hint="Expand the newest thinking block automatically." checked={chatUi.autoOpenThinking} onChange={(v) => setUi({ autoOpenThinking: v })} />
+                  <ToggleRow testId="set-generation-speed" label="Show generation speed" hint="Show output tokens per second for the last measured model pass, including startup time." checked={chatUi.showGenerationSpeed} onChange={(v) => setUi({ showGenerationSpeed: v })} />
+                  <ToggleRow testId="set-auto-thinking" label="Show live thinking summaries" hint="Expand available summaries while thinking. Finished steps fold automatically." checked={chatUi.autoOpenThinking} onChange={(v) => setUi({ autoOpenThinking: v })} />
                   <ToggleRow testId="set-collapse-long" label="Collapse long responses" hint="Shorten very long replies with a Show more control." checked={chatUi.collapseLongResponses} onChange={(v) => setUi({ collapseLongResponses: v })} />
-                  <ToggleRow testId="set-queue-busy" label="Draft while generating" hint="Type your next message while Sing AI replies. Send it when the reply finishes." checked={chatUi.queueWhileBusy} onChange={(v) => setUi({ queueWhileBusy: v })} />
+                  <ToggleRow testId="set-queue-busy" label="Queue while generating" hint="Send to queue a follow-up. Steer stops the current reply and sends your direction first." checked={chatUi.queueWhileBusy} onChange={(v) => setUi({ queueWhileBusy: v })} />
                   <ToggleRow testId="set-continuation-nudges" label="Continue suggestions" hint="Offer unfinished work when you return during morning, lunch, or evening. At most once a day, on this device." checked={chatUi.continuationNudges} onChange={(v) => setUi({ continuationNudges: v })} />
                   <ToggleRow testId="set-open-new" label="Open a new chat on start" hint="Begin with a fresh conversation instead of the last one." checked={chatUi.openNewChatOnStart} onChange={(v) => setUi({ openNewChatOnStart: v })} />
                 </div>
@@ -407,7 +409,7 @@ export function SettingsModal({
                 {user && <SavedMemories key={user.id} accountId={String(user.id)} />}
                 <div>
                   <h4 className="mb-2 text-sm font-semibold text-ink-800">Local storage</h4>
-                  <LocalStoragePane accountId={user?.id != null ? String(user.id) : ''} onClearAll={onLocalDataCleared} onSaveRequired={user?.role === 'guest' ? onSaveRequired : undefined} />
+                  <LocalStoragePane accountId={user?.id != null ? String(user.id) : ''} beforeClear={beforeClear} onClearAll={onLocalDataCleared} onSaveRequired={user?.role === 'guest' ? onSaveRequired : undefined} />
                 </div>
               </section>
             )}

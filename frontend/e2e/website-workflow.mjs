@@ -5,6 +5,7 @@ import { readFile, mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { chromium } from 'playwright-core'
+import { installLocalFixtures } from './local-fixtures.mjs'
 import { build, createServer, preview } from 'vite'
 
 const production = process.argv.includes('--production')
@@ -53,12 +54,13 @@ const mocks = { name: 'local-fixture', configureServer: api, configurePreviewSer
 const settings = { host: '127.0.0.1', port: 0, strictPort: true, open: false }
 const headers = Object.fromEntries((await readFile('public/_headers', 'utf-8')).replaceAll('\r\n', '\n').split('\n/*\n').at(-1).split('\n\n')[0].split('\n')
   .map((line) => /^  ([\w-]+): (.+)$/.exec(line)).filter(Boolean).map(([, key, value]) => [key, value]))
-const bundle = { outDir: join(tmp, 'dist'), emptyOutDir: false }
+const existing = process.argv.includes('--existing')
+const bundle = { outDir: existing ? 'dist' : join(tmp, 'dist'), emptyOutDir: false }
 let server, browser
 try {
   if (production) {
     assert.match(headers['Content-Security-Policy'], /frame-ancestors 'none'/)
-    await build({ ...shared, build: bundle })
+    if (!existing) await build({ ...shared, build: bundle })
     server = await preview({ ...shared, plugins: [mocks], build: bundle, preview: { ...settings, headers } })
   } else {
     server = await createServer({ ...shared, plugins: [mocks], server: settings })
@@ -67,6 +69,7 @@ try {
   const origin = `http://127.0.0.1:${server.httpServer.address().port}`
   browser = await chromium.launch({ channel: 'msedge' })
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, reducedMotion: 'reduce' })
+  if (production) await installLocalFixtures(page, origin)
   page.setDefaultTimeout(10000)
   const issues = []
   page.on('pageerror', error => issues.push(error.message))
@@ -82,8 +85,14 @@ try {
   await input.fill(prompt)
   await page.getByRole('button', { name: 'Send', exact: true }).click()
   await until(() => stream, 'Chat stream')
-  await page.getByTestId('website-plan').waitFor()
-  event('activity', 'Writing the website')
+  await page.getByTestId('turn-progress').getByText('Thinking', { exact: true }).waitFor()
+  assert.doesNotMatch(await page.locator('body').innerText(), /draft your site|writing the website|waiting for a response/i)
+  for (const lines of [8, 9]) {
+    event('tool_progress', { index: 0, name: 'create_artifact', file: 'bees.html', lines })
+    await page.getByTestId('tool-progress').filter({ hasText: `${lines} lines` }).waitFor()
+    assert.match(await page.getByTestId('tool-progress').innerText(), /bees\.html/)
+  }
+  await page.screenshot({ path: join(screenshots, 'file-progress.png') })
   const args = { name: 'bees.html', kind: 'html' }
   event('tool', { id: 't', name: 'create_artifact', args, status: 'start' })
   event('client_tool_request', { request_id: 'r', tool_call_id: 't', tool_id: 'create_artifact', args: { ...args, content: pageHtml } })
@@ -94,6 +103,11 @@ try {
   event('done', { status: 'success', content: answer, finish_reason: 'stop' })
   stream.end()
   await page.getByTestId('artifact-card').waitFor()
+  await page.locator('.chat-prose').getByText(/Miriams Bees/).first().waitFor()
+  const box = await page.getByTestId('artifact-card').boundingBox()
+  const prose = await page.locator('.chat-prose').first().boundingBox()
+  assert(prose.y - box.y - box.height >= 12, 'Enough space after the artifact')
+  assert.equal(await page.getByTestId('workspace-panel').count(), 0)
   const frame = page.frameLocator('[data-testid="preview-frame"]')
   await frame.getByRole('link', { name: 'Our Honey' }).click()
   await untilAsyncAnchor()

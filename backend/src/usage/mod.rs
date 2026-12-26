@@ -26,6 +26,30 @@ use uuid::Uuid;
 use super::auth::now_unix;
 use crate::errors::ApiError;
 
+/// One-time, transactional upgrade of the previous signup default. Respect
+/// explicit operator configuration and never replace a recorded admin choice.
+pub async fn upgrade_parallel_defaults(db: &SqlitePool, cap: i64) -> Result<u64, sqlx::Error> {
+    if cap <= 1 {
+        return Ok(0);
+    }
+    let mut tx = db.begin().await?;
+    let first = sqlx::query("INSERT OR IGNORE INTO app_config (key, value) VALUES ('parallel_chat_defaults_v1', 'applied')")
+        .execute(&mut *tx).await?.rows_affected();
+    let count = if first == 1 {
+        sqlx::query("UPDATE user_limits SET max_concurrent_generations = ?
+            WHERE max_concurrent_generations = 1 AND unlimited = 0
+              AND EXISTS (SELECT 1 FROM users u WHERE u.id = user_limits.user_id
+                  AND u.role = 'user' AND user_limits.updated_at <= u.created_at + 5)
+              AND NOT EXISTS (SELECT 1 FROM admin_audit_logs a
+                  WHERE a.target_user_id = user_limits.user_id AND a.action = 'user.limits_updated')")
+            .bind(cap).execute(&mut *tx).await?.rows_affected()
+    } else {
+        0
+    };
+    tx.commit().await?;
+    Ok(count)
+}
+
 /// How long a reservation may stay `active` (holding a concurrency slot) before
 /// it is considered abandoned. Generations that stream longer than this are
 /// reclaimed by the concurrency check, which expires old active slots.
@@ -110,7 +134,7 @@ pub async fn begin_generation(db: &SqlitePool, user_id: i64) -> Result<Reservati
         }
     }
     Err(ApiError::too_many_requests(
-        "too many concurrent generations; wait for the current one to finish",
+        "Your account has reached its simultaneous reply limit. Stop one reply or try again when it finishes.",
     ))
 }
 
