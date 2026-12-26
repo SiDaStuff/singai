@@ -133,7 +133,7 @@ pub fn effort_mode_instruction(level: Option<&str>) -> &'static str {
              answering. A simple question still gets a direct answer."
         }
         Some("ultra") => {
-            "Effort mode: ULTRA. For every substantive request, use the tracked workflow: first use the current conversation tool context if supplied. It includes the current task plan (or explicitly says none exists), local document names, and available MCP schemas; do not call get_task_plan or discover_mcp just to rediscover supplied state. If the plan context is missing or you need to verify a changed plan before an update, call get_task_plan. Resume an active plan or create a concise plan with checkable tasks; call begin_task_execution; mark each task in_progress before doing it; perform the work; verify results; and complete each task with concrete evidence before answering. This applies to multi-step research, project/code work, document creation or editing, and concrete deliverables. Keep simple factual questions and single-step requests direct without creating a plan. Use tools for current facts and verifiable work. Delegate only independent subtasks, then inspect and integrate their results. For project changes, inspect source and conventions, edit all requested parts, run relevant checks, and review the resulting diff. Ask only when a missing decision blocks safe or correct progress. Do not narrate plans as progress or repeat the answer in a redundant review pass. Keep simple requests direct."
+            "Effort mode: ULTRA. For every substantive request, use the tracked workflow: first use the current conversation tool context if supplied. It includes the current task plan (or explicitly says none exists), local document names, and available MCP schemas; do not call get_task_plan or discover_mcp just to rediscover supplied state. If the plan context is missing or you need to verify a changed plan before an update, call get_task_plan. Resume an active plan or create a concise plan with checkable tasks; call begin_task_execution once. Perform the work, verify results and complete each task with concrete evidence using complete_task. Batch related verified results in also_completed. Skip routine in_progress calls. This applies to multi-step research, project/code work, document creation or editing, and concrete deliverables. Keep simple factual questions and single-step requests direct without creating a plan. Use tools for current facts and verifiable work. Delegate only independent subtasks, then inspect and integrate their results. For project changes, inspect source and conventions, edit all requested parts, run relevant checks, and review the resulting diff. Ask only when a missing decision blocks safe or correct progress. Do not narrate plans as progress or repeat the answer in a redundant review pass. Keep simple requests direct."
         }
         _ => "",
     }
@@ -2775,6 +2775,35 @@ pub fn validate_local_tool_args(
 ) -> Result<serde_json::Value, crate::tools::errors::ToolError> {
     let mut parsed = parse_args(raw);
     if let Some(obj) = parsed.as_object_mut() {
+        // Keep older clients and models that interchange the two evidence keys
+        // compatible. Only use supplied text, never a task title or progress note.
+        if matches!(name, "update_task" | "complete_task") {
+            let key = if name == "complete_task" {
+                "summary"
+            } else {
+                "result"
+            };
+            let keys = [key, "summary", "result", "evidence"];
+            let evidence = keys.iter().find_map(|k| {
+                obj.get(*k)?
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            });
+            if let Some(text) = evidence {
+                for k in keys {
+                    obj.remove(k);
+                }
+                obj.insert(key.into(), text.into());
+            } else if name == "complete_task"
+                || obj.get("to").and_then(|v| v.as_str()) == Some("completed")
+            {
+                return Err(crate::tools::errors::ToolError::validation(
+                    "Use complete_task with the same IDs and a summary of the verified result. Leave unfinished work open.",
+                ));
+            }
+        }
         let aliases: &[(&str, &[&str])] = match name {
             "read_project_file" | "create_file" | "edit_file" | "delete_file" => &[
                 (
@@ -2820,6 +2849,7 @@ pub fn validate_local_tool_args(
         // Recover lossless decimal strings before schema validation. Never round,
         // parse expressions or infer paths. Missing end_line is relative to start.
         let numeric: &[&str] = match name {
+            "update_task" => &["expected_version"],
             "read_project_file_page" => &["start_line", "end_line"],
             "run_command" => &["timeout_secs"],
             "project_find" => &["max_results"],
@@ -3830,6 +3860,25 @@ mod tests {
         )
         .unwrap();
         assert!(task.get("expected_version").is_none());
+    }
+
+    #[test]
+    fn task_completion_recovers_supplied_evidence_without_extra_calls() {
+        let tools = crate::tools::definitions::build_registry();
+        let validate = |name, args| super::validate_local_tool_args(&tools, name, args);
+        let legacy = validate("update_task", r#"{"plan_id":"p","task_id":"a","to":"completed","summary":"Checked links","expected_version":"2"}"#).unwrap();
+        assert_eq!(legacy["result"], "Checked links");
+        assert_eq!(legacy["expected_version"], 2);
+        let batch = validate("complete_task", r#"{"plan_id":"p","task_id":"a","summary":" ","evidence":"Checked links","also_completed":[{"task_id":"b","summary":"Fixed links"}]}"#).unwrap();
+        assert_eq!(batch["summary"], "Checked links");
+        assert_eq!(batch["also_completed"][0]["task_id"], "b");
+        let err = validate(
+            "update_task",
+            r#"{"plan_id":"p","task_id":"a","to":"completed"}"#,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("complete_task"));
+        assert!(err.message.contains("summary"));
     }
 
     #[test]

@@ -40,6 +40,7 @@ export function precedingCommentary(segments: TurnSegment[], answer: string) {
 }
 
 export function activityFamily(label: string) {
+  if (/^(?:(?:Creating|Reading|Revising) task plan|(?:Updating|Updated|Completing|Completed) (?:\d+ )?tasks?\b|Starting task execution|Cancelling plan|Task already up to date)/i.test(label)) return 'tasks'
   if (/^(?:Searching the web|Web search|Browsing the web)/i.test(label)) return 'web'
   if (/^(?:Editing|Creating|Deleting|Writing) (?!task |directory|image|agent|subagent|terminal)/i.test(label)) return 'edit'
   if (/^(?:Reading (?!terminal)|Listing |Searching (?:files|project)|Finding |Exploring project)/i.test(label)) return 'inspect'
@@ -51,6 +52,7 @@ const count = (n: number, word: string, plural = word + 's') => `${n} ${n === 1 
 export function describeSteps(steps: ToolStep[]) {
   const family = activityFamily(steps[0].label)
   const n = steps.length
+  if (family === 'tasks') return `Tracked ${count(n, 'task step')}`
   if (family === 'web') return `Ran ${count(n, 'web search', 'web searches')}`
   if (family === 'command') return `Ran ${count(n, 'command')}`
   if (family === 'edit') {

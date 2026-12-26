@@ -35,6 +35,21 @@ export function toolPresentation(tool: string, args: Record<string, unknown> = {
   }
   const envelope = record(parsed)
   const value = record(envelope?.result) ?? envelope
+  if (value?.ok === true && (tool === 'complete_task' || tool === 'update_task')) {
+    const tasks = record(value.plan)?.tasks
+    const ids = Array.isArray(value.completed) ? value.completed : []
+    if (value.changed === false) return { label: 'Task already up to date' }
+    if (Array.isArray(tasks)) {
+      const rows = tasks.map(record).filter((task): task is Record<string, unknown> => !!task &&
+        (ids.length ? ids.includes(task.id) : task.id === args.task_id))
+      if (rows.length) {
+        const done = rows.every(task => task.status === 'completed')
+        const label = done ? (rows.length === 1 ? 'Completed task' : `Completed ${rows.length} tasks`) : 'Updated task'
+        const output = rows.map(task => [string(task.title), string(task.result) ?? string(task.status)?.replaceAll('_', ' ')].filter(Boolean).join(' — ')).join('\n')
+        return { label, detail: rows.length === 1 ? string(rows[0].title) : undefined, output }
+      }
+    }
+  }
   const path = string(args.path) ?? string(args.file_path) ?? string(value?.file) ?? string(value?.path)
   const names = Array.isArray(value?.entries)
     ? value.entries.map((entry) => string(record(entry)?.file)).filter((name): name is string => Boolean(name))

@@ -9,6 +9,18 @@ for (const [surface, present, narrative] of [
   ['web', toolPresentation, toolNarrative],
   ['desktop', desktopPresentation, desktopNarrative],
 ] as const) describe(`${surface} tool presentation`, () => {
+  it('shows only newly completed tasks and their actual results', () => {
+    const result = present('complete_task', {}, JSON.stringify({
+      ok: true, completed: ['a', 'b'], plan: { tasks: [
+        { id: 'a', title: 'Research', status: 'completed', result: 'Reviewed 5 sources' },
+        { id: 'b', title: 'Write', status: 'completed', result: 'Saved notes' },
+        { id: 'c', title: 'Unrelated', status: 'ready' },
+      ] },
+    }))
+    expect(result.label).toBe('Completed 2 tasks')
+    expect(result.output).toBe('Research — Reviewed 5 sources\nWrite — Saved notes')
+  })
+
   it('shows a paged filename and actual source lines, never edit statistics', () => {
     const result = present('read_project_file_page', { path: 'src/page.ts', start_line: 240, end_line: 300 }, {
       ok: true, result: { file: 'src/page.ts', start_line: 240, end_line: 241, total_lines: 980, truncated: true, lines: ['const first = 1', 'const second = 2'] },

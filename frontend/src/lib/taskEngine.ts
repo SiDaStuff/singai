@@ -2,14 +2,15 @@
 // task state machine. Pure/validated operations over the taskPlans store. All
 // records stay in IndexedDB (backend remains stateless). Assignee is main_agent.
 
-import { newId, type TaskPlan, type TaskPlanStatus, type TaskRecord, type TaskStatus } from './storage/interface'
+import { openDB } from './storage/database'
+import { pk, newId, type TaskPlan, type TaskPlanStatus, type TaskRecord, type TaskStatus } from './storage/interface'
 import * as tp from './storage/taskPlans'
 import type { TaskPlanRecord } from './storage/taskPlans'
 
 /** Allowed task transitions. Retrying/reopening is an explicit permitted move. */
 const TASK_TRANSITIONS: Record<TaskStatus, TaskStatus[]> = {
   queued: ['ready', 'cancelled'],
-  ready: ['in_progress', 'queued', 'cancelled'],
+  ready: ['in_progress', 'completed', 'blocked', 'waiting_user', 'queued', 'cancelled'],
   in_progress: ['waiting_user', 'blocked', 'reviewing', 'completed', 'failed', 'cancelled'],
   waiting_user: ['in_progress', 'blocked', 'cancelled'],
   blocked: ['in_progress', 'ready', 'cancelled'],
@@ -191,76 +192,91 @@ export function dependenciesMet(plan: TaskPlanRecord, taskId: string): boolean {
 /** Which tasks are ready to start given current statuses. */
 export function readyTasks(plan: TaskPlanRecord): TaskRecord[] {
   return plan.tasks.filter(
-    (t) => t.status === 'ready' || (t.status === 'queued' && dependenciesMet(plan, t.id)),
+    (t) => (t.status === 'ready' || t.status === 'queued') && dependenciesMet(plan, t.id),
   )
 }
 
-/**
- * Update a task with a validated state transition. `result` holds the progress
- * note / completion summary / failure reason. Uses an optimistic version check so
- * a stale plan never overwrites a newer one. Returns the persisted plan.
- */
-export async function updateTask(
+type TaskChange = { taskId: string; to: TaskStatus; result?: string }
+
+export function updateTask(
   accountId: string,
   planId: string,
   taskId: string,
   to: TaskStatus,
   opts: { result?: string; expectedVersion?: number } = {},
-): Promise<EngineResult> {
-  const plan = await tp.getTaskPlan(accountId, planId)
-  if (!plan) return { ok: false, error: 'plan not found' }
-  if (opts.expectedVersion !== undefined && plan.version !== opts.expectedVersion) {
-    return { ok: false, error: 'plan version conflict; reload and retry' }
+) {
+  return updateTasks(accountId, planId, [{ taskId, to, result: opts.result }], opts)
+}
+
+/** Serialize parallel tool calls. Validate the full batch on the IndexedDB
+ * snapshot before writing anything, promoting dependents in submission order. */
+export async function updateTasks(
+  accountId: string,
+  planId: string,
+  changes: TaskChange[],
+  opts: { expectedVersion?: number; conversationId?: string } = {},
+): Promise<EngineResult & { changed?: boolean; completed?: string[] }> {
+  if (!changes.length || changes.length > 32 || new Set(changes.map(c => c.taskId)).size !== changes.length) {
+    return { ok: false, error: 'Provide 1 to 32 distinct task IDs.' }
   }
-  const task = plan.tasks.find((t) => t.id === taskId)
-  if (!task) return { ok: false, error: 'task not found' }
-  const from = task.status
-  // Tool calls may be replayed after a retry or an SSE reconnect. Treat an
-  // already-applied transition as success so models do not get stuck retrying.
-  if (from === to && (to !== 'completed' || Boolean(opts.result?.trim()))) {
-    if (opts.result !== undefined && opts.result !== task.result) {
-      task.result = opts.result
-      task.updatedAt = Date.now()
-      plan.version += 1
-      plan.updatedAt = task.updatedAt
-      await tp.putTaskPlan(plan)
+  const db = await openDB()
+  const tx = db.transaction('taskPlans', 'readwrite')
+  const key = pk(accountId, planId)
+  const plan = await tx.store.get(key) as TaskPlanRecord | undefined
+  if (!plan || (opts.conversationId && plan.conversationId !== opts.conversationId)) {
+    return { ok: false, error: 'plan not found' }
+  }
+  if (plan.status === 'cancelled') return { ok: false, error: 'plan was cancelled' }
+  const now = Date.now()
+  const completed: string[] = []
+  let changed = false
+  for (const { taskId, to, result } of changes) {
+    const task = plan.tasks.find(t => t.id === taskId)
+    if (!task) return { ok: false, error: `task not found: ${taskId}` }
+    const from = task.status
+    const note = result?.trim()
+    // A replay must not rewrite evidence, bump the version or send a badge.
+    if (from === to && (to === 'completed' ? task.result?.trim() : !note || note === task.result)) continue
+    if (opts.expectedVersion !== undefined && plan.version !== opts.expectedVersion) {
+      return { ok: false, error: 'plan version conflict; reload and retry' }
     }
-    return { ok: true, plan }
-  }
-  // A task cannot start before its dependencies complete (covers queued with deps).
-  if (to === 'in_progress' && task.dependencies.length > 0 && !dependenciesMet(plan, taskId)) {
-    return { ok: false, error: 'dependencies are not complete' }
-  }
-  // A task can only become ready (eligible) once its deps are satisfied.
-  if (to === 'ready' && task.dependencies.length > 0 && !dependenciesMet(plan, taskId)) {
-    return { ok: false, error: 'dependencies are not complete' }
-  }
-  if (!isPermitted(from, to)) return { ok: false, error: `invalid transition ${from} -> ${to}` }
-  // A task cannot be marked completed without concrete evidence/result — prevents
-  // the model (via update_task or complete_task) from recording a bare completion.
-  if (to === 'completed' && !(opts.result ?? '').trim()) {
-    return { ok: false, error: 'completion requires a result/evidence of what was done' }
-  }
-  // Apply the transition first so dependency promotion sees the new state.
-  task.status = to
-  task.updatedAt = Date.now()
-  if (to === 'in_progress') task.startedAt = task.startedAt ?? Date.now()
-  if (to === 'completed') task.completedAt = Date.now()
-  if (opts.result !== undefined) task.result = opts.result
-  // Recompute readiness of dependent tasks when a dependency completes.
-  if (to === 'completed') {
-    for (const dep of plan.tasks) {
-      if (dep.dependencies.includes(taskId) && dep.status === 'queued' && dependenciesMet(plan, dep.id)) {
-        dep.status = 'ready'
-        dep.updatedAt = Date.now()
+    if (['ready', 'in_progress', 'completed'].includes(to) && !dependenciesMet(plan, taskId)) {
+      return { ok: false, error: `${task.title}: dependencies are not complete. Submit prerequisites first.` }
+    }
+    if (from !== to && !isPermitted(from, to)) {
+      return { ok: false, error: `${task.title}: invalid transition ${from} -> ${to}` }
+    }
+    if (to === 'completed' && !note) {
+      return { ok: false, error: `${task.title}: use complete_task with a summary of the verified result. Leave unfinished work open.` }
+    }
+    changed = true
+    task.status = to
+    task.updatedAt = now
+    if (from === 'completed') {
+      delete task.completedAt
+      delete task.result
+    }
+    if (note) task.result = note
+    if (to === 'in_progress' || to === 'completed') task.startedAt ??= now
+    if (to === 'completed') {
+      task.completedAt = now
+      completed.push(taskId)
+      for (const dep of plan.tasks) {
+        if (dep.status === 'queued' && dep.dependencies.includes(taskId) && dependenciesMet(plan, dep.id)) {
+          dep.status = 'ready'
+          dep.updatedAt = now
+        }
       }
     }
   }
-  plan.version += 1
-  plan.updatedAt = Date.now()
-  plan.status = planStatusFromTasks(plan)
-  await tp.putTaskPlan(plan)
-  return { ok: true, plan }
+  if (changed) {
+    plan.version += 1
+    plan.updatedAt = now
+    plan.status = planStatusFromTasks(plan)
+    await tx.store.put(plan, key)
+  }
+  await tx.done
+  return { ok: true, plan, changed, completed }
 }
 
 /**

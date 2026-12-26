@@ -110,7 +110,7 @@ export interface ExecutionContract {
 export function enableLocalToolBridge(
   accountId: string,
   conversationId?: string | null,
-  onTaskPlanChanged?: (conversationId: string) => void,
+  onTaskPlanChanged?: (conversationId: string, newWork?: boolean) => void,
   onExecutionContract?: (contract: ExecutionContract) => void,
   memoryAllowed: () => boolean = () => true,
   sourceTurn = '',
@@ -160,14 +160,14 @@ export async function executeLocalTool(
   conversationId: string | undefined,
   req: LocalToolRequest,
   opts?: {
-    onTaskPlanChanged?: (conversationId: string) => void
+    onTaskPlanChanged?: (conversationId: string, newWork?: boolean) => void
     onExecutionContract?: (contract: ExecutionContract) => void
   },
 ): Promise<unknown> {
   const args = req.args ?? {}
   // Signal plan changes to the host UI (TaskPanel re-reads the live plan).
-  const notify = (ok: boolean) => {
-    if (ok && conversationId) opts?.onTaskPlanChanged?.(conversationId)
+  const notify = (ok: boolean, newWork = false) => {
+    if (ok && conversationId) opts?.onTaskPlanChanged?.(conversationId, newWork)
   }
   try {
     switch (req.tool_id) {
@@ -284,36 +284,36 @@ export async function executeLocalTool(
         // Idempotency: a live plan already exists → return its actual state.
         if (!res.ok && res.plan) return { ok: true, resumed: true, plan: summarizePlan(res.plan), instruction: 'A plan already exists for this conversation. Resume it using these current task IDs and statuses; do not create another plan.' }
         if (!res.ok || !res.plan) return { error: res.error ?? 'could not create plan' }
-        notify(true)
+        notify(true, true)
         return {
           ok: true,
           plan: summarizePlan(res.plan),
-          instruction: 'Planning is recorded, but no work has run yet. If the user asked you to perform the work, call begin_task_execution, update each task to in_progress before working on it, and complete_task with evidence afterwards. Do not stop at creating the plan. If the user requested only a plan, present it without executing.',
+          instruction: 'Planning is recorded, but no work has run yet. If the user asked you to perform the work, call begin_task_execution once. Do the work, then call complete_task directly from ready with a verified summary. Group related results in also_completed in dependency order. Do not stop at creating the plan. If the user requested only a plan, present it without executing.',
         }
       }
-      case 'update_task': {
-        const planId = String(args['plan_id'] ?? '')
-        const taskId = String(args['task_id'] ?? '')
-        const to = String(args['to'] ?? '')
-        const expectedVersion = args['expected_version'] !== undefined ? Number(args['expected_version']) : undefined
-        const res = await engine.updateTask(accountId, planId, taskId, to as import('./storage/interface').TaskStatus, {
-          result: args['result'] ? String(args['result']) : undefined,
-          expectedVersion,
+      case 'update_task':
+      case 'complete_task': {
+        if (!conversationId) return { error: 'No active conversation' }
+        const completing = req.tool_id === 'complete_task'
+        const to = completing ? 'completed' : String(args['to'] ?? '') as import('./storage/interface').TaskStatus
+        const extra = args['also_completed'] === undefined ? [] : args['also_completed']
+        if (!Array.isArray(extra) || (!completing && extra.length) || extra.length > 31 ||
+            extra.some(item => !item || typeof item !== 'object' || Array.isArray(item))) {
+          return { error: 'Use complete_task with up to 31 additional task_id and summary pairs in also_completed.' }
+        }
+        const changes = [args, ...extra].map((item: Record<string, unknown>) => ({
+          taskId: String(item['task_id'] ?? ''),
+          to,
+          result: (completing ? ['summary', 'result', 'evidence'] : ['result', 'summary', 'evidence'])
+            .map(key => item[key]).find((v): v is string => typeof v === 'string' && !!v.trim()),
+        }))
+        const res = await engine.updateTasks(accountId, String(args['plan_id'] ?? ''), changes, {
+          conversationId,
+          expectedVersion: args['expected_version'] !== undefined ? Number(args['expected_version']) : undefined,
         })
         if (!res.ok || !res.plan) return { error: res.error ?? 'update failed' }
-        notify(true)
-        return { ok: true, plan: summarizePlan(res.plan) }
-      }
-      case 'complete_task': {
-        const planId = String(args['plan_id'] ?? '')
-        const taskId = String(args['task_id'] ?? '')
-        // Completion must carry a real summary/evidence (Part 2: no bare completion).
-        const summary = args['summary'] ? String(args['summary']) : ''
-        if (!summary.trim()) return { error: 'completion requires a summary/evidence of what was done' }
-        const res = await engine.updateTask(accountId, planId, taskId, 'completed', { result: summary })
-        if (!res.ok || !res.plan) return { error: res.error ?? 'could not complete task' }
-        notify(true)
-        return { ok: true, plan: summarizePlan(res.plan) }
+        if (res.changed) notify(true, !!res.completed?.length)
+        return { ok: true, plan: summarizePlan(res.plan), completed: res.completed, changed: res.changed }
       }
       case 'revise_task_plan': {
         const planId = String(args['plan_id'] ?? '')
@@ -335,7 +335,7 @@ export async function executeLocalTool(
           title: args['title'] ? String(args['title']) : undefined,
         })
         if (!res.ok || !res.plan) return { error: res.error ?? 'could not revise plan' }
-        notify(true)
+        notify(true, true)
         return { ok: true, plan: summarizePlan(res.plan) }
       }
       case 'cancel_task_plan': {
@@ -411,7 +411,7 @@ export async function executeLocalTool(
           queued: byStatus.queued.map((t) => ({ id: t.id, title: t.title })),
           already_completed: byStatus.completed.map((t) => ({ id: t.id, title: t.title })),
           instruction:
-            'Execution contract active for this scope. Complete feasible tasks: set each to in_progress before work and call complete_task with evidence after verification. Mark blocked or waiting_user only with a concrete blocker or question. Before finishing, complete remaining feasible work and accurately report anything unresolved.',
+            'Execution contract active for this scope. Complete feasible tasks: call complete_task directly from ready after verification with plan_id, task_id and summary. Include related results in also_completed in dependency order. Skip routine in_progress updates. Mark blocked or waiting_user only with a concrete blocker or question. Before finishing, complete remaining feasible work and accurately report anything unresolved.',
         }
       }
       case 'create_document': {

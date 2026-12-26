@@ -65,7 +65,7 @@ pub fn register(reg: &mut ToolRegistry) {
         id: "create_task_plan",
         display_name: "Create task plan",
         description:
-            "Create a practical plan for substantive multi-step work. In Ultra workflow mode, create or resume a tracked plan for every substantive request, including project/code work and concrete deliverables; simple factual or single-step requests can stay direct. Keep tasks small, actionable, and checkable; use dependencies only when order matters. If a plan already exists, resume it instead of creating another. If the user asked you to do the work, call begin_task_execution, mark each task in_progress before acting, and complete it with evidence. A plan alone is not completed work.",
+            "Track substantive multi-step work with a short list of checkable outcomes. Use dependencies only when order matters. Resume an existing active plan. For execution, call begin_task_execution once and record verified results with complete_task. For a plan-only request, stop after presenting the plan.",
         params: vec![
             params::string("title", "short plan title", true),
             params::string("objective", "what solving this achieves", true),
@@ -85,7 +85,7 @@ pub fn register(reg: &mut ToolRegistry) {
         id: "get_task_plan",
         display_name: "Get task plan",
         description:
-            "Read this conversation's current plan, including its id, version, task ids, statuses, dependencies, and results. Call before changing a task or plan; use the returned identifiers and statuses instead of remembered or guessed values. If no plan exists, create one only when multi-step tracking is useful.",
+            "Read current task IDs, statuses, dependencies, and results only if context is missing or stale. Reuse the latest plan returned by other task tools.",
         params: vec![],
         timeout: std::time::Duration::from_secs(30),
         run: local_only_run,
@@ -95,15 +95,17 @@ pub fn register(reg: &mut ToolRegistry) {
         id: "update_task",
         display_name: "Update task",
         description:
-            "Update one task using ids and status from the current conversation task-plan context or the latest get_task_plan result. Use in_progress when work starts, waiting_user only for a specific user decision, blocked for a concrete external blocker, and completed only with evidence in result. Dependencies must be complete before work starts. If the tool reports stale ids or a version conflict, reread the plan and rebuild the call; do not retry unchanged.",
+            "Record a meaningful progress change, blocker or user decision. Skip routine start and repeated status calls. For finished work use complete_task with a summary, even directly from ready. Reuse current IDs. Refresh stale versions before retrying.",
         params: vec![
             params::string("plan_id", "the plan id returned by create/get", true),
             params::string("task_id", "the task id returned by create/get", true),
-            params::string(
-                "to",
-                "target status: ready | in_progress | waiting_user | blocked | reviewing | completed",
-                true,
-            ),
+            crate::tools::schemas::Param {
+                custom_schema: Some(json!({
+                    "type": "string",
+                    "enum": ["ready", "in_progress", "waiting_user", "blocked", "reviewing"]
+                })),
+                ..params::string("to", "progress state. Use complete_task for finished work", true)
+            },
             // optional; a stale version is rejected client-side to avoid clobbering edits.
             crate::tools::schemas::Param {
                 default: None,
@@ -119,11 +121,27 @@ pub fn register(reg: &mut ToolRegistry) {
         id: "complete_task",
         display_name: "Complete task",
         description:
-            "Complete one task using ids from the latest plan. Include a concrete summary of work actually performed or verified; never mark planned or unverified work complete. Completing a task may make dependent tasks ready. If ids are stale, reread the plan before retrying.",
+            "Record verified work directly from ready, in_progress or reviewing. Supply a concrete summary for each task. Combine related finished tasks with also_completed in dependency order. No prior status update is needed. Never complete planned or unverified work.",
         params: vec![
             params::string("plan_id", "the plan id", true),
             params::string("task_id", "the task id", true),
-            params::string("summary", "concrete summary/evidence of what was done", true),
+            params::string("summary", "what you changed or verified for this task", true),
+            params::json_object(
+                "also_completed",
+                "Optional additional verified tasks in the same plan, dependencies first",
+                json!({
+                    "type": "array", "maxItems": 31,
+                    "items": {
+                        "type": "object", "additionalProperties": false,
+                        "required": ["task_id", "summary"],
+                        "properties": {
+                            "task_id": { "type": "string", "minLength": 1 },
+                            "summary": { "type": "string", "minLength": 1 }
+                        }
+                    }
+                }),
+                false,
+            ),
         ],
         timeout: std::time::Duration::from_secs(30),
         run: local_only_run,
@@ -184,7 +202,7 @@ pub fn register(reg: &mut ToolRegistry) {
         id: "begin_task_execution",
         display_name: "Begin task execution",
         description:
-            "Register a turn-scoped EXECUTION CONTRACT for tasks the user explicitly asked you to carry out, then start executing them. Pass the plan id (and optionally the specific task ids in scope; omit task_ids to advance all ready/queued work). Returns which tasks are ready to start, already completed, blocked, or waiting on dependencies, and the registered contract. MUST be invoked before claiming you are executing a plan — merely reading a plan is not execution. This tool does NOT run tasks itself; after calling it, drive the actual work with update_task/complete_task. ENTERING A CONTRACT IS A COMMITMENT: you MUST complete every in-scope task (drive update_task to in_progress, then complete_task with concrete evidence) before producing your final answer. Do NOT finish the turn mid-plan except when (a) every in-scope task reached a terminal state (completed, or blocked, or waiting_user with a concrete question), or (b) you deliver a genuinely substantive final summary of exactly what was and was not done and why. A bare \"I'll activate the tasks\" / \"computing statistics now\" line followed by an immediate stop is a BROKEN execution — instead of stopping, keep the loop going through the remaining tasks. If you truly cannot proceed, call revise/cancel or ask the user — never just stop silently.",
+            "Register the requested scope once before executing a plan. Omit task_ids for all remaining work. Perform and verify the work, then call complete_task directly with evidence. Use update_task only for meaningful progress or blockers. Finish feasible work and report anything unresolved.",
         params: vec![
             params::string("plan_id", "the plan id returned by create/get", true),
             params::strings("task_ids", "optional specific task ids to execute; omit to advance all ready/queued work", false),

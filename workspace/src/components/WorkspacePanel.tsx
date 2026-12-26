@@ -45,6 +45,8 @@ interface WorkspacePanelProps {
   onCancelEditing: () => void
   /** Which tab to start on (defaults to the tab that has content). */
   defaultTab?: WorkspaceTab
+  unreadTabs?: WorkspaceTab[]
+  onSeen?: (tab: WorkspaceTab) => void
 }
 
 /** A per-kind file icon so artifacts read as files, not a grey blob. */
@@ -73,6 +75,8 @@ export function WorkspacePanel({
   onSaveEditing,
   onCancelEditing,
   defaultTab,
+  unreadTabs,
+  onSeen,
   onClose,
 }: WorkspacePanelProps) {
   const hasTasks = Boolean(plan)
@@ -117,16 +121,19 @@ export function WorkspacePanel({
     ?? plan?.tasks.find((task) => task.status === 'reviewing')
     ?? plan?.tasks.find((task) => task.status === 'waiting_user')
 
-  if (!visible && !onClose) return null
-
   // If only one kind exists, we don't show tabs — just that view.
   const showTabs = hasTasks && hasArtifacts
   const activeTab: WorkspaceTab = editing ? 'artifacts' : showTabs ? tab : (hasTasks ? 'tasks' : 'artifacts')
   const showTasks = activeTab === 'tasks'
   const showArtifacts = activeTab === 'artifacts'
+  useEffect(() => {
+    if (visible && expanded && unreadTabs?.includes(activeTab)) onSeen?.(activeTab)
+  }, [activeTab, visible, expanded, unreadTabs, onSeen])
+  if (!visible && !onClose) return null
 
   return (
     <section
+      id="conversation-workspace"
       className="workspace-drawer min-h-0 shrink-0 overflow-auto border-l border-surface-3 bg-surface-0"
       aria-label="Workspace" data-testid="workspace-panel"
     >
@@ -177,6 +184,7 @@ export function WorkspacePanel({
                   }`}
                 >
                   <ListChecks size={13} /> Tasks
+                  {unreadTabs?.includes('tasks') && <span aria-label="New updates" className="h-2 w-2 rounded-full bg-red-500" />}
                 </button>
                 <button
                   type="button"
@@ -188,6 +196,7 @@ export function WorkspacePanel({
                   }`}
                 >
                   <Clapperboard size={13} /> Artifacts
+                  {unreadTabs?.includes('artifacts') && <span aria-label="New updates" className="h-2 w-2 rounded-full bg-red-500" />}
                 </button>
               </div>
             )}

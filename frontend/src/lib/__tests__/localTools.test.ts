@@ -223,6 +223,44 @@ describe('local tool bridge: task-management tools', () => {
     expect(stored!.tasks[0].status).toBe('in_progress')
   })
 
+  it('completes ready tasks together, checks each result and notifies only once across retries', async () => {
+    await executeLocalTool(aid, cid, req('create_task_plan', {
+      title: 'Batch', objective: 'Report', tasks: [{ title: 'Read', key: 'a' }, { title: 'Write', dependencies: ['a'] }],
+    }))
+    const plan = (await tp.latestPlan(aid, cid))!
+    const [a, b] = plan.tasks
+    const opts = { onTaskPlanChanged: vi.fn() }
+    const complete = (summary: string) => req('complete_task', {
+      plan_id: plan.id, task_id: a.id, evidence: 'Read the source', also_completed: [{ task_id: b.id, summary }],
+    })
+    expect(await executeLocalTool(aid, cid, req('complete_task', { plan_id: plan.id, task_id: b.id, result: 'too early' }), opts))
+      .toMatchObject({ error: expect.stringContaining('dependencies') })
+    expect(await executeLocalTool(aid, 'wrong', complete('Wrote report'), opts)).toHaveProperty('error')
+    expect(await executeLocalTool(aid, cid, complete('  '), opts)).toHaveProperty('error')
+    expect(await tp.latestPlan(aid, cid)).toEqual(plan)
+    const done = await executeLocalTool(aid, cid, complete('Wrote report'), opts)
+    expect(done).toMatchObject({ completed: [a.id, b.id], plan: { status: 'completed', version: plan.version + 1 } })
+    expect(await executeLocalTool(aid, cid, complete('Wrote report'), opts)).toMatchObject({ changed: false, completed: [] })
+    expect(opts.onTaskPlanChanged).toHaveBeenCalledTimes(1)
+    expect(opts.onTaskPlanChanged).toHaveBeenCalledWith(cid, true)
+    expect((await tp.latestPlan(aid, cid))!.version).toBe(plan.version + 1)
+  })
+
+  it('keeps both results when independent direct completions run concurrently', async () => {
+    await executeLocalTool(aid, cid, req('create_task_plan', {
+      title: 'Parallel', objective: 'Report', tasks: [{ title: 'One' }, { title: 'Two' }],
+    }))
+    const plan = (await tp.latestPlan(aid, cid))!
+    const [a, b] = plan.tasks
+    await Promise.all([
+      executeLocalTool(aid, cid, req('update_task', { plan_id: plan.id, task_id: a.id, to: 'completed', summary: 'Checked one' })),
+      executeLocalTool(aid, cid, req('complete_task', { plan_id: plan.id, task_id: b.id, result: 'Checked two' })),
+    ])
+    const saved = (await tp.latestPlan(aid, cid))!
+    expect(saved.status).toBe('completed')
+    expect(saved.tasks.map(t => t.result)).toEqual(['Checked one', 'Checked two'])
+  })
+
   it('complete_task requires a summary and records it; dependents promote', async () => {
     const created = await executeLocalTool(aid, cid, req('create_task_plan', {
       title: 'C', objective: 'o',

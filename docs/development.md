@@ -180,6 +180,17 @@ from the message history saved in IndexedDB.
 | `tool` | Starts or settles the actual operation. Its result determines success. |
 | `pass_rate` | Reports positive output tokens per second using a provider count and the elapsed model pass, including startup. Omitted for unmeasured or very short passes. |
 
+Use `complete_task` for verified work, including a task that is still `ready`.
+Send `plan_id`, `task_id` and a concrete `summary`. The optional `also_completed`
+array accepts up to 31 more `{ task_id, summary }` entries in dependency order.
+The client checks every entry before saving the plan in one IndexedDB transaction.
+An unchanged retry leaves the version and unread indicators alone. Use `update_task`
+for meaningful progress changes or blockers.
+
+The chat header and sidebar both open Workspace. New plans, plan revisions,
+completed tasks and saved artifacts mark the corresponding tab unread for that
+account and conversation. Viewing the expanded tab clears its dot.
+
 Ship the server and the two interfaces together for full activity support.
 Configure `SING_TRIAL_MAX_CONCURRENT` to change the signup default of three.
 Guest accounts start with one slot. The authentication throttle is per process.
@@ -190,6 +201,7 @@ Run these browser checks from `frontend` after building both interfaces. They
 use local servers with simulated events and a temporary browser profile.
 
 ```powershell
+node e2e/parallel-chat.mjs --tasks --production
 node e2e/parallel-chat.mjs --activity --production
 node e2e/parallel-chat.mjs --production
 node e2e/website-workflow.mjs --production --existing

@@ -1,18 +1,19 @@
 import { useContext, useEffect, useState } from 'react'
 import { useChatUi } from '../lib/chatUi'
 import { useDevMode } from '../lib/devMode'
-import { ExternalLink, AlertTriangle, Ban, ChevronRight, Sparkles, Search, Globe, Terminal, Calculator, Code2, FileText, Image, Bot, Wrench, Clock3, ShieldCheck } from 'lucide-react'
+import { ExternalLink, AlertTriangle, Ban, ChevronRight, Sparkles, Search, Globe, Terminal, Calculator, Code2, FileText, Image, Bot, Wrench, Clock3, ShieldCheck, ListChecks } from 'lucide-react'
 import { thinkingTopic, type Activity, type ActivityGroup, type ActivityStatus, type TurnSegment } from '../lib/activity'
 import { SubagentTaskCard } from './SubagentTaskCard'
 import { Markdown } from './Markdown'
 import { streamingMarkdown } from '../lib/chatExperience'
 import { ActivityFold } from './ActivityFold'
 import { ActivityChoices, useDisclosure } from '../lib/activityChoices'
-import { describeSteps, fmtElapsed, groupSteps, running, savedSegments, setup, type Step, type ToolStep } from '../lib/activityDisplay'
+import { activityFamily, describeSteps, fmtElapsed, groupSteps, running, savedSegments, setup, type Step, type ToolStep } from '../lib/activityDisplay'
 
 function ToolIcon({ label }: { label: string }) {
   const name = label.trim().toLowerCase()
-  const Icon = /^(searching the web|web search|research|brows|fetch)/.test(name) ? Globe
+  const Icon = activityFamily(label) === 'tasks' ? ListChecks
+    : /^(searching the web|web search|research|brows|fetch)/.test(name) ? Globe
     : /^(running:|running command|opening terminal|connecting .+ over ssh|reading terminal|sending .*terminal|typing .*terminal|pressing .*terminal|stopping terminal)/.test(name) ? Terminal
     : /^(calculat|math|unit convert|convert)/.test(name) ? Calculator
     : /^(generating image|editing image|image |inspect.*image|view.*image)/.test(name) ? Image

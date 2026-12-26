@@ -3,7 +3,7 @@ import { MessageQueue } from '../components/MessageQueue'
 import { branchRows, linkMedia } from '../lib/storage/branch'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { lazy, Suspense } from 'react'
-import { Menu, AlertTriangle, FolderTree, MoreHorizontal, Eye, EyeOff } from 'lucide-react'
+import { Menu, PanelRight, AlertTriangle, FolderTree, MoreHorizontal, Eye, EyeOff } from 'lucide-react'
 import { metaApi, ApiError, getLocalToolHandler, inferChat, transcribeAudio, feedbackApi, postToolResult, type LimitInfo, type ModelInfo, type ToolActivity, type AttachmentInput } from '../lib/api'
 import { Composer, type PendingAttachment } from '../components/Composer'
 import { AskUserPanel } from '../components/AskUserPanel'
@@ -70,6 +70,7 @@ import type { TaskPlanRecord } from '../lib/storage/taskPlans'
 import { conversationToolContext } from '../lib/turnContext'
 import { RecoveryNotice } from '../components/RecoveryNotice'
 import { ReturnNudge } from '../components/ReturnNudge'
+import { useWorkspaceUpdates } from '../lib/useWorkspaceUpdates'
 import { WorkspacePanel } from '../components/WorkspacePanel'
 import { DevStatsPanel } from '../components/DevStatsPanel'
 import { useDevMode } from '../lib/devMode'
@@ -262,7 +263,13 @@ export function ChatPageLocal() {
   const [error, setError] = useState<string | null>(null)
   /** The live task plan for the active conversation (re-read on change; undefined = none). */
   const [taskPlan, setTaskPlan] = useState<TaskPlanRecord | undefined>(undefined)
-  const taskPlanRefresh = useRef<number>(0)
+  const [taskPlanRefresh, setTaskPlanRefresh] = useState(0)
+  const { unreadTabs, markWorkspace, seenWorkspace, resetWorkspace } = useWorkspaceUpdates(accountId, activeId)
+  const toggleWorkspace = () => {
+    window.dispatchEvent(new Event('sing:undock-review-panel'))
+    setSidebarOpen(false)
+    setWorkspaceOpen(open => !open)
+  }
   /** Full-screen image lightbox state, when a viewer is open. */
   const [lightbox, setLightbox] = useState<{ images: string[]; index: number } | null>(null)
   const [reusableImage, setReusableImage] = useState<{ src: string; name: string; mime: string } | undefined>()
@@ -271,6 +278,10 @@ export function ChatPageLocal() {
   const [compactingId, setCompactingId] = useState<string | null>(null)
   const getLastEventAt = useCallback(() => lastEventAtRef.current, [lastEventAtRef])
   const activeRef = useRef<string | null>(null)
+  const handlePlanChanged = useCallback((id: string, newWork?: boolean) => {
+    if (newWork) markWorkspace(id, 'tasks')
+    if (activeRef.current === id) setTaskPlanRefresh(v => v + 1)
+  }, [markWorkspace])
   useLayoutEffect(() => { activeRef.current = activeId }, [activeId])
   const devMode = useDevMode()
   /** Persistent documents for the active conversation (agent/subagent file workspace). */
@@ -905,6 +916,7 @@ export function ChatPageLocal() {
    *  stores. Resets the in-memory chat state so the sidebar and open message
    *  list clear INSTANTLY — previously they stayed until a page reload. */
   const handleLocalDataCleared = useCallback(async () => {
+    resetWorkspace()
     try {
       localStorage.removeItem(`singai:localactive:${accountId}`)
       localStorage.removeItem(`singai:lastvisited:${accountId}`)
@@ -930,7 +942,7 @@ export function ChatPageLocal() {
     setTaskPlan(undefined)
     setLightbox(null)
     messageViewCache.clear(accountId)
-  }, [accountId, sessions, setMessages])
+  }, [accountId, sessions, setMessages, resetWorkspace])
 
   /** Re-read the live task plan for the active conversation from IndexedDB. */
   const refreshPlan = async (convId: string | null) => {
@@ -946,7 +958,7 @@ export function ChatPageLocal() {
   useEffect(() => {
     void refreshPlan(activeId)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [accountId, activeId, taskPlanRefresh.current])
+  }, [accountId, activeId, taskPlanRefresh])
 
   const handleDeleted = async (id: string | number) => {
     const cid = String(id)
@@ -1109,9 +1121,7 @@ export function ChatPageLocal() {
     enableLocalToolBridge(
       accountId,
       convId,
-      () => {
-        taskPlanRefresh.current += 1
-      },
+      handlePlanChanged,
       (contract) => {
         if (streamTargetRef.current !== null) executionContractRef.current = contract
       },
@@ -1815,7 +1825,10 @@ export function ChatPageLocal() {
           // Open a real, freshly saved artifact once. Reads, unsuccessful writes and
           // background chats never steal the user's current workspace.
           const written = artifactWrite(tool)
-          if (written) void refreshDocs(convId, previewingDoc ? undefined : written)
+          if (written) {
+            markWorkspace(convId, 'artifacts')
+            void refreshDocs(convId, previewingDoc ? undefined : written)
+          }
           // Track whether the turn actually advanced/declared the task engine, so the
           // false-completion guard can tell "work was done" from "only promised".
           if (['update_task', 'complete_task', 'begin_task_execution', 'create_task_plan', 'revise_task_plan', 'cancel_task_plan'].includes(tool.name)) {
@@ -1836,7 +1849,8 @@ export function ChatPageLocal() {
           pushActivity({
             id: `tool-${tool.id}`,
             kind,
-            label: tool.args && (tool.name !== 'run_command' || tool.args.command) ? presentation.label : previousTool?.label ?? presentation.label,
+            label: (tool.args && (tool.name !== 'run_command' || tool.args.command)) || ['complete_task', 'update_task'].includes(tool.name)
+              ? presentation.label : previousTool?.label ?? presentation.label,
             // Keep the bridge's source-window detail and readable output; the
             // terminal SSE must not replace it with a generic name/JSON dump.
             detail: tool.status === 'error'
@@ -2775,11 +2789,8 @@ export function ChatPageLocal() {
           onPin={handlePinned}
           onArchive={handleArchived}
         workspaceOpen={workspaceOpen}
-        onWorkspace={() => {
-          window.dispatchEvent(new Event('sing:undock-review-panel'))
-          setSidebarOpen(false)
-          setWorkspaceOpen(!workspaceOpen)
-        }}
+        workspaceUnread={!!unreadTabs?.length}
+        onWorkspace={toggleWorkspace}
         onLibrary={(view) => { setSidebarOpen(false); setLibrary(view) }}
           onOpenSettings={() => setShowSettings(true)}
           onOpenProject={isDesktop() ? () => setShowProject(true) : undefined}
@@ -2796,6 +2807,18 @@ export function ChatPageLocal() {
           {activeId && messages.length > 0 && (
             <ShareChat key={activeId} messages={messages} onDownload={(content) => downloadDocument({ name: 'conversation.md', kind: 'md', content })} />
           )}
+          <button type="button" onClick={toggleWorkspace} data-testid="workspace-toggle"
+            aria-label="Toggle workspace panel" aria-expanded={workspaceOpen}
+            aria-controls={workspaceOpen ? 'conversation-workspace' : undefined}
+            aria-description={unreadTabs?.length ? 'New workspace updates' : undefined}
+            title={workspaceOpen ? 'Close workspace' : unreadTabs?.length ? 'Open workspace · New updates' : 'Open workspace'}
+            className="inline-flex h-9 shrink-0 items-center justify-center gap-2 rounded-lg px-2.5 text-sm font-medium text-ink-600 hover:bg-surface-2 hover:text-ink-900 aria-expanded:bg-surface-2">
+            <span className="relative">
+              <PanelRight size={18} aria-hidden="true" />
+              {!!unreadTabs?.length && <span data-testid="workspace-unread" aria-hidden="true" className="workspace-dot" />}
+            </span>
+            <span className="workspace-toggle-label">Workspace</span>
+          </button>
           <details className="relative shrink-0">
             <summary aria-label="Chat controls" title="Chat controls" className="flex h-9 w-9 cursor-pointer list-none items-center justify-center rounded-lg text-ink-500 hover:bg-surface-2 hover:text-ink-800"><MoreHorizontal size={18} /></summary>
             <div className="absolute right-0 top-full z-30 mt-1.5 w-56 rounded-xl border border-surface-3 bg-surface-0 p-1.5 shadow-xl">
@@ -3184,7 +3207,8 @@ export function ChatPageLocal() {
           onEditingContent={(name, content) => setEditingDoc({ name, content })}
           onSaveEditing={() => void saveEditedDoc()}
           onCancelEditing={() => { setEditingDoc(null); if (previewingDoc) setWorkspaceOpen(false) }}
-          defaultTab={taskPlan ? 'tasks' : 'artifacts'}
+          unreadTabs={unreadTabs} onSeen={seenWorkspace}
+          defaultTab={unreadTabs?.[0] ?? (taskPlan ? 'tasks' : 'artifacts')}
         />}
       {previewingDoc && !workspaceOpen && (
         <HtmlPreviewModal
