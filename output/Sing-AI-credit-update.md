@@ -2,15 +2,13 @@
 
 The web app, desktop workspace UI and Rust backend now support weekly chat credits, a rolling five-hour limit and a separate weekly image balance. The changes are local. No production account or live balance was changed.
 
-[Original 56-point video comparison](pdf/Sing-AI-vs-Claude.pdf) · [Changes mapped to the comparison](Sing-AI-implementation-report.md) · [Mobile credit view](screenshots/credits390.png)
+[Original 56-point video comparison](pdf/Sing-AI-vs-Claude.pdf) · [Changes mapped to the comparison](Sing-AI-implementation-report.md)
 
 ## What users see
 
 Open **Settings → Credits & usage** to see how many chat credits are available now, when the next credits return, weekly usage and the separate image balance. The panel refreshes when a charge leaves the five-hour window, a grant expires or an image job is pending. The refresh button requests an immediate update. Times appear in the device’s local time zone.
 
-![Credits and usage on desktop with separate weekly, five-hour and image meters](screenshots/credits1440.png)
-
-In this example, 73.5 chat credits remain for the week. The rolling limit makes 12.5 available now. The same account can still generate or edit seven images. These screenshots use sample balances.
+For example, suppose 73.5 chat credits remain for the week. The rolling limit makes 12.5 available now. The same account can still generate or edit seven images.
 
 ## Credit rules and defaults
 
@@ -32,10 +30,10 @@ An isolated browser run exposed a race between pressing **Stop** and sending the
 
 ## Design, onboarding and replies
 
-- [Signed-out homepage](screenshots/home1440.png) and [mobile view](screenshots/home390.png) use system typography and interactive Build, Write and Plan examples. The greeting, setup and assistant text use the device’s sans-serif font, and code uses the system monospace font. The project review found no bundled Claude font asset. The earlier serif styling used local font fallbacks.
-- **Get started** opens [setup](screenshots/setup390.png). Existing users can reopen it through **Settings → Assistant → Open setup**. The use-case and personality questions are removed. The assistant name, appearance and personalization controls remain.
+- Signed-out homepage and mobile view use system typography and interactive Build, Write and Plan examples. The greeting, setup and assistant text use the device’s sans-serif font, and code uses the system monospace font. The project review found no bundled Claude font asset. The earlier serif styling used local font fallbacks.
+- **Get started** opens setup. Existing users can reopen it through **Settings → Assistant → Open setup**. The use-case and personality questions are removed. The assistant name, appearance and personalization controls remain.
 - The backend asks for concise, balanced answers that adapt to the user’s tone. Auto Fast can name a chat and save useful preferences after an eligible exchange. Manual names take priority. Memories stay on the device by account. Relevant memories are sent with later requests as context while personalization is enabled. **Settings → Privacy & data → Saved memories** supports editing and deletion.
-- The [website workflow](screenshots/website.png) keeps the conversation beside an editable, exportable preview. The earlier report covers all 56 observations from the recordings. The screenshots demonstrate controlled browser examples. Live model quality and latency vary.
+- The website workflow keeps the conversation beside an editable, exportable preview. The earlier report covers all 56 observations from the recordings. The browser tests used controlled examples. Live model quality and latency vary.
 
 ## Verification
 

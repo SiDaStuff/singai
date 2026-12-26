@@ -2,11 +2,7 @@
 
 **Implemented locally for the web app, Workspace interface and Rust backend.** The new chat flow shows the current activity, groups finished operations as the model moves on and leaves the answer and its files visible. The production builds passed. No live accounts, balances or production services were changed.
 
-[Copilot reference frames](copilot-activity-keyframes.png) · [Expanded history in dark mode](screenshots/activity/activity-history.png) · [Agent inspector](screenshots/activity/activity-agent.png) · [Mobile progress](screenshots/activity/activity-mobile.png)
-
-![Sing AI showing a public summary, two searches, a nine-line file in progress and the final compact reply](Sing-AI-activity.png)
-
-The screenshots use a controlled test conversation in Edge. The example prompts, answers, counts and timings come from local test events.
+The Edge tests used a controlled conversation with simulated prompts, answers, counts and timings.
 
 ## How the chat now behaves
 
@@ -28,8 +24,6 @@ The screenshots use a controlled test conversation in Edge. The example prompts,
 - With the default keyboard settings, **Enter** queues a follow-up. **Ctrl+Enter** or **Cmd+Enter** steers by stopping the current reply, saving its partial text and putting the new instruction first. **Stop** or an error pauses queued work. Remove individual messages or choose **Resume queue**. Unsent items live in memory and clear on a reload.
 - Workspace opens from the sidebar. Library remembers the selected account’s sorting preference for recent or oldest updates, name in either direction, file type or conversation. Conversation forks copy associated media into the new chat and preserve it after reload.
 - Files share inline cards, more spacing, automatic opening, preview and export. HTML, Markdown, source text and supported media get appropriate viewers. JavaScript uses a sandbox. Unsupported binary formats show file details and an export option.
-
-[Queue on desktop](screenshots/chat-update/queue.png) · [Queue on mobile](screenshots/chat-update/queue-mobile.png) · [Library](screenshots/chat-update/library.png) · [Workspace](screenshots/chat-update/workspace.png) · [Markdown](screenshots/chat-update/markdown.png) · [Website](screenshots/chat-update/website.png)
 
 ## Performance, personalization and account protection
 
@@ -59,4 +53,4 @@ Deploy the backend and both interfaces together for full progress reporting. Rev
 
 The signed-out homepage and accessible onboarding were simplified. The use-case and personality questions were removed. System typography is used for the interface and code. Weekly chat credits have a rolling five-hour limit. Generation and editing draw from a separate image balance of ten operations a week by default.
 
-[Homepage](screenshots/chat-update/home1440.png) · [Mobile setup](screenshots/chat-update/setup390.png) · [Credits and usage](screenshots/chat-update/credits1440.png) · [Credit details](Sing-AI-credit-update.md) · [Earlier implementation report](Sing-AI-implementation-report.md) · [Original Claude comparison](pdf/Sing-AI-vs-Claude.pdf)
+[Credit details](Sing-AI-credit-update.md) · [Earlier implementation report](Sing-AI-implementation-report.md) · [Original Claude comparison](pdf/Sing-AI-vs-Claude.pdf)

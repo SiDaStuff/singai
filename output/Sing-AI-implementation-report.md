@@ -4,9 +4,7 @@
 
 The **signed-out root URL** now opens a dedicated landing page. **Get started** opens one setup screen. Accepting the defaults takes a guest straight to an empty chat. Existing users can return through **Settings → Assistant → Open setup**.
 
-[Original 56-point comparison](pdf/Sing-AI-vs-Claude.pdf) · [Mobile homepage](screenshots/home390.png) · [Dark appearance](screenshots/home860.png) · [Desktop setup](screenshots/setup1440.png) · [Mobile setup](screenshots/setup390.png)
-
-![Signed-out homepage with the Build example selected](screenshots/home1440.png)
+[Original 56-point comparison](pdf/Sing-AI-vs-Claude.pdf)
 
 ## Getting started
 
@@ -54,8 +52,6 @@ The numbers match the [original review](pdf/Sing-AI-vs-Claude.pdf). Items 1–36
 
 The recorded **Our Honey** link exposed a separate navigation issue. A fragment in an embedded page could resolve against the app URL, leaving the preview blank. Preview-only links now stay inside the embedded document. The original exported HTML keeps its own links. The preview remains sandboxed, offers a restore action and was tested after reload with the production content security policy.
 
-![Chat and side-by-side Miriams Bees website preview in Edge](screenshots/website.png)
-
 *The website screenshot uses a controlled honey-business example to exercise preview behavior. It is not a live model generation or a claim about the design every model will produce.*
 
 ## Verification
@@ -72,4 +68,4 @@ The recorded **Our Honey** link exposed a separate navigation issue. A fragment 
 
 ## Release notes
 
-The edits are in the local workspace. Ship the backend and clients together so account checks, memory context and background generation are available. No live deployment, paid inference, external Google sign-in or email delivery was performed. The screenshots use controlled browser sessions. Live provider speed, writing quality, memory selection and website design still need a production comparison. Normal formatting also touched the Rust admin route and two tool test files, `file_analysis.rs` and `run_python.rs`.
+The edits are in the local workspace. Ship the backend and clients together so account checks, memory context and background generation are available. No live deployment, paid inference, external Google sign-in or email delivery was performed. The tests used controlled browser sessions. Live provider speed, writing quality, memory selection and website design still need a production comparison. Normal formatting also touched the Rust admin route and two tool test files, `file_analysis.rs` and `run_python.rs`.
