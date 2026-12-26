@@ -16,6 +16,7 @@
 //! recorded in usage accounting. Results (final text) are returned to the main
 //! agent as the value of the `delegate_to_agent` tool call.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -27,7 +28,7 @@ use tokio::sync::{watch, Semaphore};
 use crate::chat::local_tool::LocalToolState;
 use crate::config::Config;
 use crate::providers::traits::{
-    ChatMessage, ChatRequest, ChatRole, Provider, StreamEvent, ToolSpec,
+    ChatMessage, ChatRequest, ChatRole, Provider, ProviderToolCall, StreamEvent, ToolSpec,
 };
 use crate::tools::executor::run_tool_call;
 use crate::tools::registry::{ToolContext, ToolRegistry, TurnBudget};
@@ -156,12 +157,115 @@ pub struct SubagentStatus {
 pub struct SubagentToolCall {
     pub id: String,
     pub name: String,
-    /// start | success | error
+    /// preparing | start | success | error | cancelled
     pub status: String,
+    /// A provider slot is known before a final call ID. Link them on handoff.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lines: Option<usize>,
+    /// Public display arguments only. Execution always uses the original call.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub arguments: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<String>,
+}
+
+type ToolDrafts = BTreeMap<usize, (String, Option<String>)>;
+
+fn draft_id(pass: usize, index: usize) -> String {
+    format!("draft-sub-{pass}-{index}")
+}
+
+/// Each provider slot stays distinct, including parallel calls of the same tool.
+/// Only fall back to slot order when a provider omitted the ID on its previews.
+fn claim_draft(drafts: &mut ToolDrafts, pass: usize, call: &ProviderToolCall) -> Option<String> {
+    let (&index, _) = drafts
+        .iter()
+        .filter(|(_, (name, id))| name == &call.name && id.as_ref().is_none_or(|id| id == &call.id))
+        .min_by_key(|(_, (_, id))| id.is_none())?;
+    drafts.remove(&index);
+    Some(draft_id(pass, index))
+}
+
+impl SubagentToolCall {
+    fn event(id: &str, name: &str, status: &str) -> Self {
+        Self {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            status: status.to_owned(),
+            draft_id: None,
+            lines: None,
+            arguments: None,
+            result: None,
+        }
+    }
+
+    fn display(
+        &mut self,
+        file: Option<String>,
+        query: Option<String>,
+        command: Option<String>,
+        lines: Option<usize>,
+    ) {
+        self.lines = lines;
+        self.arguments = if let Some(file) = file {
+            Some(json!({ "name": file, "path": file }).to_string())
+        } else if let Some(query) = query {
+            Some(json!({ "query": query }).to_string())
+        } else {
+            command.map(|command| json!({ "command": command }).to_string())
+        };
+    }
+
+    fn start(call: &ProviderToolCall, draft: Option<String>) -> Self {
+        let mut event = Self::event(&call.id, &call.name, "start");
+        event.draft_id = draft;
+        // Use the same allowlist for a buffered call as for streamed arguments.
+        // Never send file contents, stdin or arbitrary arguments to the activity feed.
+        if let Some(StreamEvent::ToolProgress {
+            file,
+            query,
+            command,
+            lines,
+            ..
+        }) = crate::providers::tool_progress::Progress::default().update(
+            0,
+            &call.id,
+            &call.name,
+            &call.arguments,
+        ) {
+            event.display(file, query, command, lines);
+        }
+        if matches!(
+            call.name.as_str(),
+            "read_multiple_files" | "list_project_files"
+        ) {
+            let args = parse_args(&call.arguments);
+            let path = |v: &Value| {
+                v.as_str()
+                    .filter(|s| {
+                        !s.trim().is_empty()
+                            && !s.contains(char::is_control)
+                            && s.len() <= 512
+                            && !s
+                                .trim()
+                                .get(..5)
+                                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
+                    })
+                    .map(|s| s.chars().take(128).collect::<String>())
+            };
+            if call.name == "read_multiple_files" {
+                if let Some(paths) = args["paths"].as_array() {
+                    let names = paths.iter().filter_map(path).take(8).collect::<Vec<_>>();
+                    event.arguments = Some(json!({ "paths": names }).to_string());
+                }
+            } else if let Some(dir) = path(&args["dir"]) {
+                event.arguments = Some(json!({ "dir": dir }).to_string());
+            }
+        }
+        event
+    }
 }
 
 /// Receives per-subagent status events. Implemented by an `mpsc::UnboundedSender`
@@ -490,6 +594,8 @@ impl SubagentRunner {
             }
 
             let model_tools = self.tools_for(role);
+            let permitted: std::collections::HashSet<_> =
+                model_tools.iter().map(|tool| tool.name.clone()).collect();
             let req = ChatRequest {
                 model: self.model.clone(),
                 messages: messages.clone(),
@@ -559,7 +665,9 @@ impl SubagentRunner {
             futures::pin_mut!(stream);
 
             let mut pass_out = String::new();
-            let mut calls: Vec<crate::providers::traits::ProviderToolCall> = Vec::new();
+            let mut calls = Vec::new();
+            let mut drafts = ToolDrafts::new();
+            let mut pass_error = None;
             let mut out_tok = 0u64;
             let mut finish_reason = crate::providers::traits::FinishReason::Incomplete;
             let mut pass_reported: Option<crate::usage::accounting::TokenUsage> = None;
@@ -574,15 +682,32 @@ impl SubagentRunner {
                         emit_thinking(&t);
                         thinking_buf.push_str(&t);
                     }
-                    Ok(StreamEvent::ThinkingStarted | StreamEvent::ToolProgress { .. }) => {}
+                    Ok(StreamEvent::ThinkingStarted) => {}
+                    Ok(StreamEvent::ToolProgress {
+                        index,
+                        id,
+                        name,
+                        file,
+                        lines,
+                        query,
+                        command,
+                    }) => {
+                        if permitted.contains(&name) {
+                            let mut preview = SubagentToolCall::event(
+                                &draft_id(sub_pass_no, index),
+                                &name,
+                                "preparing",
+                            );
+                            preview.display(file, query, command, lines);
+                            drafts.insert(index, (name, id));
+                            emit_tool(preview);
+                        }
+                    }
                     Ok(StreamEvent::ToolCall(c)) => {
-                        emit_tool(SubagentToolCall {
-                            id: c.id.clone(),
-                            name: c.name.clone(),
-                            status: "start".to_string(),
-                            arguments: Some(c.arguments.clone()),
-                            result: None,
-                        });
+                        if permitted.contains(&c.name) {
+                            let draft = claim_draft(&mut drafts, sub_pass_no, &c);
+                            emit_tool(SubagentToolCall::start(&c, draft));
+                        }
                         calls.push(c);
                     }
                     Ok(StreamEvent::Done {
@@ -601,8 +726,22 @@ impl SubagentRunner {
                             reasoning_tokens,
                         );
                     }
-                    Err(error) => return Err(format!("provider error: {error}")),
+                    Err(error) => {
+                        pass_error = Some(format!("provider error: {error}"));
+                        break;
+                    }
                 }
+            }
+            // Discard unconfirmed previews before a recovery pass reuses indexes.
+            for (index, (name, _)) in drafts {
+                emit_tool(SubagentToolCall::event(
+                    &draft_id(sub_pass_no, index),
+                    &name,
+                    "cancelled",
+                ));
+            }
+            if let Some(error) = pass_error {
+                return Err(error);
             }
             // Bound the output.
             if output.chars().count() > SUBAGENT_MAX_OUTPUT_CHARS {
@@ -701,13 +840,14 @@ impl SubagentRunner {
                 // local-tool bridge. A subagent proposing one must register a
                 // `client_tool_request` (which the main loop forwards to the
                 // browser) and await the result, exactly like the main agent.
-                if !self
-                    .tools_for(role)
-                    .iter()
-                    .any(|tool| tool.name == call.name)
-                {
+                if !permitted.contains(&call.name) {
                     return Err(format!("tool not permitted for worker: {}", call.name));
                 }
+                let finish = |status: &str, text: &str| {
+                    let mut event = SubagentToolCall::event(&call.id, &call.name, status);
+                    event.result = Some(text.chars().take(1000).collect());
+                    emit_tool(event);
+                };
                 let is_local = crate::chat::stream::LOCAL_DATA_TOOLS.contains(&call.name.as_str());
                 let result: Result<serde_json::Value, crate::tools::errors::ToolError> = if is_local
                 {
@@ -715,6 +855,7 @@ impl SubagentRunner {
                         Some(lt) => lt,
                         None => {
                             let txt = "This browser-side tool is unavailable on this path.";
+                            finish("error", txt);
                             let node = json!({ "tool": call.name, "out": txt });
                             tool_results.push(node.to_string());
                             continue;
@@ -730,6 +871,7 @@ impl SubagentRunner {
                         Ok(a) => a,
                         Err(e) => {
                             let txt = format!("{}", e.message);
+                            finish("error", &txt);
                             let node = json!({ "tool": call.name, "out": txt.chars().take(4000).collect::<String>() });
                             tool_results.push(node.to_string());
                             continue;
@@ -792,13 +934,7 @@ impl SubagentRunner {
                     Ok(v) => (v.to_string(), "success"),
                     Err(ref e) => (e.message.clone(), "error"),
                 };
-                emit_tool(SubagentToolCall {
-                    id: call.id.clone(),
-                    name: call.name.clone(),
-                    status: status.to_string(),
-                    arguments: None,
-                    result: Some(txt.chars().take(1000).collect()),
-                });
+                finish(status, &txt);
                 let node =
                     json!({ "tool": call.name, "out": txt.chars().take(4000).collect::<String>() });
                 tool_results.push(node.to_string());
@@ -934,6 +1070,69 @@ mod tests {
     use crate::tools::definitions::build_registry;
 
     use super::*;
+
+    #[test]
+    fn nested_previews_claim_exact_id_before_unbound_slot_and_keep_bodies_private() {
+        let mut drafts = ToolDrafts::from([
+            (0, ("create_file".to_string(), None)),
+            (3, ("create_file".to_string(), Some("second".to_string()))),
+        ]);
+        let mut call = ProviderToolCall {
+            id: "second".into(),
+            name: "create_file".into(),
+            arguments: json!({"path": "notes.md", "content": "hidden\nbody", "token": "private"})
+                .to_string(),
+        };
+        let start = SubagentToolCall::start(&call, claim_draft(&mut drafts, 2, &call));
+        assert_eq!(start.id, "second");
+        assert_eq!(start.draft_id.as_deref(), Some("draft-sub-2-3"));
+        assert_eq!(start.lines, Some(2));
+        assert_eq!(
+            parse_args(start.arguments.as_deref().unwrap()),
+            json!({"name":"notes.md", "path":"notes.md"})
+        );
+        call.id = "first".into();
+        assert_eq!(
+            claim_draft(&mut drafts, 2, &call).as_deref(),
+            Some("draft-sub-2-0")
+        );
+        assert!(drafts.is_empty());
+    }
+
+    #[test]
+    fn nested_display_arguments_are_tool_specific_and_bounded() {
+        let start = |name: &str, args: Value| {
+            SubagentToolCall::start(
+                &ProviderToolCall {
+                    id: "example".into(),
+                    name: name.to_string(),
+                    arguments: args.to_string(),
+                },
+                None,
+            )
+        };
+        let event = start(
+            "web_search",
+            json!({"query": "train routes", "content":"hidden"}),
+        );
+        assert_eq!(
+            parse_args(event.arguments.as_deref().unwrap()),
+            json!({"query":"train routes"})
+        );
+        let event = start(
+            "read_multiple_files",
+            json!({"paths":["a.rs","data:secret", "bad\nentry", "b.rs"], "input":"private"}),
+        );
+        assert_eq!(
+            parse_args(event.arguments.as_deref().unwrap()),
+            json!({"paths":["a.rs", "b.rs"]})
+        );
+        let event = start(
+            "write_command_input",
+            json!({"command":"hidden", "text":"hidden"}),
+        );
+        assert!(event.arguments.is_none());
+    }
 
     /// A minimal ToolContext for running a delegate in a unit test.
     fn ctx(runner: &SubagentRunner) -> ToolContext {

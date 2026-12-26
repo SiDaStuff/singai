@@ -140,7 +140,7 @@ export function upsertActivity(
     subagentCallId: a.subagentCallId,
     status: a.status ?? 'active',
     startedAt: a.startedAt,
-    endedAt: a.endedAt,
+    endedAt: a.endedAt ?? (a.startedAt && a.status && !['active', 'queued'].includes(a.status) ? Date.now() : undefined),
     text: a.text,
   }
   return { items: [...t.items, item], groups: t.groups }
@@ -210,6 +210,9 @@ export function humanizeTool(id: string): string {
     file_analysis: 'Reading file',
     python_sandbox: 'Running code',
     ask_user: 'Asking you',
+    discover_mcp: 'Discovering MCP servers',
+    mcp_request: 'Calling an MCP server',
+    review_command_safety: 'Reviewing command safety',
     create_document: 'Creating document',
     read_document: 'Reading document',
     edit_document: 'Editing document',
@@ -224,7 +227,7 @@ export function humanizeTool(id: string): string {
     analyst: 'Analyst',
     reviewer: 'Reviewer',
   }
-  if (known[id]) return known[id]
+  if (Object.hasOwn(known, id)) return known[id]
   // snake_case → Title Case
   return id
     .replace(/[_-]+/g, ' ')

@@ -80,6 +80,17 @@ describe('progressive turn disclosure', () => {
     ]}><p>Earlier continued.</p></TurnProgress></ThemeProvider>)
     expect(screen.getAllByText('Earlier continued.')).toHaveLength(1)
   })
+  it('shows no filler beneath streaming prose and returns to Thinking only during a pause', () => {
+    const renderText = (at: number) => <ThemeProvider><TurnProgress streaming segments={[{ kind: 'text', text: 'Here it is.' }]}
+      lastEventAt={() => at} answer="Here it is."><p>Here it is.</p></TurnProgress></ThemeProvider>
+    const { rerender } = render(renderText(Date.now()))
+    expect(screen.queryByTestId('turn-footer')).toBeNull()
+    rerender(renderText(Date.now() - 3000))
+    expect(screen.getByTestId('turn-footer')).toHaveTextContent('Thinking')
+    rerender(turn([{ kind: 'activity', id: 'draft-0', label: 'Creating notes.md', status: 'active' }]))
+    expect(screen.getByTestId('tool-progress')).toHaveTextContent('Creating notes.md')
+    expect(screen.queryByTestId('turn-footer')).toBeNull()
+  })
   it('stores only bounded commentary and never duplicates a final answer', () => {
     const history = precedingCommentary([{ kind: 'text', text: 'Checking.' }, ...inspect, { kind: 'text', text: 'Result' }], 'Result')
     expect(history).toEqual([{ before: 'a', text: 'Checking.' }])

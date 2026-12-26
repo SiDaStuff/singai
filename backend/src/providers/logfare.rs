@@ -880,12 +880,6 @@ fn stream_openai_events(
                     },
                     ChatProtocol::Responses => parse_response_data_line(line, &mut input_tokens, &mut output_tokens, &mut reasoning_tokens, &mut cached_input_tokens, &mut response_tool_assembler, &mut saw_response_text_delta),
                 };
-                for (index, call) in tool_assembler.calls.iter_mut().enumerate() {
-                    if let Some(event) = call.progress.update(index, &call.name, &call.arguments) { yield event; }
-                }
-                for call in &mut response_tool_assembler.calls {
-                    if let Some(event) = call.progress.update(call.output_index, &call.name, &call.arguments) { yield event; }
-                }
                 for outcome in parsed.events {
                 match outcome {
                     LineOutcome::Delta(text) => {
@@ -897,6 +891,7 @@ fn stream_openai_events(
                             }
                             yield StreamEvent::Delta(visible);
                         }
+                        for event in dsml_filter.preview_events.drain(..) { yield event; }
                         for call in dsml_calls {
                             yield StreamEvent::ToolCall(call);
                         }
@@ -912,6 +907,11 @@ fn stream_openai_events(
                         }
                     }
                     LineOutcome::ToolCalls(calls) => {
+                        // A final snapshot may supply missing arguments or the
+                        // first tool name. Preserve any preceding prose in the frame.
+                        for event in tool_assembler.final_previews.drain(..).chain(response_tool_assembler.final_previews.drain(..)) {
+                            yield event;
+                        }
                         for call in calls {
                             yield StreamEvent::ToolCall(call);
                         }
@@ -946,6 +946,12 @@ fn stream_openai_events(
                         Err(anyhow::anyhow!("{provider} stream reported a provider or policy failure"))?;
                     }
                 }
+                }
+                for (index, call) in tool_assembler.calls.iter_mut().enumerate() {
+                    if let Some(event) = call.progress.update(index, &call.id, &call.name, &call.arguments) { yield event; }
+                }
+                for (index, call) in response_tool_assembler.calls.iter_mut().enumerate() {
+                    if let Some(event) = call.progress.update(index, &call.call_id, &call.name, &call.arguments) { yield event; }
                 }
             }
 
@@ -1034,6 +1040,7 @@ fn title_case(name: &str) -> String {
 struct ToolCallAssembler {
     /// index -> in-progress call. Vec because indices are contiguous from 0.
     calls: Vec<InProgressCall>,
+    final_previews: Vec<StreamEvent>,
 }
 
 #[derive(Debug, Default)]
@@ -1042,6 +1049,12 @@ struct InProgressCall {
     id: String,
     name: String,
     arguments: String,
+}
+
+// A new provider stream starts at index zero on every tool pass. Synthetic
+// IDs must remain distinct across passes within the same conversation turn.
+fn synthetic_call_id() -> String {
+    format!("call_{}", uuid::Uuid::new_v4().simple())
 }
 
 impl ToolCallAssembler {
@@ -1144,13 +1157,16 @@ impl ToolCallAssembler {
     /// assembler so a subsequent turn can reuse it.
     fn finish_calls(&mut self) -> Vec<ProviderToolCall> {
         let mut out = Vec::new();
-        for (idx, call) in std::mem::take(&mut self.calls).into_iter().enumerate() {
+        for (idx, mut call) in std::mem::take(&mut self.calls).into_iter().enumerate() {
             if !call.name.is_empty() {
                 let id = if call.id.is_empty() || call.id == "null" {
-                    format!("call_{idx}")
+                    synthetic_call_id()
                 } else {
                     call.id
                 };
+                if let Some(event) = call.progress.update(idx, &id, &call.name, &call.arguments) {
+                    self.final_previews.push(event);
+                }
                 out.push(ProviderToolCall {
                     id,
                     name: call.name,
@@ -1175,10 +1191,96 @@ struct DsmlContentFilter {
     pending: String,
     in_block: bool,
     next_call_idx: usize,
+    preview: DsmlPreview,
+    preview_events: Vec<StreamEvent>,
 }
 
 const DSML_OPEN_FULL: &str = "<\u{ff5c}DSML\u{ff5c}";
 const DSML_OPEN_ASCII: &str = "<|DSML|";
+
+/// Observe each DSML invoke and its display fields as they arrive. The actual
+/// parser still owns execution and receives the original block unchanged.
+#[derive(Default, Debug)]
+struct DsmlPreview {
+    cursor: usize,
+    invoke: Option<String>,
+    ids: Vec<String>,
+    parameter: Option<(super::tool_progress::Field, usize)>,
+    progress: super::tool_progress::Progress,
+}
+
+impl DsmlPreview {
+    fn publish(&mut self, base: usize, events: &mut Vec<StreamEvent>) {
+        if let Some(name) = self.invoke.as_deref() {
+            let index = self.ids.len() - 1;
+            if let Some(event) = self.progress.report(base + index, &self.ids[index], name) {
+                events.push(event);
+            }
+        }
+    }
+
+    fn scan(&mut self, block: &str, base: usize, events: &mut Vec<StreamEvent>) {
+        use super::tool_progress::Field;
+        while self.cursor < block.len() {
+            let tail = &block[self.cursor..];
+            let n = tail.find('<').unwrap_or(tail.len());
+            if n > 0 {
+                if matches!(self.parameter, Some((Field::Body, _))) {
+                    self.progress.raw_body(&tail[..n]);
+                }
+                self.cursor += n;
+                continue;
+            }
+            // Hold a partial delimiter across chunks, including a split closing tag.
+            let markers = ["<|DSML|", "<｜DSML｜", "</|DSML|", "</｜DSML｜"];
+            if markers.iter().any(|m| m.starts_with(tail)) {
+                break;
+            }
+            let Some(prefix) = markers.iter().find(|m| tail.starts_with(**m)) else {
+                if matches!(self.parameter, Some((Field::Body, _))) {
+                    self.progress.raw_body("<");
+                }
+                self.cursor += 1;
+                continue;
+            };
+            let Some(end) = tail.find('>') else {
+                break;
+            };
+            let tag = &tail[..=end];
+            let kind = tail[prefix.len()..end]
+                .split_whitespace()
+                .next()
+                .unwrap_or_default();
+            self.cursor += tag.len();
+            if let Some((field, start)) = self.parameter {
+                if prefix.starts_with("</") && kind == "parameter" {
+                    self.progress
+                        .raw_label(field, &block[start..self.cursor - tag.len()]);
+                    self.parameter = None;
+                }
+                continue;
+            }
+            if prefix.starts_with("</") {
+                continue;
+            }
+            if kind == "invoke" {
+                // One content delta can contain several sibling calls. Flush
+                // the preceding preview before advancing to the next invoke.
+                self.publish(base, events);
+                self.progress = Default::default();
+                self.invoke = extract_xml_attr(tag, "name").filter(|name| !name.is_empty());
+                if self.invoke.is_some() {
+                    self.ids.push(synthetic_call_id());
+                }
+            } else if kind == "parameter" {
+                if let (Some(tool), Some(key)) = (&self.invoke, extract_xml_attr(tag, "name")) {
+                    self.parameter = Some((Field::for_tool(tool, &key), self.cursor));
+                }
+            }
+        }
+        self.publish(base, events);
+    }
+}
 
 impl DsmlContentFilter {
     fn push(&mut self, chunk: &str) -> (String, Vec<ProviderToolCall>) {
@@ -1218,15 +1320,26 @@ impl DsmlContentFilter {
                     || self
                         .pending
                         .starts_with(&format!("{DSML_OPEN_ASCII}tool_calls"));
+                // The observer leaves its cursor at any split delimiter. Avoid
+                // rescanning the entire file on each incremental content chunk.
+                let remaining = &self.pending[self.preview.cursor..];
                 let close_tag = if closes_with_tool_calls {
-                    find_dsml_tag(&self.pending, true, "tool_calls")
+                    find_dsml_tag(remaining, true, "tool_calls")
                 } else {
-                    find_dsml_tag(&self.pending, true, "invoke")
-                        .or_else(|| find_dsml_tag(&self.pending, true, "tool_calls"))
-                };
+                    find_dsml_tag(remaining, true, "invoke")
+                        .or_else(|| find_dsml_tag(remaining, true, "tool_calls"))
+                }
+                .map(|(start, end)| (start, end + self.preview.cursor));
+                let limit = close_tag.map_or(self.pending.len(), |(_, end)| end);
+                self.preview.scan(
+                    &self.pending[..limit],
+                    self.next_call_idx,
+                    &mut self.preview_events,
+                );
                 if let Some((_, end)) = close_tag {
                     let block: String = self.pending.drain(..end).collect();
                     calls.extend(self.parse_invokes(&block));
+                    self.preview = DsmlPreview::default();
                     self.in_block = false;
                     continue;
                 }
@@ -1284,7 +1397,12 @@ impl DsmlContentFilter {
                         }
                         p_rest = &p_after[pce..];
                     }
-                    let id = format!("dsml_call_{}", self.next_call_idx);
+                    let id = self
+                        .preview
+                        .ids
+                        .get(out.len())
+                        .cloned()
+                        .unwrap_or_else(synthetic_call_id);
                     self.next_call_idx += 1;
                     out.push(ProviderToolCall {
                         id,
@@ -1382,7 +1500,10 @@ impl LineOutcomes {
 
 #[derive(Debug, Default)]
 struct ResponseToolCallAssembler {
+    // The vector index is the stable preview slot. Output indexes may
+    // change on a terminal snapshot and include non-tool items.
     calls: Vec<ResponseInProgressCall>,
+    final_previews: Vec<StreamEvent>,
     // Summary parts are separate paragraphs, not adjacent token fragments.
     // Keep their identity so .done snapshots never duplicate streamed deltas.
     reasoning_parts: std::collections::HashMap<(String, u64), String>,
@@ -1512,8 +1633,15 @@ impl ResponseToolCallAssembler {
     fn finish(&mut self) -> Vec<ProviderToolCall> {
         let mut calls: Vec<_> = std::mem::take(&mut self.calls)
             .into_iter()
-            .filter(|call| !call.call_id.is_empty() && !call.name.is_empty())
-            .map(|call| {
+            .enumerate()
+            .filter(|(_, call)| !call.call_id.is_empty() && !call.name.is_empty())
+            .map(|(index, mut call)| {
+                if let Some(event) =
+                    call.progress
+                        .update(index, &call.call_id, &call.name, &call.arguments)
+                {
+                    self.final_previews.push(event);
+                }
                 (
                     call.output_index,
                     ProviderToolCall {
@@ -2103,7 +2231,7 @@ mod tests {
     }
 
     #[test]
-    fn artifact_progress_waits_for_real_arguments_in_either_protocol() {
+    fn artifact_progress_starts_at_the_tool_name_and_waits_for_real_line_counts() {
         let mut chat = ToolCallAssembler::default();
         let mut responses = ResponseToolCallAssembler::default();
         chat.absorb(
@@ -2114,11 +2242,22 @@ mod tests {
             0,
         );
         let c = &mut responses.calls[0];
-        assert!(c.progress.update(0, &c.name, &c.arguments).is_none());
+        assert!(matches!(
+            c.progress.update(0, "test", &c.name, &c.arguments),
+            Some(StreamEvent::ToolProgress {
+                file: None,
+                lines: None,
+                ..
+            })
+        ));
+        assert!(c
+            .progress
+            .update(0, "test", &c.name, &c.arguments)
+            .is_none());
         responses.append_arguments("a", r#"{"name":"a.md","replace":"one\ntwo"#);
         let c = &mut responses.calls[0];
         assert!(matches!(
-            c.progress.update(0, &c.name, &c.arguments),
+            c.progress.update(0, "test", &c.name, &c.arguments),
             Some(StreamEvent::ToolProgress { lines: Some(2), .. })
         ));
         chat.absorb(
@@ -2126,7 +2265,7 @@ mod tests {
         );
         let c = &mut chat.calls[1];
         assert!(matches!(
-            c.progress.update(1, &c.name, &c.arguments),
+            c.progress.update(1, "test", &c.name, &c.arguments),
             Some(StreamEvent::ToolProgress {
                 index: 1,
                 lines: None,
@@ -3339,6 +3478,16 @@ mod http_tests {
                 parameters: json!({"type":"object"}),
             }]);
             let mut events = provider.stream(req, watch::channel(false).1).await.unwrap();
+            if matches!(protocol, ChatProtocol::Responses) {
+                assert!(matches!(
+                    events.next().await,
+                    Some(Ok(StreamEvent::ToolProgress {
+                        lines: None,
+                        file: None,
+                        ..
+                    }))
+                ));
+            }
             for (expected, release) in [(8, second), (9, finish)] {
                 let event = tokio::time::timeout(Duration::from_secs(3), events.next())
                     .await
@@ -3700,6 +3849,92 @@ mod http_tests {
         assert_eq!(out, Some(41));
         assert_eq!(reasoning, Some(27));
         assert!(ev.iter().any(|o| matches!(o, LineOutcome::Finish(_))));
+    }
+
+    #[test]
+    fn dsml_progress_keeps_sibling_calls_even_in_the_same_delta() {
+        let mut filter = DsmlContentFilter::default();
+        let first = r#"<|DSML|tool_calls><|DSML|invoke name="web_search"><|DSML|parameter name="query">news</|DSML|parameter></|DSML|invoke><|DSML|invoke name="personal_memory"><|DSML|parameter name="name">private"#;
+        let (visible, calls) = filter.push(first);
+        assert!(visible.is_empty() && calls.is_empty());
+        assert!(matches!(filter.preview_events.as_slice(), [
+            StreamEvent::ToolProgress { index: 0, id: Some(a), name, query: Some(q), .. },
+            StreamEvent::ToolProgress { index: 1, id: Some(b), file: None, query: None, command: None, lines: None, .. },
+        ] if name == "web_search" && q == "news" && a != b));
+        let ids = filter.preview.ids.clone();
+        filter.preview_events.clear();
+        let (_, calls) = filter.push("</|DSML|parameter></|DSML|invoke></|DSML|tool_calls>");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].id, ids[0]);
+        assert_eq!(calls[1].id, ids[1]);
+        assert!(filter.preview_events.is_empty());
+    }
+
+    #[test]
+    fn synthetic_ids_survive_handoff_without_colliding_across_passes() {
+        let pass = || {
+            let mut asm = ToolCallAssembler::default();
+            asm.calls.push(InProgressCall {
+                name: "calculator".into(),
+                arguments: r#"{"expression":"2+2"}"#.into(),
+                ..Default::default()
+            });
+            let native = asm.finish_calls().pop().unwrap();
+            let mut dsml = DsmlContentFilter::default();
+            let (_, mut calls) = dsml.push(r#"<|DSML|invoke name="calculator"></|DSML|invoke>"#);
+            let embedded = calls.pop().unwrap();
+            for (call, event) in [
+                (&native, &asm.final_previews[0]),
+                (&embedded, &dsml.preview_events[0]),
+            ] {
+                assert!(
+                    matches!(event, StreamEvent::ToolProgress { id: Some(id), .. } if id == &call.id)
+                );
+            }
+            [native.id, embedded.id]
+        };
+        let [a, b] = pass();
+        let [c, d] = pass();
+        assert_ne!(a, c);
+        assert_ne!(b, d);
+    }
+
+    #[test]
+    fn dsml_file_progress_follows_prose_before_execution() {
+        for bar in ["|", "｜"] {
+            let mut filter = DsmlContentFilter::default();
+            let marker = format!("{bar}DSML{bar}");
+            let example = r#"Saved — here it is.<@tool_calls><@invoke name="create_document"><@parameter name="name">flux-remotion-prompts.md</@parameter><@parameter name="content">one
+<main>two</main>
+three</@parameter></@invoke></@tool_calls>"#.replace('@', &marker);
+            let mut visible = String::new();
+            let mut counts = Vec::new();
+            let mut calls = Vec::new();
+            for c in example.chars() {
+                let (text, new_calls) = filter.push(&c.to_string());
+                visible.push_str(&text);
+                if let Some(StreamEvent::ToolProgress {
+                    name,
+                    file,
+                    lines: Some(n),
+                    ..
+                }) = filter.preview_events.pop()
+                {
+                    assert!(new_calls.is_empty());
+                    assert_eq!(name, "create_document");
+                    assert_eq!(file.as_deref(), Some("flux-remotion-prompts.md"));
+                    counts.push(n);
+                }
+                calls.extend(new_calls);
+            }
+            assert_eq!(visible, "Saved — here it is.");
+            assert_eq!(counts, [1, 2, 3]);
+            assert_eq!(calls.len(), 1);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&calls[0].arguments).unwrap()["content"],
+                "one\n<main>two</main>\nthree"
+            );
+        }
     }
 
     #[test]

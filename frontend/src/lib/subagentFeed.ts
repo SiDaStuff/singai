@@ -1,14 +1,11 @@
 import { subToolArguments } from './activityDisplay'
 import { type ActivityStatus, type TurnSegment } from './activity'
 import { toolPresentation } from './toolPresentation'
+import type { ToolActivity } from './api'
+import { lineCount } from './toolDrafts'
 
-export interface SubagentToolCallEvent {
-  id: string
-  name: string
-  status: string
-  arguments?: string
-  result?: string
-}
+type Update = NonNullable<ToolActivity['subagent']>
+export type SubagentToolCallEvent = NonNullable<Update['tool_call']>
 
 export interface SubagentFeedEvent {
   type: 'thinking' | 'delta' | 'tool'
@@ -16,6 +13,28 @@ export interface SubagentFeedEvent {
   tool?: SubagentToolCallEvent
   /** Arrival time, not a fabricated duration derived during rendering. */
   at?: number
+}
+
+/** Keep one entry per preview, even when the provider streams thousands of
+ * lines. A real start claims that slot and its original timestamp. */
+export function appendSubagentFeed(feed: SubagentFeedEvent[] = [], sub: Update, at: number): SubagentFeedEvent[] {
+  const ended = ['completed', 'failed', 'timed_out', 'cancelled'].includes(sub.status)
+  const next = ended ? feed.filter(e => e.tool?.status !== 'preparing') : [...feed]
+  if (sub.delta) next.push({ type: 'delta', text: sub.delta, at })
+  if (sub.thinking) next.push({ type: 'thinking', text: sub.thinking, at })
+  const tool = sub.tool_call
+  if (!tool) return next
+  const idx = next.findIndex(e => e.tool?.status === 'preparing' && e.tool.id === (tool.draft_id ?? tool.id))
+  if (idx === -1) {
+    if (tool.status === 'cancelled' && tool.id.startsWith('draft-sub-')) return next
+    next.push({ type: 'tool', tool, at })
+  } else if (tool.status === 'cancelled') {
+    next.splice(idx, 1)
+  } else {
+    const prev = next[idx]
+    next[idx] = { ...prev, tool: { ...tool, arguments: tool.arguments ?? prev.tool?.arguments, lines: tool.lines ?? prev.tool?.lines } }
+  }
+  return next
 }
 
 interface FeedSource {
@@ -67,6 +86,8 @@ export function subagentFeedSegments(sub: FeedSource): TurnSegment[] {
       const existing = segments.find((s): s is Extract<TurnSegment, { kind: 'activity' }> => s.kind === 'activity' && s.id === tool.id)
       const settled = status !== 'active' && status !== 'queued'
       const presentation = toolPresentation(tool.name, subToolArguments(argsById.get(tool.id)), tool.result)
+      if (tool.status === 'preparing') presentation.detail = lineCount(tool.lines)
+      else presentation.detail ??= lineCount(tool.lines)
       if (existing) {
         existing.label = presentation.label
         existing.detail = presentation.detail ?? existing.detail

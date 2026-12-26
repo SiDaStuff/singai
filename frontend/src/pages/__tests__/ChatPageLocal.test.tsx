@@ -845,12 +845,17 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
     await user.type(textarea, 'do a failing tool')
     await user.keyboard('{Enter}')
     await waitFor(() => expect(latest).not.toBeNull())
-    latest!.onEvent({ type: 'tool', tool: { id: 'f1', name: 'web_search', status: 'start' } })
+    act(() => {
+      latest!.onEvent({ type: 'tool', tool: { id: 'f1', name: 'web_search', status: 'start' } })
+      latest!.onEvent({ type: 'tool_progress', progress: { index: 1, name: 'run_command' } })
+    })
+    expect(screen.getByTestId('tool-progress')).toHaveTextContent('Running command')
     // The stream errors mid-tool → all running activities settle (no frozen spinner).
-    latest!.onError(new Error('boom'))
+    act(() => latest!.onError(new Error('boom')))
     await waitFor(() => {
       // The error path clears the streaming indicator; no stale active state remains.
       expect(screen.queryByTitle(/Stop generating/i)).toBeNull()
+      expect(screen.queryByTestId('tool-progress')).toBeNull()
     })
   })
 
@@ -1298,15 +1303,67 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
     await screen.findByText('Final response')
   })
 
+  it('keeps parallel searches distinct through out-of-order starts and saves only timed execution rows', async () => {
+    renderPage()
+    await userEvent.type(screen.getByLabelText('Message Sing AI'), 'Compare routes{Enter}')
+    await waitFor(() => expect(inferCalls).toHaveLength(1))
+    const { onEvent } = latest!
+    const first = { id: 'first', name: 'web_search', args: { query: 'Gorge trail' } }
+    const second = { id: 'second', name: 'web_search', args: { query: 'River trail' } }
+    // Simulate time spent streaming arguments without sleeping or changing scheduler timers.
+    const startedAt = Date.now() - 5000
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(startedAt)
+    try {
+      act(() => onEvent({ type: 'tool_progress', progress: { index: 0, name: 'web_search' } }))
+    } finally {
+      clock.mockRestore()
+    }
+    expect(screen.getByTestId('tool-progress')).toHaveTextContent('Searching the web')
+    act(() => {
+      onEvent({ type: 'tool_progress', progress: { index: 0, name: first.name, ...first.args } })
+      onEvent({ type: 'tool_progress', progress: { index: 1, name: second.name, ...second.args } })
+    })
+    await waitFor(() => expect(screen.getAllByTestId('tool-progress')).toHaveLength(2))
+    act(() => onEvent({ type: 'tool', tool: { ...second, status: 'start' } }))
+    expect(screen.getByTestId('tool-progress')).toHaveTextContent('Gorge trail')
+    expect(screen.getAllByText(/River trail/)).toHaveLength(1)
+    act(() => onEvent({ type: 'tool', tool: { ...first, status: 'start' } }))
+    expect(screen.queryByTestId('tool-progress')).toBeNull()
+    expect(screen.getAllByText(/Gorge trail/)).toHaveLength(1)
+    act(() => {
+      onEvent({ type: 'tool', tool: { id: first.id, name: first.name, status: 'success' } })
+      onEvent({ type: 'tool', tool: { id: second.id, name: second.name, status: 'error', result: 'Unavailable' } })
+      onEvent({ type: 'done', status: 'success', content: 'One route found.' })
+    })
+    await screen.findByText('One route found.')
+    await waitFor(async () => {
+      const rows = await msgs.listMessages('7', inferCalls[0].convId)
+      const activities = rows.find(m => m.role === 'assistant')?.trace?.activities
+      const searches = activities?.filter(a => a.label.startsWith('Searching the web'))
+      expect(searches).toHaveLength(2)
+      expect(searches).toEqual(expect.arrayContaining([
+        expect.objectContaining({ label: 'Searching the web for "Gorge trail"', status: 'completed', startedAt }),
+        expect.objectContaining({ label: 'Searching the web for "River trail"', status: 'failed' }),
+      ]))
+    })
+  })
+
   it('shows real 8 to 9 line progress, with no website filler or stale draft on completion', async () => {
     renderPage()
     await userEvent.type(screen.getByLabelText('Message Sing AI'), 'Make a website{Enter}')
     await waitFor(() => expect(inferCalls).toHaveLength(1))
     expect(screen.getByTestId('turn-progress')).toHaveTextContent('Thinking')
     expect(document.body.textContent).not.toMatch(/waiting for a response|draft your site|writing the website/i)
-    const progress = (lines: number) => latest!.onEvent({ type: 'tool_progress', progress: { name: 'edit_document', file: 'index.html', lines } })
+    const intro = 'Here is the file.'
+    act(() => latest!.onEvent({ type: 'delta', text: intro }))
+    await screen.findByText(intro)
+    expect(screen.queryByText('Responding')).toBeNull()
+    act(() => latest!.onEvent({ type: 'tool_progress', progress: { name: 'edit_document', index: 0 } }))
+    expect(screen.getByTestId('tool-progress')).toHaveTextContent('Editing document')
+    expect(screen.getAllByText(intro)).toHaveLength(1)
+    const progress = (lines: number) => latest!.onEvent({ type: 'tool_progress', progress: { index: 0, name: 'edit_document', file: 'index.html', lines } })
     act(() => progress(8))
-    expect(screen.getByTestId('tool-progress')).toHaveTextContent(/index.html.*8 lines/)
+    await waitFor(() => expect(screen.getByTestId('tool-progress')).toHaveTextContent(/index\.html.*8 lines/))
     act(() => progress(9))
     await waitFor(() => expect(screen.getByTestId('tool-progress')).toHaveTextContent('9 lines'))
     act(() => { progress(10); latest!.onEvent({ type: 'done', status: 'success', content: 'Edit complete' }) })

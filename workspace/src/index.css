@@ -697,6 +697,7 @@ body {
 .activity-detail, .activity-model, .activity-time { font-size: .75rem; color: var(--color-ink-500); }
 .activity-time { flex: none; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .activity-time::before { content: '·'; padding-inline-end: .5rem; }
+.activity-footer .activity-time:first-child::before { content: none; }
 .activity-detail { margin-block: .1rem .25rem; }
 .activity-summary { padding: .2rem .7rem .3rem; border-inline-start: 1px solid var(--color-surface-3); font-size: .8125rem; line-height: 1.6; }
 .activity-result { margin-block: .45rem; background: var(--color-surface-1); border: 1px solid var(--color-surface-3); border-radius: .65rem; padding: .75rem; }

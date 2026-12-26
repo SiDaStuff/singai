@@ -54,7 +54,9 @@ export function ActivityLine({ id, label, detail, output, changeId, status, star
   const ui = useChatUi()
   const active = status === 'active' || status === 'queued'
   const path = /^(?:Editing|Creating|Writing|Reading) (.+)$/.exec(label)?.[1]
-  const view = path && !changeId ? preview?.(path) : undefined
+  const preparing = id?.startsWith('draft-')
+  const view = path && !preparing && !changeId ? preview?.(path) : undefined
+  const inlineCount = detail && /^[\d.,\s]+ lines?$/.test(detail)
   const elapsed = fmtElapsed(startedAt, endedAt)
   const [change, setChange] = useState<FileChange | undefined>()
   const [error, setError] = useState('')
@@ -81,17 +83,18 @@ export function ActivityLine({ id, label, detail, output, changeId, status, star
   const body = <>
     {status === 'failed' ? <AlertTriangle size={14} aria-label="Failed" /> : status === 'cancelled' ? <Ban size={14} aria-label="Stopped" /> : <ToolIcon label={label} />}
     <span className={active && ui.showTypingIndicator ? 'thinking-shimmer-text' : ''}><ToolLabel label={label} /></span>
+    {inlineCount && <span className="activity-time">{detail}</span>}
     {inspectable && <ChevronRight size={12} className={open ? 'activity-chevron open' : 'activity-chevron'} />}
   </>
-  return <li className="activity-step" data-status={status}>
+  return <li className="activity-step" data-status={status} data-testid={preparing ? 'tool-progress' : undefined}>
     <div className="activity-heading" data-testid={active ? 'activity-active' : undefined}>
       {action ? <button type="button" className="activity-action" aria-expanded={inspectable ? open : undefined} onClick={action}>{body}</button>
         : <span className="activity-action">{body}</span>}
-      {active && <span className="sr-only" data-testid="activity-in-progress">{status === 'queued' ? 'Queued' : 'In progress'}</span>}
+      {active && <span className="sr-only" data-testid="activity-in-progress">{preparing ? 'Preparing tool call' : status === 'queued' ? 'Queued' : 'In progress'}</span>}
       {view && inspectable && <button className="activity-link" type="button" onClick={view} title={`Open ${path}`} aria-label={`Open ${path}`}><ExternalLink size={13}/></button>}
       {elapsed && <span className="activity-time" data-testid="activity-elapsed">{elapsed}</span>}
     </div>
-    {detail && <div className="activity-detail" title={detail}>{/^(?:Searching files|Finding)/.test(label) ? <code className="activity-arg">{detail}</code> : detail}</div>}
+    {detail && !inlineCount && <div className="activity-detail" title={detail}>{/^(?:Searching files|Finding)/.test(label) ? <code className="activity-arg">{detail}</code> : detail}</div>}
     {inspectable && <ActivityFold open={open}><div className="activity-result">
       {change ? <><ChangeDiff change={change}/>{change.status === 'pending' && <div className="mt-2 flex gap-3"><button disabled={busy || status === 'active'} onClick={() => void review('keep')}>Keep edit</button><button disabled={busy || status === 'active'} onClick={() => void review('revert')}>Revert edit</button></div>}</> : changeId ? <p className="text-ink-500">Edit undo is available in the original desktop session and project.</p> : null}
       {output !== undefined && <pre aria-label="Tool response" data-testid="activity-output" className="max-h-80 overflow-auto whitespace-pre-wrap break-words font-mono text-[11px] text-ink-700">{output || '(No output)'}</pre>}
@@ -199,7 +202,7 @@ function TurnTiming({ segments, now }: { segments: TurnSegment[]; now: number })
 /** How long the stream may be silent before the "Working…" row appears (ms).
  *  Short enough that a stalled-looking turn is explained, long enough that normal
  *  token gaps never flash it. */
-const SILENCE_MS = 1500
+export const SILENCE_MS = 1500
 
 /** Force a re-render every second while `active`, so elapsed times tick live.
  *  Without this a "Thinking · 6s" row freezes at 6s and the turn looks dead even

@@ -165,9 +165,13 @@ pub enum StreamEvent {
     /// Activity metadata only. This event must never trigger tool execution.
     ToolProgress {
         index: usize,
+        /// May arrive after the name. Stable by the execution handoff.
+        id: Option<String>,
         name: String,
         file: Option<String>,
         lines: Option<usize>,
+        query: Option<String>,
+        command: Option<String>,
     },
     /// The model proposed a tool call (fully assembled by the adapter from the
     /// streamed fragments). The caller is expected to run it and feed the result

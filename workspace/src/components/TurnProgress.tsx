@@ -3,7 +3,7 @@ import { ChevronRight } from 'lucide-react'
 import type { ActivityGroup, TurnSegment } from '../lib/activity'
 import { running, savedSegments, setup, type Step } from '../lib/activityDisplay'
 import { useChatUi } from '../lib/chatUi'
-import { TurnTimeline, type FilePreview } from './ActivityTimeline'
+import { SILENCE_MS, TurnTimeline, type FilePreview } from './ActivityTimeline'
 import { ActivityFold } from './ActivityFold'
 import { ActivityChoices, useActivityChoices } from '../lib/activityChoices'
 
@@ -15,7 +15,7 @@ function elapsed(ms: number) {
 
 /** One clock for this turn. During generation the timeline follows the stream.
  * Once settled, narration and activity fold together above the canonical reply. */
-export function TurnProgress({ groups = [], segments, streaming, startedAt, elapsedMs, onViewSubagent, stage, draft, rate, answer, preview, commentary, interrupted, detailed, children }: {
+export function TurnProgress({ groups = [], segments, streaming, startedAt, elapsedMs, onViewSubagent, stage, lastEventAt, rate, answer, preview, commentary, interrupted, detailed, children }: {
   groups?: ActivityGroup[]
   segments?: TurnSegment[]
   streaming: boolean
@@ -23,7 +23,7 @@ export function TurnProgress({ groups = [], segments, streaming, startedAt, elap
   elapsedMs?: number
   onViewSubagent?: (callId: string) => void
   stage?: string
-  draft?: string
+  lastEventAt?: () => number
   rate?: number
   answer?: string
   preview?: FilePreview
@@ -57,7 +57,13 @@ export function TurnProgress({ groups = [], segments, streaming, startedAt, elap
   const phase = stage && /^(?:Retrying|Compacting task context|Reviewing the answer|Verifying the answer)$/.test(stage) ? stage : undefined
   const agents = active.filter(s => s.kind === 'activity' && s.subagentCallId).length
   const onlyThinking = active.length === 1 && active[0].kind === 'thinking' && !active[0].text
-  const status = draft || (onlyThinking ? 'Thinking' : agents ? `${agents} ${agents === 1 ? 'agent' : 'agents'} running` : active.length ? 'Working' : phase ?? (streamingText ? 'Responding' : 'Thinking'))
+  // The text or active row is already the live indicator. Only show a
+  // separate label during a genuine pause or a provider-reported phase.
+  const lastEvent = lastEventAt?.()
+  const quiet = !!lastEvent && now - lastEvent >= SILENCE_MS
+  const status = onlyThinking ? 'Thinking' : agents ? `${agents} ${agents === 1 ? 'agent' : 'agents'} running`
+    : active.length ? undefined : phase ?? (!streamingText || quiet ? 'Thinking' : undefined)
+  const showRate = ui.showGenerationSpeed && rate != null
   const summary = `${stopped ? 'Stopped after ' : failed ? '' : 'Completed '}${steps.length} ${steps.length === 1 ? 'step' : 'steps'}${timing ? ' in ' + timing : ''}${failed ? ' · ' + failed + ' failed' : ''}`
   const history = !steps.length ? (detailed ? source.filter(s => s.kind !== 'text') : [])
     : last?.kind === 'text' && last.text === answer ? source.slice(0, -1) : source
@@ -69,13 +75,13 @@ export function TurnProgress({ groups = [], segments, streaming, startedAt, elap
         <span>{summary}</span>
       </button>}
       <ActivityFold open={visible}>
-        <TurnTimeline segments={onlyThinking ? history.filter(step => step !== active[0]) : history} streaming={streaming} phaseEnded={!!(streamingText || draft || onlyThinking)} embedded onViewSubagent={onViewSubagent} autoOpenThinking={ui.autoOpenThinking} preview={preview} />
+        <TurnTimeline segments={onlyThinking ? history.filter(step => step !== active[0]) : history} streaming={streaming} phaseEnded={!!(streamingText || onlyThinking)} embedded onViewSubagent={onViewSubagent} autoOpenThinking={ui.autoOpenThinking} preview={preview} />
       </ActivityFold>
       {children}
-      {streaming && (ui.showTypingIndicator || onlyThinking || draft || (!active.length && !streamingText)) && <div className="turn-status activity-footer" role="status" data-testid="turn-footer">
-        <span className={ui.showTypingIndicator ? 'thinking-shimmer-text' : ''} data-testid={draft ? 'tool-progress' : undefined}>{status}</span>
+      {streaming && (status || showRate) && <div className="turn-status activity-footer" role="status" data-testid="turn-footer">
+        {status && <span className={ui.showTypingIndicator ? 'thinking-shimmer-text' : ''}>{status}</span>}
         {timing && <span className="activity-time" aria-live="off" data-testid="turn-elapsed">{timing}</span>}
-        {ui.showGenerationSpeed && rate != null && <span className="activity-time" aria-live="off" title="Last model pass, including startup time">{rate < 1 ? '<1' : Math.round(rate)} tok/s</span>}
+        {showRate && <span className="activity-time" aria-live="off" title="Last model pass, including startup time">{rate < 1 ? '<1' : Math.round(rate)} tok/s</span>}
       </div>}
     </div>
   </ActivityChoices.Provider>

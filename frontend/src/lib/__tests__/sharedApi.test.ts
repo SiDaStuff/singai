@@ -68,6 +68,33 @@ for (const [name, api] of [['web', web], ['workspace', workspace]] as const) {
       expect(execute).not.toHaveBeenCalled()
     })
 
+    it('uses only display fields from tool previews and preserves a single cancelled slot', async () => {
+      const execute = vi.fn()
+      const previews = [
+        { index: 1, name: 'web_search', id: 's', query: 'routes', file: 'ignored', lines: 4, command: 'ignored' },
+        { index: 2, name: 'run_command', command: 'npm test', query: 'ignored' },
+        { index: 3, name: 'personal_memory', query: 'private', arguments: 'ignored', file: 'ignored', lines: 1 },
+        { index: 4, name: 'read_project_file', file: 'src/App.tsx', lines: 55 },
+        { index: 5, name: 'future_tool', query: 'ignored', command: 'ignored' },
+        { index: 1, name: 'web_search', id: 's', cancelled: true },
+        { index: -1, name: 'web_search' },
+      ]
+      const body = previews.map(value => `event: tool_progress\ndata: ${JSON.stringify(value)}\n\n`).join('') + 'event: done\ndata: {"status":"success"}\n\n'
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(body)))
+      const updates: web.StreamUpdate[] = []
+      await new Promise<void>((resolve, reject) => {
+        api.inferChat('fixture', 'auto', 'hello', [], u => { updates.push(u); if (u.type === 'done') resolve() }, reject, { toolHandler: execute })
+      })
+      expect(updates.filter(u => u.type === 'tool_progress').map(u => u.progress)).toEqual([
+        { index: 1, name: 'web_search', id: 's', query: 'routes' },
+        { index: 2, name: 'run_command', command: 'npm test' },
+        { index: 3, name: 'personal_memory' },
+        { index: 4, name: 'read_project_file', file: 'src/App.tsx' },
+        { index: 5, name: 'future_tool' }, previews[5],
+      ])
+      expect(execute).not.toHaveBeenCalled()
+    })
+
     it('does not read again after an explicit terminal even when the socket stays open', async () => {
       const read = vi.fn().mockResolvedValueOnce({ done: false, value: new TextEncoder().encode('event: done\ndata: {"status":"success","finish_reason":"stop","content":"ends with"}\n\n') })
         .mockImplementation(() => new Promise(() => {}))

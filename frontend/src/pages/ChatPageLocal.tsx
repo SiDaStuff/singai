@@ -65,6 +65,7 @@ import {
   pushActivitySegment,
   settleActivitySegment,
   settleAllSegments,
+  toolNarrative,
   resetTextSegments,
   reconcileTextSegments,
   type ActivityKind,
@@ -75,6 +76,8 @@ import { buildContextForTurn, indicatorEstimate } from '../lib/contextManager'
 import { compactConversation, prepareContextForTurn } from '../lib/compaction'
 import { inputBudget } from '../lib/contextBudget'
 import { commandErrorPreview, toolPresentation } from '../lib/toolPresentation'
+import { lineCount, trackToolDrafts } from '../lib/toolDrafts'
+import { appendSubagentFeed } from '../lib/subagentFeed'
 import { VerificationBanner } from '../components/VerificationBanner'
 import { memoryContext, organizeTurn } from '../lib/chatOrganizer'
 import { MEMORY_CHANGE } from '../lib/storage/memories'
@@ -96,7 +99,6 @@ interface ViewMessage extends LocalMessage {
   thinking?: string
   thinkingActive?: boolean
   thinkingTitle?: string
-  toolDraft?: string
   passRate?: number
   toolActivity?: ToolActivity[]
   /** Live per-subagent status keyed by delegate tool-call id (Phase 4D). */
@@ -1223,14 +1225,7 @@ export function ChatPageLocal() {
     let pendingText = ''
     let pendingThinking = ''
     let textDirty = false
-    let draftActive = false
-    const draftThrottle = createLatestThrottle(64)
-    const clearDraft = () => {
-      if (!draftActive) return
-      draftThrottle.stop()
-      draftActive = false
-      setMessages(prev => prev.map(m => m.id === assistantId ? { ...m, toolDraft: undefined } : m))
-    }
+    const toolDrafts = trackToolDrafts(applySegments, () => streamTargetRef.current === streamId)
     const applyAssistantUI = () => {
       if (!textDirty && !pendingThinking) return
       if (trace) uiUpdates += 1
@@ -1253,7 +1248,7 @@ export function ChatPageLocal() {
     const flushUI = () => {
       uiThrottle.stop()
       applyAssistantUI()
-      clearDraft()
+      toolDrafts.clear()
     }
 
     /** Persist the CURRENT content immediately and flush queued writes (drain). */
@@ -1373,25 +1368,24 @@ export function ChatPageLocal() {
           return
         }
         if (u.type === 'tool_progress' && u.progress) {
-          settleStageRows()
-          if (thinkingPhaseRef.current) {
-            const phase = thinkingPhaseRef.current
-            settleActivity(phase, 'completed')
-            applySegments(s => settleThinking(s, phase, 'completed'))
-            thinkingPhaseRef.current = null
+          if (u.progress.name === 'activate_capabilities') return
+          if (!u.progress.cancelled) {
+            settleStageRows()
+            if (thinkingPhaseRef.current) {
+              const phase = thinkingPhaseRef.current
+              settleActivity(phase, 'completed')
+              applySegments(s => settleThinking(s, phase, 'completed'))
+              thinkingPhaseRef.current = null
+            }
           }
-          const { name, file, lines } = u.progress
-          const publish = () => {
-            if (streamTargetRef.current !== streamId) return
-            const label = toolPresentation(name, { name: file, path: file }).label
-            const toolDraft = lines == null ? label : `${label} · ${lines.toLocaleString()} ${lines === 1 ? 'line' : 'lines'}`
-            setMessages(prev => prev.map(m => m.id === assistantId ? { ...m, toolDraft, pending: false } : m))
+          if (toolDrafts.record(u.progress)) {
+            setMessages(prev => prev.map(m => m.id === assistantId ? { ...m, pending: false, streaming: true, thinkingActive: false, thinkingTitle: undefined } : m))
           }
-          if (draftActive) draftThrottle.schedule(publish)
-          else { draftActive = true; publish() }
           return
         }
-        clearDraft()
+        // A tool handoff consumes only its own row. Pass metadata and interleaved
+        // text can arrive while other calls are still collecting arguments.
+        if (u.type === 'done' || u.type === 'answer_reset' || u.type === 'reconnecting' || u.type === 'error') toolDrafts.clear()
         if (u.type === 'answer_reset') {
           // A reset supersedes this request's output, never the saved answer
           // that a continuation is extending. Clear this separate progress banner too.
@@ -1511,6 +1505,11 @@ export function ChatPageLocal() {
             setMessages((prev) => prev.map((m) => (m.id === assistantId ? { ...m, streaming: true, pending: false } : m)))
             return
           }
+          // Delegation starts as a normal tool event, before the first live agent update.
+          const activityId = tool.subagent || tool.name === 'delegate_to_agent'
+            ? `subagent-${tool.subagent?.call_id ?? tool.id}` : `tool-${tool.id}`
+          const previousTool = activityTrace.current.items.find(a => a.id === activityId)
+          const draft = previousTool ? undefined : toolDrafts.take(tool, activityId)
           const isImageTool = tool.name === 'generate_image' || tool.name === 'image_edit' || tool.name === 'generate_image_variation'
           if (tool.subagent) {
             // Subagent work belongs in the same narrative as tools. Keep one
@@ -1518,15 +1517,17 @@ export function ChatPageLocal() {
             const sub = tool.subagent!
             const isTerminal = sub.status === 'completed' || sub.status === 'failed' || sub.status === 'timed_out'
             pushActivity({
-              id: `subagent-${sub.call_id}`,
+              id: activityId,
               kind: 'subagent',
               label: sub.role || 'Agent task',
-              detail: sub.tool_call ? toolPresentation(sub.tool_call.name, subToolArguments(sub.tool_call.arguments)).label : sub.message,
+              detail: sub.tool_call && sub.tool_call.status !== 'cancelled'
+                ? [toolPresentation(sub.tool_call.name, subToolArguments(sub.tool_call.arguments)).label, lineCount(sub.tool_call.lines)].filter(Boolean).join(' · ')
+                : sub.message,
               modelLabel: models.find(item => item.full_id === model)?.display_name,
               subagentCallId: sub.call_id,
               output: sub.output,
               status: sub.status === 'cancelled' ? 'cancelled' : sub.status === 'queued' ? 'queued' : isTerminal ? (sub.status === 'completed' ? 'completed' : 'failed') : 'active',
-              startedAt: Date.now(),
+              startedAt: draft?.startedAt ?? Date.now(),
             })
             setMessages((prev) =>
               prev.map((m) =>
@@ -1541,12 +1542,7 @@ export function ChatPageLocal() {
                           message: tool.subagent!.message ?? (m.subagents?.[tool.subagent!.call_id]?.message),
                           retryable: tool.subagent!.retryable,
                           output: tool.subagent!.output ?? m.subagents?.[tool.subagent!.call_id]?.output,
-                          feed: [
-                            ...(m.subagents?.[tool.subagent!.call_id]?.feed ?? []),
-                            ...(sub.delta ? [{ type: 'delta' as const, text: sub.delta, at: Date.now() }] : []),
-                            ...(sub.thinking ? [{ type: 'thinking' as const, text: sub.thinking, at: Date.now() }] : []),
-                            ...(sub.tool_call ? [{ type: 'tool' as const, tool: sub.tool_call, at: Date.now() }] : []),
-                          ],
+                          feed: appendSubagentFeed(m.subagents?.[sub.call_id]?.feed, sub, Date.now()),
                           thinking: (m.subagents?.[tool.subagent!.call_id]?.thinking ?? '') + (sub.thinking ?? ''),
                           content: (m.subagents?.[tool.subagent!.call_id]?.content ?? '') + (sub.delta ?? ''),
                         },
@@ -1586,31 +1582,30 @@ export function ChatPageLocal() {
             executionContractRef.current = executionContractRef.current ?? { id: `exec-tool-${tool.id}`, planId: '' }
           }
           const rawOut = tool.display_result || tool.result
-          const previousTool = activityTrace.current.items.find((a) => a.id === `tool-${tool.id}`)
           const presentation = toolPresentation(tool.name, tool.args, tool.status === 'start' ? undefined : rawOut)
           pushActivity({
-            id: `tool-${tool.id}`,
+            id: activityId,
             kind,
-            label: (tool.args && (tool.name !== 'run_command' || tool.args.command)) || ['complete_task', 'update_task'].includes(tool.name)
-              ? presentation.label : previousTool?.label ?? presentation.label,
+            label: presentation.label === toolNarrative(tool.name)
+              ? previousTool?.label ?? draft?.label ?? presentation.label : presentation.label,
             // Keep the bridge's source-window detail and readable output; the
             // terminal SSE must not replace it with a generic name/JSON dump.
             detail: tool.status === 'error'
               ? (tool.name === 'run_command'
                 ? presentation.detail ?? commandErrorPreview(previousTool?.output ?? presentation.output ?? '')
                 : rawOut ? toolErrorDetail(tool.name, rawOut) : 'failed')
-              : presentation.detail ?? previousTool?.detail,
+              : presentation.detail ?? previousTool?.detail ?? draft?.detail,
             output: previousTool?.output ?? presentation.output,
             status: tool.status === 'start' ? 'active' : tool.status === 'error' ? 'failed' : 'completed',
-            startedAt: Date.now(),
+            startedAt: draft?.startedAt ?? Date.now(),
           })
           setMessages((prev) =>
             prev.map((m) => {
               if (m.id !== assistantId) return m
               const activity = m.toolActivity ? [...m.toolActivity] : []
-              const idx = activity.findIndex((t) => t.name === tool.name && t.status === 'start')
-              if (idx !== -1 && tool.status !== 'start') activity[idx] = tool
-              else if (tool.status === 'start') activity.push(tool)
+              const idx = activity.findIndex(t => t.id === tool.id)
+              if (idx !== -1) activity[idx] = tool
+              else activity.push(tool)
               return { ...m, toolActivity: activity, imaging: isImageTool && tool.status === 'start', streaming: true, pending: false }
             }),
           )
@@ -2168,7 +2163,7 @@ export function ChatPageLocal() {
     turnFlushRef.current?.()
     turnFlushRef.current = null
     if (pid) {
-      setMessages((prev) => prev.map((m) => (m.id === pid ? { ...m, streaming: false, pending: false, imaging: false, thinkingActive: false, toolDraft: undefined } : m)))
+      setMessages((prev) => prev.map((m) => (m.id === pid ? { ...m, streaming: false, pending: false, imaging: false, thinkingActive: false } : m)))
     }
   }
 

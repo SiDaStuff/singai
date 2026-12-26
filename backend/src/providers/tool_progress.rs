@@ -1,19 +1,55 @@
 //! Non-executable previews of tool *input* being streamed by a provider.
-//! Only top-level filename and line counts leave this scanner. Never build or
-//! execute a partial tool call, copy the file body, or reparse a growing string.
+//! Every permitted tool can announce its name before it has arguments. Only
+//! allowlisted, bounded display fields and measured line counts may follow.
+//! Never execute a partial call, copy a file body, or reparse a growing string.
 use super::traits::StreamEvent;
 
 #[derive(Debug, Default, PartialEq, Clone, Copy)]
-enum Field {
+pub(super) enum Field {
     #[default]
     Other,
     Key,
     File,
     Body,
+    Query,
+    Command,
+}
+
+impl Field {
+    /// Native JSON and DSML use the same narrow set of display fields.
+    pub(super) fn for_tool(name: &str, key: &str) -> Self {
+        match key {
+            "name" | "path" | "file_path" | "filepath" | "filename" | "target_file" | "rel"
+            | "file"
+                if has_file(name) =>
+            {
+                Self::File
+            }
+            "content" | "replace" if is_file_write(name) => Self::Body,
+            "query" if name == "web_search" => Self::Query,
+            "command" | "cmd" | "shell_command" if name == "run_command" => Self::Command,
+            _ => Self::Other,
+        }
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Clone)]
+struct Labels {
+    file: Option<String>,
+    query: Option<String>,
+    command: Option<String>,
+}
+
+#[derive(Debug)]
+struct Report {
+    name: String,
+    id: Option<String>,
+    labels: Labels,
+    lines: Option<usize>,
 }
 
 #[derive(Debug, Default)]
-pub(super) struct Progress {
+pub(crate) struct Progress {
     offset: usize,
     depth: usize,
     key_next: bool,
@@ -21,12 +57,40 @@ pub(super) struct Progress {
     start: Option<usize>,
     escape: bool,
     unicode: Option<(u8, u16)>,
-    file: Option<String>,
+    labels: Labels,
     breaks: usize,
     trailing: bool,
     after_cr: bool,
     body: bool,
-    reported: Option<(String, Option<String>, Option<usize>)>,
+    reported: Option<Report>,
+}
+
+fn has_file(name: &str) -> bool {
+    is_file_write(name)
+        || matches!(
+            name,
+            "read_document"
+                | "read_artifact"
+                | "list_artifact_sections"
+                | "view_artifact_section"
+                | "read_project_file"
+                | "read_project_file_page"
+                | "delete_file"
+                | "make_dir"
+        )
+}
+
+fn is_file_write(name: &str) -> bool {
+    matches!(
+        name,
+        "create_artifact"
+            | "edit_artifact"
+            | "edit_artifact_section"
+            | "create_document"
+            | "edit_document"
+            | "create_file"
+            | "edit_file"
+    )
 }
 
 impl Progress {
@@ -42,7 +106,7 @@ impl Progress {
         self.after_cr = c == 13;
     }
 
-    fn scan(&mut self, args: &str) {
+    fn scan(&mut self, name: &str, args: &str) {
         for (i, &byte) in args.as_bytes().iter().enumerate().skip(self.offset) {
             if let Some(start) = self.start {
                 if let Some((n, partial)) = self.unicode {
@@ -69,16 +133,13 @@ impl Progress {
                     self.start = None;
                     let field = std::mem::take(&mut self.field);
                     if field == Field::Key && i - start <= 32 {
-                        self.field = match &args[start..i] {
-                            "name" | "path" => Field::File,
-                            "content" | "replace" => Field::Body,
-                            _ => Field::Other,
-                        };
-                    } else if field == Field::File && i - start <= 512 {
-                        self.file = serde_json::from_str::<String>(&args[start - 1..=i])
-                            .ok()
-                            .filter(|s| !s.trim().is_empty() && !s.contains(char::is_control))
-                            .map(|s| s.chars().take(128).collect());
+                        self.field = Field::for_tool(name, &args[start..i]);
+                    } else if matches!(field, Field::File | Field::Query | Field::Command)
+                        && i - start <= 1024
+                    {
+                        if let Ok(value) = serde_json::from_str::<String>(&args[start - 1..=i]) {
+                            self.raw_label(field, &value);
+                        }
                     }
                 } else if self.field == Field::Body {
                     self.decoded(byte as u16);
@@ -112,39 +173,87 @@ impl Progress {
         self.offset = args.len();
     }
 
-    pub(super) fn update(&mut self, index: usize, name: &str, args: &str) -> Option<StreamEvent> {
-        if name.is_empty() || name.len() > 96 || args.is_empty() || name == "activate_capabilities"
-        {
+    pub(crate) fn update(
+        &mut self,
+        index: usize,
+        id: &str,
+        name: &str,
+        args: &str,
+    ) -> Option<StreamEvent> {
+        if name.is_empty() || name.len() > 96 {
             return None;
         }
-        if matches!(
-            name,
-            "create_artifact"
-                | "edit_artifact"
-                | "edit_artifact_section"
-                | "create_document"
-                | "edit_document"
-                | "create_file"
-                | "edit_file"
-        ) {
-            self.scan(args);
+        if has_file(name) || matches!(name, "web_search" | "run_command") {
+            // A provider can announce the function long before the first argument.
+            if args.len() < self.offset || self.reported.as_ref().is_some_and(|r| r.name != name) {
+                *self = Self::default();
+            }
+            self.scan(name, args);
+        }
+        self.report(index, id, name)
+    }
+
+    pub(super) fn raw_body(&mut self, text: &str) {
+        self.body = true;
+        for byte in text.bytes() {
+            self.decoded(byte.into());
+        }
+    }
+
+    pub(super) fn raw_label(&mut self, field: Field, value: &str) {
+        if value.len() > 1024 || value.contains(char::is_control) {
+            return;
+        }
+        let value = value.trim();
+        if value.is_empty()
+            || value
+                .get(..5)
+                .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+        {
+            return;
+        }
+        match field {
+            Field::File if value.len() <= 512 => {
+                self.labels.file = Some(value.chars().take(128).collect())
+            }
+            Field::Query if value.len() <= 200 => {
+                self.labels.query = Some(crate::tools::errors::truncate_chars(value, 119))
+            }
+            Field::Command => {
+                self.labels.command = Some(crate::tools::errors::truncate_chars(value, 99))
+            }
+            _ => (),
+        }
+    }
+
+    pub(super) fn report(&mut self, index: usize, id: &str, name: &str) -> Option<StreamEvent> {
+        if name.is_empty() || name.len() > 96 {
+            return None;
         }
         let lines = self
             .body
             .then_some(self.breaks + usize::from(self.trailing));
-        if self
-            .reported
-            .as_ref()
-            .is_some_and(|(n, f, l)| n == name && f == &self.file && *l == lines)
-        {
+        let id =
+            (!id.is_empty() && id.len() <= 256 && !id.contains(char::is_control)).then_some(id);
+        if self.reported.as_ref().is_some_and(|r| {
+            r.name == name && r.id.as_deref() == id && r.labels == self.labels && r.lines == lines
+        }) {
             return None;
         }
-        self.reported = Some((name.to_owned(), self.file.clone(), lines));
+        self.reported = Some(Report {
+            name: name.to_owned(),
+            id: id.map(str::to_owned),
+            labels: self.labels.clone(),
+            lines,
+        });
         Some(StreamEvent::ToolProgress {
             index,
+            id: id.map(str::to_owned),
             name: name.into(),
-            file: self.file.clone(),
+            file: self.labels.file.clone(),
             lines,
+            query: self.labels.query.clone(),
+            command: self.labels.command.clone(),
         })
     }
 }
@@ -160,20 +269,84 @@ mod tests {
         let mut updates = Vec::new();
         for ch in r#"{"path":"src/café.ts","search":"old\nold\nold", "more":{"content":"no\nno"}, "replace":"a\r\nb\\n\nc\u000ad\ne\nf\ng\nh\ni\n"}"#.chars() {
             args.push(ch);
-            if let Some(StreamEvent::ToolProgress { file, lines: Some(lines), .. }) = p.update(2, "edit_file", &args) {
+            if let Some(StreamEvent::ToolProgress { file, lines: Some(lines), .. }) = p.update(2, "test", "edit_file", &args) {
                 assert_eq!(file.as_deref(), Some("src/café.ts"));
                 updates.push(lines);
             }
         }
         assert_eq!(updates, (0..=9).collect::<Vec<_>>());
-        assert!(p.update(2, "edit_file", &args).is_none());
+        assert!(p.update(2, "test", "edit_file", &args).is_none());
+    }
+
+    #[test]
+    fn progress_announces_names_before_arguments_and_only_exposes_public_fields() {
+        for name in [
+            "create_task_plan",
+            "mcp_request",
+            "generate_image",
+            "personal_memory",
+            "delegate_to_agent",
+            "run_python",
+            "date_time",
+        ] {
+            let mut p = Progress::default();
+            assert!(
+                matches!(p.update(1, "call", name, ""), Some(StreamEvent::ToolProgress { index: 1, id: Some(id), name: tool, file: None, lines: None, query: None, command: None }) if id == "call" && tool == name)
+            );
+            assert!(p
+                .update(
+                    1,
+                    "call",
+                    name,
+                    r#"{"name":"secret","content":"hidden","query":"private","command":"private"}"#
+                )
+                .is_none());
+        }
+        let mut search = Progress::default();
+        assert!(matches!(
+            search.update(
+                0,
+                "",
+                "web_search",
+                r#"{"nested":{"query":"private"},"query":"public"#
+            ),
+            Some(StreamEvent::ToolProgress {
+                id: None,
+                query: None,
+                ..
+            })
+        ));
+        assert!(
+            matches!(search.update(0, "abc", "web_search", r#"{"nested":{"query":"private"},"query":"public","content":"X"}"#),
+            Some(StreamEvent::ToolProgress { id: Some(id), query: Some(q), file: None, lines: None, command: None, .. }) if q == "public" && id == "abc")
+        );
+        assert!(
+            matches!(Progress::default().update(1, "x", "read_project_file", r#"{"file_path":"src/main.rs","content":"private"}"#),
+            Some(StreamEvent::ToolProgress { file: Some(f), lines: None, .. }) if f == "src/main.rs")
+        );
+        assert!(
+            matches!(Progress::default().update(1, "x", "run_command", r#"{"command":"npm test"}"#),
+            Some(StreamEvent::ToolProgress { command: Some(c), .. }) if c == "npm test")
+        );
+        for value in ["data:text/plain,secret", "first\nsecond", &"x".repeat(1025)] {
+            let args = serde_json::json!({ "command": value }).to_string();
+            assert!(matches!(
+                Progress::default().update(1, "x", "run_command", &args),
+                Some(StreamEvent::ToolProgress { command: None, .. })
+            ));
+        }
     }
 
     #[test]
     fn never_shares_non_file_inputs() {
         let mut p = Progress::default();
         assert!(matches!(
-            p.update(0, "web_search", r#"{"name":"private","content":"secret"}"#),
+            p.update(
+                0,
+                "test",
+                "web_search",
+                r#"{"name":"private","content":"secret"}"#
+            ),
             Some(StreamEvent::ToolProgress {
                 file: None,
                 lines: None,

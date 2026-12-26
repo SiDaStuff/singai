@@ -8,7 +8,7 @@ pub mod freeinference;
 pub mod logfare;
 pub mod mock;
 pub mod rotate;
-mod tool_progress;
+pub(crate) mod tool_progress;
 pub mod traits;
 
 use std::collections::HashMap;

@@ -57,7 +57,6 @@ interface BubbleMessage {
   thinking?: string
   thinkingActive?: boolean
   thinkingTitle?: string
-  toolDraft?: string
   toolActivity?: ToolActivity[]
   /** Live per-subagent status keyed by delegate tool-call id (Phase 4D). */
   subagents?: Record<string, { role: string; status: string; message?: string; retryable?: boolean; output?: string }>
@@ -179,7 +178,7 @@ function MessageBubbleInner({ message, prompt, detailedActivity, previewFile, ar
     : message.content
   const progress = (children?: React.ReactNode) => (
     <TurnProgress groups={activityGroups} segments={turnSegments} streaming={!!streaming} startedAt={message.createdAt}
-      elapsedMs={message.trace?.elapsedMs} draft={message.toolDraft} rate={message.passRate} answer={answer}
+      elapsedMs={message.trace?.elapsedMs} lastEventAt={lastEventAt} rate={message.passRate} answer={answer}
       interrupted={message.trace?.stopped || message.outputTruncated || message.failed || message.emptyResponse} detailed={detailedActivity}
       stage={message.thinkingTitle} onViewSubagent={onViewSubagent} preview={previewFile} commentary={message.trace?.commentary}>
       {children}
@@ -337,7 +336,6 @@ function MessageBubbleInner({ message, prompt, detailedActivity, previewFile, ar
           ) : (
             <AssistantThinkingSkeleton />
           )}
-          {!local && streaming && message.toolDraft && <TurnProgress streaming draft={message.toolDraft} />}
           {artifactCards}
         </div>
       </div>
@@ -379,7 +377,6 @@ function MessageBubbleInner({ message, prompt, detailedActivity, previewFile, ar
         ) : activityGroups && activityGroups.length > 0 ? (
           <ActivityTimeline groups={activityGroups} streaming={streaming} lastEventAt={lastEventAt} onViewSubagent={onViewSubagent} autoOpenThinking={ui.autoOpenThinking} />
         ) : null)}
-        {!local && streaming && message.toolDraft && <TurnProgress streaming draft={message.toolDraft} />}
         {/* Legacy (server-backed) path has no activity trace: show the same
             streamlined "Thinking" line the local path renders, never the raw
             chain-of-thought text. */}

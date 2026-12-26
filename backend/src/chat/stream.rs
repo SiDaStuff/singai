@@ -1491,6 +1491,8 @@ fn run_tool_loop(
             futures::pin_mut!(provider_stream);
             let mut provider_failed = false;
             let mut calls_this_pass: Vec<ProviderToolCall> = Vec::new();
+            // Only an assembled call can proceed to validation and execution.
+            let mut previews = PreviewSlots::default();
             let mut done_tokens: Option<(Option<i64>, Option<i64>)> = None;
             // Never inherit finality from an earlier tool pass when this stream
             // closes without a terminal event of its own.
@@ -1513,9 +1515,10 @@ fn run_tool_loop(
                 };
                 let Some(ev) = ev else { break };
                 match ev {
-                    Ok(StreamEvent::ToolProgress { index, name, file, lines }) => {
+                    Ok(StreamEvent::ToolProgress { index, id, name, file, lines, query, command }) => {
                         if model_supports_tools && permitted_map.contains_key(name.as_str()) {
-                            let info = serde_json::json!({ "index": index, "name": name, "file": file, "lines": lines });
+                            let index = previews.record(index, &name, id.as_deref());
+                            let info = serde_json::json!({ "index": index, "id": id, "name": name, "file": file, "lines": lines, "query": query, "command": command });
                             yield Ok(Event::default().event("tool_progress").data(info.to_string()));
                         }
                     }
@@ -1567,6 +1570,15 @@ fn run_tool_loop(
                             provider_error_message = Some("This response tried to use a tool, but tools are unavailable for this request. Try a text-only question or check your account access.".to_string());
                             break;
                         }
+                        if permitted_map.contains_key(call.name.as_str()) && !previews.take(&call) {
+                            // Buffered providers skip argument deltas altogether.
+                            let index = previews.allocate();
+                            if let Some(StreamEvent::ToolProgress { id, name, file, lines, query, command, .. }) =
+                                crate::providers::tool_progress::Progress::default().update(index, &call.id, &call.name, &call.arguments) {
+                                let info = serde_json::json!({ "index": index, "id": id, "name": name, "file": file, "lines": lines, "query": query, "command": command });
+                                yield Ok(Event::default().event("tool_progress").data(info.to_string()));
+                            }
+                        }
                         calls_this_pass.push(call);
                     }
                     Ok(StreamEvent::Done { input_tokens: it, output_tokens: ot, reasoning_tokens: rt, cached_input_tokens: ct, finish_reason: fr }) => {
@@ -1608,6 +1620,13 @@ fn run_tool_loop(
                         break;
                     }
                 }
+            }
+
+            // Interrupted arguments, rejected snapshots, and retried passes
+            // must not leave a live row waiting for an execution that won't occur.
+            for (index, PreviewSlot { name, id, .. }) in previews.pending {
+                let info = serde_json::json!({ "index": index, "name": name, "id": id, "cancelled": true });
+                yield Ok(Event::default().event("tool_progress").data(info.to_string()));
             }
 
             last_provider_ms = (!provider_failed && !conned && done_tokens.is_some())
@@ -2938,6 +2957,60 @@ fn declared_args_hint(tools: &crate::tools::ToolRegistry, name: &str) -> String 
     format!(" — expected arguments: {}", rendered.join(", "))
 }
 
+/// A single provider pass can mix native and embedded calls whose indexes
+/// both start at zero. Give each a unique UI slot until its real id arrives.
+#[derive(Default)]
+struct PreviewSlots {
+    next: usize,
+    pending: std::collections::BTreeMap<usize, PreviewSlot>,
+}
+
+struct PreviewSlot {
+    source: usize,
+    name: String,
+    id: Option<String>,
+}
+
+impl PreviewSlots {
+    fn allocate(&mut self) -> usize {
+        let index = self.next;
+        self.next += 1;
+        index
+    }
+
+    fn record(&mut self, source: usize, name: &str, id: Option<&str>) -> usize {
+        if let Some((&index, slot)) = self.pending.iter_mut().find(|(_, slot)| {
+            slot.source == source && (slot.id.is_none() || slot.id.as_deref() == id)
+        }) {
+            if slot.name != name {
+                slot.name = name.to_owned();
+            }
+            if slot.id.is_none() {
+                slot.id = id.map(str::to_owned);
+            }
+            return index;
+        }
+        let index = self.allocate();
+        self.pending.insert(
+            index,
+            PreviewSlot {
+                source,
+                name: name.to_owned(),
+                id: id.map(str::to_owned),
+            },
+        );
+        index
+    }
+
+    fn take(&mut self, call: &crate::providers::traits::ProviderToolCall) -> bool {
+        let index = self.pending.iter().find_map(|(&index, slot)| {
+            (slot.name == call.name && slot.id.as_deref() == Some(call.id.as_str()))
+                .then_some(index)
+        });
+        index.and_then(|i| self.pending.remove(&i)).is_some()
+    }
+}
+
 fn parse_args(raw: &str) -> serde_json::Value {
     let trimmed = raw.trim();
     match serde_json::from_str::<serde_json::Value>(trimmed) {
@@ -3583,6 +3656,39 @@ mod tests {
             .contains("Effort mode: ULTRA"));
         assert!(text.contains("The result is 4."));
         assert_eq!(text.matches("event: done").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn progress_uses_real_call_ids_cancels_abandoned_slots_and_skips_unavailable_tools() {
+        use serde_json::json;
+        let (text, _) = responses_turn(vec![vec![
+            json!({"type":"response.output_item.added", "output_index": 3, "item": {"id":"early","type":"function_call", "name":"calculator"}}),
+            json!({"type":"response.output_item.added", "output_index": 5, "item": {"id":"orphan","type":"function_call", "name":"calculator"}}),
+            json!({"type":"response.output_item.added", "output_index": 6, "item": {"id":"never","type":"function_call", "name":"unavailable_tool"}}),
+            response_complete(json!([
+                {"id":"early", "type":"function_call", "call_id":"a", "name":"calculator", "arguments":"{\"expression\":\"2+2\"}"},
+                {"id":"late", "type":"function_call", "call_id":"b", "name":"calculator", "arguments":"{\"expression\":\"3+2\"}"}
+            ]))
+        ], vec![response_complete(json!([{"type":"message", "content":[{"type":"output_text", "text":"Done"}]}]))]]).await;
+        let previews: Vec<serde_json::Value> = text
+            .split("event: tool_progress\n")
+            .skip(1)
+            .map(|part| {
+                serde_json::from_str(part.lines().next().unwrap().strip_prefix("data: ").unwrap())
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(previews.len(), 5, "{text}");
+        assert!(previews
+            .iter()
+            .all(|v| v["name"] == "calculator" && v.get("arguments").is_none()));
+        assert_eq!(previews[0]["index"], previews[2]["index"]);
+        assert_eq!(previews[2]["id"], "a");
+        assert_eq!(previews[3]["id"], "b");
+        assert_ne!(previews[2]["index"], previews[3]["index"]);
+        assert_eq!(previews[4]["index"], previews[1]["index"]);
+        assert_eq!(previews[4]["cancelled"], true);
+        assert!(text.rfind("event: tool_progress").unwrap() < text.find("event: tool\n").unwrap());
     }
 
     #[tokio::test]

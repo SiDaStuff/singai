@@ -919,7 +919,8 @@ export interface StreamUpdate {
   /** A model-generated "what am I doing" progress title. */
   activity?: string
   tokensPerSecond?: number
-  progress?: { name: string; file?: string; lines?: number; index: number }
+  /** Advisory metadata only. Execution still requires a separate tool request. */
+  progress?: { index: number; name: string; id?: string; file?: string; lines?: number; query?: string; command?: string; cancelled?: boolean }
   /** ask_user pause: the assistant asked the user a question and is waiting. */
   askUser?: {
     pending_id: string
@@ -966,8 +967,10 @@ export interface ToolActivity {
     tool_call?: {
       id: string
       name: string
-      /** start | success | error */
+      /** preparing | start | success | error | cancelled */
       status: string
+      draft_id?: string
+      lines?: number
       arguments?: string
       result?: string
     }
@@ -1353,6 +1356,12 @@ export async function postToolResult(requestId: string, result: unknown): Promis
   return false
 }
 
+const writingTools = new Set(['create_document', 'edit_document', 'create_artifact', 'edit_artifact', 'edit_artifact_section', 'create_file', 'edit_file'])
+const fileTools = new Set([...writingTools, 'read_document', 'read_artifact', 'list_artifact_sections', 'view_artifact_section',
+  'read_project_file', 'read_project_file_page', 'delete_file', 'make_dir'])
+const previewText = (v: unknown, limit: number) =>
+  typeof v === 'string' && v.trim() && !/\p{Cc}/u.test(v) ? v.slice(0, limit) : undefined
+
 /**
  * Process one complete SSE frame (e.g. `event: delta\ndata: Hello\ndata:  world\n\n`).
  * Accumulates ALL `data:` fields of the frame, joining them with `\n` (per the SSE
@@ -1423,12 +1432,15 @@ function handleFrame(frame: string, onEvent: (u: StreamUpdate) => void, dispatch
     return false
   } else if (event === 'tool_progress') {
     try {
-      const { name, file, lines, index } = JSON.parse(payload)
-      if (typeof name !== 'string' || !/^[a-z0-9_-]{1,96}$/i.test(name)) return false
+      const { name, file, lines, index = 0, id, query, command, cancelled } = JSON.parse(payload)
+      if (typeof name !== 'string' || !/^[a-z0-9_-]{1,96}$/i.test(name) || !Number.isSafeInteger(index) || index < 0) return false
+      // Only project the display fields for this tool. Never forward raw arguments.
       onEvent({ type: 'tool_progress', progress: {
-        name, index: Number.isSafeInteger(index) ? index : 0,
-        file: typeof file === 'string' && !/\p{Cc}/u.test(file) ? file.slice(0, 128) : undefined,
-        lines: Number.isSafeInteger(lines) && lines >= 0 ? lines : undefined,
+        name, index, id: previewText(id, 256), cancelled: cancelled === true || undefined,
+        file: fileTools.has(name) ? previewText(file, 128) : undefined,
+        lines: writingTools.has(name) && Number.isSafeInteger(lines) && lines >= 0 ? lines : undefined,
+        query: name === 'web_search' ? previewText(query, 120) : undefined,
+        command: name === 'run_command' ? previewText(command, 120) : undefined,
       } })
     } catch { /* Progress is advisory and cannot execute a tool. */ }
     return true
@@ -1449,6 +1461,9 @@ function handleFrame(frame: string, onEvent: (u: StreamUpdate) => void, dispatch
               id: String(parsed.subagent.tool_call.id ?? ''),
               name: String(parsed.subagent.tool_call.name ?? ''),
               status: String(parsed.subagent.tool_call.status ?? ''),
+              draft_id: previewText(parsed.subagent.tool_call.draft_id, 256),
+              lines: writingTools.has(parsed.subagent.tool_call.name) && Number.isSafeInteger(parsed.subagent.tool_call.lines) && parsed.subagent.tool_call.lines >= 0
+                ? parsed.subagent.tool_call.lines : undefined,
               arguments: parsed.subagent.tool_call.arguments ? String(parsed.subagent.tool_call.arguments) : undefined,
               result: parsed.subagent.tool_call.result ? String(parsed.subagent.tool_call.result) : undefined,
             } : undefined,

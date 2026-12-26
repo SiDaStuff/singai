@@ -3691,7 +3691,7 @@ async fn failing_tool_loop_terminates_within_budget() {
 
     // The tool activity events: 5 attempts × (start + error) = 10 `tool` events,
     // NOT an unbounded stream. Count `tool` events.
-    let tool_events = text.matches("event: tool").count();
+    let tool_events = text.lines().filter(|line| *line == "event: tool").count();
     assert!(
         tool_events <= 12,
         "tool loop must be budget-capped, got {tool_events} tool events"
