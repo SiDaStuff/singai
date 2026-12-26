@@ -161,6 +161,9 @@ pub enum StreamEvent {
     /// A reasoning/"thinking" delta (the model's visible chain-of-thought text),
     /// distinct from the final content.
     Thinking(String),
+    /// Non-executable progress marker. No streamed arguments, names or IDs
+    /// leave the adapter until a complete tool call is available.
+    DraftingArtifact { editing: bool },
     /// The model proposed a tool call (fully assembled by the adapter from the
     /// streamed fragments). The caller is expected to run it and feed the result
     /// back in a follow-up request.

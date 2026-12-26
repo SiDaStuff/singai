@@ -696,7 +696,7 @@ async fn get_my_limits(
     Ok(Json(LimitsDto {
         max_concurrent_generations: limits.max_concurrent_generations,
         unlimited: limits.unlimited,
-        credits_remaining: crate::usage::wallet::available(&state.db, user.id)
+        credits_remaining: crate::usage::wallet::spendable(&state.db, user.id)
             .await
             .map_err(|_| ApiError::internal())?,
         guest_starter_credits: (user.role == "guest")
@@ -939,8 +939,15 @@ async fn stream_chat(
             sqlx::query_scalar::<_, i64>(
                 "SELECT COALESCE(SUM(length(m.content)), 0) FROM messages m
                  JOIN conversations c ON c.id = m.conversation_id WHERE c.id = ? AND c.user_id = ?",
-            ).bind(cid).bind(user.id).fetch_one(&state.db).await.map_err(|_| ApiError::internal())? as usize
-        } else { 0 };
+            )
+            .bind(cid)
+            .bind(user.id)
+            .fetch_one(&state.db)
+            .await
+            .map_err(|_| ApiError::internal())? as usize
+        } else {
+            0
+        };
         let resolution = resolve_auto_candidates(
             &state,
             &providers,
@@ -949,7 +956,9 @@ async fn stream_chat(
             body.thinking_level.as_deref(),
             body.auto_variant.as_deref(),
             &body.content,
-            Some(estimate_prompt_tokens(body.content.chars().count() + history_chars) + file_tokens),
+            Some(
+                estimate_prompt_tokens(body.content.chars().count() + history_chars) + file_tokens,
+            ),
         )
         .await?;
         resolution.into_route(&state)
@@ -1036,7 +1045,7 @@ async fn stream_chat(
         attachments,
         upload_permit,
         failover_provider,
-        platform: body.platform.clone(),
+        prompt: crate::chat::stream::TurnPrompt::new(&user, body.platform.as_deref(), None, None),
         tools_enabled: user.role != "guest" && verification_sensitive_features_allowed(&user),
         max_output_tokens: (user.role == "guest").then_some(2048),
     };
@@ -1109,6 +1118,11 @@ struct ContextMsg {
 
 #[derive(Deserialize)]
 struct InferChatReq {
+    /// Bind local data to the session that actually reached the server.
+    account_id: Option<i64>,
+    #[serde(default)]
+    memories: Vec<crate::chat::personalization::Memory>,
+    organize: Option<crate::chat::personalization::Organize>,
     /// Client-selected local command policy. Does not grant server capabilities.
     #[serde(default)]
     workspace_agent_mode: Option<crate::chat::stream::WorkspaceAgentMode>,
@@ -1146,8 +1160,61 @@ fn tools_enabled_by_default() -> bool {
 async fn infer_chat(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
-    Json(body): Json<InferChatReq>,
+    Json(mut body): Json<InferChatReq>,
 ) -> Result<Response, ApiError> {
+    if (body.account_id.is_some() || !body.memories.is_empty() || body.organize.is_some())
+        && body.account_id != Some(user.id)
+    {
+        return Err(ApiError::forbidden(
+            "Local data belongs to a different session",
+        ));
+    }
+    let memory_allowed = user.personalization_enabled
+        && (!body.memories.is_empty() || body.organize.is_some())
+        && crate::tools::permissions::user_may_use(
+            &state.db,
+            state.tools.exists("personal_memory"),
+            state
+                .tools
+                .is_enabled(&state.db, "personal_memory")
+                .await
+                .unwrap_or_default(),
+            user.id,
+            "personal_memory",
+        )
+        .await
+        .unwrap_or_default();
+    if let Some(job) = &mut body.organize {
+        if !body.attachments.is_empty() || !body.context.is_empty() || body.content.len() > 24000 {
+            return Err(ApiError::bad_request(
+                "Only a short text exchange can be organized",
+            ));
+        }
+        job.memories &= memory_allowed;
+        if !job.title && !job.memories {
+            return Err(ApiError::bad_request("No organization requested"));
+        }
+        // A background pass uses the same model access, quotas and accounting as chat.
+        body.model = "auto".into();
+        body.auto_variant = Some("fast".into());
+        body.thinking_level = Some("low".into());
+        body.max_output_tokens = Some(384);
+        body.tools_enabled = false;
+        body.workspace_agent_mode = None;
+    }
+    let memory_block = crate::chat::personalization::memory_block(
+        &body.memories,
+        memory_allowed && body.organize.is_none_or(|job| job.memories),
+    )?;
+    let memory_chars = memory_block
+        .as_ref()
+        .map_or(0, |block| block.chars().count());
+    let prompt = crate::chat::stream::TurnPrompt::new(
+        &user,
+        body.platform.as_deref(),
+        body.organize,
+        memory_block,
+    );
     if user.role == "guest" {
         if !body.attachments.is_empty() {
             return Err(ApiError::new(axum::http::StatusCode::FORBIDDEN, "guest_feature_unavailable",
@@ -1189,18 +1256,36 @@ async fn infer_chat(
     let (internal_model, failover_provider) = if auto_routed {
         let (has_images, file_tokens) = attachment_budget(&body.attachments);
         let prompt_chars = body.content.chars().count();
-        let history_tokens = context.iter().map(crate::chat::context::message_tokens).sum::<u64>() as i64;
-        let needs_tools = body.tools_enabled && user.role != "guest" && verification_sensitive_features_allowed(&user)
-            && context.iter().any(|m| m.content.contains("[Desktop workspace open:"));
-        let resolution = resolve_auto_turn(&state, &providers, user.id, crate::auto_router::AutoContext {
-            has_images,
-            effort: thinking_effort(body.thinking_level.as_deref()),
-            auto_variant: body.auto_variant.clone(),
-            prompt_chars,
-            looks_technical: crate::auto_router::looks_technical(&body.content),
-            estimated_prompt_tokens: Some(estimate_prompt_tokens(prompt_chars) + history_tokens + file_tokens),
-            ..Default::default()
-        }, needs_tools).await?;
+        let history_tokens = context
+            .iter()
+            .map(crate::chat::context::message_tokens)
+            .sum::<u64>() as i64;
+        let needs_tools = body.tools_enabled
+            && user.role != "guest"
+            && verification_sensitive_features_allowed(&user)
+            && context
+                .iter()
+                .any(|m| m.content.contains("[Desktop workspace open:"));
+        let resolution = resolve_auto_turn(
+            &state,
+            &providers,
+            user.id,
+            crate::auto_router::AutoContext {
+                has_images,
+                effort: thinking_effort(body.thinking_level.as_deref()),
+                auto_variant: body.auto_variant.clone(),
+                prompt_chars,
+                looks_technical: crate::auto_router::looks_technical(&body.content),
+                estimated_prompt_tokens: Some(
+                    estimate_prompt_tokens(prompt_chars + memory_chars)
+                        + history_tokens
+                        + file_tokens,
+                ),
+                ..Default::default()
+            },
+            needs_tools,
+        )
+        .await?;
         resolution.into_route(&state)
     } else {
         let (internal_ref, _) = models::resolve_user_model(&state.db, user.id, &body.model).await?;
@@ -1281,7 +1366,7 @@ async fn infer_chat(
         attachments,
         upload_permit,
         failover_provider,
-        platform: body.platform.clone(),
+        prompt,
         tools_enabled: body.tools_enabled
             && user.role != "guest"
             && verification_sensitive_features_allowed(&user),

@@ -117,7 +117,7 @@ describe('ask_user pause/resume through ChatPageLocal', () => {
   it('renders the question, persists it, and resumes with the answer exactly once', async () => {
     const user = userEvent.setup()
     renderPage()
-    const input = screen.getByPlaceholderText(/Message Sing AI/)
+    const input = screen.getByLabelText('Message Sing AI')
     await user.type(input, 'build my site askme')
     await user.keyboard('{Enter}')
     await waitFor(() => expect(latest).not.toBeNull())

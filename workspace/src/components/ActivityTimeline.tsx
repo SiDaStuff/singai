@@ -24,7 +24,7 @@ import { useEffect, useState } from 'react'
 import { useChatUi } from '../lib/chatUi'
 import { useDevMode } from '../lib/devMode'
 import { Check, AlertTriangle, Ban, ChevronRight, Sparkles, Search, Globe, Terminal, Calculator, Code2, FileText, Image, Bot, Wrench, Clock3, ShieldCheck } from 'lucide-react'
-import { SkeletonBar } from './ChatSkeleton'
+import { streamingMarkdown } from '../lib/chatExperience'
 import { thinkingTopic, type Activity, type ActivityGroup, type ActivityStatus, type TurnSegment } from '../lib/activity'
 import { SubagentTaskCard } from './SubagentTaskCard'
 import { Markdown } from './Markdown'
@@ -334,7 +334,7 @@ export function WorkingLine({ since, label = 'Thinking' }: { since?: number; lab
         <span className="mt-0.5 shrink-0 text-ink-400">
           <StatusMark status="active" />
         </span>
-        <div className="min-w-0 flex-1 text-ink-800"><div>{label}</div><div className="mt-2 flex flex-col gap-1.5" aria-hidden="true"><SkeletonBar className="h-2.5 w-52 max-w-[85%]"/><SkeletonBar className="h-2.5 w-40 max-w-[70%]"/></div></div>
+        <div className="min-w-0 flex-1 text-ink-800">{label}</div>
         {elapsed && (
           <span className="shrink-0 tabular-nums text-[10px] text-ink-400" data-testid="working-elapsed">
             {elapsed}
@@ -452,9 +452,9 @@ export function TurnTimeline({
           return (
             <div
               key={`text-${i}`}
-              className={`md text-ink-700 dark:text-ink-700 [overflow-wrap:anywhere] ${streaming && ui.showTypingIndicator && i === displaySegments.length - 1 ? 'streaming-cursor' : ''}`}
+              className="md chat-prose text-ink-800 [overflow-wrap:anywhere]"
             >
-              <Markdown content={s.text} />
+              <Markdown content={streaming && i === displaySegments.length - 1 ? streamingMarkdown(s.text) : s.text} />
             </div>
           )
         }

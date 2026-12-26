@@ -51,7 +51,7 @@ function ComposerPopover({ label, trigger, children, centered = false }: {
       <button type="button" ref={button} onClick={() => setOpen((value) => !value)} title={label}
         aria-label={label} aria-expanded={open} aria-controls={open ? id : undefined}
         className={'inline-flex items-center justify-center gap-1 rounded-full text-ink-500 hover:bg-surface-2 hover:text-ink-800 focus-visible:ring-2 focus-visible:ring-brand-500 ' +
-          (centered ? 'h-5 px-2 text-[10px]' : 'h-10 w-10 lg:h-8 lg:w-8')}>
+          (centered ? 'min-h-6 px-1 text-[11px]' : 'h-10 w-10 lg:h-8 lg:w-8')}>
         {trigger}
       </button>
       {open && (
@@ -67,7 +67,7 @@ function ComposerPopover({ label, trigger, children, centered = false }: {
 
 export function AccuracyInfo() {
   return (
-    <ComposerPopover label="AI accuracy information" centered trigger={<><CircleHelp size={12} /> AI accuracy</>}>
+    <ComposerPopover label="AI accuracy information" centered trigger={<>Sing AI can make mistakes. Check important info. <CircleHelp size={12} className="shrink-0" /></>}>
       <p className="mb-1 font-semibold text-ink-900">Sing AI can make mistakes</p>
       <p>Check important facts, dates and numbers against the original sources. Open citations to confirm they support the answer, and review changes before using them.</p>
     </ComposerPopover>

@@ -5,9 +5,7 @@
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
-use super::image_common::{
-    image_provider_http_error, inline_image_urls, media_client, resolve_model_for,
-};
+use super::image_common::{request_images, resolve_model_for, ImageOperation};
 use super::params;
 use crate::config::Config;
 use crate::tools::errors::ToolError;
@@ -96,8 +94,6 @@ async fn run_edit(
     )
     .await?;
 
-    let client = media_client()?;
-
     // Multipart: image + prompt + model (OpenAI-images-edits-compatible).
     let part = reqwest::multipart::Part::bytes(image.bytes.clone())
         .file_name(image.name.clone())
@@ -112,48 +108,10 @@ async fn run_edit(
         form = form.text("size", s);
     }
 
-    let resp = client
-        .post(model.operation_url("image_to_image"))
-        .bearer_auth(&model.api_key)
-        .multipart(form)
-        .send()
-        .await
-        .map_err(|_| ToolError::unavailable("Image provider is unavailable."))?;
-
-    let status = resp.status();
-    let raw = resp
-        .text()
-        .await
-        .map_err(|_| ToolError::failure("could not read the image provider response"))?;
-    let payload: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
-    if !status.is_success() {
-        return Err(image_provider_http_error(
-            "Image edit",
-            status,
-            &payload,
-            &raw,
-        ));
-    }
-    if payload.is_null() {
-        return Err(ToolError::failure(
-            "Image provider returned an invalid JSON response.",
-        ));
-    }
-
-    let images = super::image_common::extract_images_with_base(&payload, Some(&model.base_url));
-    let images = inline_image_urls(&client, images, &model.api_key, &model.base_url).await?;
-
-    if images.is_empty() {
-        return Err(ToolError::failure(
-            "Image provider returned no edited image.",
-        ));
-    }
-
-    if images.is_empty() {
-        return Err(ToolError::failure(
-            "Image provider returned no edited image.",
-        ));
-    }
+    let images = request_images(db, user_id, &model, ImageOperation::Edit, 1, |request| {
+        request.multipart(form)
+    })
+    .await?;
 
     Ok(json!({
         "status": "ok",
@@ -262,5 +220,12 @@ mod test_mocked_http {
         .unwrap();
         assert_eq!(out["images"][0]["b64_json"], png_b64);
         assert_eq!(out["images"][0]["mime"], "image/png");
+        let credits = crate::usage::images::balance(&db, uid, crate::auth::now_unix())
+            .await
+            .unwrap();
+        assert_eq!(
+            (credits.used, credits.reserved, credits.remaining),
+            (1, 0, 9)
+        );
     }
 }

@@ -1,19 +1,12 @@
 /** Editable starting points, based only on context the user supplied. */
-export function suggestedPrompts(useCase = 'Work', projectName?: string): string[] {
+export function suggestedPrompts(projectName?: string): string[] {
   if (projectName) return [
     `Explain the structure of ${projectName}`,
     'Find a small improvement in this project and explain it',
     'Help me understand a file in this project',
     'Review this project for potential bugs',
   ]
-  const prompts: Record<string, string[]> = {
-    Work: ['Turn my notes into clear next steps', 'Help me write something', 'Prepare an agenda for a meeting', 'Analyze a file or image'],
-    Study: ['Explain a difficult idea simply', 'Quiz me on a topic I am studying', 'Help me make a study plan', 'Summarize my study notes'],
-    Code: ['Explain this code', 'Help me debug an error', 'Review my code for improvements', 'Plan a small coding project'],
-    Writing: ['Help me write something', 'Improve the clarity of my draft', 'Brainstorm an outline', 'Adjust the tone of my writing'],
-    'Just curious': ['Explain a difficult idea simply', 'Compare two ideas', 'Brainstorm a few creative ideas', 'Help me explore a new topic'],
-  }
-  return prompts[useCase] ?? prompts.Work
+  return ['Turn my notes into clear next steps', 'Help me write something', 'Explain a difficult idea simply', 'Review my code for improvements']
 }
 
 export function attachmentPrompts(file: { name: string; mime: string }): string[] {

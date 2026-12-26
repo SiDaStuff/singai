@@ -4,8 +4,8 @@
 //! We use short atomic transactions with a reservation row:
 //!
 //! 1. **Begin**: a `usage_reservations` row is created (status `active`) and the
-//!    user's concurrency cap is checked. If the reservation cannot be created
-//!    (over the concurrency cap), the whole request is rejected in O(1).
+//!    user's concurrency cap is checked atomically. A bounded retry allows
+//!    an immediately preceding disconnect to finish its cleanup.
 //! 2. **Settle**: when the provider call completes or is cancelled, the
 //!    reservation is marked `completed` / `cancelled` / `failed`.
 //!
@@ -16,6 +16,7 @@
 //! [`accounting`] is the provider-independent, model-weighted usage ledger.
 
 pub mod accounting;
+pub mod images;
 pub mod wallet;
 
 use sqlx::SqlitePool;
@@ -80,46 +81,37 @@ pub async fn is_unlimited(db: &SqlitePool, user_id: i64) -> bool {
 /// cap (and `unlimited`, which bypasses it).
 pub async fn begin_generation(db: &SqlitePool, user_id: i64) -> Result<Reservation, ApiError> {
     let request_id = Uuid::new_v4().to_string();
-    let now = now_unix();
-
-    // Single atomic transaction: read limits, enforce, then write.
-    let mut tx = db.begin().await.map_err(|_| ApiError::internal())?;
-
-    let limits = load_limits_in_tx(&mut *tx, user_id).await?;
-
-    if !limits.unlimited {
-        // Concurrency: count active (non-expired) reservations.
-        let active: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM usage_reservations WHERE user_id = ? AND status = 'active' AND expires_at > ?",
+    // Stop can return control before the previous HTTP stream has been dropped.
+    // Only retry admission. No provider request or credit hold has started yet.
+    // The INSERT takes the write lock before checking the count, and no lock or
+    // connection is held while waiting for the cancelled turn to release its slot.
+    for delay in [0, 50, 100, 200, 300] {
+        if delay != 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        }
+        let now = now_unix();
+        let inserted = sqlx::query(
+            "INSERT INTO usage_reservations (user_id, request_id, status, expires_at, created_at)
+             SELECT user_id, ?1, 'active', ?2, ?3 FROM user_limits u
+             WHERE user_id = ?4 AND (unlimited OR max_concurrent_generations <= 0 OR
+               (SELECT COUNT(*) FROM usage_reservations r
+                WHERE r.user_id=u.user_id AND r.status='active' AND r.expires_at>?3)
+                 < u.max_concurrent_generations)",
         )
-        .bind(user_id)
+        .bind(&request_id)
+        .bind(now + GRACE_SECONDS)
         .bind(now)
-        .fetch_one(&mut *tx)
+        .bind(user_id)
+        .execute(db)
         .await
         .map_err(|_| ApiError::internal())?;
-
-        if limits.max_concurrent_generations > 0 && active >= limits.max_concurrent_generations {
-            return Err(ApiError::too_many_requests(
-                "too many concurrent generations; wait for the current one to finish",
-            ));
+        if inserted.rows_affected() == 1 {
+            return Ok(Reservation { request_id });
         }
     }
-
-    sqlx::query(
-        "INSERT INTO usage_reservations (user_id, request_id, status, expires_at, created_at)
-         VALUES (?, ?, 'active', ?, ?)",
-    )
-    .bind(user_id)
-    .bind(&request_id)
-    .bind(now + GRACE_SECONDS)
-    .bind(now)
-    .execute(&mut *tx)
-    .await
-    .map_err(|_| ApiError::internal())?;
-
-    tx.commit().await.map_err(|_| ApiError::internal())?;
-
-    Ok(Reservation { request_id })
+    Err(ApiError::too_many_requests(
+        "too many concurrent generations; wait for the current one to finish",
+    ))
 }
 
 /// Settle a reservation. Idempotent: a reservation that is no longer `active`
@@ -131,6 +123,13 @@ pub async fn settle_generation(
     outcome: Outcome,
 ) -> Result<(), ApiError> {
     let now = now_unix();
+    if outcome == Outcome::Cancelled {
+        // Preserve completed pass charges. Only return outstanding holds for
+        // this exact turn, before making its generation slot available again.
+        if let Err(error) = wallet::release_cancelled_passes(db, user_id, request_id).await {
+            tracing::warn!(%error, "could not release cancelled credit holds");
+        }
+    }
     let status_str = match outcome {
         Outcome::Completed => "completed",
         Outcome::Cancelled => "cancelled",
@@ -180,27 +179,6 @@ pub async fn record_usage(
     .await
     .map_err(|_| ApiError::internal())?;
     Ok(())
-}
-
-/// Load a user's limits (defensive default row creation).
-async fn load_limits_in_tx<'e, E>(exec: E, user_id: i64) -> Result<UserLimits, ApiError>
-where
-    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
-{
-    let row = sqlx::query_as::<_, (i64, i64, i64)>(
-        "SELECT user_id, max_concurrent_generations, unlimited FROM user_limits WHERE user_id = ?",
-    )
-    .bind(user_id)
-    .fetch_optional(exec)
-    .await
-    .map_err(|_| ApiError::internal())?
-    .ok_or_else(ApiError::internal)?;
-
-    Ok(UserLimits {
-        user_id: row.0,
-        max_concurrent_generations: row.1,
-        unlimited: row.2 != 0,
-    })
 }
 
 impl UserLimits {

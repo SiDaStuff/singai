@@ -669,10 +669,26 @@ async fn benchmark_run_stream(
                     .unwrap_or_default();
                 // Benchmark order alone says nothing about the approved Auto pick.
                 let pick = crate::routes::chat::resolve_auto_candidates(
-                    &state, &providers, user.id, false, Some("low"), None, "Hello", Some(1502),
-                ).await.ok().and_then(|resolution| targets.iter()
-                    .find(|m| format!("{}/{}", m.provider, m.model_identifier) == resolution.primary_ref)
-                    .map(|m| m.id));
+                    &state,
+                    &providers,
+                    user.id,
+                    false,
+                    Some("low"),
+                    None,
+                    "Hello",
+                    Some(1502),
+                )
+                .await
+                .ok()
+                .and_then(|resolution| {
+                    targets
+                        .iter()
+                        .find(|m| {
+                            format!("{}/{}", m.provider, m.model_identifier)
+                                == resolution.primary_ref
+                        })
+                        .map(|m| m.id)
+                });
                 let complete = serde_json::json!({
                     "auto_pick_id": pick,
                     "summary": {
@@ -1389,13 +1405,18 @@ async fn set_web_search_config(
 
 #[derive(Serialize)]
 struct CreditConfigDto {
-    default_monthly_allowance: i64,
+    default_weekly_allowance: i64,
+    default_five_hour_allowance: i64,
+    default_weekly_images: i64,
     warning_threshold_pct: i64,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CreditConfigReq {
-    default_monthly_allowance: Option<i64>,
+    default_weekly_allowance: Option<i64>,
+    default_five_hour_allowance: Option<i64>,
+    default_weekly_images: Option<i64>,
     warning_threshold_pct: Option<i64>,
 }
 
@@ -1405,7 +1426,19 @@ async fn get_credit_config(
 ) -> Result<Json<CreditConfigDto>, ApiError> {
     require_admin(&user)?;
     Ok(Json(CreditConfigDto {
-        default_monthly_allowance: crate::usage::wallet::default_monthly_allowance(&state.db).await,
+        default_weekly_allowance: crate::usage::wallet::default_weekly_allowance(&state.db).await,
+        default_five_hour_allowance: crate::usage::wallet::config_i64(
+            &state.db,
+            "credit_default_five_hour_allowance",
+            0,
+        )
+        .await,
+        default_weekly_images: crate::usage::wallet::config_i64(
+            &state.db,
+            "credit_default_weekly_images",
+            10,
+        )
+        .await,
         warning_threshold_pct: crate::usage::wallet::warning_threshold_pct(&state.db).await,
     }))
 }
@@ -1416,29 +1449,41 @@ async fn set_credit_config(
     Json(body): Json<CreditConfigReq>,
 ) -> Result<Json<CreditConfigDto>, ApiError> {
     require_admin(&user)?;
-    if let Some(v) = body.default_monthly_allowance {
-        if v < 0 {
-            return Err(ApiError::bad_request("allowance cannot be negative"));
-        }
-        crate::usage::wallet::set_config_i64(&state.db, "credit_default_monthly_allowance", v)
-            .await
-            .map_err(|_| ApiError::internal())?;
+    let values = [
+        (
+            "credit_default_weekly_allowance",
+            body.default_weekly_allowance,
+        ),
+        (
+            "credit_default_five_hour_allowance",
+            body.default_five_hour_allowance,
+        ),
+        ("credit_default_weekly_images", body.default_weekly_images),
+        ("credit_warning_threshold_pct", body.warning_threshold_pct),
+    ];
+    if values.iter().any(|(_, value)| value.is_some_and(|v| v < 0)) {
+        return Err(ApiError::bad_request("Credit settings cannot be negative"));
     }
-    if let Some(v) = body.warning_threshold_pct {
-        if !(0..=100).contains(&v) {
-            return Err(ApiError::bad_request("threshold must be 0-100"));
-        }
-        crate::usage::wallet::set_config_i64(&state.db, "credit_warning_threshold_pct", v)
-            .await
-            .map_err(|_| ApiError::internal())?;
+    if body.warning_threshold_pct.is_some_and(|v| v > 100) {
+        return Err(ApiError::bad_request("Threshold must be between 0 and 100"));
     }
+    let mut tx = state.db.begin().await.map_err(|_| ApiError::internal())?;
+    for (key, value) in values {
+        if let Some(amount) = value {
+            sqlx::query("INSERT INTO app_config(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+                .bind(key).bind(amount.to_string()).execute(&mut *tx).await.map_err(|_| ApiError::internal())?;
+        }
+    }
+    tx.commit().await.map_err(|_| ApiError::internal())?;
     audit::log(
         &state.db,
         user.id,
         "credit.config_changed",
         None,
         Some(&serde_json::json!({
-            "default_monthly_allowance": body.default_monthly_allowance,
+            "default_weekly_allowance": body.default_weekly_allowance,
+            "default_five_hour_allowance": body.default_five_hour_allowance,
+            "default_weekly_images": body.default_weekly_images,
             "warning_threshold_pct": body.warning_threshold_pct,
         })),
     )
@@ -1464,7 +1509,7 @@ async fn credit_init_preview(
         accounts: crate::usage::wallet::initialization_preview(&state.db, now)
             .await
             .map_err(|_| ApiError::internal())?,
-        amount_per_account: crate::usage::wallet::default_monthly_allowance(&state.db).await,
+        amount_per_account: crate::usage::wallet::default_weekly_allowance(&state.db).await,
     }))
 }
 
@@ -1600,15 +1645,11 @@ async fn publish_model_rate(
 #[derive(Serialize)]
 struct BalanceDto {
     user_id: i64,
-    available: i64,
-    reserved: i64,
-    credits_used: i64,
-    input_tokens: i64,
-    output_tokens: i64,
-    monthly_allowance: i64,
-    allowance_enabled: bool,
-    period_key: String,
-    period_reset_at: i64,
+    weekly_override: Option<i64>,
+    five_hour_override: Option<i64>,
+    weekly_images_override: Option<i64>,
+    #[serde(flatten)]
+    summary: crate::usage::wallet::WalletSummary,
 }
 
 async fn get_balance(
@@ -1618,26 +1659,28 @@ async fn get_balance(
 ) -> Result<Json<BalanceDto>, ApiError> {
     require_admin(&user)?;
     let now = crate::auth::now_unix();
-    let s = crate::usage::wallet::summary(&state.db, id, now)
+    let (weekly_override, five_hour_override, weekly_images_override): (Option<i64>,Option<i64>,Option<i64>) =
+        sqlx::query_as("SELECT a.weekly_amount, a.five_hour_amount, a.weekly_images FROM users u LEFT JOIN credit_allowances a ON a.user_id=u.id WHERE u.id=?")
+        .bind(id).fetch_optional(&state.db).await.map_err(|_| ApiError::internal())?
+        .ok_or_else(|| ApiError::not_found("user"))?;
+    let summary = crate::usage::wallet::summary(&state.db, id, now)
         .await
         .map_err(|_| ApiError::internal())?;
     Ok(Json(BalanceDto {
         user_id: id,
-        available: s.available,
-        reserved: s.reserved,
-        credits_used: s.credits_used,
-        input_tokens: s.input_tokens,
-        output_tokens: s.output_tokens,
-        monthly_allowance: s.monthly_allowance,
-        allowance_enabled: s.allowance_enabled,
-        period_key: s.period_key,
-        period_reset_at: s.period_reset_at,
+        weekly_override,
+        five_hour_override,
+        weekly_images_override,
+        summary,
     }))
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AllowanceReq {
-    monthly_amount: i64,
+    weekly_amount: Option<i64>,
+    five_hour_amount: Option<i64>,
+    weekly_images: Option<i64>,
     #[serde(default = "default_true")]
     enabled: bool,
 }
@@ -1653,19 +1696,47 @@ async fn set_user_allowance(
     Json(body): Json<AllowanceReq>,
 ) -> Result<StatusCode, ApiError> {
     require_admin(&user)?;
-    if body.monthly_amount < 0 {
+    if [
+        body.weekly_amount,
+        body.five_hour_amount,
+        body.weekly_images,
+    ]
+    .into_iter()
+    .flatten()
+    .any(|v| v < 0)
+    {
         return Err(ApiError::bad_request("allowance cannot be negative"));
     }
-    crate::usage::wallet::set_monthly_allowance(&state.db, id, body.monthly_amount, body.enabled)
+    let role: String = sqlx::query_scalar("SELECT role FROM users WHERE id=?")
+        .bind(id)
+        .fetch_optional(&state.db)
         .await
-        .map_err(|_| ApiError::internal())?;
+        .map_err(|_| ApiError::internal())?
+        .ok_or_else(|| ApiError::not_found("user"))?;
+    if role == "guest" {
+        return Err(ApiError::bad_request(
+            "Guest trials do not have recurring allowances",
+        ));
+    }
+    crate::usage::wallet::set_account_limits(
+        &state.db,
+        id,
+        body.weekly_amount,
+        body.enabled,
+        body.five_hour_amount,
+        body.weekly_images,
+    )
+    .await
+    .map_err(|_| ApiError::internal())?;
     audit::log(
         &state.db,
         user.id,
         "credit.allowance_set",
         Some(id),
         Some(&serde_json::json!({
-            "monthly_amount": body.monthly_amount,
+            "weekly_amount": body.weekly_amount,
+            "five_hour_amount": body.five_hour_amount,
+            "weekly_images": body.weekly_images,
             "enabled": body.enabled,
         })),
     )

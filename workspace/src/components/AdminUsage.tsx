@@ -1,8 +1,7 @@
 // Admin → Usage: credit configuration, account initialization, model rates,
 // per-account balances, grants, usage records, ledger, and overage visibility.
 //
-// All amounts are micro-credits (1 credit = 1,000,000). The UI converts at the
-// edges so administrators enter and read plain credits.
+// Chat amounts are micro-credits (1 credit = 1,000,000). Image counts are whole numbers.
 import { useEffect, useState } from 'react'
 import { Search } from 'lucide-react'
 import {
@@ -61,12 +60,26 @@ export function UsageTab() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  const loadUser = (id: number) => {
-    setSelected(id)
-    creditAdminApi.balance(id).then(setBalance).catch((e) => setErr(errorMessage(e)))
-    creditAdminApi.usage(id).then(setRecords).catch(() => setRecords([]))
-    creditAdminApi.ledger(id).then(setLedger).catch(() => setLedger([]))
-  }
+  const [accountRevision, setAccountRevision] = useState(0)
+  const refreshAccount = () => setAccountRevision(n => n + 1)
+  useEffect(() => {
+    if (selected == null) return
+    // Ignore older replies when switching users so controls always target the displayed account.
+    let active = true
+    Promise.all([
+      creditAdminApi.balance(selected),
+      creditAdminApi.usage(selected).catch(() => []),
+      creditAdminApi.ledger(selected).catch(() => []),
+    ]).then(([summary, usage, history]) => {
+      if (!active) return
+      setBalance(summary)
+      setRecords(usage)
+      setLedger(history)
+    }).catch(e => {
+      if (active) setErr(errorMessage(e))
+    })
+    return () => { active = false }
+  }, [selected, accountRevision, config])
 
   const q = query.trim().toLowerCase()
   const filteredUsers = q
@@ -124,7 +137,7 @@ export function UsageTab() {
             filteredUsers.map((u) => (
               <button
                 key={u.id}
-                onClick={() => loadUser(u.id)}
+                onClick={() => { setErr(null); setSelected(u.id); refreshAccount() }}
                 className={`flex w-full items-center justify-between gap-3 border-b border-surface-2 px-3 py-2 text-left text-sm last:border-0 ${
                   selected === u.id ? 'bg-brand-500/10 text-brand-600' : 'text-ink-700 hover:bg-surface-2'
                 }`}
@@ -138,13 +151,14 @@ export function UsageTab() {
             ))
           )}
         </div>
-        {selected != null && balance && (
+        {selected != null && balance?.user_id === selected && (
           <AccountPanel
+            key={selected}
             userId={selected}
             balance={balance}
             records={records}
             ledger={ledger}
-            onChanged={() => loadUser(selected)}
+            onChanged={refreshAccount}
           />
         )}
       </section>
@@ -152,28 +166,44 @@ export function UsageTab() {
   )
 }
 
+// Native numeric validation enforces whole images and up to six decimal places for chat.
+function LimitInput({ name, label, value, credits = false, inherit = false, max }: {
+  name: string
+  label: string
+  value: number | null
+  credits?: boolean
+  inherit?: boolean
+  max?: number
+}) {
+  const scale = credits ? MICRO_CREDITS_PER_CREDIT : 1
+  return (
+    <label className="block text-sm">
+      <span className="mb-1 block font-medium text-ink-700">{label}</span>
+      <input
+        type="number" name={name} min={0} step={1 / scale} max={max ?? Math.floor(Number.MAX_SAFE_INTEGER / scale)}
+        required={!inherit} placeholder={inherit ? 'Use default' : undefined}
+        defaultValue={value == null ? '' : value / scale} className={inputCls}
+      />
+    </label>
+  )
+}
+
 function ConfigSection({ config, onSaved }: { config: CreditConfig | null; onSaved: () => void }) {
-  const [allowance, setAllowance] = useState<string | null>(null)
-  const [threshold, setThreshold] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const toast = useToast()
 
-  // Derive the displayed values from the loaded config until the admin edits
-  // them, so no state is set inside an effect.
-  const allowanceValue =
-    allowance ?? (config ? String(config.default_monthly_allowance / MICRO_CREDITS_PER_CREDIT) : '')
-  const thresholdValue = threshold ?? (config ? String(config.warning_threshold_pct) : '')
-
-  const save = async () => {
+  const save = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    const data = new FormData(event.currentTarget)
     setBusy(true)
     try {
       await creditAdminApi.setConfig({
-        default_monthly_allowance: toMicro(allowanceValue),
-        warning_threshold_pct: Math.max(0, Math.min(100, Number(thresholdValue) || 0)),
+        default_weekly_allowance: toMicro(String(data.get('weekly'))),
+        default_five_hour_allowance: toMicro(String(data.get('rolling'))),
+        default_weekly_images: Number(data.get('images')),
+        warning_threshold_pct: Number(data.get('threshold')),
       })
       toast.success('Credit settings saved')
-      setAllowance(null)
-      setThreshold(null)
       onSaved()
     } catch (e) {
       toast.error(errorMessage(e))
@@ -184,28 +214,28 @@ function ConfigSection({ config, onSaved }: { config: CreditConfig | null; onSav
 
   return (
     <section className="rounded-xl border border-surface-2 bg-surface-1 p-4">
-      <h3 className="mb-1 text-sm font-semibold text-ink-900">Credit settings</h3>
-      <p className="mb-3 text-xs text-ink-400">
-        The default monthly allowance applies to new accounts and to existing accounts when you
-        initialize them. Unused allowance expires at the monthly reset; there is no rollover.
+      <h3 className="mb-1 text-sm font-semibold text-ink-900">Credit defaults</h3>
+      <p className="mb-4 text-xs leading-relaxed text-ink-500">
+        Weekly balances reset Monday at 00:00 UTC. Changes to weekly chat credits apply at the next grant.
+        The 5-hour limit and weekly image limit apply immediately.
       </p>
-      <div className="grid gap-3 sm:grid-cols-2">
-        <label className="block text-sm">
-          <span className="mb-1 block font-medium text-ink-700">Default monthly allowance (credits)</span>
-          <input value={allowanceValue} onChange={(e) => setAllowance(e.target.value)} className={inputCls} />
-        </label>
-        <label className="block text-sm">
-          <span className="mb-1 block font-medium text-ink-700">Warning threshold (%)</span>
-          <input value={thresholdValue} onChange={(e) => setThreshold(e.target.value)} className={inputCls} />
-        </label>
-      </div>
-      <button
-        onClick={() => void save()}
-        disabled={busy}
-        className="mt-3 rounded-lg bg-brand-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-brand-500 disabled:opacity-50"
-      >
-        {busy ? 'Saving…' : 'Save settings'}
-      </button>
+      {config ? (
+        <form key={JSON.stringify(config)} onSubmit={save}>
+          <fieldset disabled={busy} className="grid gap-3 sm:grid-cols-2">
+            <LimitInput label="Weekly chat credits" name="weekly" value={config.default_weekly_allowance} credits />
+            <LimitInput label="Rolling 5-hour credits" name="rolling" value={config.default_five_hour_allowance} credits />
+            <LimitInput label="Weekly images" name="images" value={config.default_weekly_images} />
+            <LimitInput label="Warning threshold (%)" name="threshold" value={config.warning_threshold_pct} max={100} />
+          </fieldset>
+          <p className="mt-3 text-xs leading-relaxed text-ink-500">
+            Set the 5-hour limit to 0 for automatic sizing. It uses 20% of weekly credits, with a minimum of 5 up to the weekly total.
+            Setting weekly images to 0 disables generation, edits and variations.
+          </p>
+          <button type="submit" disabled={busy} className="mt-3 rounded-lg bg-brand-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-brand-500 disabled:opacity-50">
+            {busy ? 'Saving…' : 'Save settings'}
+          </button>
+        </form>
+      ) : <p className="text-sm text-ink-400">Loading settings…</p>}
     </section>
   )
 }
@@ -213,10 +243,9 @@ function ConfigSection({ config, onSaved }: { config: CreditConfig | null; onSav
 function InitSection({ preview, onRun }: { preview: CreditInitPreview | null; onRun: () => void }) {
   return (
     <section className="rounded-xl border border-surface-2 bg-surface-1 p-4">
-      <h3 className="mb-1 text-sm font-semibold text-ink-900">Initialize existing accounts</h3>
-      <p className="mb-3 text-xs text-ink-400">
-        Grants the current period's allowance to accounts that have not received it yet. Safe to run
-        repeatedly: accounts already initialized this period are skipped.
+      <h3 className="mb-1 text-sm font-semibold text-ink-900">Grant this week’s credits now</h3>
+      <p className="mb-3 text-xs text-ink-500">
+        Accounts receive weekly credits automatically on first use. You can issue the default allowance early to eligible accounts that have yet to receive it.
       </p>
       {preview ? (
         <div className="flex flex-wrap items-center gap-3 text-sm text-ink-700">
@@ -382,11 +411,7 @@ function AccountPanel({
   const [grant, setGrant] = useState('')
   const [expires, setExpires] = useState('')
   const [adjust, setAdjust] = useState('')
-  const [allowanceEdit, setAllowanceEdit] = useState<string | null>(null)
   const toast = useToast()
-
-  // Derived until edited, so no state is set inside an effect.
-  const allowance = allowanceEdit ?? String(balance.monthly_allowance / MICRO_CREDITS_PER_CREDIT)
 
   const doGrant = async () => {
     try {
@@ -414,34 +439,66 @@ function AccountPanel({
     }
   }
 
-  const doAllowance = async () => {
+  const [saving, setSaving] = useState(false)
+  const doAllowance = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    const data = new FormData(event.currentTarget)
+    const amount = (key: string) => data.get(key) ? toMicro(String(data.get(key))) : null
+    setSaving(true)
     try {
-      await creditAdminApi.setAllowance(userId, toMicro(allowance), true)
-      toast.success('Allowance updated')
-      setAllowanceEdit(null)
+      await creditAdminApi.setAllowance(userId, {
+        weekly_amount: amount('weekly'),
+        five_hour_amount: amount('rolling'),
+        weekly_images: data.get('images') ? Number(data.get('images')) : null,
+        enabled: data.has('enabled'),
+      })
+      toast.success('Account limits saved')
       onChanged()
     } catch (e) {
       toast.error(errorMessage(e))
+    } finally {
+      setSaving(false)
     }
   }
 
+  const { five_hour: rolling, images, unlimited } = balance
   return (
     <div className="mt-4 space-y-4">
-      <div className="grid gap-3 sm:grid-cols-4">
-        <Stat label="Available" value={`${formatCredits(balance.available)} credits`} />
-        <Stat label="Reserved" value={`${formatCredits(balance.reserved)} credits`} />
-        <Stat label="Used" value={`${formatCredits(balance.credits_used)} credits`} />
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+        <Stat label="Available now" value={unlimited ? 'Unlimited' : formatCredits(balance.credits_remaining)} />
+        <Stat label="Total chat credits" value={formatCredits(balance.available)} />
+        <Stat label="5-hour credits left" value={unlimited || !rolling.limit ? 'No cap' : `${formatCredits(rolling.remaining)} / ${formatCredits(rolling.limit)}`} />
+        <Stat label="Weekly images left" value={`${images.remaining} / ${images.limit}`} />
+        <Stat label="Weekly credits left" value={`${formatCredits(balance.weekly_remaining)} / ${formatCredits(balance.weekly_issued)}`} />
+        <Stat label="Chat credits held" value={formatCredits(balance.reserved)} />
+        <Stat label="Used this week" value={`${formatCredits(balance.credits_used)} credits`} />
         <Stat label="Tokens in / out" value={`${balance.input_tokens} / ${balance.output_tokens}`} />
       </div>
 
-      <div className="grid gap-2 sm:grid-cols-4">
-        <label className="block text-xs">
-          <span className="mb-1 block text-ink-500">Monthly allowance (credits)</span>
-          <input value={allowance} onChange={(e) => setAllowanceEdit(e.target.value)} className={inputCls} />
-        </label>
-        <button onClick={() => void doAllowance()} className="self-end rounded-lg border border-surface-3 px-3 py-1.5 text-sm text-ink-700 hover:bg-surface-2">
-          Set allowance
-        </button>
+      {balance.guest ? <p className="text-xs text-ink-500">Guest trials have no recurring allowances.</p> : (
+        <form onSubmit={doAllowance} className="space-y-3 border-y border-surface-3 py-4">
+          <h4 className="text-sm font-semibold text-ink-900">Account limits</h4>
+          <p className="text-xs leading-relaxed text-ink-500">
+            Leave a field blank to use the default. Zero disables a weekly balance or selects automatic sizing for the 5-hour limit.
+            Weekly chat changes apply at the next grant. Credits already issued keep their expiry date.
+          </p>
+          <fieldset disabled={saving} className="grid gap-3 sm:grid-cols-3">
+            <LimitInput label="Weekly chat override" name="weekly" value={balance.weekly_override} credits inherit />
+            <LimitInput label="5-hour override" name="rolling" value={balance.five_hour_override} credits inherit />
+            <LimitInput label="Weekly image override" name="images" value={balance.weekly_images_override} inherit />
+          </fieldset>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label className="flex items-center gap-2 text-sm text-ink-700">
+              <input type="checkbox" name="enabled" defaultChecked={balance.allowance_enabled} disabled={saving} className="accent-brand-600" />
+              Enable weekly chat grants
+            </label>
+            <button type="submit" disabled={saving} className="rounded-lg border border-surface-3 px-3 py-1.5 text-sm text-ink-700 hover:bg-surface-2 disabled:opacity-50">
+              {saving ? 'Saving…' : 'Save account limits'}
+            </button>
+          </div>
+        </form>
+      )}
+      <div className="grid gap-2 sm:grid-cols-2">
         <label className="block text-xs">
           <span className="mb-1 block text-ink-500">Grant (credits)</span>
           <input value={grant} onChange={(e) => setGrant(e.target.value)} className={inputCls} />

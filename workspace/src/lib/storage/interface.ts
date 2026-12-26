@@ -8,12 +8,15 @@ export interface LocalConversation {
   /** Owner account id (stored on the record so list filtering is robust). */
   accountId: string
   title: string
+  titleSource?: 'fallback' | 'auto' | 'manual'
   /** Recoverable deletion; retained locally until data is explicitly cleared. */
   deletedAt?: number
   pinned: boolean
   archived: boolean
   createdAt: number
   updatedAt: number
+  /** Local chat organization. This never binds a folder or grants file access. */
+  projectGroup?: string
   /** Desktop (Workspace) only: project folder bound to this conversation. */
   projectPath?: string
   projectName?: string
@@ -69,6 +72,8 @@ export interface LocalMessage {
    * narrative, not just the final answer. Bounded when written.
    */
   trace?: {
+    /** Total time from submit to terminal response, including preparation. */
+    elapsedMs?: number
     /** The full streamed reasoning for the turn (bounded). */
     thinking?: string
     /** The model-generated one-line "what I'm doing" title. */
@@ -124,6 +129,7 @@ export interface LocalAttachment {
 }
 
 export interface LocalMemory {
+  automatic?: boolean
   key: string
   accountId: string
   value: string
@@ -136,9 +142,7 @@ export interface LocalSettings {
   responseStyle?: 'concise' | 'balanced' | 'detailed'
   customInstructions?: string
   assistantName?: string
-  assistantPersonality?: string
   accentColor?: string
-  useCase?: string
   [k: string]: unknown
 }
 

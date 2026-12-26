@@ -1024,7 +1024,18 @@ export function inferChat(
   context: ContextMsg[],
   onEvent: (u: StreamUpdate) => void,
   onError: (e: Error) => void,
-  opts?: { thinking_level?: string; auto_variant?: string; attachments?: AttachmentInput[]; tools_enabled?: boolean; max_output_tokens?: number; omit_platform?: boolean; workspace_agent_mode?: 'plan' | 'ask' | 'auto' | 'yolo' },
+  opts?: {
+    thinking_level?: string
+    auto_variant?: string
+    attachments?: AttachmentInput[]
+    tools_enabled?: boolean
+    max_output_tokens?: number
+    omit_platform?: boolean
+    workspace_agent_mode?: 'plan' | 'ask' | 'auto' | 'yolo'
+    account_id?: number
+    memories?: { key: string; value: string }[]
+    organize?: { title: boolean; memories: boolean }
+  },
 ): () => void {
   // The endpoint appends `content`. Older context builders include it last too.
   // Remove only that exact trailing copy, never a similar earlier user message.
@@ -1038,6 +1049,9 @@ export function inferChat(
       thinking_level: opts?.thinking_level,
       auto_variant: model === 'auto' && opts?.auto_variant !== 'auto' ? opts?.auto_variant : undefined,
       context: prior,
+      account_id: opts?.account_id,
+      memories: opts?.memories?.length ? opts.memories : undefined,
+      organize: opts?.organize,
       tools_enabled: opts?.tools_enabled,
       max_output_tokens: opts?.max_output_tokens,
       workspace_agent_mode: opts?.workspace_agent_mode,
@@ -1109,7 +1123,7 @@ function streamSse(
 ): () => void {
   const controller = new AbortController()
   let done = false
-  const turnToolHandler = localToolHandler
+  const turnToolHandler = body.organize ? null : localToolHandler
   const pendingToolIds = new Set<string>()
   const cleanupTools = () => {
     for (const id of pendingToolIds) localToolDeliveryFailures.delete(id)
@@ -1541,7 +1555,9 @@ export function formatCredits(micro: number): string {
 }
 
 export interface CreditConfig {
-  default_monthly_allowance: number
+  default_weekly_allowance: number
+  default_five_hour_allowance: number
+  default_weekly_images: number
   warning_threshold_pct: number
 }
 
@@ -1564,17 +1580,19 @@ export interface ModelRate {
   cached_input_credits_per_1k: number
 }
 
-export interface AdminBalance {
+export interface AdminBalance extends WalletSummary {
   user_id: number
-  available: number
-  reserved: number
-  credits_used: number
-  input_tokens: number
-  output_tokens: number
-  monthly_allowance: number
-  allowance_enabled: boolean
-  period_key: string
-  period_reset_at: number
+  weekly_override: number | null
+  five_hour_override: number | null
+  weekly_images_override: number | null
+}
+
+/** A null amount inherits the corresponding default, while zero is explicit. */
+export interface AccountLimits {
+  weekly_amount: number | null
+  five_hour_amount: number | null
+  weekly_images: number | null
+  enabled: boolean
 }
 
 export interface UsageRecord {
@@ -1621,10 +1639,24 @@ export interface OverageRow {
   created_at: number
 }
 
+export interface UsageBalance {
+  limit: number
+  used: number
+  reserved: number
+  remaining: number
+}
+
 export interface WalletSummary {
   available: number
   reserved: number
-  monthly_allowance: number
+  unlimited: boolean
+  guest: boolean
+  weekly_issued: number
+  weekly_allowance: number
+  weekly_remaining: number
+  five_hour: UsageBalance & { next_release_at: number | null }
+  /** Whole images, separate from the micro-credit balances. */
+  images: UsageBalance
   allowance_enabled: boolean
   period_key: string
   period_reset_at: number
@@ -1698,10 +1730,10 @@ export const creditAdminApi = {
   async balance(userId: number): Promise<AdminBalance> {
     return request(`/admin/users/${userId}/balance`)
   },
-  async setAllowance(userId: number, monthly_amount: number, enabled: boolean): Promise<void> {
+  async setAllowance(userId: number, limits: AccountLimits): Promise<void> {
     await request(`/admin/users/${userId}/allowance`, {
       method: 'PUT',
-      body: JSON.stringify({ monthly_amount, enabled }),
+      body: JSON.stringify(limits),
     })
   },
   async grant(userId: number, amount: number, expires_at?: number | null, note?: string): Promise<void> {

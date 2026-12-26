@@ -35,18 +35,31 @@ try {
         const sessionGate = new Promise(r => { releaseSession = r })
         await page.route('**/api/auth/session', async route => { await sessionGate; await route.fulfill({status: 204}) })
         await page.goto(base, {waitUntil: 'domcontentloaded'})
-        await page.getByRole('heading', {name: 'Meet your new thinking partner.'}).waitFor()
-        assert.equal(await page.getByRole('button', {name: 'Checking your session...'}).isDisabled(), true)
+        const start = page.getByRole('link', { name: 'Get started' })
+        await start.waitFor()
+        const capture = async name => {
+          if (app === 'frontend' && process.env.SING_E2E_SCREENSHOTS) await page.screenshot({ path: resolve(process.env.SING_E2E_SCREENSHOTS, name + viewport.width + '.png'), fullPage: true })
+        }
+        await capture('home')
+        for (const name of ['Plan', 'Write', 'Build']) {
+          await page.getByRole('button', { name, exact: true }).click()
+          assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth && document.querySelector('.welcome-output').scrollHeight <= document.querySelector('.welcome-output').clientHeight + 1))
+        }
+        await start.click()
+        assert.equal(await page.getByRole('button', {name: /Checking your session/}).isDisabled(), true)
         releaseSession()
-        await page.getByRole('button', {name: 'Start chatting now'}).waitFor()
-        assert.equal(await page.getByRole('button', {name: 'Start chatting now'}).isEnabled(), true)
+        const submit = page.getByRole('button', {name: 'Start chatting'})
+        await submit.waitFor()
+        assert(await submit.isEnabled())
+        assert(!/What will you use it for|Personality/.test(await page.locator('body').innerText()))
+        await capture('setup')
         assert.equal(await page.locator('link[rel="stylesheet"]').count(), 0, 'entry CSS is inline')
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, 'no horizontal overflow')
         assert(!requests.some(url => url.includes('/auth/me')), 'no anonymous /auth/me request')
         assert(!requests.some(url => /\/api-[^/]+\.js/.test(url)), 'full API module stays deferred on first paint')
         assert.deepEqual(errors, [])
         assert.deepEqual(failed, [])
-        console.log(app + ' ' + viewport.width + 'px: onboarding before auth, disabled pending action, quiet session, inline CSS, no overflow/errors: PASS')
+        console.log(app + ' ' + viewport.width + 'px: landing page, examples and setup, disabled pending action, quiet session, inline CSS, no overflow/errors: PASS')
         await context.close()
       }
       if (app === 'frontend') {

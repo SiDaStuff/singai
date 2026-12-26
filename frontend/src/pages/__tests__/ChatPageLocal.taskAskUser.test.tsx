@@ -79,7 +79,7 @@ describe('ask_user pauses an active task and resumes it', () => {
   it('sets the in-progress task + plan to waiting_user and resumes on answer', async () => {
     const user = userEvent.setup()
     renderPage()
-    const input = screen.getByPlaceholderText(/Message Sing AI/)
+    const input = screen.getByLabelText('Message Sing AI')
     await user.type(input, 'help me pick')
     await user.keyboard('{Enter}')
     await waitFor(() => expect(latest).not.toBeNull())
@@ -138,7 +138,7 @@ describe('ask_user pauses an active task and resumes it', () => {
   it('does not break a NORMAL ask_user when NO task plan exists', async () => {
     const user = userEvent.setup()
     renderPage()
-    const input = screen.getByPlaceholderText(/Message Sing AI/)
+    const input = screen.getByLabelText('Message Sing AI')
     await user.type(input, 'plain question askme')
     await user.keyboard('{Enter}')
     await waitFor(() => expect(latest).not.toBeNull())
@@ -158,7 +158,7 @@ describe('plan cancellation through the TaskPanel', () => {
   it('confirms, cancels, preserves completed tasks, and marks the rest cancelled', async () => {
     const user = userEvent.setup()
     renderPage()
-    const input = screen.getByPlaceholderText(/Message Sing AI/)
+    const input = screen.getByLabelText('Message Sing AI')
     await user.type(input, 'plan the launch')
     await user.keyboard('{Enter}')
     await waitFor(() => expect(latest).not.toBeNull())
@@ -199,7 +199,7 @@ describe('plan cancellation through the TaskPanel', () => {
   it('does NOT cancel a plan that is already completed', async () => {
     const user = userEvent.setup()
     renderPage()
-    const input = screen.getByPlaceholderText(/Message Sing AI/)
+    const input = screen.getByLabelText('Message Sing AI')
     await user.type(input, 'finished plan')
     await user.keyboard('{Enter}')
     await waitFor(() => expect(latest).not.toBeNull())

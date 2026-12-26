@@ -113,7 +113,7 @@ describe('ActivityTimeline (inline narrative)', () => {
     expect(screen.getAllByTestId('activity-tool-icon')).toHaveLength(2)
   })
 
-  it('compacts long completed tool lists automatically and shows a skeleton while waiting', () => {
+  it('compacts long completed tool lists automatically and shows a timed status without a skeleton while waiting', () => {
     const manyTools: ActivityGroup[] = [{
       label: 'Executing tools', done: true, entries: [
         { id: 'tool-1', kind: 'tool', label: 'Reading section 1', status: 'completed' },
@@ -127,7 +127,8 @@ describe('ActivityTimeline (inline narrative)', () => {
     expect(screen.getByTestId('work-summary')).toHaveTextContent('Worked · completed 5 steps')
     unmount()
     render(<ThemeProvider><WorkingLine since={Date.now()} /></ThemeProvider>)
-    expect(screen.getByTestId('working-row').querySelectorAll('.skeleton-shimmer')).toHaveLength(2)
+    expect(screen.getByTestId('working-row').querySelector('.skeleton-shimmer')).toBeNull()
+    expect(screen.getByTestId('working-elapsed')).toBeInTheDocument()
   })
 
   it('is a plain inline list — no bordered box and no inner scroll region', () => {
@@ -489,11 +490,12 @@ describe('TurnTimeline (interleaved transcript)', () => {
 })
 
 
-it('shows a cursor only on the latest live text segment and removes it when complete', () => {
-  const segments: TurnSegment[] = [{ kind: 'text', text: 'First' }, { kind: 'text', text: 'Latest' }]
+it('shows the latest text without exposing partial Markdown or a block cursor', () => {
+  const segments: TurnSegment[] = [{ kind: 'text', text: 'First' }, { kind: 'text', text: '**Latest' }]
   const { container, rerender } = render(<TurnTimeline segments={segments} streaming />)
-  expect(container.querySelectorAll('.streaming-cursor')).toHaveLength(1)
-  expect(container.querySelector('.streaming-cursor')).toHaveTextContent('Latest')
+  expect(container.querySelector('.streaming-cursor')).toBeNull()
+  expect(container).toHaveTextContent('Latest')
+  expect(container).not.toHaveTextContent('**Latest')
   rerender(<TurnTimeline segments={segments} streaming={false} />)
   expect(container.querySelector('.streaming-cursor')).toBeNull()
 })

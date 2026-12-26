@@ -9,20 +9,14 @@ export const ACCENT_COLORS = [
   { name: 'Rose', value: '#db2777' },
 ] as const
 
-export const USE_CASES = ['Work', 'Study', 'Code', 'Writing', 'Just curious'] as const
-
 export interface AssistantSetup {
   name: string
-  personality: string
   accentColor: string
-  useCase: (typeof USE_CASES)[number]
 }
 
 export const DEFAULT_ASSISTANT_SETUP: AssistantSetup = {
   name: 'Sing',
-  personality: 'balanced',
   accentColor: ACCENT_COLORS[0].value,
-  useCase: 'Work',
 }
 
 export function readAssistantSetup(): AssistantSetup {
@@ -32,13 +26,9 @@ export function readAssistantSetup(): AssistantSetup {
     const value = JSON.parse(raw) as Partial<AssistantSetup>
     return {
       name: typeof value.name === 'string' && value.name.trim() ? value.name : DEFAULT_ASSISTANT_SETUP.name,
-      personality: typeof value.personality === 'string' ? value.personality : DEFAULT_ASSISTANT_SETUP.personality,
       accentColor: ACCENT_COLORS.some((color) => color.value === value.accentColor)
         ? value.accentColor!
         : DEFAULT_ASSISTANT_SETUP.accentColor,
-      useCase: USE_CASES.includes(value.useCase as AssistantSetup['useCase'])
-        ? value.useCase as AssistantSetup['useCase']
-        : DEFAULT_ASSISTANT_SETUP.useCase,
     }
   } catch {
     return DEFAULT_ASSISTANT_SETUP

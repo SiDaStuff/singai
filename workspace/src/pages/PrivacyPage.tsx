@@ -13,10 +13,9 @@ export function PrivacyPage() {
         </p>
         <p>
           Sing AI is designed around local-first conversations. Your chats, messages, documents,
-          attachments, and saved memories are stored in browser storage on this device. This
-          design does not mean that no information leaves your device: account data, operational
-          metadata, and the current turn needed to answer a request may be transmitted to us and
-          to the providers used for that request.
+          attachments, and saved memories are stored in browser storage on this device. Account
+          information, operational metadata, relevant chat context and, when enabled,
+          saved memories may be transmitted to us and to the providers used for a request.
         </p>
       </LegalSection>
 
@@ -26,8 +25,7 @@ export function PrivacyPage() {
           <li>
             <strong>Account information:</strong> your email address, unique username, display
             name, password hash, account role and status, email verification state, onboarding
-            and terms/privacy acceptance timestamps, personality choice, and personalization
-            preference.
+            and terms/privacy acceptance timestamps, and personalization preferences.
           </li>
           <li>
             <strong>Content you provide:</strong> prompts, messages, conversation context,
@@ -87,7 +85,7 @@ export function PrivacyPage() {
             conversation context for the current turn.
           </li>
           <li>
-            Remember your preferences, including personality and personalization settings, when
+            Remember your preferences, including personalization settings, when
             you enable those features.
           </li>
           <li>
@@ -155,12 +153,12 @@ export function PrivacyPage() {
 
       <LegalSection title="6. Personalization and saved memory">
         <p>
-          If you enable personalization, the assistant may use your display name and saved
-          memories to tailor responses. Saved memories are stored locally in your browser and
-          may be included in the context sent to a model when relevant. If you disable
-          personalization, the assistant does not intentionally include your name or saved
-          memories in its prompts. You can change this preference in Settings and delete saved
-          memories through the local storage controls.
+          Sing AI may send a short excerpt of a completed exchange to a model to name the chat.
+          When personalization is on, the model can also identify lasting preferences and project
+          details from what you say. These notes are stored locally for your account. Your display
+          name and selected notes may be included with later requests. Turning personalization off
+          stops new memories and excludes saved memories and your profile name from new prompts.
+          You can review, edit or delete saved memories under Settings → Privacy &amp; data.
         </p>
         <p>
           Disabling personalization does not remove account information, operational records, or
@@ -222,7 +220,7 @@ export function PrivacyPage() {
           These rights may be subject to exceptions and identity verification.
         </p>
         <p>
-          You can update your display name, username, personality, and personalization settings
+          You can update your display name, username, and personalization settings
           in the Service, delete local conversations and memories, and clear browser storage.
           To request account deletion or exercise another privacy right, contact the
           administrator of your Sing AI instance or the support channel made available with the

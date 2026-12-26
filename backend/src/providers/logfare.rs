@@ -784,6 +784,7 @@ fn stream_openai_events(
         let mut usage_deadline = None;
         let mut tool_assembler = ToolCallAssembler::default();
         let mut response_tool_assembler = ResponseToolCallAssembler::default();
+        let mut reported_draft = false;
         let mut dsml_filter = DsmlContentFilter::default();
         let mut saw_response_text_delta = false;
         let mut first_upstream_bytes = true;
@@ -874,6 +875,15 @@ fn stream_openai_events(
                     },
                     ChatProtocol::Responses => parse_response_data_line(&line, &mut input_tokens, &mut output_tokens, &mut reasoning_tokens, &mut cached_input_tokens, &mut response_tool_assembler, &mut saw_response_text_delta),
                 };
+                // A large HTML argument may stream silently for many seconds.
+                // Announce the first real write once, without exposing partial
+                // JSON or triggering a tool before assembly is complete.
+                if !reported_draft {
+                    if let Some(editing) = pending_artifact_write(&tool_assembler, &response_tool_assembler) {
+                        reported_draft = true;
+                        yield StreamEvent::DraftingArtifact { editing };
+                    }
+                }
                 for outcome in parsed.events {
                 match outcome {
                     LineOutcome::Delta(text) => {
@@ -1367,6 +1377,22 @@ struct ResponseInProgressCall {
     name: String,
     arguments: String,
     output_index: usize,
+}
+
+fn pending_artifact_write(
+    chat: &ToolCallAssembler,
+    responses: &ResponseToolCallAssembler,
+) -> Option<bool> {
+    chat.calls
+        .iter()
+        .map(|c| (&c.name, &c.arguments))
+        .chain(responses.calls.iter().map(|c| (&c.name, &c.arguments)))
+        .filter(|(_, arguments)| !arguments.is_empty())
+        .find_map(|(name, _)| match name.as_str() {
+            "create_artifact" | "create_document" => Some(false),
+            "edit_artifact" | "edit_document" | "edit_artifact_section" => Some(true),
+            _ => None,
+        })
 }
 
 impl ResponseToolCallAssembler {
@@ -2067,6 +2093,30 @@ mod tests {
     }
 
     #[test]
+    fn artifact_progress_waits_for_real_arguments_in_either_protocol() {
+        let mut chat = ToolCallAssembler::default();
+        let mut responses = ResponseToolCallAssembler::default();
+        chat.absorb(
+            &serde_json::json!({"index":0,"function":{"name":"read_document","arguments":"{}"}}),
+        );
+        responses.absorb_item(
+            &serde_json::json!({"type":"function_call","id":"a","name":"edit_artifact_section"}),
+            0,
+        );
+        assert_eq!(pending_artifact_write(&chat, &responses), None);
+        responses.append_arguments("a", "{");
+        assert_eq!(pending_artifact_write(&chat, &responses), Some(true));
+        chat.absorb(
+            &serde_json::json!({"index":1,"function":{"name":"create_artifact","arguments":"{"}}),
+        );
+        assert_eq!(
+            pending_artifact_write(&chat, &ResponseToolCallAssembler::default()),
+            Some(false)
+        );
+        assert_eq!(chat.calls[1].arguments, "{");
+    }
+
+    #[test]
     fn parse_data_line_extracts_delta_and_done() {
         let mut tokens = None;
         let mut asm = ToolCallAssembler::default();
@@ -2730,7 +2780,7 @@ mod http_tests {
             match ev.unwrap() {
                 StreamEvent::Delta(t) => out.push_str(&t),
                 StreamEvent::Thinking(t) => out.push_str(&t),
-                StreamEvent::ToolCall(_) => {}
+                StreamEvent::ToolCall(_) | StreamEvent::DraftingArtifact { .. } => {}
                 StreamEvent::Done { .. } => done = true,
             }
         }
@@ -2774,7 +2824,7 @@ mod http_tests {
             match ev.unwrap() {
                 StreamEvent::Delta(t) => answer.push_str(&t),
                 StreamEvent::Thinking(t) => thinking.push_str(&t),
-                StreamEvent::ToolCall(_) => {}
+                StreamEvent::ToolCall(_) | StreamEvent::DraftingArtifact { .. } => {}
                 StreamEvent::Done { .. } => done = true,
             }
         }
@@ -2917,7 +2967,7 @@ mod http_tests {
                     finish_reason,
                     ..
                 } => usage = Some((input_tokens, output_tokens, finish_reason)),
-                StreamEvent::Thinking(_) => {}
+                StreamEvent::Thinking(_) | StreamEvent::DraftingArtifact { .. } => {}
             }
         }
         assert_eq!(text, "Answer");
@@ -2968,7 +3018,7 @@ mod http_tests {
         while let Some(ev) = stream.next().await {
             match ev.unwrap() {
                 StreamEvent::Delta(t) | StreamEvent::Thinking(t) => out.push_str(&t),
-                StreamEvent::ToolCall(_) => {}
+                StreamEvent::ToolCall(_) | StreamEvent::DraftingArtifact { .. } => {}
                 StreamEvent::Done { .. } => done = true,
             }
         }

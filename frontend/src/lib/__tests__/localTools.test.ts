@@ -193,8 +193,8 @@ describe('local tool bridge: task-management tools', () => {
     })) as { plan?: { id: string } }
     const second = await executeLocalTool(aid, cid, req('create_task_plan', {
       title: 'B', objective: 'o', tasks: [{ title: 't2' }],
-    })) as { error?: string; plan?: { id: string } }
-    expect(second.error).toBeTruthy()
+    })) as { ok?: boolean; resumed?: boolean; plan?: { id: string } }
+    expect(second).toMatchObject({ ok: true, resumed: true })
     expect(second.plan!.id).toBe(first.plan!.id)
     expect((await tp.latestPlan(aid, cid))!.title).toBe('A')
   })

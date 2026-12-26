@@ -571,7 +571,10 @@ async fn google_callback(
     };
     delete_google_flow(&state, &state_hash).await;
     let redirect_to = if flow.2 == "signup" {
-        format!("{}/#/done", state.config.app_base_url.trim_end_matches('/'))
+        format!(
+            "{}/#/starting",
+            state.config.app_base_url.trim_end_matches('/')
+        )
     } else {
         format!("{}/#/", state.config.app_base_url.trim_end_matches('/'))
     };

@@ -5,6 +5,11 @@ import type { LocalMemory } from './interface'
 import { pk } from './interface'
 import { openDB } from './database'
 
+export const MEMORY_CHANGE = 'singai:memory-change'
+export function notifyMemories(accountId: string | number) {
+  window.dispatchEvent(new CustomEvent(MEMORY_CHANGE, { detail: String(accountId) }))
+}
+
 function key(accountId: string | number, k: string): string {
   return pk(accountId, k)
 }
@@ -16,6 +21,7 @@ export async function putMemory(accountId: string | number, keyName: string, val
     { key: keyName, accountId: String(accountId), value, updatedAt: Date.now() } as LocalMemory,
     key(accountId, keyName),
   )
+  notifyMemories(accountId)
 }
 
 export async function getMemory(accountId: string | number, keyName: string): Promise<LocalMemory | undefined> {
@@ -42,6 +48,7 @@ export async function searchMemories(accountId: string | number, q: string): Pro
 export async function deleteMemory(accountId: string | number, keyName: string): Promise<void> {
   const db = await openDB()
   await db.delete('memories', key(accountId, keyName))
+  notifyMemories(accountId)
 }
 
 /** Remove every memory for one account (used by the storage-management clear). */
@@ -54,6 +61,7 @@ export async function clearMemories(accountId: string | number): Promise<void> {
     if (String(k).startsWith(prefix)) await tx.objectStore('memories').delete(k)
   }
   await tx.done
+  notifyMemories(accountId)
 }
 
 /** Total bytes of all memory values, for the storage-usage report. */

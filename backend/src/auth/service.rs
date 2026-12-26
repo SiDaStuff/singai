@@ -249,7 +249,7 @@ impl AuthService {
 
         tx.commit().await.map_err(|_| ApiError::internal())?;
 
-        // Apply the configured default monthly credit allowance to the new
+        // Apply the configured default weekly credit allowance to the new
         // account. Idempotent per period; a no-op when no default is configured.
         // A wallet failure must not fail registration (the account still exists
         // and an admin can initialize it later).
@@ -399,8 +399,13 @@ impl AuthService {
             Err(_) => return Err(ApiError::internal()),
         }
 
-        sqlx::query("DELETE FROM credit_allowances WHERE user_id = ? AND monthly_amount = 0 AND enabled = 0")
-            .bind(user_id).execute(&self.db).await.map_err(|_| ApiError::internal())?;
+        sqlx::query(
+            "DELETE FROM credit_allowances WHERE user_id = ? AND weekly_amount = 0 AND enabled = 0",
+        )
+        .bind(user_id)
+        .execute(&self.db)
+        .await
+        .map_err(|_| ApiError::internal())?;
         if let Err(e) = self.send_verification(user_id).await {
             tracing::warn!(error = %e, user_id, "could not send initial verification email");
         }
@@ -589,7 +594,7 @@ impl AuthService {
                     "this guest session has already been claimed",
                 ));
             }
-            sqlx::query("DELETE FROM credit_allowances WHERE user_id = ? AND monthly_amount = 0 AND enabled = 0")
+            sqlx::query("DELETE FROM credit_allowances WHERE user_id = ? AND weekly_amount = 0 AND enabled = 0")
                 .bind(guest_id).execute(&self.db).await.map_err(|_| ApiError::internal())?;
             return self.user_by_id(guest_id).await;
         }

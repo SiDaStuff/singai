@@ -125,3 +125,22 @@ export async function documentsUsageBytes(accountId: string | number): Promise<n
   return all.filter((d) => d.accountId === String(accountId) && String(pk(accountId, d.name)).startsWith(prefix))
     .reduce((s, d) => s + d.content.length * 2, 0)
 }
+export type LibraryFile = Pick<LocalDocument, 'id' | 'conversationId' | 'name' | 'kind' | 'updatedAt'>
+
+/** Read metadata on demand, bounded to this account and its non-deleted chats.
+ * Avoid holding the contents of the whole library in memory at once. */
+export async function listLibraryFiles(accountId: string, chatIds: ReadonlySet<string>): Promise<LibraryFile[]> {
+  const db = await openDB()
+  const range = IDBKeyRange.bound(`${accountId}:`, `${accountId};`, false, true)
+  const entries = new Map<string, LibraryFile>()
+  let cursor = await db.transaction('documents').store.openCursor(range)
+  while (cursor) {
+    const file = cursor.value as LocalDocument
+    if (file.accountId === accountId && chatIds.has(file.conversationId)) {
+      const { id, conversationId, name, kind, updatedAt } = file
+      entries.set(`${conversationId}:${name}`, { id, conversationId, name, kind, updatedAt })
+    }
+    cursor = await cursor.continue()
+  }
+  return [...entries.values()].sort((a, b) => b.updatedAt - a.updatedAt)
+}

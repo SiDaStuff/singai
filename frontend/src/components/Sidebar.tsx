@@ -1,6 +1,6 @@
 import {
   LogOut,
-  MessageSquarePlus,
+  FileText,
   Moon,
   Pencil,
   Plus,
@@ -23,6 +23,7 @@ import {
   X,
 } from 'lucide-react'
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
+import type { LibraryView } from './ChatLibrary'
 import { SingAIMark } from './SingAILogo'
 import { SidebarSkeleton } from './ChatSkeleton'
 import { useAuth } from '../lib/auth'
@@ -37,6 +38,7 @@ export interface SidebarConversation {
   id: number | string
   title: string
   projectName?: string
+  projectGroup?: string
   pinned?: boolean
   archived?: boolean
   generating?: boolean
@@ -63,6 +65,7 @@ interface SidebarProps {
   onOpenSettings: () => void
   /** True while conversations are hydrating from local storage. */
   loading?: boolean
+  onLibrary?: (view: LibraryView) => void
   onOpenProject?: () => void
 }
 
@@ -85,6 +88,7 @@ export function Sidebar({
   onArchive,
   onOpenSettings,
   loading,
+  onLibrary,
   onOpenProject,
 }: SidebarProps) {
   const { user, logout } = useAuth()
@@ -107,7 +111,7 @@ export function Sidebar({
     try { return window.localStorage.getItem('singai:sidebar-collapsed') === 'true' } catch { return false }
   })
   const [sectionsOpen, setSectionsOpen] = useState(() => {
-    try { return window.localStorage.getItem('singai:sidebar-sections-open') === 'true' } catch { return false }
+    try { return window.localStorage.getItem('singai:sidebar-sections-open') !== 'false' } catch { return true }
   })
   const [actionsId, setActionsId] = useState<number | string | null>(null)
   const [showAllChats, setShowAllChats] = useState(false)
@@ -174,7 +178,7 @@ export function Sidebar({
   const filtered = useMemo(() => {
     return conversations
       .filter((conversation) => term
-        ? String(conversation.title).toLowerCase().includes(term) || matchingChats?.has(String(conversation.id))
+        ? [conversation.title, conversation.projectGroup, conversation.projectName].some((name) => name?.toLowerCase().includes(term)) || matchingChats?.has(String(conversation.id))
         : !!conversation.archived === archiveView)
       .sort((first, second) => Number(!!second.pinned) - Number(!!first.pinned))
   }, [conversations, term, matchingChats, archiveView])
@@ -247,11 +251,11 @@ export function Sidebar({
           if (event.shiftKey && event.target === first) { event.preventDefault(); last?.focus() }
           else if (!event.shiftKey && event.target === last) { event.preventDefault(); first?.focus() }
         }}
-        className={`fixed inset-y-0 left-0 z-40 flex w-[min(22rem,calc(100vw-3rem))] flex-col border-r border-surface-2 bg-surface-1 transition-[width,transform] duration-200 lg:static lg:translate-x-0 pt-[var(--safe-top)] pb-[var(--safe-bottom)] lg:py-0 ${collapsed ? 'lg:w-[4.25rem]' : 'lg:w-72'} ${
+        className={`fixed inset-y-0 left-0 z-40 flex w-[min(22rem,calc(100vw-3rem))] flex-col border-r border-surface-2 bg-surface-1 transition-[width,transform] duration-200 lg:static lg:translate-x-0 pt-[var(--safe-top)] pb-[var(--safe-bottom)] lg:py-0 ${collapsed ? 'lg:w-[4.25rem]' : 'lg:w-64'} ${
           open ? 'translate-x-0' : '-translate-x-full max-lg:hidden'
         }`}
       >
-        <div className={`flex items-center justify-between border-b border-surface-2 px-3 py-3 ${collapsed ? 'lg:justify-center lg:px-2' : ''}`}>
+        <div className={`flex items-center justify-between px-3 pt-3 pb-1 ${collapsed ? 'lg:justify-center lg:px-2' : ''}`}>
           <div className="flex items-center gap-2.5">
             <SingAIMark size={26} variant="idle" />
             <span className={`text-[15px] font-semibold tracking-tight text-ink-900 ${collapsed ? 'lg:hidden' : ''}`}>Sing AI</span>
@@ -272,15 +276,23 @@ export function Sidebar({
               onNew()
             }}
             title={collapsed ? 'New chat' : undefined}
-            className={`inline-flex h-10 w-full items-center justify-center gap-2 rounded-lg bg-brand-600 px-3 text-sm font-medium text-white transition-colors hover:bg-brand-500 ${collapsed ? 'lg:px-0' : ''}`}
+            className={`inline-flex h-10 w-full items-center gap-2.5 rounded-lg bg-surface-2 px-3 text-sm font-medium text-ink-900 transition-colors hover:bg-surface-3 ${collapsed ? 'lg:justify-center lg:px-0' : ''}`}
           >
             <Plus size={16} />
             <span className={collapsed ? 'lg:hidden' : ''}>New chat</span>
           </button>
-          {onOpenProject && <button type="button" onClick={() => { onOpenProject(); if (window.innerWidth < 1024) onClose() }} title={collapsed ? 'Project files' : undefined} className={`flex h-10 w-full items-center justify-center gap-2 rounded-lg px-3 text-sm text-ink-600 transition-colors hover:bg-surface-2 hover:text-ink-900 ${collapsed ? 'lg:px-0' : ''}`}><FolderTree size={15} /><span className={collapsed ? 'lg:hidden' : ''}>Project files</span></button>}
+          {onLibrary && (['projects', 'files'] as const).map((kind) => {
+            const label = kind === 'files' ? 'Library' : 'Projects'
+            return <button key={kind} type="button" onClick={() => onLibrary({ kind })} title={label} aria-label={label}
+              className={`flex h-9 w-full items-center gap-2.5 rounded-lg px-3 text-sm text-ink-700 hover:bg-surface-2 ${collapsed ? 'lg:justify-center lg:px-0' : ''}`}>
+              {kind === 'files' ? <FileText size={16} /> : <FolderTree size={16} />}
+              <span className={collapsed ? 'lg:hidden' : ''}>{label}</span>
+            </button>
+          })}
+          {onOpenProject && <button type="button" onClick={() => { onOpenProject(); if (window.innerWidth < 1024) onClose() }} title={collapsed ? 'Project files' : undefined} className={`flex h-9 w-full items-center gap-2.5 rounded-lg px-3 text-sm text-ink-600 transition-colors hover:bg-surface-2 hover:text-ink-900 ${collapsed ? 'lg:justify-center lg:px-0' : ''}`}><FolderTree size={15} /><span className={collapsed ? 'lg:hidden' : ''}>Project files</span></button>}
         </nav>
 
-        <div className={`px-3 py-2 ${collapsed ? 'lg:hidden' : ''}`}>
+        <div className={`px-3 pb-2 ${collapsed ? 'lg:hidden' : ''}`}>
           <div className="flex items-center gap-2 rounded-lg bg-surface-2 px-2.5 py-2 focus-within:ring-2 focus-within:ring-brand-500">
             <Search size={15} className="text-ink-400" />
             <input
@@ -299,18 +311,12 @@ export function Sidebar({
         </div>
 
         <div className={`flex items-center justify-between px-3 pb-1 pt-2 ${collapsed ? 'lg:hidden' : ''}`}>
-          <button type="button" aria-expanded={sectionsOpen} onClick={() => { const next = !sectionsOpen; setSectionsOpen(next); try { window.localStorage.setItem('singai:sidebar-sections-open', String(next)) } catch { /* storage unavailable */ } }} className="flex min-w-0 flex-1 items-center gap-1.5 rounded px-1 py-1 text-left text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-400 hover:text-ink-700">
+          <button type="button" aria-expanded={sectionsOpen} onClick={() => { const next = !sectionsOpen; setSectionsOpen(next); try { window.localStorage.setItem('singai:sidebar-sections-open', String(next)) } catch { /* storage unavailable */ } }} className="flex min-w-0 flex-1 items-center gap-1.5 rounded px-1 py-1 text-left text-xs font-medium text-ink-500 hover:text-ink-700">
             {sectionsOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
             <span>{query.trim() ? 'Search results' : archiveView ? 'Archived chats' : 'Recent chats'}</span>
-            <span className="ml-auto font-normal tracking-normal">{filtered.length}</span>
           </button>
           {onArchive && <button type="button" aria-label={archiveView ? 'Show recent chats' : 'View archived chats'} title={archiveView ? 'Show recent chats' : 'View archived chats'} onClick={() => { setQuery(''); setArchiveView(!archiveView) }} className="rounded-md p-1.5 text-ink-400 hover:bg-surface-2 hover:text-ink-700"><Archive size={14} /></button>}
         </div>
-        {onRestore && (
-          <div className={`px-4 py-1 ${collapsed ? 'lg:hidden' : ''}`}>
-            <button type="button" onClick={() => setTrashView((value) => !value)} aria-pressed={trashView} className="rounded-lg px-2 py-1.5 text-xs text-ink-700 hover:bg-surface-2">{trashView ? 'Back to conversations' : `Trash (${deletedConversations.length})`}</button>
-          </div>
-        )}
         {trashView && (
           <div className="min-h-0 flex-1 overflow-y-auto px-4 py-2" aria-label="Deleted conversations">
             {deletedConversations.length === 0 && <p className="py-3 text-sm text-ink-500">Trash is empty.</p>}
@@ -339,9 +345,9 @@ export function Sidebar({
               <div
                 className={`conversation-row group flex flex-wrap items-center gap-2 rounded-lg px-2.5 py-1 text-[13px] lg:flex-nowrap ${
               c.pinned ? 'text-ink-700' : ''
-                } ${c.id === activeId ? 'bg-brand-500/10 text-ink-900' : 'text-ink-700 hover:bg-surface-2/60'}`}
+                } ${c.id === activeId ? 'bg-surface-3/70 text-ink-900' : 'text-ink-700 hover:bg-surface-2/60'}`}
               >
-                {String(generatingId) === String(c.id) ? <span aria-label="Generating" title="Generating" className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-brand-500 border-t-transparent" /> : unreadIds.some((id) => String(id) === String(c.id)) && activeId !== c.id ? <span aria-label="Unread reply" title="Unread reply" className="h-2 w-2 shrink-0 rounded-full bg-brand-500" /> : <MessageSquarePlus size={15} className="shrink-0 text-ink-400" />}
+                {String(generatingId) === String(c.id) ? <span aria-label="Generating" title="Generating" className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-brand-500 border-t-transparent" /> : unreadIds.some((id) => String(id) === String(c.id)) && activeId !== c.id ? <span aria-label="Unread reply" title="Unread reply" className="h-2 w-2 shrink-0 rounded-full bg-brand-500" /> : null}
                 <div className="min-w-0 flex-1">
                   {renamingId === c.id ? (
                     <input
@@ -361,7 +367,7 @@ export function Sidebar({
                   ) : (
                     <button
                       className="block w-full truncate rounded py-1 text-left after:absolute after:inset-0"
-                      title={c.title}
+                      title={c.projectGroup ? `${c.title} · ${c.projectGroup}` : c.title}
                       aria-current={activeId === c.id ? 'page' : undefined}
                       onClick={() => {
                         onSelect(c.id)
@@ -371,8 +377,9 @@ export function Sidebar({
                   )}
                 </div>
                 <div className="relative shrink-0">
-                  <button type="button" aria-label={`Actions for ${c.title}`} aria-haspopup="menu" aria-expanded={actionsId === c.id} onClick={(event) => { event.stopPropagation(); setActionsId(actionsId === c.id ? null : c.id) }} className="relative z-[1] inline-flex h-8 w-8 items-center justify-center rounded-md text-ink-400 hover:bg-surface-3 hover:text-ink-800 focus-visible:bg-surface-3"><MoreHorizontal size={16} /></button>
+                  <button type="button" aria-label={`Actions for ${c.title}`} aria-haspopup="menu" aria-expanded={actionsId === c.id} onClick={(event) => { event.stopPropagation(); setActionsId(actionsId === c.id ? null : c.id) }} className="chat-row-actions relative z-[1] inline-flex h-8 w-8 items-center justify-center rounded-md text-ink-400 hover:bg-surface-3 hover:text-ink-800 focus-visible:bg-surface-3"><MoreHorizontal size={16} /></button>
                   {actionsId === c.id && <><button type="button" aria-label="Close conversation actions" className="fixed inset-0 z-10 cursor-default" onClick={() => setActionsId(null)} /><div role="menu" aria-label={`Actions for ${c.title}`} className="absolute right-0 top-full z-20 mt-1 w-44 overflow-hidden rounded-xl border border-surface-3 bg-surface-0 p-1 shadow-xl">
+                    {onLibrary && <button role="menuitem" type="button" onClick={() => { setActionsId(null); onLibrary({ kind: 'projects', moveId: String(c.id) }) }} className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-ink-700 hover:bg-surface-2"><FolderTree size={14} />Move to project</button>}
                     {onPin && <button role="menuitem" type="button" onClick={() => { setActionsId(null); void mutate(() => onPin(c.id, !c.pinned)) }} className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-ink-700 hover:bg-surface-2">{c.pinned ? <PinOff size={14} /> : <Pin size={14} />}{c.pinned ? 'Unpin chat' : 'Pin chat'}</button>}
                     {onArchive && <button role="menuitem" type="button" onClick={() => { setActionsId(null); void mutate(() => onArchive(c.id, !c.archived)) }} className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-ink-700 hover:bg-surface-2">{c.archived ? <ArchiveRestore size={14} /> : <Archive size={14} />}{c.archived ? 'Unarchive chat' : 'Archive chat'}</button>}
                     <button role="menuitem" type="button" onClick={() => { setActionsId(null); startRename(c.id, c.title) }} className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-ink-700 hover:bg-surface-2"><Pencil size={14} />Rename</button>
@@ -386,6 +393,11 @@ export function Sidebar({
           {!term && !archiveView && filtered.length > 8 && <button type="button" onClick={() => setShowAllChats((value) => !value)} className="my-1 w-full rounded-lg px-3 py-2 text-left text-xs font-medium text-ink-500 hover:bg-surface-2 hover:text-ink-800">{showAllChats ? 'Show fewer chats' : `Show all ${filtered.length} chats`}</button>}
         </nav>
 
+        {onRestore && (trashView || deletedConversations.length > 0) && (
+          <div className={`px-4 py-1 ${collapsed ? 'lg:hidden' : ''}`}>
+            <button type="button" onClick={() => setTrashView((value) => !value)} aria-pressed={trashView} className="rounded-lg px-2 py-1.5 text-xs text-ink-700 hover:bg-surface-2">{trashView ? 'Back to conversations' : `Trash (${deletedConversations.length})`}</button>
+          </div>
+        )}
         <div className="border-t border-surface-2 p-2">
           <div className="relative">
             <button
@@ -396,7 +408,7 @@ export function Sidebar({
               title={accountLabel}
               className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm text-ink-700 hover:bg-surface-2 ${collapsed ? 'lg:justify-center lg:px-0' : ''}`}
             >
-              <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-brand-500 text-[11px] font-semibold uppercase text-white">
+              <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-surface-3 text-[11px] font-semibold uppercase text-ink-800">
                 {accountLabel.charAt(0)}
               </div>
               <span className={`flex-1 truncate text-left ${collapsed ? 'lg:hidden' : ''}`}>

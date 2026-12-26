@@ -1,4 +1,4 @@
-// HtmlPreviewModal: a full-screen preview for an HTML document the agent created.
+// HtmlPreviewModal: a docked or full-screen preview for an HTML document the agent created.
 //
 // Isolation model (unchanged, and deliberately strict): the iframe is an OPAQUE
 // ORIGIN — `sandbox` grants `allow-scripts` but NEVER `allow-same-origin`. Agent
@@ -12,7 +12,9 @@
 // in-memory storage shims and a cookie shim, so ordinary pages run normally
 // while remaining unable to reach anything real.
 import { useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { X, Trash2, ExternalLink, Play } from 'lucide-react'
+import { X, Trash2, ExternalLink, Play, Download, Pencil, Maximize2, Minimize2, RotateCcw } from 'lucide-react'
+import { artifactTitle, previewSectionLinks } from '../lib/artifactPreview'
+import { methodForKind } from '../lib/fileKinds'
 import type { DocumentKind } from '../lib/storage/documents'
 import { Markdown } from './Markdown'
 
@@ -132,6 +134,9 @@ export function HtmlPreviewModal({
   content,
   onClose,
   onDelete,
+  docked = false,
+  onExport,
+  onEdit,
   assets = [],
 }: {
   name: string
@@ -139,23 +144,41 @@ export function HtmlPreviewModal({
   content: string
   onClose: () => void
   onDelete?: () => void
+  docked?: boolean
+  onExport?: () => void
+  onEdit?: () => void
   assets?: { name: string; kind: string; content: string }[]
 }) {
   const [runState, setRunState] = useState<{ name: string; kind: string; content: string; count: number } | null>(null)
   const runCount = runState?.name === name && runState.kind === kind && runState.content === content ? runState.count : 0
   const javascript = isJavaScript(kind)
+  const [expanded, setExpanded] = useState(false)
+  const [navigated, setNavigated] = useState(false)
+  const split = docked && !expanded
+  const title = useMemo(() => artifactTitle({ name, content, kind }), [name, content, kind])
   const srcDoc = useMemo(() => {
-    if (kind.toLowerCase() === 'html') return withBootstrap(withLocalAssets(content, assets))
+    if (methodForKind(kind) === 'html') {
+      const html = withLocalAssets(previewSectionLinks(content, name), assets)
+      // Static pages need no executable bootstrap under the site's script policy.
+      return /<script\b|\son\w+\s*=/i.test(html) ? withBootstrap(html) : html
+    }
     if (javascript) return withBootstrap(withJavaScriptRunner(content))
     // Non-HTML: show as plain text (escaped) so nothing is executed.
     const text = kind.toLowerCase() === 'json' || kind.toLowerCase() === 'json5' ? formatJson(content) : content
     return '<!doctype html><meta charset="utf-8"><pre style="font:12px/1.5 ui-monospace,monospace;white-space:pre-wrap;word-break:break-word;padding:16px">'
       + escapeHtml(text)
       + '</pre>'
-  }, [kind, content, javascript, assets])
+  }, [kind, name, content, javascript, assets])
   const previewFrame = useRef<HTMLIFrameElement>(null)
-  useLayoutEffect(() => {
+  const loaded = useRef(false)
+  function restore() {
+    loaded.current = false
+    setNavigated(false)
     if (previewFrame.current) previewFrame.current.srcdoc = trustedPreviewHtml(srcDoc)
+  }
+  const trustedDocument = useMemo(() => trustedPreviewHtml(srcDoc), [srcDoc])
+  useLayoutEffect(() => {
+    loaded.current = false
   }, [kind, runCount, srcDoc])
 
   /** Open a local blob wrapper in a top-level tab without uploading anything.
@@ -189,24 +212,39 @@ export function HtmlPreviewModal({
 
   return (
     <div
-      className="safe-overlay fixed inset-0 z-[60] flex flex-col bg-black/60 p-0 sm:p-3"
+      className={split ? 'artifact-dock flex min-h-0 min-w-0 flex-col bg-surface-0' : 'safe-overlay fixed inset-0 z-[60] flex flex-col bg-black/60 p-0 sm:p-3'}
       role="dialog"
-      aria-modal="true"
+      aria-modal={!split}
       aria-label={`Preview ${name}`}
+      data-testid="artifact-preview"
+      data-docked={split}
+      onKeyDown={(event) => {
+        if (event.key !== 'Escape' || event.defaultPrevented) return
+        event.stopPropagation()
+        if (expanded) setExpanded(false)
+        else onClose()
+      }}
     >
-      <div className="mx-auto flex h-full min-h-0 w-full flex-1 flex-col overflow-hidden rounded-none border border-surface-3 bg-surface-1 shadow-2xl sm:rounded-xl">
-        <div className="flex shrink-0 items-center gap-2 border-b border-surface-2 px-4 py-2">
-          <span className="min-w-0 flex-1 truncate text-sm font-medium text-ink-900">{name}</span>
-          <span className="hidden rounded-full bg-surface-2 px-2 py-px text-[10px] uppercase tracking-wide text-ink-400 sm:inline">{kind}</span>
+      <div className={`mx-auto flex h-full min-h-0 w-full flex-1 flex-col overflow-hidden bg-surface-0 ${split ? '' : 'border border-surface-3 shadow-2xl sm:rounded-xl'}`}>
+        <div className="artifact-toolbar flex shrink-0 items-center gap-1 border-b border-surface-2 px-2 py-2 sm:px-3">
+          <div className="min-w-0 flex-1 px-1" title={name}>
+            <div className="truncate text-sm font-medium text-ink-900">{title}</div>
+            {docked && <div className="truncate text-[11px] text-ink-500">Preview · Saved on this device</div>}
+          </div>
+          {onExport && <button type="button" onClick={onExport} className="inline-flex items-center gap-1.5 rounded-lg border border-surface-3 px-2.5 py-1.5 text-xs font-medium text-ink-800 hover:bg-surface-2" title={`Export ${name}`} data-testid="preview-export"><Download size={14} /> Export</button>}
+          {onEdit && <button type="button" onClick={() => { setExpanded(false); onEdit() }} className="rounded-lg p-2 text-ink-500 hover:bg-surface-2" title="Edit source" aria-label="Edit source"><Pencil size={15} /></button>}
           {javascript && <button type="button" onClick={() => setRunState((current) => ({ name, kind, content, count: current?.name === name && current.kind === kind && current.content === content ? current.count + 1 : 1 }))} className="inline-flex items-center gap-1 rounded-lg bg-brand-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-brand-700" data-testid="artifact-run"><Play size={12} /> Run</button>}
           <button
             onClick={openInTab}
-            className="inline-flex items-center gap-1 rounded-lg border border-surface-3 px-2 py-1 text-[11px] font-medium text-ink-600 hover:bg-surface-2"
+            className="rounded-lg p-2 text-ink-500 hover:bg-surface-2" aria-label="Open in a new tab"
             title="Open in a new tab"
             data-testid="preview-open-tab"
           >
-            <ExternalLink size={13} /> <span className="hidden sm:inline">Open</span>
+            <ExternalLink size={16} />
           </button>
+          {docked && <button type="button" onClick={() => setExpanded((value) => !value)} className="rounded-lg p-2 text-ink-500 hover:bg-surface-2" title={expanded ? 'Return to chat' : 'Expand preview'} aria-label={expanded ? 'Return to chat' : 'Expand preview'}>
+            {expanded ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
+          </button>}
           {onDelete && (
             <button onClick={onDelete} className="rounded-lg p-1.5 text-ink-400 hover:bg-red-500/15 hover:text-red-600" title="Delete document" data-testid="preview-delete">
               <Trash2 size={16} />
@@ -216,6 +254,10 @@ export function HtmlPreviewModal({
             <X size={18} />
           </button>
         </div>
+        {navigated && <div role="status" className="flex items-center justify-between gap-2 bg-surface-1 px-3 py-2 text-xs text-ink-600">
+          <span>The preview opened a link.</span>
+          <button type="button" className="flex items-center gap-1 rounded-md px-2 py-1 font-medium text-ink-900 hover:bg-surface-2" onClick={restore}><RotateCcw size={14} /> Restore preview</button>
+        </div>}
         <div className={`min-h-0 flex-1 overflow-auto ${isMarkdown(kind) ? 'bg-surface-0 p-5 sm:p-8' : 'bg-white'}`}>
           {isMarkdown(kind) ? <div className="md mx-auto max-w-3xl text-ink-800"><Markdown content={content} /></div> : javascript && runCount === 0 ? <div className="flex h-full items-center justify-center text-sm text-ink-500">Run this JavaScript file in an isolated preview sandbox.</div> : <iframe
             title={name}
@@ -226,6 +268,14 @@ export function HtmlPreviewModal({
             sandbox="allow-scripts allow-forms allow-modals allow-popups allow-downloads allow-pointer-lock"
             referrerPolicy="no-referrer"
             ref={previewFrame}
+            srcDoc={trustedDocument}
+            onLoad={() => {
+              // Hash jumps stay in the same document. A second load means the
+              // opaque frame navigated, possibly to a site which rejects embeds.
+              setNavigated(loaded.current)
+              loaded.current = true
+            }}
+            onError={() => setNavigated(true)}
             className="block h-full w-full border-0"
             data-testid="preview-frame"
             key={javascript ? runCount : kind}

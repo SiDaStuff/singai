@@ -35,6 +35,8 @@ import { kindLabel, methodForKind } from '../lib/fileKinds'
 export type WorkspaceTab = 'tasks' | 'artifacts'
 
 interface WorkspacePanelProps {
+  /** Start collapsed when there is already an inline website card. */
+  compact?: boolean
   /** The live task plan for this conversation, if one exists. */
   plan?: TaskPlanRecord
   onCancelPlan?: (planId: string) => void
@@ -84,17 +86,18 @@ export function WorkspacePanel({
   onSaveEditing,
   onCancelEditing,
   defaultTab,
+  compact = false,
 }: WorkspacePanelProps) {
   const hasTasks = Boolean(plan)
   const hasArtifacts = artifacts.length > 0
   // Render nothing when there's nothing to show — keep an ordinary chat clean.
   const visible = hasTasks || hasArtifacts
   const ui = useChatUi()
-  const preference = `${ui.focusMode}:${ui.compactWorkspace}`
+  const preference = `${ui.focusMode}:${ui.compactWorkspace}:${compact}`
   const allTasksComplete = Boolean(plan && plan.tasks.length > 0 && plan.tasks.every((task) => task.status === 'completed'))
-  const defaultExpanded = !ui.focusMode && !ui.compactWorkspace && !allTasksComplete && (typeof window === 'undefined' || window.innerWidth >= 640)
+  const defaultExpanded = !compact && !ui.focusMode && !ui.compactWorkspace && !allTasksComplete && (typeof window === 'undefined' || window.innerWidth >= 640)
   const [expansion, setExpansion] = useState({ preference, open: defaultExpanded })
-  const expanded = expansion.preference === preference ? expansion.open : defaultExpanded
+  const expanded = !!editing || (expansion.preference === preference ? expansion.open : defaultExpanded)
   const [tab, setTab] = useState<WorkspaceTab>(
     defaultTab ?? (hasTasks ? 'tasks' : 'artifacts'),
   )
@@ -124,7 +127,7 @@ export function WorkspacePanel({
 
   // If only one kind exists, we don't show tabs — just that view.
   const showTabs = hasTasks && hasArtifacts
-  const activeTab: WorkspaceTab = showTabs ? tab : (hasTasks ? 'tasks' : 'artifacts')
+  const activeTab: WorkspaceTab = editing ? 'artifacts' : showTabs ? tab : (hasTasks ? 'tasks' : 'artifacts')
   const showTasks = activeTab === 'tasks'
   const showArtifacts = activeTab === 'artifacts'
 
@@ -260,6 +263,7 @@ export function WorkspacePanel({
                         onChange={(e) => onEditingContent(editing.name, e.target.value)}
                         spellCheck={false}
                         className="h-40 w-full resize-y rounded-md border border-surface-3 bg-surface-2 p-2 font-mono text-[12px] text-ink-800 focus:border-brand-500 focus:outline-none"
+                        aria-label="Source code"
                         data-testid="doc-editor-textarea"
                       />
                     </div>
@@ -307,12 +311,12 @@ function ArtifactRow({
           <button
             type="button"
             onClick={() => onPreview(doc)}
-            className="rounded-md p-1.5 text-ink-400 transition-colors hover:bg-surface-3 hover:text-brand-600 dark:hover:text-brand-400"
+            className="inline-flex items-center gap-1 rounded-md p-1.5 text-ink-600 transition-colors hover:bg-surface-3 hover:text-brand-600 dark:hover:text-brand-400"
             title={`Preview ${doc.name}`}
             aria-label={`Preview ${doc.name}`}
             data-testid={`preview-${doc.name}`}
           >
-            <Eye size={14} />
+            <Eye size={14} /><span className="hidden text-xs sm:inline">Preview</span>
           </button>
         )}
         {previewable && (
@@ -329,12 +333,12 @@ function ArtifactRow({
         <button
           type="button"
           onClick={() => onDownload(doc)}
-          className="rounded-md p-1.5 text-ink-400 transition-colors hover:bg-surface-3 hover:text-ink-700"
-          title={`Download ${doc.name}`}
+          className="inline-flex items-center gap-1 rounded-md p-1.5 text-ink-600 transition-colors hover:bg-surface-3 hover:text-ink-700"
+          title={`Export ${doc.name}`}
           aria-label={`Download ${doc.name}`}
           data-testid={`download-${doc.name}`}
         >
-          <Download size={14} />
+          <Download size={14} /><span className="hidden text-xs sm:inline">Export</span>
         </button>
         <button
           type="button"

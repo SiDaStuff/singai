@@ -295,7 +295,12 @@ async fn unauthenticated_session_is_no_content() {
         .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert!(body.is_null());
-    let response = srv.client.get(format!("{}/api/auth/session", srv.base)).send().await.unwrap();
+    let response = srv
+        .client
+        .get(format!("{}/api/auth/session", srv.base))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(response.headers()["cache-control"], "no-store");
 }
 
@@ -4885,20 +4890,20 @@ async fn admin_configures_allowance_and_initializes_existing_accounts() {
     let srv = TestServer::new().await;
     let (token, _admin) = make_admin(&srv, "creditadmin").await;
 
-    // Configure a default monthly allowance of 5 credits.
+    // Configure a default weekly allowance of 5 credits.
     let (status, body) = srv
         .json(
             reqwest::Method::PATCH,
             "/api/admin/credit/config",
             Some(&token),
             Some(serde_json::json!({
-                "default_monthly_allowance": 5_000_000,
+                "default_weekly_allowance": 5_000_000,
                 "warning_threshold_pct": 75
             })),
         )
         .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["default_monthly_allowance"], 5_000_000);
+    assert_eq!(body["default_weekly_allowance"], 5_000_000);
     assert_eq!(body["warning_threshold_pct"], 75);
 
     // Preview: every account not yet initialized this period.
@@ -4948,6 +4953,100 @@ async fn admin_configures_allowance_and_initializes_existing_accounts() {
         )
         .await;
     assert_eq!(preview2["accounts"].as_i64().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn credit_windows_are_independently_configurable_and_user_scoped() {
+    use reqwest::Method;
+    use serde_json::json;
+    let srv = TestServer::new().await;
+    let (token, admin) = make_admin(&srv, "planadmin").await;
+    let config = "/api/admin/credit/config";
+    let path = format!("/api/admin/users/{admin}/allowance");
+    let balance = format!("/api/admin/users/{admin}/balance");
+    let (_, defaults) = srv.json(Method::GET, config, Some(&token), None).await;
+    assert_eq!(defaults["default_weekly_images"], 10);
+    assert_eq!(defaults["default_five_hour_allowance"], 0);
+    let (status, _) = srv
+        .json(
+            Method::PATCH,
+            config,
+            Some(&token),
+            Some(json!({"default_weekly_allowance":60_000_000,"default_weekly_images":-1})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (_, unchanged) = srv.json(Method::GET, config, Some(&token), None).await;
+    assert_eq!(
+        defaults, unchanged,
+        "Invalid settings must not partially apply"
+    );
+    let (status,_) = srv.json(Method::PATCH,config,Some(&token),Some(json!({"default_weekly_allowance":50_000_000,"default_five_hour_allowance":12_000_000,"default_weekly_images":16}))).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = srv
+        .json(
+            Method::PUT,
+            &path,
+            Some(&token),
+            Some(json!({"weekly_amount":null,"five_hour_amount":0,"weekly_images":3})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, b) = srv.json(Method::GET, &balance, Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(b["weekly_override"], json!(null));
+    assert_eq!(b["weekly_allowance"], 50_000_000);
+    assert_eq!(b["weekly_remaining"], 50_000_000);
+    assert_eq!(b["five_hour_override"], 0);
+    assert_eq!(b["five_hour"]["limit"], 10_000_000);
+    assert_eq!(b["weekly_images_override"], 3);
+    assert_eq!(b["images"]["remaining"], 3);
+    let (status, _) = srv
+        .json(
+            Method::PUT,
+            &path,
+            Some(&token),
+            Some(json!({"weekly_amount":2,"five_hour_amount":-1})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (_, usage) = srv
+        .json(Method::GET, "/api/usage", Some(&token), None)
+        .await;
+    assert_eq!(usage["summary"]["credits_remaining"], 10_000_000);
+    assert_eq!(usage["summary"]["images"]["remaining"], 3);
+    let other = srv.register_and_login("planuser").await;
+    let (_, usage) = srv
+        .json(Method::GET, "/api/usage", Some(&other), None)
+        .await;
+    assert_eq!(usage["summary"]["images"]["remaining"], 16);
+    assert_eq!(usage["summary"]["five_hour"]["limit"], 12_000_000);
+    let (status, _) = srv
+        .json(
+            Method::PUT,
+            &path,
+            Some(&other),
+            Some(json!({"weekly_images":9})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = srv
+        .json(
+            Method::PUT,
+            &path,
+            Some(&token),
+            Some(json!({"weekly_amount":20_000_000,"five_hour_amount":null,"weekly_images":0})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, b) = srv.json(Method::GET, &balance, Some(&token), None).await;
+    assert_eq!(b["weekly_override"], 20_000_000);
+    assert_eq!(
+        b["weekly_remaining"], 50_000_000,
+        "Changing a plan cannot create or remove an issued grant"
+    );
+    assert_eq!(b["five_hour"]["remaining"], 12_000_000);
+    assert_eq!(b["images"]["limit"], 0);
 }
 
 #[tokio::test]
@@ -5079,7 +5178,7 @@ async fn new_accounts_receive_the_default_allowance() {
             reqwest::Method::PATCH,
             "/api/admin/credit/config",
             Some(&token),
-            Some(serde_json::json!({ "default_monthly_allowance": 7_000_000 })),
+            Some(serde_json::json!({ "default_weekly_allowance": 7_000_000 })),
         )
         .await;
     assert_eq!(status, StatusCode::OK);
@@ -5198,7 +5297,9 @@ async fn benchmark_stream_emits_start_probe_and_complete_for_admin() {
     let (token, _admin) = make_admin(&srv, "benchstream").await;
 
     let eligible = route_model(&srv, "approved-pick", 50.0, 2.0, 16384).await;
-    sing_ai_backend::models::set_auto_model_ids(&srv.state.db, &[eligible]).await.unwrap();
+    sing_ai_backend::models::set_auto_model_ids(&srv.state.db, &[eligible])
+        .await
+        .unwrap();
     // GET /api/admin/auto/probe returns the live SSE sweep.
     let resp = srv
         .client
@@ -5789,7 +5890,7 @@ async fn guest_starter_credits_are_real_once_only_and_survive_signup() {
         assert_eq!(limits["guest_starter_credits"], 5 * unit);
     }
     assert_eq!(
-        usage::wallet::grant_monthly_allowance(&srv.state.db, guest.id, auth::now_unix())
+        usage::wallet::grant_weekly_allowance(&srv.state.db, guest.id, auth::now_unix())
             .await
             .unwrap(),
         0
@@ -5865,7 +5966,7 @@ async fn exhausted_guest_credits_do_not_refill_and_return_a_clear_reason() {
     assert!(stream.contains("5 one-time credits"), "{stream}");
     assert!(
         !stream.contains("resets"),
-        "guest trials must not promise a monthly reset"
+        "guest trials must not promise recurring credits"
     );
     assert_eq!(
         usage::wallet::available(&srv.state.db, guest.id)
@@ -5985,7 +6086,7 @@ async fn google_callback_failure_redirects_to_an_actionable_public_page() {
 }
 
 #[tokio::test]
-async fn guests_cannot_receive_a_recurring_monthly_allowance() {
+async fn guests_cannot_receive_a_recurring_weekly_allowance() {
     let srv = TestServer::new().await;
     let svc = auth::service::AuthService::new(
         srv.state.db.clone(),
@@ -5993,11 +6094,11 @@ async fn guests_cannot_receive_a_recurring_monthly_allowance() {
         srv.state.email.clone(),
     );
     let (guest, _) = svc.create_guest("balanced").await.unwrap();
-    usage::wallet::set_monthly_allowance(&srv.state.db, guest.id, 100_000_000, true)
+    usage::wallet::set_weekly_allowance(&srv.state.db, guest.id, 100_000_000, true)
         .await
         .unwrap();
     assert_eq!(
-        usage::wallet::grant_monthly_allowance(&srv.state.db, guest.id, auth::now_unix())
+        usage::wallet::grant_weekly_allowance(&srv.state.db, guest.id, auth::now_unix())
             .await
             .unwrap(),
         0
@@ -6215,4 +6316,53 @@ async fn guest_admin_tab_reports_usage_and_is_admin_only() {
         )
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn organizer_binds_the_account_uses_auto_fast_and_respects_opt_out() {
+    let srv = TestServer::new().await;
+    let (token, uid) = make_admin(&srv, "organize").await;
+    let fast = route_model(&srv, "quick", 2.0, 100.0, 65_536).await;
+    let strong = route_model(&srv, "quality", 97.0, 5.0, 8192).await;
+    sing_ai_backend::models::set_auto_model_ids(&srv.state.db, &[strong, fast])
+        .await
+        .unwrap();
+    let mut job = serde_json::json!({
+        "conversation_id": "thread", "account_id": uid + 1, "model": "auto",
+        "auto_variant": "strong", "thinking_level": "high", "tools_enabled": true,
+        "content": "A short user exchange", "organize": {"title": true, "memories": true},
+        "memories": [{"key":"measurement", "value":"Prefers metric"}]
+    });
+    let path = "/api/chat/infer";
+    let (status, _) = srv
+        .json(reqwest::Method::POST, path, Some(&token), Some(job.clone()))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    job["account_id"] = serde_json::json!(uid);
+    let frames = infer_frames(&srv, &token, job.clone()).await;
+    assert!(frames.iter().any(|(e, _)| e == "done"));
+    assert!(!frames.iter().any(|(e, _)| e == "client_tool_request"));
+    let served: i64 = sqlx::query_scalar("SELECT model_id FROM usage_events WHERE user_id=? AND request_status='initiated' ORDER BY id DESC LIMIT 1")
+        .bind(uid).fetch_one(&srv.state.db).await.unwrap();
+    assert_eq!(served, fast);
+    let (status, _) = srv
+        .json(
+            reqwest::Method::PATCH,
+            "/api/auth/profile",
+            Some(&token),
+            Some(serde_json::json!({"personalization_enabled": false})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    job["organize"]["title"] = false.into();
+    let (status, _) = srv
+        .json(reqwest::Method::POST, path, Some(&token), Some(job))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM personal_memory WHERE user_id=?")
+        .bind(uid)
+        .fetch_one(&srv.state.db)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
 }

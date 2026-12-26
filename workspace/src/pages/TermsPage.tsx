@@ -27,8 +27,8 @@ export function TermsPage() {
           Sing AI provides access to artificial intelligence models and related tools for
           generating text, images, code, analyses, and other content. The Service may route a
           request to different models or providers, offer optional tools such as web search,
-          file analysis, task planning, and document creation, and allow you to choose an agent
-          personality and personalization preferences.
+          file analysis, task planning, and document creation, and allow you to manage your
+          personalization preferences.
         </p>
         <p>
           The Service is designed to store your conversations, messages, attachments, documents,

@@ -2,11 +2,9 @@ import { describe, expect, it } from 'vitest'
 import { attachmentPrompts, suggestedPrompts } from '../suggestions'
 
 describe('contextual suggestions', () => {
-  it('uses the chosen use case and project context', () => {
-    expect(suggestedPrompts('Study')).toContain('Quiz me on a topic I am studying')
-    expect(suggestedPrompts('Writing')).toContain('Improve the clarity of my draft')
-    expect(suggestedPrompts('Work', 'My project')[0]).toContain('My project')
-    expect(suggestedPrompts('unknown')).toEqual(suggestedPrompts('Work'))
+  it('offers general prompts or project-specific examples', () => {
+    expect(suggestedPrompts()).toContain('Help me write something')
+    expect(suggestedPrompts('My project')[0]).toContain('My project')
   })
   it('offers actions appropriate to the attachment', () => {
     expect(attachmentPrompts({ name: 'photo.png', mime: 'image/png' })[0]).toBe('Describe this image')

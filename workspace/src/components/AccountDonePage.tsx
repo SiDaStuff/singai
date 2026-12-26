@@ -21,9 +21,9 @@ export function AccountDonePage() {
         </div>
         <h1 className="mt-5 text-2xl font-semibold text-ink-900">You’re all set, {displayName} — {assistantName} is ready.</h1>
         <ul className="mt-6 space-y-3 rounded-2xl border border-surface-3 bg-surface-0 p-5 text-sm">
-          <li className="flex gap-2 text-ink-700"><ShieldCheck size={17} className="mt-0.5 shrink-0 text-brand-600" /> Your chats live on this device ✓</li>
-          <li className="flex gap-2 text-ink-700"><ShieldCheck size={17} className="mt-0.5 shrink-0 text-brand-600" /> Only the current turn is sent ✓</li>
-          <li className="flex gap-2 text-ink-700"><ShieldCheck size={17} className="mt-0.5 shrink-0 text-brand-600" /> You control your data ✓</li>
+          <li className="flex gap-2 text-ink-700"><ShieldCheck size={17} className="mt-0.5 shrink-0 text-brand-600" /> Your chats live on this device</li>
+          <li className="flex gap-2 text-ink-700"><ShieldCheck size={17} className="mt-0.5 shrink-0 text-brand-600" /> You can review saved memories in Settings</li>
+          <li className="flex gap-2 text-ink-700"><ShieldCheck size={17} className="mt-0.5 shrink-0 text-brand-600" /> You control your data</li>
         </ul>
         <button
           type="button"

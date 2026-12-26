@@ -11,10 +11,7 @@
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
-use super::image_common::{
-    extract_images_with_base, image_provider_http_error, inline_image_urls, media_client,
-    resolve_model_for,
-};
+use super::image_common::{request_images, resolve_model_for, ImageOperation};
 use super::params;
 use crate::config::Config;
 use crate::tools::errors::ToolError;
@@ -78,8 +75,6 @@ async fn run_generate(
     )
     .await?;
 
-    let client = media_client()?;
-
     let mut body = serde_json::json!({
         "model": model.model_id,
         "prompt": prompt,
@@ -93,56 +88,16 @@ async fn run_generate(
         body["size"] = json!(s);
     }
 
-    let resp = client
-        .post(model.operation_url("text_to_image"))
-        .bearer_auth(&model.api_key)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|_| ToolError::unavailable("Image provider is unavailable."))?;
+    let images = request_images(
+        db,
+        user_id,
+        &model,
+        ImageOperation::Generate,
+        count,
+        |request| request.json(&body),
+    )
+    .await?;
 
-    let status = resp.status();
-    let raw = resp
-        .text()
-        .await
-        .map_err(|_| ToolError::failure("could not read the image provider response"))?;
-    let payload: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
-    if !status.is_success() {
-        return Err(image_provider_http_error(
-            "Image generation",
-            status,
-            &payload,
-            &raw,
-        ));
-    }
-    if payload.is_null() {
-        return Err(ToolError::failure(
-            "Image provider returned an invalid JSON response.",
-        ));
-    }
-    // Content-free diagnostics: what SHAPE did the provider return? (keys only)
-    tracing::debug!(
-        has_url = payload.pointer("/data/0/url").is_some(),
-        has_b64 = payload.pointer("/data/0/b64_json").is_some(),
-        output_format = payload
-            .get("output_format")
-            .and_then(|v| v.as_str())
-            .unwrap_or("-"),
-        "image provider response shape"
-    );
-
-    // Extract generated images (either b64 JSON or URL), then INLINE any URL
-    // refs: the provider's image URLs need its Bearer key, which the browser
-    // cannot send, so the backend downloads the bytes and ships base64.
-    let images = extract_images_with_base(&payload, Some(&model.base_url));
-    let images = inline_image_urls(&client, images, &model.api_key, &model.base_url).await?;
-
-    if images.is_empty() {
-        return Err(ToolError::failure("Image provider returned no images."));
-    }
-
-    // In-memory only: we never persist the image. Return the references so the
-    // model/UI can display or download them for this session.
     Ok(json!({
         "status": "ok",
         "model": model.display_name,
@@ -235,6 +190,13 @@ mod test_mocked_http {
         // The URL was downloaded server-side and inlined as base64 + mime.
         assert_eq!(out["images"][0]["b64_json"], png_b64);
         assert_eq!(out["images"][0]["mime"], "image/png");
+        let credits = crate::usage::images::balance(&db, uid, crate::auth::now_unix())
+            .await
+            .unwrap();
+        assert_eq!(
+            (credits.used, credits.reserved, credits.remaining),
+            (1, 0, 9)
+        );
     }
 
     #[tokio::test]

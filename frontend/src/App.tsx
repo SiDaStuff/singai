@@ -58,48 +58,33 @@ function Screens() {
   // Email verification is public too (the token itself is the credential).
   if (route === 'verify-email') return <VerifyEmailPage />
 
-  // Render the public first-run screen while checking for an existing session.
-  // Its start actions stay disabled until auth settles, so a returning user never
-  // accidentally starts a guest session while the cookie check is in flight.
+  const setup = route === 'starting' || route === 'onboarding'
   if (loading) {
-    if (!user && (route === 'chat' || route === 'starting')) {
-      return <OnboardingFlow authLoading />
-    }
+    if (setup) return <OnboardingFlow authLoading />
+    if (!user && route === 'chat') return <HomePage />
     return <LoadingScreen />
   }
+  if (setup) return <OnboardingFlow />
 
   // New visitors try the assistant before reaching account creation.
   if (!user) {
-    if (route === 'register') return <RegisterPage onDone={() => (window.location.hash = '#/verify')} />
+    if (route === 'register') return <RegisterPage onDone={() => (window.location.hash = '#/starting?next=verify')} />
     if (route === 'login') return <LoginPage onDone={() => (window.location.hash = '#/')} />
-    if (route === 'starting') return <OnboardingFlow />
     return <HomePage />
   }
 
   if (user.role === 'guest') {
-    if (route === 'starting') return <OnboardingFlow />
     if (route === 'login') return <LoginPage onDone={() => (window.location.hash = '#/')} />
-    if (route === 'register') return <RegisterPage onDone={() => (window.location.hash = '#/verify')} />
+    if (route === 'register') return <RegisterPage onDone={() => (window.location.hash = '#/starting?next=verify')} />
     if (route === 'save') return <SaveAssistantPage />
     return <ChatPageLocal key={user.id} />
   }
 
-  let signupAnimating = false
-  try {
-    signupAnimating =
-      hash.includes('signup-complete=1') ||
-      window.sessionStorage.getItem('singai:signup-complete') === '1'
-  } catch {
-    // The animation is optional; the route still works if session storage is disabled.
+  if (user.role === 'user' && user.onboarding_completed === false && route !== 'admin') {
+    return <OnboardingFlow />
   }
-  const isFinishingGuestSignup =
-    user.role === 'user' &&
-    user.username.startsWith('guest-') &&
-    !user.onboarding_completed
-  if (isFinishingGuestSignup || (route === 'register' && signupAnimating)) {
-    return <RegisterPage onDone={() => (window.location.hash = '#/verify')} />
-  }
-  if (route === 'register' || route === 'save') return <ChatPageLocal key={user.id} />
+  if (route === 'register') return <OnboardingFlow />
+  if (route === 'save') return <ChatPageLocal key={user.id} />
   if (route === 'done') return <AccountDonePage />
   if (route === 'verify' && !user.email_verified) return <VerifyPrompt />
 

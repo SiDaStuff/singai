@@ -4,8 +4,9 @@ export async function startGoogleAuth(
   intent: 'signup' | 'login',
   termsAccepted: boolean,
   personality: string,
+  personalizationEnabled?: boolean,
 ): Promise<User | null> {
-  const flow = await authApi.startGoogle(intent, termsAccepted, personality)
+  const flow = await authApi.startGoogle(intent, termsAccepted, personality, personalizationEnabled)
   const isDesktop = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 
   if (!isDesktop) {

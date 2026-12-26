@@ -5,7 +5,6 @@ import { useState } from 'react'
 import { Eye, EyeOff } from 'lucide-react'
 import { AuthShell, Field, inputClass, useSubmit } from '../components/AuthShell'
 import { useAuth } from '../lib/auth'
-import { readAssistantSetup } from '../lib/assistantSetup'
 import { startGoogleAuth } from '../lib/googleAuth'
 
 
@@ -17,33 +16,14 @@ export function RegisterPage({ onDone }: { onDone: () => void }) {
   const [accepted, setAccepted] = useState(false)
   const [googleBusy, setGoogleBusy] = useState(false)
   const [googleError, setGoogleError] = useState<string | null>(googleErrorFromHash)
-  const [accountCreated, setAccountCreated] = useState(user?.role === 'user')
-  const [completed, setCompleted] = useState(false)
   const valid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim()) && password.length >= 8 && password.length <= 128 && accepted
   const { busy, error, submit } = useSubmit(async () => {
     if (!accepted) throw new Error('Accept the Terms of Service and Privacy Policy before creating an account with Google or email.')
     if (googleBusy) return
-    if (!accountCreated) {
-      await register(email.trim(), password)
-      setAccountCreated(true)
-    }
-    const setup = readAssistantSetup()
-    try {
-      sessionStorage.setItem('singai:signup-complete', '1')
-    } catch {
-      // The success screen is still reachable without session storage.
-    }
-    window.location.hash = '#/register?signup-complete=1'
-    await completeOnboarding(setup.personality, true)
-    setCompleted(true)
-    window.setTimeout(() => {
-      try {
-        sessionStorage.removeItem('singai:signup-complete')
-      } catch {
-        // Continue even if this browser disables session storage.
-      }
-      onDone()
-    }, 420)
+    const account = await register(email.trim(), password)
+    // Current claim-guest responses already record explicit consent.
+    if (!account.onboarding_completed) await completeOnboarding('balanced', account.personalization_enabled ?? true)
+    onDone()
   })
   const signUpWithGoogle = async () => {
     if (busy || googleBusy) return
@@ -51,14 +31,13 @@ export function RegisterPage({ onDone }: { onDone: () => void }) {
     setGoogleBusy(true)
     setGoogleError(null)
     try {
-      const setup = readAssistantSetup()
-      const signedIn = await startGoogleAuth('signup', accepted, setup.personality)
+      const signedIn = await startGoogleAuth('signup', accepted, 'balanced', user?.personalization_enabled)
       if (!signedIn) return
       const refreshed = await refresh()
       if (!refreshed || refreshed.id !== signedIn.id) {
         throw new Error('Google sign-in succeeded, but Sing AI could not load your account.')
       }
-      window.location.hash = '#/done'
+      window.location.hash = '#/starting'
     } catch (err) {
       setGoogleError(err instanceof Error ? err.message : 'Google sign-in could not be completed.')
     } finally {
@@ -68,12 +47,12 @@ export function RegisterPage({ onDone }: { onDone: () => void }) {
 
   return (
     <AuthShell
-      title="Keep what you made"
-      subtitle="Your assistant is ready. Create an account to secure your identity; your setup and chats remain in this browser."
+      title="Create your account"
+      subtitle="Your chats and files stay on this device."
       footer={
         <>
           <button type="button" onClick={() => { window.location.hash = '#/chat' }} className="text-brand-600 hover:underline">
-            Maybe later — return to your assistant
+            {user ? 'Back to chat' : 'Back home'}
           </button>
           <span className="mx-2">·</span>
           <a href="#/login" className="text-brand-600 hover:underline">Already have an account? Sign in</a>
@@ -81,12 +60,6 @@ export function RegisterPage({ onDone }: { onDone: () => void }) {
       }
     >
       <form onSubmit={submit} className="space-y-4">
-        <div className="rounded-xl border border-surface-3 bg-surface-1 p-3">
-          <div className="h-2 overflow-hidden rounded-full bg-surface-3" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={completed ? 100 : 90} aria-label={completed ? 'Setup 100%' : 'Setup 90% — account is the last step'}>
-            <div className="h-full rounded-full bg-brand-600" style={{ width: completed ? '100%' : '90%', transition: 'width 400ms ease-out' }} />
-          </div>
-          <p className="mt-2 text-xs font-medium text-ink-500">{completed ? 'Setup 100% — you built this.' : 'Setup 90% — account is the last step.'}</p>
-        </div>
         {(error || googleError) && (
           <RecoveryNotice message={googleError || error || undefined}>
             <a href="#/support">Get help</a>

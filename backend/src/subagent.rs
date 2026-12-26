@@ -574,6 +574,7 @@ impl SubagentRunner {
                         emit_thinking(&t);
                         thinking_buf.push_str(&t);
                     }
+                    Ok(StreamEvent::DraftingArtifact { .. }) => {}
                     Ok(StreamEvent::ToolCall(c)) => {
                         emit_tool(SubagentToolCall {
                             id: c.id.clone(),

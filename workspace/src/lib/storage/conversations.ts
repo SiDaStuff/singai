@@ -100,6 +100,7 @@ export async function updateTitle(
 ): Promise<LocalConversation | undefined> {
   return updateConversation(accountId, id, (conversation) => {
     conversation.title = title
+    conversation.titleSource = 'manual'
     conversation.updatedAt = Date.now()
   })
 }

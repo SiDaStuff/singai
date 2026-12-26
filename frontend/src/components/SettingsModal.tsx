@@ -6,8 +6,8 @@ import { setDevMode, notifyDevMode, useDevMode } from '../lib/devMode'
 import { useChatUi, setChatUi, type ChatUiPreferences } from '../lib/chatUi'
 import { LocalStoragePane } from './LocalStoragePane'
 import { UsageSection } from './UsageSection'
-import { PERSONALITY_OPTIONS } from '../lib/personalities'
-import { readAssistantSetup, persistAssistantSetup, ACCENT_COLORS, USE_CASES, type AssistantSetup } from '../lib/assistantSetup'
+import { SavedMemories } from './SavedMemories'
+import { readAssistantSetup, persistAssistantSetup, ACCENT_COLORS, type AssistantSetup } from '../lib/assistantSetup'
 import { setSettings } from '../lib/storage/settings'
 
 /** Common languages for the "assistant always replies in this language" setting. */
@@ -138,7 +138,7 @@ export function SettingsModal({
     finally { setNameBusy(false) }
   }
 
-  async function savePreference(patch: { personality?: string; personalization_enabled?: boolean; preferred_language?: string }) {
+  async function savePreference(patch: { personalization_enabled?: boolean; preferred_language?: string }) {
     setPrefsBusy(true); setPrefsError(null)
     try { await updateProfile(patch) }
     catch (err) { setPrefsError(err instanceof Error ? err.message : 'Unable to save preference') }
@@ -158,9 +158,7 @@ export function SettingsModal({
     }
     const save = assistantSettingsQueue.current.then(() => setSettings(String(user?.id ?? 'guest'), {
       assistantName: next.name.trim() || 'Sing',
-      assistantPersonality: next.personality,
       accentColor: next.accentColor,
-      useCase: next.useCase,
     }))
     assistantSettingsQueue.current = save.then(() => undefined, () => undefined)
     void save.then(() => setAssistantSetupSaved(true)).catch((err) => {
@@ -363,35 +361,17 @@ export function SettingsModal({
 
             {section === 'assistant' && (
               <section className="space-y-6">
-                <SectionHeading title="Assistant" hint="Name, purpose, color, and response style." />
-
-                <div className="space-y-5 rounded-2xl border border-surface-3 bg-surface-0 p-4">
-                  <fieldset>
-                    <legend className="mb-2 text-sm font-medium text-ink-700">What will you use it for?</legend>
-                    <div className="flex flex-wrap gap-2">
-                      {USE_CASES.map((useCase) => <button key={useCase} type="button" aria-pressed={assistantSetup.useCase === useCase} onClick={() => updateAssistantSetup({ useCase })}
-                        className={'rounded-full border px-3.5 py-2 text-sm ' + (assistantSetup.useCase === useCase ? 'border-brand-500 bg-brand-500/10 text-brand-700' : 'border-surface-3 text-ink-600 hover:border-brand-400')}>
-                        {useCase}
-                      </button>)}
+                <SectionHeading title="Assistant" hint="Replies adapt to your question and how you’re feeling." />
+                <div className="space-y-4 rounded-2xl border border-surface-3 bg-surface-0 p-4">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <h4 className="text-sm font-medium text-ink-800">Chat setup</h4>
+                      <p className="mt-1 text-xs text-ink-500">Change your assistant’s name, appearance and personalization.</p>
                     </div>
-                  </fieldset>
+                    <a href="#/starting?from=settings" onClick={onClose} className="shrink-0 rounded-lg border border-surface-3 px-3 py-2 text-sm hover:bg-surface-2">Open setup</a>
+                  </div>
                   {assistantSetupSaved && <p role="status" className="text-xs text-emerald-600">Assistant settings saved.</p>}
                   {assistantSetupError && <p role="alert" className="text-xs text-red-600">{assistantSetupError}</p>}
-                </div>
-
-                <div>
-                  <h4 className="mb-2 text-sm font-semibold text-ink-800">Personality</h4>
-                  <div className="space-y-1">
-                    {PERSONALITY_OPTIONS.map((o) => (
-                      <label key={o.value} className="flex cursor-pointer items-start gap-2 rounded-lg px-2 py-1.5 hover:bg-surface-2">
-                        <input type="radio" name="personality" className="mt-1" checked={(user?.personality ?? assistantSetup.personality) === o.value} disabled={prefsBusy} onChange={() => { updateAssistantSetup({ personality: o.value }); void savePreference({ personality: o.value }) }} />
-                        <span>
-                          <span className="block text-sm text-ink-800">{o.label}</span>
-                          <span className="block text-xs text-ink-400">{o.hint}</span>
-                        </span>
-                      </label>
-                    ))}
-                  </div>
                 </div>
 
                 <div>
@@ -412,10 +392,13 @@ export function SettingsModal({
                 <SectionHeading title="Privacy & data" hint="What Sing AI can use, and what stays on this device." />
 
                 <div className="divide-y divide-surface-2">
-                  <ToggleRow testId="set-personalization" label="Personalization" hint="Let the assistant use your name and saved memory. Off means it never sees either."
+                  <ToggleRow testId="set-personalization" label="Personalization" hint="Use your name, save useful preferences automatically and include saved memories in future chats. Turn off to pause all three."
                     checked={!!user?.personalization_enabled} disabled={prefsBusy} onChange={(v) => void savePreference({ personalization_enabled: v })} />
                 </div>
 
+                {prefsError && <p role="alert" className="text-xs text-red-600">{prefsError}</p>}
+                <p className="text-xs leading-relaxed text-ink-500">Auto Fast can use a short excerpt of a completed exchange to name the chat and, when enabled, update memories. These requests count toward usage limits.</p>
+                {user && <SavedMemories key={user.id} accountId={String(user.id)} />}
                 <div>
                   <h4 className="mb-2 text-sm font-semibold text-ink-800">Local storage</h4>
                   <LocalStoragePane accountId={user?.id != null ? String(user.id) : ''} onClearAll={onLocalDataCleared} onSaveRequired={onSaveRequired} />

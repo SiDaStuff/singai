@@ -2,7 +2,7 @@
 //!
 //! Balances are backed by two tables:
 //!
-//! * `credit_lots` — spendable credit, one row per source (monthly allowance,
+//! * `credit_lots` — spendable credit, one row per source (weekly allowance,
 //!   admin grant, adjustment) with its own expiration. Spending consumes the
 //!   **earliest-expiring lot first**; lots that never expire sort last.
 //! * `credit_ledger` — an immutable, append-only audit trail. Every balance
@@ -44,7 +44,7 @@ pub mod entry {
 
 /// Lot sources.
 pub mod source {
-    pub const MONTHLY_ALLOWANCE: &str = "monthly_allowance";
+    pub const WEEKLY_ALLOWANCE: &str = "weekly_allowance";
     pub const ADMIN_GRANT: &str = "admin_grant";
     pub const ADJUSTMENT: &str = "adjustment";
 }
@@ -97,65 +97,82 @@ impl From<sqlx::Error> for WalletError {
     }
 }
 
-/// The current period key (`YYYY-MM`, UTC) used for monthly allowances.
-pub fn period_key(now: i64) -> String {
-    // Civil-from-days conversion (Howard Hinnant's algorithm), no chrono needed.
-    let days = now.div_euclid(86_400);
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    format!("{y:04}-{m:02}")
-}
-
-/// The unix timestamp at which the period containing `now` ends (start of the
-/// next month, UTC). Unused allowance expires at this instant.
-pub fn period_end(now: i64) -> i64 {
-    let days = now.div_euclid(86_400);
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    // First day of the next month.
-    let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
-    days_from_civil(ny, nm, 1) * 86_400
-}
-
-/// The unix timestamp at which the period containing `now` starts (the first
-/// instant of the current month, UTC).
+/// Calendar weeks start on Monday at midnight UTC, including year boundaries.
 pub fn period_start(now: i64) -> i64 {
     let days = now.div_euclid(86_400);
-    let z = days + 719_468;
+    (days - (days + 3).rem_euclid(7)) * 86_400
+}
+
+pub fn period_end(now: i64) -> i64 {
+    period_start(now) + 7 * 86_400
+}
+
+pub fn period_key(now: i64) -> String {
+    utc_date(period_start(now))
+}
+
+pub fn utc_date(now: i64) -> String {
+    // Civil date from days since the Unix epoch.
+    let z = now.div_euclid(86_400) + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
     let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
     let y = yoe + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
-    days_from_civil(y, m, 1) * 86_400
+    format!("{y:04}-{m:02}-{d:02}")
 }
 
-/// Days since the Unix epoch for a civil date (Howard Hinnant's algorithm).
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = if m > 2 { m - 3 } else { m + 9 };
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+const FIVE_HOURS: i64 = 18_000;
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ChatWindow {
+    pub limit: i64,
+    pub used: i64,
+    pub reserved: i64,
+    pub remaining: i64,
+    pub next_release_at: Option<i64>,
+}
+impl ChatWindow {
+    fn spendable(&self, funds: i64) -> i64 {
+        if self.limit > 0 {
+            funds.min(self.remaining)
+        } else {
+            funds
+        }
+    }
+}
+
+/// Settled charges age out individually. Pending holds count immediately,
+/// releases do not count. The same query runs within the reservation transaction.
+async fn chat_window<'e, E: sqlx::Executor<'e, Database = sqlx::Sqlite>>(
+    db: E,
+    user_id: i64,
+    now: i64,
+) -> Result<ChatWindow, WalletError> {
+    let (limit, used, reserved, first): (i64, i64, i64, Option<i64>) = sqlx::query_as(
+        "SELECT p.five_hour,
+            COALESCE(SUM(CASE WHEN r.status='settled' THEN r.settled_amount ELSE 0 END),0),
+            COALESCE(SUM(CASE WHEN r.status='reserved' THEN r.amount ELSE 0 END),0),
+            MIN(CASE WHEN r.status='settled' AND r.settled_amount>0 THEN r.updated_at END)
+         FROM account_credit_limits p LEFT JOIN credit_reservations r ON r.user_id=p.user_id
+          AND r.status IN ('reserved','settled') AND r.updated_at>?
+         WHERE p.user_id=? GROUP BY p.user_id",
+    )
+    .bind(now - FIVE_HOURS)
+    .bind(user_id)
+    .fetch_one(db)
+    .await?;
+    Ok(ChatWindow {
+        limit,
+        used,
+        reserved,
+        remaining: (limit - used - reserved).max(0),
+        next_release_at: first.map(|at| at + FIVE_HOURS),
+    })
 }
 
 /// Total spendable micro-credits (unexpired lots only).
@@ -191,7 +208,11 @@ pub async fn reserved(db: &SqlitePool, user_id: i64) -> Result<i64, WalletError>
 /// already net of open reservations. Subtracting `reserved` again here would
 /// double-count and wrongly refuse a legitimate reservation.
 pub async fn spendable(db: &SqlitePool, user_id: i64) -> Result<i64, WalletError> {
-    available(db, user_id).await
+    let now = now_unix();
+    grant_weekly_allowance(db, user_id, now).await?;
+    Ok(chat_window(db, user_id, now)
+        .await?
+        .spendable(available(db, user_id).await?))
 }
 
 /// Append one immutable ledger row. Returns `false` when the idempotency key was
@@ -233,7 +254,7 @@ where
     Ok(res.rows_affected() > 0)
 }
 
-/// Add credit as a new lot (admin grant, adjustment, or monthly allowance).
+/// Add credit as a new lot (admin grant, adjustment, or weekly allowance).
 ///
 /// `expires_at` is an absolute unix timestamp; `None` means never expires.
 /// `idempotency_key` makes a repeated grant a no-op.
@@ -287,7 +308,7 @@ pub async fn add_credit(
     .await?;
 
     let entry_type = match lot_source {
-        source::MONTHLY_ALLOWANCE => entry::ALLOWANCE,
+        source::WEEKLY_ALLOWANCE => entry::ALLOWANCE,
         source::ADJUSTMENT => entry::ADJUSTMENT,
         _ => entry::GRANT,
     };
@@ -397,77 +418,144 @@ pub async fn expire_due_at(db: &SqlitePool, user_id: i64, now: i64) -> Result<i6
     Ok(total)
 }
 
-/// Grant the current month's allowance if it has not been granted yet.
-///
-/// Unused allowance expires at the end of the month (no rollover). Returns the
-/// amount granted (0 when already granted or disabled).
-pub async fn grant_monthly_allowance(
+/// Both lazy renewal and administrator initialization use the same transaction.
+/// A crash cannot leave a week marked paid with no corresponding lot or ledger.
+pub async fn grant_weekly_allowance(
     db: &SqlitePool,
     user_id: i64,
     now: i64,
 ) -> Result<i64, WalletError> {
-    let row: Option<(i64, i64, Option<String>)> = sqlx::query_as(
-        "SELECT monthly_amount, enabled, last_period_key FROM credit_allowances
-         WHERE user_id = ? AND EXISTS (SELECT 1 FROM users WHERE id = credit_allowances.user_id AND role != 'guest')",
-    )
-    .bind(user_id)
-    .fetch_optional(db)
-    .await?;
-    let Some((amount, enabled, last)) = row else {
-        return Ok(0);
-    };
-    if enabled == 0 || amount <= 0 {
-        return Ok(0);
-    }
-    let period = period_key(now);
-    if last.as_deref() == Some(period.as_str()) {
-        return Ok(0);
-    }
-
-    let granted = add_credit(
-        db,
-        user_id,
-        amount,
-        source::MONTHLY_ALLOWANCE,
-        Some(period_end(now)),
-        Some(&period),
-        Some("monthly allowance"),
-        Some(&format!("allowance:{user_id}:{period}")),
-    )
-    .await?;
-    if granted {
-        sqlx::query(
-            "UPDATE credit_allowances SET last_period_key = ?, updated_at = ? WHERE user_id = ?",
-        )
-        .bind(&period)
-        .bind(now)
-        .bind(user_id)
-        .execute(db)
-        .await?;
-        Ok(amount)
-    } else {
-        Ok(0)
-    }
+    // A crashed process can leave an in-flight pass without a final settlement.
+    // Recover its original lots through the usual idempotent ledger path.
+    let abandoned: Vec<String> = sqlx::query_scalar(
+        "SELECT reservation_id FROM credit_reservations WHERE user_id=? AND status='reserved' AND updated_at<=?"
+    ).bind(user_id).bind(now-FIVE_HOURS).fetch_all(db).await?;
+    release_open(db, user_id, abandoned).await?;
+    grant_for_week(db, user_id, now, None).await
 }
 
-/// Set a user's monthly allowance configuration.
-pub async fn set_monthly_allowance(
+pub(super) async fn release_cancelled_passes(
     db: &SqlitePool,
     user_id: i64,
-    monthly_amount: i64,
+    request_id: &str,
+) -> Result<(), WalletError> {
+    let ids = sqlx::query_scalar(
+        "SELECT reservation_id FROM credit_reservations
+         WHERE user_id=? AND request_id=? AND status='reserved'",
+    )
+    .bind(user_id)
+    .bind(request_id)
+    .fetch_all(db)
+    .await?;
+    release_open(db, user_id, ids).await
+}
+
+async fn release_open(db: &SqlitePool, user_id: i64, ids: Vec<String>) -> Result<(), WalletError> {
+    for id in ids {
+        match release(db, user_id, &id).await {
+            Ok(_) | Err(WalletError::ReservationClosed) => (),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+async fn grant_for_week(
+    db: &SqlitePool,
+    user_id: i64,
+    now: i64,
+    admin: Option<i64>,
+) -> Result<i64, WalletError> {
+    let period = period_key(now);
+    // Keep the common, already-granted path read-only.
+    let pending: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM account_credit_limits p WHERE user_id=? AND weekly>0
+         AND NOT EXISTS (SELECT 1 FROM credit_initializations i WHERE i.user_id=p.user_id AND period_key=?))",
+    ).bind(user_id).bind(&period).fetch_one(db).await?;
+    if !pending {
+        return Ok(0);
+    }
+    let mut tx = db.begin().await?;
+    let amount: Option<i64> = sqlx::query_scalar(
+        "INSERT INTO credit_initializations (user_id,period_key,amount,initialized_by,created_at)
+        SELECT user_id,?,weekly,?,? FROM account_credit_limits WHERE user_id=? AND weekly>0
+        ON CONFLICT(user_id,period_key) DO NOTHING RETURNING amount",
+    )
+    .bind(&period)
+    .bind(admin)
+    .bind(now)
+    .bind(user_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(amount) = amount else {
+        tx.rollback().await?;
+        return Ok(0);
+    };
+    let lot: i64 = sqlx::query_scalar(
+        "INSERT INTO credit_lots
+         (user_id, source, remaining, original_amount, expires_at, period_key, note, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'weekly allowance', ?, ?) RETURNING id",
+    )
+    .bind(user_id)
+    .bind(source::WEEKLY_ALLOWANCE)
+    .bind(amount)
+    .bind(amount)
+    .bind(period_end(now))
+    .bind(&period)
+    .bind(now)
+    .bind(now)
+    .fetch_one(&mut *tx)
+    .await?;
+    append_ledger(
+        &mut *tx,
+        user_id,
+        entry::ALLOWANCE,
+        amount,
+        Some(lot),
+        None,
+        Some(&format!("weekly:{user_id}:{period}")),
+        None,
+        Some("weekly allowance"),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(amount)
+}
+
+/// Set a user's weekly allowance configuration.
+pub async fn set_weekly_allowance(
+    db: &SqlitePool,
+    user_id: i64,
+    weekly_amount: i64,
     enabled: bool,
 ) -> Result<(), WalletError> {
+    set_account_limits(db, user_id, Some(weekly_amount.max(0)), enabled, None, None).await
+}
+
+/// Replace account overrides together. Absent values inherit their global setting.
+pub async fn set_account_limits(
+    db: &SqlitePool,
+    user_id: i64,
+    weekly_amount: Option<i64>,
+    enabled: bool,
+    five_hour_amount: Option<i64>,
+    weekly_images: Option<i64>,
+) -> Result<(), WalletError> {
     sqlx::query(
-        "INSERT INTO credit_allowances (user_id, monthly_amount, enabled, updated_at)
-         VALUES (?, ?, ?, ?)
+        "INSERT INTO credit_allowances (user_id, weekly_amount, enabled, five_hour_amount, weekly_images, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT(user_id) DO UPDATE SET
-            monthly_amount = excluded.monthly_amount,
+            weekly_amount = excluded.weekly_amount,
             enabled = excluded.enabled,
+            five_hour_amount = excluded.five_hour_amount,
+            weekly_images = excluded.weekly_images,
             updated_at = excluded.updated_at",
     )
     .bind(user_id)
-    .bind(monthly_amount.max(0))
-    .bind(enabled as i64)
+    .bind(weekly_amount)
+    .bind(enabled)
+    .bind(five_hour_amount)
+    .bind(weekly_images)
     .bind(now_unix())
     .execute(db)
     .await?;
@@ -523,6 +611,9 @@ pub async fn reserve(
     reservation_id: &str,
     amount: i64,
 ) -> Result<Vec<LotAllocation>, WalletError> {
+    if amount > 0 {
+        grant_weekly_allowance(db, user_id, now_unix()).await?;
+    }
     with_write_retry(|| reserve_once(db, user_id, request_id, reservation_id, amount)).await
 }
 
@@ -539,11 +630,13 @@ async fn reserve_once(
     let mut tx = db.begin().await?;
 
     // Idempotency: an existing reservation with this id is returned as-is.
-    let existing: Option<(String, i64)> =
-        sqlx::query_as("SELECT status, amount FROM credit_reservations WHERE reservation_id = ?")
-            .bind(reservation_id)
-            .fetch_optional(&mut *tx)
-            .await?;
+    let existing: Option<(String, i64)> = sqlx::query_as(
+        "SELECT status, amount FROM credit_reservations WHERE reservation_id = ? AND user_id = ?",
+    )
+    .bind(reservation_id)
+    .bind(user_id)
+    .fetch_optional(&mut *tx)
+    .await?;
     if let Some((status, _)) = existing {
         tx.rollback().await?;
         if status == status::RESERVED {
@@ -569,7 +662,7 @@ async fn reserve_once(
     // Lot `remaining` is already net of every open reservation (reserving
     // decrements the lots), so `total` IS the free balance. Subtracting open
     // reservations again would double-count them.
-    let free = total;
+    let free = chat_window(&mut *tx, user_id, now).await?.spendable(total);
     if free < amount {
         tx.rollback().await?;
         return Err(WalletError::Insufficient {
@@ -701,7 +794,8 @@ async fn settle_once(
     let unused = (reserved_amount - actual).max(0);
     if unused > 0 {
         let mut to_return = unused;
-        for a in &allocations {
+        // Refund the last-drawn lots first so the charge uses expiring funds first.
+        for a in allocations.iter().rev() {
             if to_return == 0 {
                 break;
             }
@@ -732,7 +826,8 @@ async fn settle_once(
         .bind(now)
         .fetch_all(&mut *tx)
         .await?;
-        let mut need = excess;
+        let mut need = chat_window(&mut *tx, user_id, now).await?.spendable(excess);
+        let above_limit = excess - need;
         for (lot_id, remaining) in lots {
             if need == 0 {
                 break;
@@ -748,7 +843,7 @@ async fn settle_once(
             .await?;
             need -= take;
         }
-        shortfall = need;
+        shortfall = above_limit + need;
     }
 
     let charged = actual - shortfall;
@@ -968,6 +1063,124 @@ mod tests {
 
     const C: i64 = MICRO_CREDITS_PER_CREDIT;
 
+    #[test]
+    fn weeks_reset_at_midnight_utc_across_new_year() {
+        let monday = 1_798_416_000; // 2026-12-28 00:00 UTC
+        assert_eq!(period_key(monday - 1), "2026-12-21");
+        assert_eq!(period_key(monday), "2026-12-28");
+        assert_eq!(period_key(monday + 6 * 86400), "2026-12-28");
+        assert_eq!(period_key(period_end(monday)), "2027-01-04");
+    }
+
+    #[tokio::test]
+    async fn rolling_limit_counts_holds_and_actual_charges_once() {
+        let db = db().await;
+        let uid = user(&db, "rolling@x").await;
+        set_weekly_allowance(&db, uid, 50 * C, true).await.unwrap();
+        assert_eq!(spendable(&db, uid).await.unwrap(), 10 * C);
+        reserve(&db, uid, "req", "partial", 8 * C).await.unwrap();
+        assert_eq!(spendable(&db, uid).await.unwrap(), 2 * C);
+        assert!(
+            matches!(reserve(&db,uid,"req2","rejected",3*C).await, Err(WalletError::Insufficient { available, .. }) if available == 2*C)
+        );
+        settle(&db, uid, "partial", 3 * C).await.unwrap();
+        reserve(&db, uid, "req", "retry", 7 * C).await.unwrap();
+        release(&db, uid, "retry").await.unwrap();
+        let s = summary(&db, uid, now_unix()).await.unwrap();
+        assert_eq!(
+            (
+                s.weekly_remaining,
+                s.credits_remaining,
+                s.five_hour.used,
+                s.five_hour.reserved
+            ),
+            (47 * C, 7 * C, 3 * C, 0)
+        );
+        let first = s.five_hour.next_release_at.unwrap();
+        assert_eq!(
+            chat_window(&db, uid, first - 1).await.unwrap().remaining,
+            7 * C
+        );
+        assert_eq!(
+            chat_window(&db, uid, first).await.unwrap().remaining,
+            10 * C
+        );
+        assert_eq!(s.images.remaining, 10);
+    }
+
+    #[tokio::test]
+    async fn competing_requests_respect_the_rolling_cap_without_spending_image_credits() {
+        let db = db().await;
+        let uid = user(&db, "cap@x").await;
+        set_config_i64(&db, "credit_default_weekly_allowance", 100 * C)
+            .await
+            .unwrap();
+        set_config_i64(&db, "credit_default_five_hour_allowance", 6 * C)
+            .await
+            .unwrap();
+        let (a, b) = tokio::join!(
+            reserve(&db, uid, "a", "a1", 4 * C),
+            reserve(&db, uid, "b", "b1", 4 * C)
+        );
+        assert_ne!(a.is_ok(), b.is_ok());
+        let id = if a.is_ok() { "a1" } else { "b1" };
+        assert_eq!(settle(&db, uid, id, 8 * C).await.unwrap(), (6 * C, 2 * C));
+        let s = summary(&db, uid, now_unix()).await.unwrap();
+        assert_eq!(
+            (
+                s.available,
+                s.credits_remaining,
+                s.five_hour.remaining,
+                s.images.remaining
+            ),
+            (94 * C, 0, 0, 10)
+        );
+        let other = user(&db, "other@x").await;
+        assert_eq!(spendable(&db, other).await.unwrap(), 6 * C);
+    }
+
+    #[tokio::test]
+    async fn abandoned_pass_releases_its_hold_once() {
+        let db = db().await;
+        let uid = user(&db, "abandoned@x").await;
+        set_weekly_allowance(&db, uid, 10 * C, true).await.unwrap();
+        reserve(&db, uid, "r", "stale", 5 * C).await.unwrap();
+        sqlx::query("UPDATE credit_reservations SET updated_at=? WHERE reservation_id='stale'")
+            .bind(now_unix() - FIVE_HOURS)
+            .execute(&db)
+            .await
+            .unwrap();
+        assert_eq!(spendable(&db, uid).await.unwrap(), 5 * C);
+        assert_eq!(
+            summary(&db, uid, now_unix())
+                .await
+                .unwrap()
+                .weekly_remaining,
+            10 * C
+        );
+        assert_eq!(reserved(&db, uid).await.unwrap(), 0);
+        assert!(matches!(
+            release(&db, uid, "stale").await,
+            Err(WalletError::ReservationClosed)
+        ));
+    }
+
+    #[tokio::test]
+    async fn partial_settlement_preserves_nonexpiring_grants() {
+        let db = db().await;
+        let uid = user(&db, "partial@x").await;
+        set_account_limits(&db, uid, Some(2 * C), true, Some(5 * C), None)
+            .await
+            .unwrap();
+        add_credit(&db, uid, 3 * C, source::ADMIN_GRANT, None, None, None, None)
+            .await
+            .unwrap();
+        reserve(&db, uid, "r", "split", 5 * C).await.unwrap();
+        settle(&db, uid, "split", C).await.unwrap();
+        let s = summary(&db, uid, now_unix()).await.unwrap();
+        assert_eq!((s.weekly_remaining, s.available), (C, 4 * C));
+    }
+
     #[tokio::test]
     async fn grant_adds_spendable_credit_and_ledger_entry() {
         let db = db().await;
@@ -1058,23 +1271,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn monthly_allowance_is_granted_once_per_period_and_expires() {
+    async fn weekly_allowance_is_granted_once_per_period_and_expires() {
         let db = db().await;
-        let uid = user(&db, "month@x").await;
-        set_monthly_allowance(&db, uid, 10 * C, true).await.unwrap();
+        let uid = user(&db, "week@x").await;
+        set_weekly_allowance(&db, uid, 10 * C, true).await.unwrap();
 
         let now = now_unix();
-        assert_eq!(
-            grant_monthly_allowance(&db, uid, now).await.unwrap(),
-            10 * C
-        );
+        assert_eq!(grant_weekly_allowance(&db, uid, now).await.unwrap(), 10 * C);
         // Same period: no second grant.
-        assert_eq!(grant_monthly_allowance(&db, uid, now).await.unwrap(), 0);
+        assert_eq!(grant_weekly_allowance(&db, uid, now).await.unwrap(), 0);
         assert_eq!(available(&db, uid).await.unwrap(), 10 * C);
 
         // The allowance lot expires at the end of the period (no rollover).
         let expires: Option<i64> = sqlx::query_scalar(
-            "SELECT expires_at FROM credit_lots WHERE user_id = ? AND source = 'monthly_allowance'",
+            "SELECT expires_at FROM credit_lots WHERE user_id = ? AND source = 'weekly_allowance'",
         )
         .bind(uid)
         .fetch_one(&db)
@@ -1082,10 +1292,10 @@ mod tests {
         .unwrap();
         assert_eq!(expires, Some(period_end(now)));
 
-        // Next month grants again.
-        let next_month = period_end(now) + 3600;
+        // Next week grants again.
+        let next_week = period_end(now) + 3600;
         assert_eq!(
-            grant_monthly_allowance(&db, uid, next_month).await.unwrap(),
+            grant_weekly_allowance(&db, uid, next_week).await.unwrap(),
             10 * C
         );
     }
@@ -1094,23 +1304,23 @@ mod tests {
     async fn unused_allowance_expires_at_reset_without_rollover() {
         let db = db().await;
         let uid = user(&db, "roll@x").await;
-        set_monthly_allowance(&db, uid, 10 * C, true).await.unwrap();
+        set_weekly_allowance(&db, uid, 10 * C, true).await.unwrap();
         let now = now_unix();
-        grant_monthly_allowance(&db, uid, now).await.unwrap();
+        grant_weekly_allowance(&db, uid, now).await.unwrap();
 
         // Spend 4, then cross the period boundary.
         reserve(&db, uid, "r1", "res1", 4 * C).await.unwrap();
         settle(&db, uid, "res1", 4 * C).await.unwrap();
         assert_eq!(available(&db, uid).await.unwrap(), 6 * C);
 
-        let next_month = period_end(now) + 3600;
-        expire_due_at(&db, uid, next_month).await.unwrap();
-        // The old 6 credits expired; the new month grants a fresh 10.
-        grant_monthly_allowance(&db, uid, next_month).await.unwrap();
+        let next_week = period_end(now) + 3600;
+        expire_due_at(&db, uid, next_week).await.unwrap();
+        // The old 6 credits expired; the new week grants a fresh 10.
+        grant_weekly_allowance(&db, uid, next_week).await.unwrap();
         assert_eq!(
             available(&db, uid).await.unwrap(),
             10 * C,
-            "no rollover: only the new month's allowance remains"
+            "no rollover: only the new week's allowance remains"
         );
     }
 
@@ -1348,18 +1558,12 @@ mod tests {
 
     #[test]
     fn period_keys_and_boundaries_are_correct() {
-        // 2026-11-20T00:00:00Z
-        let t = 1_795_132_800;
-        assert_eq!(period_key(t), "2026-11");
-        // Period end is 2026-12-01T00:00:00Z.
-        assert_eq!(period_end(t), 1_796_083_200);
-        // Period start is 2026-11-01T00:00:00Z.
-        assert_eq!(period_start(t), 1_793_491_200);
-        // December rolls into the next year.
-        let dec = 1_796_083_200;
-        assert_eq!(period_key(dec), "2026-12");
-        assert_eq!(period_end(dec), 1_798_761_600);
-        assert_eq!(period_start(dec), dec);
+        let monday = 1_795_132_800 - 4 * 86_400; // 2026-11-16 UTC
+        assert_eq!(period_key(monday), "2026-11-16");
+        assert_eq!(period_start(monday + 604799), monday);
+        assert_eq!(period_end(monday + 1), monday + 604800);
+        assert_eq!(period_key(monday - 1), "2026-11-09");
+        assert_eq!(period_key(1_798_761_600), "2026-12-28");
     }
 }
 
@@ -1541,9 +1745,9 @@ pub async fn set_config_i64(db: &SqlitePool, key: &str, value: i64) -> Result<()
     Ok(())
 }
 
-/// The configured default monthly allowance (micro-credits).
-pub async fn default_monthly_allowance(db: &SqlitePool) -> i64 {
-    config_i64(db, "credit_default_monthly_allowance", 0).await
+/// The configured default weekly allowance (micro-credits).
+pub async fn default_weekly_allowance(db: &SqlitePool) -> i64 {
+    config_i64(db, "credit_default_weekly_allowance", 0).await
 }
 
 /// The configured warning threshold percentage (0-100).
@@ -1568,7 +1772,7 @@ pub async fn initialize_guest_account(db: &SqlitePool, user_id: i64) -> Result<(
     if role != "guest" {
         return Ok(());
     }
-    set_monthly_allowance(db, user_id, 0, false).await?;
+    set_weekly_allowance(db, user_id, 0, false).await?;
     add_credit(
         db,
         user_id,
@@ -1583,7 +1787,7 @@ pub async fn initialize_guest_account(db: &SqlitePool, user_id: i64) -> Result<(
     Ok(())
 }
 
-/// Apply the default monthly allowance to a NEW account.
+/// Apply the default weekly allowance to a NEW account.
 ///
 /// Idempotent per (user, period): a second call in the same period grants
 /// nothing. Returns the amount granted.
@@ -1600,118 +1804,40 @@ pub async fn initialize_new_account(
         initialize_guest_account(db, user_id).await?;
         return Ok(0);
     }
-    let amount = default_monthly_allowance(db).await;
-    if amount <= 0 {
-        return Ok(0);
-    }
-    let period = period_key(now);
-    // Record the initialization first; the primary key makes it idempotent.
-    let inserted = sqlx::query(
-        "INSERT OR IGNORE INTO credit_initializations (user_id, period_key, amount, created_at)
-         VALUES (?, ?, ?, ?)",
-    )
-    .bind(user_id)
-    .bind(&period)
-    .bind(amount)
-    .bind(now)
-    .execute(db)
-    .await?;
-    if inserted.rows_affected() == 0 {
-        return Ok(0);
-    }
-    add_credit(
-        db,
-        user_id,
-        amount,
-        source::MONTHLY_ALLOWANCE,
-        Some(period_end(now)),
-        Some(&period),
-        Some("default monthly allowance"),
-        Some(&format!("init:{user_id}:{period}")),
-    )
-    .await?;
-    Ok(amount)
+    grant_weekly_allowance(db, user_id, now).await
 }
 
-/// How many accounts would be initialized for the current period (preview).
+/// Only default-plan users need bulk initialization. An account with a custom
+/// plan receives its own amount on first use instead of a second default grant.
+async fn pending_default_users(db: &SqlitePool, now: i64) -> Result<Vec<i64>, WalletError> {
+    if default_weekly_allowance(db).await <= 0 {
+        return Ok(vec![]);
+    }
+    Ok(sqlx::query_scalar("SELECT u.id FROM users u WHERE u.role!='guest'
+        AND NOT EXISTS (SELECT 1 FROM credit_allowances a WHERE a.user_id=u.id AND (a.weekly_amount IS NOT NULL OR NOT a.enabled))
+        AND NOT EXISTS (SELECT 1 FROM credit_initializations i WHERE i.user_id=u.id AND i.period_key=?)")
+        .bind(period_key(now)).fetch_all(db).await?)
+}
+
 pub async fn initialization_preview(db: &SqlitePool, now: i64) -> Result<i64, WalletError> {
-    let period = period_key(now);
-    let amount = default_monthly_allowance(db).await;
-    if amount <= 0 {
-        return Ok(0);
-    }
-    let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM users u
-         WHERE u.role != 'guest' AND NOT EXISTS (
-             SELECT 1 FROM credit_initializations ci
-             WHERE ci.user_id = u.id AND ci.period_key = ?
-         )",
-    )
-    .bind(&period)
-    .fetch_one(db)
-    .await?;
-    Ok(count)
+    Ok(pending_default_users(db, now).await?.len() as i64)
 }
 
-/// Initialize every account that has not yet been initialized this period.
-///
-/// Idempotent: accounts already initialized for the period are skipped, so
-/// repeated runs (or a settings change) never grant a duplicate allowance.
-/// Returns `(accounts_initialized, total_micro_credits_granted)`.
 pub async fn initialize_existing_accounts(
     db: &SqlitePool,
     admin_id: i64,
     now: i64,
 ) -> Result<(i64, i64), WalletError> {
-    let amount = default_monthly_allowance(db).await;
-    if amount <= 0 {
-        return Ok((0, 0));
-    }
-    let period = period_key(now);
-    let users: Vec<i64> = sqlx::query_scalar(
-        "SELECT u.id FROM users u
-         WHERE u.role != 'guest' AND NOT EXISTS (
-             SELECT 1 FROM credit_initializations ci
-             WHERE ci.user_id = u.id AND ci.period_key = ?
-         )",
-    )
-    .bind(&period)
-    .fetch_all(db)
-    .await?;
-
-    let mut initialized = 0i64;
-    let mut granted = 0i64;
-    for uid in users {
-        let inserted = sqlx::query(
-            "INSERT OR IGNORE INTO credit_initializations
-                (user_id, period_key, amount, initialized_by, created_at)
-             VALUES (?, ?, ?, ?, ?)",
-        )
-        .bind(uid)
-        .bind(&period)
-        .bind(amount)
-        .bind(admin_id)
-        .bind(now)
-        .execute(db)
-        .await?;
-        if inserted.rows_affected() == 0 {
-            continue;
+    let mut count = 0;
+    let mut granted = 0;
+    for uid in pending_default_users(db, now).await? {
+        let amount = grant_for_week(db, uid, now, Some(admin_id)).await?;
+        if amount > 0 {
+            count += 1;
+            granted += amount;
         }
-        add_credit(
-            db,
-            uid,
-            amount,
-            source::MONTHLY_ALLOWANCE,
-            Some(period_end(now)),
-            Some(&period),
-            Some("initialized by administrator"),
-            Some(&format!("init:{uid}:{period}")),
-        )
-        .await?;
-        initialized += 1;
-        granted += amount;
     }
-    Ok((initialized, granted))
+    Ok((count, granted))
 }
 
 // ---------------------------------------------------------------------------
@@ -1721,9 +1847,15 @@ pub async fn initialize_existing_accounts(
 /// A user's wallet summary for the account UI.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct WalletSummary {
+    pub five_hour: ChatWindow,
+    pub images: super::images::ImageBalance,
+    pub unlimited: bool,
+    pub guest: bool,
+    pub weekly_issued: i64,
+    pub weekly_remaining: i64,
     pub available: i64,
     pub reserved: i64,
-    pub monthly_allowance: i64,
+    pub weekly_allowance: i64,
     pub allowance_enabled: bool,
     pub period_key: String,
     pub period_reset_at: i64,
@@ -1746,41 +1878,56 @@ pub async fn summary(
     user_id: i64,
     now: i64,
 ) -> Result<WalletSummary, WalletError> {
-    let available = available(db, user_id).await?;
-    let reserved = reserved(db, user_id).await?;
-    let allowance: Option<(i64, i64)> =
-        sqlx::query_as("SELECT monthly_amount, enabled FROM credit_allowances WHERE user_id = ?")
-            .bind(user_id)
-            .fetch_optional(db)
-            .await?;
-    let (monthly_allowance, allowance_enabled) = allowance
-        .map(|(a, e)| (a, e != 0))
-        .unwrap_or((default_monthly_allowance(db).await, true));
-
-    // Period window: from the start of the current month to now.
+    grant_weekly_allowance(db, user_id, now).await?;
+    let (weekly_allowance, allowance_enabled, guest): (i64, bool, bool) = sqlx::query_as(
+        "SELECT p.weekly, p.enabled, u.role = 'guest' FROM account_credit_limits p
+         JOIN users u ON u.id = p.user_id WHERE p.user_id = ?",
+    )
+    .bind(user_id)
+    .fetch_one(db)
+    .await?;
+    // An administrator may change the next allowance midweek. Keep the
+    // denominator for the current meter tied to the amount actually issued.
+    let (available, weekly_remaining, weekly_issued): (i64, i64, i64) = sqlx::query_as(
+        "SELECT COALESCE(SUM(remaining),0),
+                COALESCE(SUM(CASE WHEN source='weekly_allowance' AND period_key=?1 THEN remaining ELSE 0 END),0),
+                COALESCE(SUM(CASE WHEN source='weekly_allowance' AND period_key=?1 THEN original_amount ELSE 0 END),0)
+         FROM credit_lots WHERE user_id=?2 AND (expires_at IS NULL OR expires_at>?3)"
+    ).bind(period_key(now)).bind(user_id).bind(now).fetch_one(db).await?;
+    let five_hour = chat_window(db, user_id, now).await?;
+    let reserved = five_hour.reserved;
+    let images = super::images::balance(db, user_id, now).await?;
+    let unlimited = super::is_unlimited(db, user_id).await;
     let period_start = period_start(now);
     let (input_tokens, output_tokens, credits_used): (i64, i64, i64) = sqlx::query_as(
         "SELECT COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0),
                 COALESCE(SUM(weighted_credits), 0)
-         FROM inference_usage_records WHERE user_id = ? AND created_at >= ?",
+         FROM inference_usage_records WHERE user_id = ? AND created_at >= ? AND created_at < ?",
     )
     .bind(user_id)
     .bind(period_start)
+    .bind(period_end(now))
     .fetch_one(db)
     .await?;
 
-    // Percentage of the allowance consumed this period, clamped to 0..=100 so the
-    // UI can never show "100% used" alongside a positive remaining balance.
-    let consumed_pct = if monthly_allowance > 0 {
-        (((credits_used as f64 / monthly_allowance as f64) * 100.0).round() as i64).clamp(0, 100)
+    // Total inference usage also includes requests funded by other grants.
+    let consumed_pct = if weekly_issued > 0 {
+        (((credits_used as f64 / weekly_issued as f64) * 100.0).round() as i64).clamp(0, 100)
     } else {
         0
     };
 
     Ok(WalletSummary {
+        credits_remaining: five_hour.spendable(available),
+        five_hour,
+        images,
+        unlimited,
+        guest,
+        weekly_issued,
+        weekly_remaining,
         available,
         reserved,
-        monthly_allowance,
+        weekly_allowance,
         allowance_enabled,
         period_key: period_key(now),
         period_reset_at: period_end(now),
@@ -1788,7 +1935,6 @@ pub async fn summary(
         input_tokens,
         output_tokens,
         credits_used,
-        credits_remaining: available,
         allowance_consumed_pct: consumed_pct,
     })
 }
@@ -2012,7 +2158,7 @@ mod overage_tests {
     async fn initialization_is_idempotent_per_period() {
         let db = db().await;
         let uid = user(&db, "init@x").await;
-        set_config_i64(&db, "credit_default_monthly_allowance", 4 * C)
+        set_config_i64(&db, "credit_default_weekly_allowance", 4 * C)
             .await
             .unwrap();
         let now = now_unix();
@@ -2022,7 +2168,7 @@ mod overage_tests {
         assert_eq!(available(&db, uid).await.unwrap(), 4 * C);
 
         // A settings change does not grant a second allowance in the same period.
-        set_config_i64(&db, "credit_default_monthly_allowance", 9 * C)
+        set_config_i64(&db, "credit_default_weekly_allowance", 9 * C)
             .await
             .unwrap();
         assert_eq!(initialize_new_account(&db, uid, now).await.unwrap(), 0);
@@ -2034,7 +2180,7 @@ mod overage_tests {
         let db = db().await;
         let a = user(&db, "a@x").await;
         let b = user(&db, "b@x").await;
-        set_config_i64(&db, "credit_default_monthly_allowance", 3 * C)
+        set_config_i64(&db, "credit_default_weekly_allowance", 3 * C)
             .await
             .unwrap();
         let now = now_unix();
@@ -2056,9 +2202,9 @@ mod overage_tests {
     async fn summary_reports_allowance_and_consumption() {
         let db = db().await;
         let uid = user(&db, "sum@x").await;
-        set_monthly_allowance(&db, uid, 10 * C, true).await.unwrap();
+        set_weekly_allowance(&db, uid, 10 * C, true).await.unwrap();
         let now = now_unix();
-        grant_monthly_allowance(&db, uid, now).await.unwrap();
+        grant_weekly_allowance(&db, uid, now).await.unwrap();
 
         // Record a 4-credit charge.
         let mut rec = crate::usage::accounting::UsageRecorder::new(
@@ -2079,7 +2225,7 @@ mod overage_tests {
             .await;
 
         let s = summary(&db, uid, now).await.unwrap();
-        assert_eq!(s.monthly_allowance, 10 * C);
+        assert_eq!(s.weekly_allowance, 10 * C);
         assert_eq!(s.period_key, period_key(now));
         assert_eq!(s.period_reset_at, period_end(now));
         assert!(s.credits_used > 0);
@@ -2094,10 +2240,10 @@ mod overage_tests {
     async fn summary_percentage_is_period_scoped_and_clamped() {
         let db = db().await;
         let uid = user(&db, "scope@x").await;
-        set_monthly_allowance(&db, uid, 10 * C, true).await.unwrap();
+        set_weekly_allowance(&db, uid, 10 * C, true).await.unwrap();
         let now = now_unix();
 
-        // A charge from last month (well before this period's start).
+        // A charge from last week (well before this period's start).
         sqlx::query(
             "INSERT INTO inference_usage_records
                 (request_id, user_id, provider, model_identifier, requested_model,

@@ -25,3 +25,17 @@ it('allows a signed-out visitor to open email and Google signup with explicit co
   expect(screen.getByRole('button', { name: 'Continue with Google' })).toBeDisabled()
   expect(screen.getByRole('button', { name: 'Create account' })).toBeDisabled()
 })
+
+it('links the signed-out root to onboarding, sign in and signup', () => {
+  window.history.replaceState(null, '', '/')
+  render(<App />)
+  expect(screen.getByRole('link', { name: 'Get started' })).toHaveAttribute('href', '#/starting')
+  expect(screen.getByRole('link', { name: 'Sign in' })).toHaveAttribute('href', '#/login')
+  expect(screen.getByRole('link', { name: 'Create account' })).toHaveAttribute('href', '#/register')
+})
+
+it.each(['starting', 'onboarding'])('supports the public %s route', (route) => {
+  window.history.replaceState(null, '', '#/' + route)
+  render(<App />)
+  expect(screen.getByRole('button', { name: 'Start chatting' })).toBeEnabled()
+})

@@ -17,9 +17,23 @@ use crate::tools::schemas::{Param, ParamType};
 pub fn register(reg: &mut ToolRegistry) {
     let mut params = vec![
         params::string("code", "Python 3 code to run", true),
-        params::strings("packages", "optional PyPI packages to install with micropip (max 5)", false),
-        params::integer("timeout_seconds", "execution time limit in seconds (1-60; default 20)", false, 20),
-        params::integer("max_output_chars", "combined stdout/stderr limit (1000-20000; default 8000)", false, 8000),
+        params::strings(
+            "packages",
+            "optional PyPI packages to install with micropip (max 5)",
+            false,
+        ),
+        params::integer(
+            "timeout_seconds",
+            "execution time limit in seconds (1-60; default 20)",
+            false,
+            20,
+        ),
+        params::integer(
+            "max_output_chars",
+            "combined stdout/stderr limit (1000-20000; default 8000)",
+            false,
+            8000,
+        ),
     ];
     // The backend adds this hidden param (never shown to the model) so the
     // browser-side executor receives the current turn's uploaded text files.

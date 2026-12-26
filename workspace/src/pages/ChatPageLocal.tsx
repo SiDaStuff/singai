@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { lazy, Suspense } from 'react'
-import { Menu, AlertTriangle, ChevronDown, FolderTree, MoreHorizontal, Eye, EyeOff } from 'lucide-react'
+import { Menu, AlertTriangle, FolderTree, MoreHorizontal, Eye, EyeOff } from 'lucide-react'
 import { metaApi, ApiError, inferChat, transcribeAudio, feedbackApi, postToolResult, type LimitInfo, type ModelInfo, type ToolActivity, type AttachmentInput } from '../lib/api'
 import { Composer, type PendingAttachment } from '../components/Composer'
 import { AskUserPanel } from '../components/AskUserPanel'
@@ -11,7 +11,8 @@ import { UpdateBanner } from '../components/UpdateBanner'
 import { registerBackHandler } from '../lib/androidBack'
 import { SettingsModal } from '../components/SettingsModal'
 import { ImageLightbox } from '../components/ImageLightbox'
-import { SingAIMark } from '../components/SingAILogo'
+import { ChatGreeting, ChatSuggestions } from '../components/ChatWelcome'
+import { ShareChat } from '../components/ShareChat'
 import { MessageListSkeleton } from '../components/ChatSkeleton'
 // Workspace extension (desktop only): project folder explorer + code viewer.
 const WorkspaceExplorer = lazy(() => import('../components/WorkspaceExplorer').then((m) => ({ default: m.WorkspaceExplorer })))
@@ -39,7 +40,8 @@ import * as attStore from '../lib/storage/attachments'
 import * as pqStore from '../lib/storage/pendingQuestions'
 import * as docStore from '../lib/storage/documents'
 import type { LocalDocument } from '../lib/storage/documents'
-import { mimeForExtension } from '../lib/fileKinds'
+import { ChatLibrary, type LibraryView } from '../components/ChatLibrary'
+import { methodForKind, mimeForExtension } from '../lib/fileKinds'
 import { MAX_FILES_PER_MESSAGE, MAX_TOTAL_BYTES, formatBytes } from '../lib/attachmentLimits'
 import { newId, type LocalConversation, type LocalMessage, type LocalMessageAttachment } from '../lib/storage/interface'
 import { saveMediaContext, selectMediaForTurn, storedToAttachment } from '../lib/mediaContext'
@@ -50,6 +52,10 @@ import { enableLocalToolBridge, disableLocalToolBridge, type ExecutionContract }
 // Desktop agent tools (Codex-style file editing + command execution).
 import { beginAgentRun, enableAgentToolBridge, disableAgentToolBridge, setApprovalResolver, setAgentSettleListener, setAgentResultListener } from '../lib/agentTools'
 import { EditReviewBar } from '../components/EditReviewBar'
+import { conversationTitle, websiteRequest } from '../lib/chatExperience'
+import { TurnProgress } from '../components/TurnProgress'
+import { ArtifactCard } from '../components/ArtifactCard'
+import { isWebsite, sitesByTurn, watchWebsiteWrites } from '../lib/artifactPreview'
 import { HtmlPreviewModal } from '../components/HtmlPreviewModal'
 import { SubagentDetailModal, type SubagentFeedEvent } from '../components/SubagentDetailModal'
 import { createLatestThrottle, createCoalescedPersist } from '../lib/streaming'
@@ -90,9 +96,9 @@ import { inputBudget } from '../lib/contextBudget'
 import type { ContextIndicatorData } from '../components/ContextIndicator'
 import { commandErrorPreview, toolPresentation } from '../lib/toolPresentation'
 import { VerificationBanner } from '../components/VerificationBanner'
+import { memoryContext, organizeTurn } from '../lib/chatOrganizer'
+import { MEMORY_CHANGE } from '../lib/storage/memories'
 import { readAssistantSetup } from '../lib/assistantSetup'
-import { getSettings } from '../lib/storage/settings'
-import { suggestedPrompts } from '../lib/suggestions'
 import { getAgentMode } from '../lib/agentMode'
 
 /** Lifecycle kinds that are internal plumbing and never rendered in the transcript. */
@@ -177,17 +183,31 @@ function hasEmbeddableAttachment(attachments?: PendingAttachment[]) {
 
 function chatTitle(text: string, attachments?: PendingAttachment[]) {
   const label = text === '[attachment]' ? attachments?.[0]?.name ?? text : text
-  return Array.from(label.trim().replace(/\s+/g, ' ')).slice(0, 60).join('') || 'New conversation'
+  return conversationTitle(label)
 }
 
 export function ChatPageLocal() {
   const { user } = useAuth()
   const [assistantSetup, setAssistantSetup] = useState(readAssistantSetup)
-  const [useCase, setUseCase] = useState('Work')
   const chatUi = useChatUi()
   const toast = useToast()
   const confirm = useConfirm()
   const accountId = String(user?.id ?? 'guest')
+  const personalized = user?.personalization_enabled === true
+  const allowMemory = useRef(personalized)
+  const organizer = useRef<AbortController | null>(null)
+  useLayoutEffect(() => {
+    allowMemory.current = personalized
+    const invalidate = (event: Event) => {
+      if ((event as CustomEvent).detail === accountId) organizer.current?.abort()
+    }
+    window.addEventListener(MEMORY_CHANGE, invalidate)
+    return () => {
+      allowMemory.current = false
+      organizer.current?.abort()
+      window.removeEventListener(MEMORY_CHANGE, invalidate)
+    }
+  }, [accountId, personalized])
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false)
   useEffect(() => {
@@ -232,7 +252,7 @@ export function ChatPageLocal() {
   if (!drafts.current.has(draftId)) drafts.current.set(draftId, { text: '' })
   const preparing = useRef(false)
   const [preparingChat, setPreparingChat] = useState(false)
-  const [pendingSubmission, setPendingSubmission] = useState<{ conversationId: string; text: string } | null>(null)
+  const [pendingSubmission, setPendingSubmission] = useState<{ conversationId: string; text: string; startedAt: number } | null>(null)
   const [streaming, setStreaming] = useState(false)
   useScreenWakeLock(streaming)
   /** The conversation that owns the in-flight turn. Lets the composer show the
@@ -250,6 +270,9 @@ export function ChatPageLocal() {
     completedTurnConv.current = null
   }, [streaming])
   const [showSettings, setShowSettings] = useState(false)
+  const [library, setLibrary] = useState<LibraryView | null>(null)
+  const [newProjectGroup, setNewProjectGroup] = useState('')
+  const requestedFile = useRef<docStore.LibraryFile | null>(null)
   /** Workspace extension: the project explorer modal (desktop only). */
   const [showProject, setShowProject] = useState(false)
   /** Desktop only: folder chosen for a new chat before its first message is sent. */
@@ -314,8 +337,12 @@ export function ChatPageLocal() {
   const devMode = useDevMode()
   /** Persistent documents for the active conversation (agent/subagent file workspace). */
   const [documents, setDocuments] = useState<LocalDocument[]>([])
-  /** Document currently open in the sandboxed HTML preview popup. */
-  const [previewingDoc, setPreviewingDoc] = useState<LocalDocument | null>(null)
+  const [selectedDoc, setPreviewingDoc] = useState<LocalDocument | null>(null)
+  const previewingDoc = selectedDoc?.conversationId === activeId && selectedDoc.accountId === String(accountId)
+    ? documents.find((doc) => doc.id === selectedDoc.id || doc.name === selectedDoc.name) : undefined
+  const previewDocked = !!previewingDoc && isWebsite(previewingDoc)
+  const siteCards = useMemo(() => sitesByTurn(documents, messages), [documents, messages])
+  const documentRequest = useRef(0)
   /** Subagent currently open in its detail popup (from a message's subagents map). */
   const [viewingSubagent, setViewingSubagent] = useState<{
     callId: string
@@ -339,6 +366,7 @@ export function ChatPageLocal() {
   useEffect(() => {
     const closers: Array<[boolean, () => void]> = [
       [!!viewingSubagent, () => setViewingSubagent(null)],
+      [!!library, () => setLibrary(null)],
       [!!previewingDoc, () => setPreviewingDoc(null)],
       [!!lightbox, () => setLightbox(null)],
       [!!editingDoc, () => setEditingDoc(null)],
@@ -350,14 +378,26 @@ export function ChatPageLocal() {
     return registerBackHandler(open[1])
   }, [viewingSubagent, previewingDoc, lightbox, editingDoc, showProject, showSettings])
 
-  const refreshDocs = useCallback(async (convId: string | null) => {
+  const refreshDocs = useCallback(async (convId: string | null, autoOpen?: (docs: LocalDocument[]) => LocalDocument | undefined) => {
+    if (activeRef.current !== convId) return
+    const request = ++documentRequest.current
     if (!convId) {
       setDocuments([])
       return
     }
     try {
       const docs = await docStore.listConversationDocuments(accountId, convId)
-      if (activeRef.current === convId) setDocuments(docs)
+      if (activeRef.current !== convId || request !== documentRequest.current) return
+      setDocuments(docs)
+      const requested = requestedFile.current
+      if (requested?.conversationId === convId) {
+        requestedFile.current = null
+        const file = docs.find((doc) => doc.id === requested.id && doc.name === requested.name)
+        if (file && methodForKind(file.kind) !== 'binary') setPreviewingDoc(file)
+        return
+      }
+      const site = autoOpen?.(docs)
+      if (site) setPreviewingDoc((current) => current ?? site)
     } catch {
       /* storage may be unavailable in private mode */
     }
@@ -471,21 +511,11 @@ export function ChatPageLocal() {
   // Identify the inference request, not the reusable assistant bubble, so late
   // events cannot mutate a continuation that extends the same message id.
   const streamTargetRef = useRef<string | null>(null)
-  const onboardingPromptRef = useRef(false)
-
-  useEffect(() => {
-    let cancelled = false
-    void getSettings(accountId).then((settings) => {
-      if (!cancelled) setUseCase(settings.useCase ?? 'Work')
-    }).catch(() => undefined)
-    return () => { cancelled = true }
-  }, [accountId])
 
   useEffect(() => {
     const syncAssistantSetup = () => {
       const next = readAssistantSetup()
       setAssistantSetup(next)
-      setUseCase(next.useCase)
     }
     window.addEventListener('singai:assistant-setup-updated', syncAssistantSetup)
     return () => window.removeEventListener('singai:assistant-setup-updated', syncAssistantSetup)
@@ -525,7 +555,6 @@ export function ChatPageLocal() {
         }
         if (deepPrompt) {
           setDraftPrompt(deepPrompt)
-          onboardingPromptRef.current = q?.get('onboarding') === '1'
         }
         if (q) window.history.replaceState(null, '', '#/')
       } catch (e) {
@@ -784,7 +813,9 @@ export function ChatPageLocal() {
   // We do NOT create a placeholder conversation: activeId is null, so the empty
   // state renders, and a conversation is created fresh only when the user actually
   // sends a message (sendMessage handles activeId===null).
-  const newConversation = async () => {
+  const newConversation = async (group = '') => {
+    setNewProjectGroup(group)
+    requestedFile.current = null
     if (!activeRef.current) drafts.current.delete(newChatId)
     setNewChatId(newId())
     setDraftPrompt('')
@@ -971,6 +1002,8 @@ export function ChatPageLocal() {
       id,
       accountId,
       title,
+      titleSource: 'fallback',
+      projectGroup: newProjectGroup || undefined,
       pinned: false,
       archived: false,
       createdAt: now,
@@ -1083,6 +1116,12 @@ export function ChatPageLocal() {
     setConversations((p) => p.map((c) => (c.id === cid ? { ...c, title } : c)))
   }
 
+  const moveToProject = async (id: string, project: string) => {
+    await convStore.updateConversation(accountId, id, (conversation) => { conversation.projectGroup = project || undefined })
+    setConversations((prev) => prev.map((chat) => chat.id === id ? { ...chat, projectGroup: project || undefined } : chat))
+    setLibrary(null)
+  }
+
   const handlePinned = async (id: string | number, pinned: boolean) => {
     await convStore.setPinned(accountId, String(id), pinned)
     setConversations((p) => p.map((c) => (c.id === String(id) ? { ...c, pinned } : c)))
@@ -1104,11 +1143,13 @@ export function ChatPageLocal() {
     preparing.current = true
     setPreparingChat(true)
     setContinuityId(null)
-    setPendingSubmission({ conversationId: activeRef.current ?? newChatId, text: content.trim() || attachments?.[0]?.name || 'your attachment' })
+    const submittedAt = Date.now()
+    scroll.jumpToLatest()
+    setPendingSubmission({ startedAt: submittedAt, conversationId: activeRef.current ?? newChatId, text: content.trim() || attachments?.[0]?.name || 'your attachment' })
     setAttachmentEmbedding(hasEmbeddableAttachment(attachments))
     try {
       await turnFinalizationRef.current
-      return await startMessage(content, level, variant, attachments)
+      return await startMessage(submittedAt, content, level, variant, attachments)
     } catch (error) {
       toast.error(errorMessage(error))
       return false
@@ -1120,7 +1161,7 @@ export function ChatPageLocal() {
     }
   }
 
-  const startMessage = async (content: string, level: string, variant?: string, attachments?: PendingAttachment[]) => {
+  const startMessage = async (submittedAt: number, content: string, level: string, variant?: string, attachments?: PendingAttachment[]) => {
     const text = content.trim() || (attachments && attachments.length > 0 ? '[attachment]' : '')
     // If the user chose an image to edit / use-as-reference, forward it with this
     // turn so the media context targets it explicitly (no re-upload).
@@ -1145,9 +1186,7 @@ export function ChatPageLocal() {
     }
     lastEffortRef.current = level
     if (variant) lastVariantRef.current = variant
-    const onboardingIntro = onboardingPromptRef.current
-    onboardingPromptRef.current = false
-    return await sendIn(convId, text, { thinkingLevel: level, autoVariant: variant, attachments: combined, onboardingIntro })
+    return await sendIn(convId, text, { submittedAt, thinkingLevel: level, autoVariant: variant, attachments: combined })
   }
 
   // Persist whatever content was actively streaming when the user navigates away
@@ -1171,17 +1210,21 @@ export function ChatPageLocal() {
     convId: string,
     content: string,
     opts?: {
+      submittedAt?: number
       appendUser?: boolean
       thinkingLevel?: string
       autoVariant?: string
       attachments?: PendingAttachment[]
-      onboardingIntro?: boolean
       /** Continue an existing partial response: reuse ITS assistant message id and
        *  pre-seed the accumulated content so this turn EXTENDS the same bubble. */
       continuePartial?: { assistantId: string; priorContent: string }
     },
   ) => {
     if (streaming || turnConvRef.current || !navigator.onLine) return false
+    // The foreground response always has priority over optional bookkeeping.
+    organizer.current?.abort()
+    const background = new AbortController()
+    organizer.current = background
     turnConvRef.current = convId
     // This turn will write to the conversation; drop any stale cached list so a
     // later switch-back reloads the real (newer) state instead of the snapshot.
@@ -1195,6 +1238,7 @@ export function ChatPageLocal() {
       (contract) => {
         if (streamTargetRef.current !== null) executionContractRef.current = contract
       },
+      () => allowMemory.current,
     )
     // Project intelligence (desktop only): route project-tool requests through
     // the same local tool bridge so the model's calls execute against the
@@ -1248,7 +1292,8 @@ export function ChatPageLocal() {
     const initialSegments = appendText([], continuePartial?.priorContent ?? '')
     turnSegmentsRef.current = initialSegments
     setTurnSegments(initialSegments)
-    const contextStartedAt = Date.now()
+    const contextStartedAt = opts?.submittedAt ?? Date.now()
+    const websiteWrite = watchWebsiteWrites(contextStartedAt)
     pushActivity({ id: 'context-prep', kind: 'context', label: 'Preparing conversation context', status: 'active', startedAt: contextStartedAt })
     thinkingPhaseRef.current = null
     thinkingPhaseSeq.current = 0
@@ -1501,7 +1546,7 @@ export function ChatPageLocal() {
           endedAt: a.endedAt,
         }))
       if (!thinking && !thinkingTitle && activities.length === 0) return undefined
-      return { thinking: thinking || undefined, thinkingTitle, activities }
+      return { thinking: thinking || undefined, thinkingTitle, activities, elapsedMs: Math.max(0, Date.now() - contextStartedAt) }
     }
 
     const persist = createCoalescedPersist(
@@ -1612,6 +1657,8 @@ export function ChatPageLocal() {
       id: a.id && a.id.trim() ? a.id : `att-${i + 1}`,
     }))
 
+    const memories = personalized && allowMemory.current
+      ? await memoryContext(accountId, content).catch(() => []) : []
     const cancelFn = inferChat(
       convId,
       model,
@@ -1833,8 +1880,10 @@ export function ChatPageLocal() {
           const docTools = ['create_document', 'read_document', 'edit_document', 'create_artifact', 'read_artifact', 'edit_artifact', 'list_artifact_sections', 'view_artifact_section', 'edit_artifact_section']
           const localDataTools = ['personal_memory', 'conversation_search', 'historical_message_retrieval', 'create_task_plan', 'get_task_plan', 'update_task', 'complete_task', 'revise_task_plan', 'cancel_task_plan', 'begin_task_execution', ...docTools]
           const kind = localDataTools.includes(tool.name) ? 'local' : 'tool'
-          // A document tool ran → refresh the persistent-document list for this chat.
-          if (docTools.includes(tool.name) && convId) void refreshDocs(convId)
+          // Open a real, freshly saved site once. Reads, unsuccessful writes and
+          // background chats never steal the user's current workspace.
+          const written = websiteWrite(tool)
+          if (written) void refreshDocs(convId, previewingDoc ? undefined : written)
           // Track whether the turn actually advanced/declared the task engine, so the
           // false-completion guard can tell "work was done" from "only promised".
           if (['update_task', 'complete_task', 'begin_task_execution', 'create_task_plan', 'revise_task_plan', 'cancel_task_plan'].includes(tool.name)) {
@@ -2146,6 +2195,7 @@ export function ChatPageLocal() {
           // The answer is done; everything else settles to completed.
           settleActivity('thinking', 'completed')
           settleCurrentActivity('completed') // any remaining active tool/req → done
+          const finishedTrace = buildTrace()
           // Streamlined UI: no "Saving your response" stage — persistence is
           // instant from the user's point of view and the answer is already on
           // screen. (The save still happens; it just isn't announced.)
@@ -2190,17 +2240,26 @@ export function ChatPageLocal() {
                 },
                 // Persist the full working narrative (reasoning + tool/subagent rows)
                 // so a reload shows how the answer was produced, not just the answer.
-                trace: buildTrace(),
+                trace: finishedTrace,
               })
             } catch (error) {
               toast.error(`Could not save the completed response: ${errorMessage(error)}`)
             }
             // Update local conversation title/metadata.
             await convStore.updateConversation(accountId, convId, (conversation) => {
-              if (!conversation.title || conversation.title === 'New conversation') conversation.title = chatTitle(content, attachments)
+              if (conversation.titleSource !== 'manual' && (!conversation.title || conversation.title === 'New conversation')) conversation.title = chatTitle(content, attachments)
               conversation.updatedAt = now
             })
             await refreshList()
+            if (ok && !interruptedReason && appendUser && !continuePartial && typeof user?.personalization_enabled === 'boolean') {
+              void organizeTurn({
+                accountId, conversationId: convId, userId: userMsgId, assistantId,
+                text: content, answer: deliveredText, personalize: personalized,
+                signal: background.signal,
+              }).then(async renamed => {
+                if (renamed) await refreshList()
+              }).catch(() => { /* Keep the immediate title and original memories on failure. */ })
+            }
             void metaApi.limits().then(setLimits).catch(() => undefined)
             // (Streamlined UI: the "Saving response" stage was removed — nothing to
             // settle; persistence is silent.)
@@ -2279,6 +2338,7 @@ export function ChatPageLocal() {
                 ? {
                     ...m,
                     content: finalContent,
+                    trace: finishedTrace,
                     streaming: false,
                     pending: false,
                     thinkingActive: false,
@@ -2320,7 +2380,7 @@ export function ChatPageLocal() {
         void saveTerminalAssistant({ pending: false, truncated: !!assistantContent.trim(), incompleteReason: 'incomplete', failed: true, errorMessage: msg, errorCode: err instanceof ApiError ? err.code : 'network_error' })
         setMessages((prev) => prev.map((m) => (m.id === assistantId ? { ...m, content: assistantContent, streaming: false, pending: false, failed: true, outputTruncated: !!assistantContent.trim(), incompleteReason: 'incomplete', errorMessage: msg, errorCode: err instanceof ApiError ? err.code : 'network_error' } : m)))
       },
-      { thinking_level: thinkingLevel, auto_variant: autoVariant, attachments: forwardedAttachments, omit_platform: opts?.onboardingIntro, workspace_agent_mode: isDesktop() ? getAgentMode() : undefined },
+      { account_id: user?.id, memories: allowMemory.current ? memories : undefined, thinking_level: thinkingLevel, auto_variant: autoVariant, attachments: forwardedAttachments, workspace_agent_mode: isDesktop() ? getAgentMode() : undefined },
     )
 
     stopRef.current = () => {
@@ -2785,7 +2845,17 @@ export function ChatPageLocal() {
   )
 
 
-  const showEmpty = activeId === null
+  const pending = pendingSubmission?.conversationId === (activeId ?? newChatId) ? pendingSubmission : null
+  const showEmpty = activeId === null && !pending
+  const turnPrompts = useMemo(() => {
+    const prompts = new Map<string, string>()
+    let last = ''
+    for (const m of messages) {
+      if (m.role === 'user') last = m.content
+      if (m.role === 'assistant') prompts.set(m.id, last)
+    }
+    return prompts
+  }, [messages])
   const activePendingQuestion = [...messages].reverse().find((message) => message.pendingQuestion)?.pendingQuestion
 
   // sendIn owns the complete bridge chain for its captured conversation.
@@ -2804,8 +2874,8 @@ export function ChatPageLocal() {
   return (
     <div className={`flex h-full flex-col overflow-hidden ${chatUi.darkCodeBlocks ? 'md-code-dark' : ''} ${chatUi.reduceMotion ? 'md-reduce-motion' : ''}`}>
       <UpdateBanner />
-      <div className="flex h-full min-h-0 overflow-hidden">
-        <div className={chatUi.focusMode ? 'hidden' : 'contents'}>
+      <div className="chat-layout flex h-full min-h-0 overflow-hidden">
+        <div className={chatUi.focusMode || previewDocked ? 'hidden' : 'contents'}>
         <Sidebar
           open={sidebarOpen}
           onClose={() => setSidebarOpen(false)}
@@ -2823,20 +2893,22 @@ export function ChatPageLocal() {
           onRenamed={handleRenamed}
           onPin={handlePinned}
           onArchive={handleArchived}
+        onLibrary={(view) => { setSidebarOpen(false); setLibrary(view) }}
           onOpenSettings={() => setShowSettings(true)}
           onOpenProject={isDesktop() ? () => setShowProject(true) : undefined}
           loading={loadingConversations}
         />
         </div>
 
-      <main className="flex h-full min-w-0 flex-1 flex-col bg-surface-0">
-        <header className="sticky top-0 z-20 flex min-h-14 shrink-0 items-center gap-2 border-b border-surface-2 bg-surface-0/90 px-3 py-2 pt-[max(var(--safe-top),0.5rem)] backdrop-blur-md sm:px-4">
-          <button aria-label="Open sidebar" onClick={() => setSidebarOpen(true)} className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-ink-500 transition-colors hover:bg-surface-2 hover:text-ink-800 lg:hidden"><Menu size={19} /></button>
-          <div className="flex min-w-0 flex-1 items-center gap-2">
-            <div className="hidden shrink-0 lg:block"><SingAIMark size={20} variant="idle" /></div>
-            <div className="min-w-0"><div className="truncate text-sm font-semibold text-ink-900">{activeId ? conversations.find((conversation) => String(conversation.id) === activeId)?.title ?? 'Conversation' : 'New chat'}</div><div className="hidden text-[10px] text-ink-400 sm:block">{user?.role === 'guest' ? assistantSetup.name : 'Sing AI'}</div></div>
+      <main data-empty={showEmpty} className="chat-main flex h-full min-h-0 min-w-0 flex-1 flex-col bg-surface-0">
+        <header className="sticky top-0 z-20 flex min-h-14 shrink-0 items-center gap-2 bg-surface-0/90 px-3 py-2 pt-[max(var(--safe-top),0.5rem)] backdrop-blur-md sm:px-4">
+          <button aria-label="Open sidebar" onClick={() => { setPreviewingDoc(null); setSidebarOpen(true) }} className="inline-flex h-12 w-12 shrink-0 items-center justify-center rounded-lg text-ink-500 transition-colors hover:bg-surface-2 hover:text-ink-800 lg:hidden"><Menu size={19} /></button>
+          <div className="min-w-0 flex-1 truncate text-sm font-medium text-ink-800">
+            {activeId ? conversations.find((conversation) => String(conversation.id) === activeId)?.title ?? (pending ? conversationTitle(pending.text) : 'Conversation') : newProjectGroup}
           </div>
-          <button type="button" aria-label={`Choose model and effort: ${models.find((item) => item.full_id === model)?.display_name ?? (model ? model : 'Auto')} / ${headerEffort}`} title="Choose model and effort" onClick={() => window.dispatchEvent(new CustomEvent('sing:open-model-selector'))} className="inline-flex h-9 max-w-[42vw] shrink items-center gap-1.5 rounded-lg border border-surface-3 bg-surface-1 px-2.5 text-xs font-medium text-ink-700 transition-colors hover:bg-surface-2 hover:text-ink-900"><span className="truncate">{models.find((item) => item.full_id === model)?.display_name ?? (model ? model : 'Auto')} / {headerEffort[0].toUpperCase() + headerEffort.slice(1)}</span><ChevronDown size={13} className="shrink-0 text-ink-400" /></button>
+          {activeId && messages.length > 0 && (
+            <ShareChat key={activeId} messages={messages} onDownload={(content) => downloadDocument({ name: 'conversation.md', kind: 'md', content })} />
+          )}
           <details className="relative shrink-0">
             <summary aria-label="Chat controls" title="Chat controls" className="flex h-9 w-9 cursor-pointer list-none items-center justify-center rounded-lg text-ink-500 hover:bg-surface-2 hover:text-ink-800"><MoreHorizontal size={18} /></summary>
             <div className="absolute right-0 top-full z-30 mt-1.5 w-56 rounded-xl border border-surface-3 bg-surface-0 p-1.5 shadow-xl">
@@ -2866,7 +2938,7 @@ export function ChatPageLocal() {
           </div>
         )}
 
-        <div className="relative min-h-0 flex-1">
+        <div className={showEmpty ? 'hidden' : 'relative min-h-0 flex-1'}>
           <div ref={scrollRef} onScroll={scroll.onScroll} className="absolute inset-0 overflow-y-auto [overflow-anchor:none]">
             {reconnectNotice && streamingConv === activeId && (
               <div className="sticky top-2 z-10 mx-auto mb-1 flex w-[calc(100%-2rem)] max-w-3xl items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[12px] text-amber-700">
@@ -2878,16 +2950,9 @@ export function ChatPageLocal() {
                 >Dismiss</button>
               </div>
             )}
-            {showEmpty ? (
-              <LocalEmptyState
-                displayName={user?.username ?? (user?.email ? user.email.split('@')[0] : '')}
-                useCase={useCase}
-                projectName={activeProject?.name}
-                onExample={(prompt) => setDraftPrompt(prompt)}
-              />
-            ) : loadingMessages && messages.length === 0 ? (
+            {showEmpty ? null : !pending && loadingMessages && messages.length === 0 ? (
               <MessageListSkeleton />
-            ) : messages.length === 0 ? (
+            ) : !pending && messages.length === 0 ? (
               <div className="flex h-full items-center justify-center text-sm text-ink-400">
                 Start a conversation below.
               </div>
@@ -2902,6 +2967,11 @@ export function ChatPageLocal() {
                   <MessageBubble
                     key={m.id}
                     message={{ ...m, isGuest: user?.role === 'guest' }}
+                    prompt={turnPrompts.get(m.id)}
+                    detailedActivity={devMode}
+                    artifactCards={siteCards.get(m.id)?.map((file) => (
+                      <ArtifactCard key={file.id} file={file} active={file.id === previewingDoc?.id} onOpen={setPreviewingDoc} />
+                    ))}
                     mediaAccountId={accountId}
                     streaming={m.streaming}
                     activityGroups={
@@ -2950,6 +3020,10 @@ export function ChatPageLocal() {
                     }}
                   />
                 ))}
+                {pending && <div className="space-y-6 px-2" data-testid="send-acknowledgment">
+                  <div dir="auto" className="user-prompt ml-auto w-fit max-w-[90%] whitespace-pre-wrap rounded-2xl bg-surface-2 px-4 py-2.5 text-ink-900 [overflow-wrap:anywhere]">{pending.text}</div>
+                  <TurnProgress site={websiteRequest(pending.text)} startedAt={pending.startedAt} streaming />
+                </div>}
               </div>
             )}
           </div>
@@ -2957,13 +3031,13 @@ export function ChatPageLocal() {
             <button
               onClick={scroll.jumpToLatest}
               title="Jump to latest"
-              className="absolute bottom-4 left-1/2 z-20 -translate-x-1/2 inline-flex items-center gap-1.5 rounded-full border border-surface-3 bg-surface-1/95 px-3.5 py-1.5 text-[12px] font-medium text-ink-700 shadow-lg backdrop-blur transition-colors hover:bg-surface-2 hover:text-ink-900"
+              className="absolute bottom-2 right-3 z-20 inline-flex h-9 w-9 items-center justify-center rounded-full border border-surface-3 bg-surface-0 text-ink-700 shadow-sm transition-colors hover:bg-surface-2"
             >
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
                 <path d="M12 5v14" />
                 <path d="m19 12-7 7-7-7" />
               </svg>
-              Jump to latest
+              <span className="sr-only">Jump to latest</span>
             </button>
           )}
         </div>
@@ -2985,12 +3059,6 @@ export function ChatPageLocal() {
           <div role="status" aria-live="polite" className="mx-auto flex w-full max-w-3xl items-center gap-2 px-4 py-1.5 text-xs text-brand-700 dark:text-brand-300" data-testid="attachment-embedding-status">
             <span className="h-2 w-2 animate-pulse rounded-full bg-brand-500" aria-hidden="true" />
             <span>Indexing supported documents with the configured embedding model…</span>
-          </div>
-        )}
-
-        {pendingSubmission && pendingSubmission.conversationId === (activeId ?? newChatId) && (
-          <div role="status" aria-live="polite" className="mx-auto w-full max-w-3xl px-4 py-2 text-sm text-ink-700" data-testid="send-acknowledgment">
-            <span className="thinking-shimmer-text">Sending</span> · <span className="break-words">{pendingSubmission.text.slice(0, 160)}</span>
           </div>
         )}
 
@@ -3086,7 +3154,8 @@ export function ChatPageLocal() {
 
         {/* Workspace sits directly above the input so files and tasks stay
             within reach without taking space below the composer. */}
-        {!chatUi.focusMode && <WorkspacePanel
+        {(editingDoc || (!chatUi.focusMode && (!previewDocked || documents.length > 1 || taskPlan))) && <WorkspacePanel
+          compact={previewDocked || siteCards.size > 0}
           plan={taskPlan}
           onCancelPlan={(id) => void handleCancelPlan(id)}
           onClearPlan={(id) => void handleClearPlan(id)}
@@ -3102,6 +3171,7 @@ export function ChatPageLocal() {
           defaultTab={taskPlan ? 'tasks' : 'artifacts'}
         />}
 
+        {showEmpty && <ChatGreeting displayName={!personalized || user?.role === 'guest' ? '' : user?.name?.trim() || user?.username || ''} assistantName={assistantSetup.name} />}
         <Composer
           key={draftId}
           draft={drafts.current.get(draftId)}
@@ -3144,7 +3214,7 @@ export function ChatPageLocal() {
           busyElsewhere={streaming && streamingConv !== activeId}
           limits={limits}
           initialPrompt={draftPrompt}
-          firstMessage={showEmpty && !draftPrompt}
+          firstMessage={showEmpty}
           projectFolder={isDesktop() ? activeProject : undefined}
           onPickProjectFolder={isDesktop() ? () => void handlePickProjectFolder() : undefined}
           onClearProjectFolder={isDesktop() ? () => void handleClearProjectFolder() : undefined}
@@ -3164,6 +3234,19 @@ export function ChatPageLocal() {
           }
         />
 
+        {showEmpty && <ChatSuggestions projectName={activeProject?.name} onExample={setDraftPrompt} />}
+        {library && <ChatLibrary key={accountId} accountId={accountId} chats={conversations} view={library}
+          onClose={() => setLibrary(null)} onMove={moveToProject}
+          onNew={(group) => { setLibrary(null); void newConversation(group) }}
+          onSelect={(id) => { setLibrary(null); setDraftPrompt(''); setActiveId(id) }}
+          onFile={(file) => {
+            setLibrary(null)
+            setDraftPrompt('')
+            requestedFile.current = file
+            if (file.conversationId === activeId) void refreshDocs(activeId)
+            else setActiveId(file.conversationId)
+          }}
+        />}
         <CommandPalette
           open={commandPaletteOpen}
           conversations={conversations}
@@ -3180,16 +3263,6 @@ export function ChatPageLocal() {
             onClose={() => setShowSettings(false)}
             onLocalDataCleared={handleLocalDataCleared}
             onSaveRequired={user?.role === 'guest' ? () => { window.location.hash = '#/save' } : undefined}
-          />
-        )}
-        {previewingDoc && (
-          <HtmlPreviewModal
-            name={previewingDoc.name}
-            kind={previewingDoc.kind}
-            content={previewingDoc.content}
-            assets={documents}
-            onClose={() => setPreviewingDoc(null)}
-            onDelete={() => void deleteDoc(previewingDoc.name)}
           />
         )}
         {viewingSubagent && messages.some((m) => Boolean(m.subagents?.[viewingSubagent.callId]) || m.trace?.activities?.some((a) => a.id === `subagent-${viewingSubagent.callId}`)) && (
@@ -3214,6 +3287,23 @@ export function ChatPageLocal() {
           )}
         </Suspense>
       </main>
+      {previewingDoc && (
+        <HtmlPreviewModal
+          key={previewingDoc.id}
+          docked={previewDocked}
+          name={previewingDoc.name}
+          kind={previewingDoc.kind}
+          content={previewingDoc.content}
+          assets={documents}
+          onClose={() => setPreviewingDoc(null)}
+          onExport={() => downloadDocument(previewingDoc)}
+          onEdit={() => {
+            if (!previewDocked) setPreviewingDoc(null)
+            setEditingDoc({ name: previewingDoc.name, content: previewingDoc.content })
+          }}
+          onDelete={() => void deleteDoc(previewingDoc.name)}
+        />
+      )}
       </div>
     </div>
   )
@@ -3228,7 +3318,7 @@ function trimDetail(s: string): string {
 function toolErrorDetail(toolName: string, result: string): string {
   if (toolName === 'web_search') {
     const lower = result.toLowerCase()
-    if (lower.includes('monthly credit limit')) return 'Monthly credit limit reached for this account'
+    if (lower.includes('monthly credit limit')) return 'Web search provider limit reached'
     if (lower.includes('global credit budget')) return 'Global web search credit budget reached'
   }
   return trimDetail(result)
@@ -3238,7 +3328,7 @@ function toolErrorDetail(toolName: string, result: string): string {
  *  Content is saved raw (no server generation); the MIME type is guessed from
  *  the extension map (`fileKinds`). In the Tauri shell this routes through the
  *  native OS save dialog (webview downloads are silent/unreliable there). */
-function downloadDocument(doc: LocalDocument): void {
+function downloadDocument(doc: Pick<LocalDocument, 'name' | 'kind' | 'content'>): void {
   const type = mimeForExtension(doc.name, doc.kind)
   void saveTextFile(doc.content, doc.name, type)
 }
@@ -3250,38 +3340,6 @@ export function interruptionReason(reason?: string): 'length' | 'incomplete' | u
 
 function blankAssistant(id: string, convId: string): ViewMessage {
   return { id, accountId: '', conversationId: convId, role: 'assistant', content: '', createdAt: Date.now() }
-}
-
-interface LocalEmptyStateProps {
-  useCase: string
-  projectName?: string
-  displayName: string
-  onExample: (prompt: string) => void
-}
-
-function LocalEmptyState({ displayName, onExample, useCase, projectName }: LocalEmptyStateProps) {
-  const firstName = displayName?.trim() || ''
-  const examples = suggestedPrompts(useCase, projectName)
-  return (
-    <div className="animate-fade-in flex min-h-full flex-col items-center justify-center px-6 py-6 text-center">
-      <div className="mb-5 flex items-center justify-center">
-        <SingAIMark size={58} variant="hover" />
-      </div>
-      <h1 className="max-w-full text-2xl font-semibold tracking-tight text-ink-900 [overflow-wrap:anywhere] sm:text-3xl">Welcome{firstName ? `, ${firstName}` : ''}</h1>
-      <p className="mt-2 max-w-md text-[0.95rem] text-ink-500">What would you like to work on?</p>
-      <div className="mt-7 grid w-full max-w-xl grid-cols-1 gap-2.5 sm:grid-cols-2">
-        {examples.map((example) => (
-          <button
-            key={example}
-            onClick={() => onExample(example)}
-            className="rounded-xl border border-surface-3/90 bg-surface-1 px-4 py-3.5 text-left text-sm text-ink-700 shadow-[0_1px_2px_rgba(0,0,0,0.03)] transition-all duration-150 hover:-translate-y-0.5 hover:border-brand-400/70 hover:bg-surface-2/80 hover:text-ink-900 hover:shadow-sm"
-          >
-            {example}
-          </button>
-        ))}
-      </div>
-    </div>
-  )
 }
 
 async function currentWorkingId(accountId: string, convId: string): Promise<string | undefined> {

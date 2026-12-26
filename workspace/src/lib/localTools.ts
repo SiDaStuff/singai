@@ -12,6 +12,7 @@ import * as docs from './storage/documents'
 import * as artifacts from './artifactTools'
 import { newId, type LocalMessage } from './storage/interface'
 import { checkArtifact } from './artifactCheck'
+import { isWebsite } from './artifactPreview'
 import {
   setLocalToolHandler,
   postToolResult,
@@ -110,8 +111,13 @@ export function enableLocalToolBridge(
   conversationId?: string | null,
   onTaskPlanChanged?: (conversationId: string) => void,
   onExecutionContract?: (contract: ExecutionContract) => void,
+  memoryAllowed: () => boolean = () => true,
 ): void {
   setLocalToolHandler(async (req: LocalToolRequest) => {
+    if (req.tool_id === 'personal_memory' && !memoryAllowed()) {
+      await postToolResult(req.request_id, { error: 'Personalization is off.' })
+      return
+    }
     const result = await executeLocalTool(accountId, conversationId ?? undefined, req, {
       onTaskPlanChanged,
       onExecutionContract,
@@ -124,6 +130,19 @@ export function enableLocalToolBridge(
 /** Disable the bridge (e.g. on logout). */
 export function disableLocalToolBridge(): void {
   setLocalToolHandler(null)
+}
+
+/** Verification is advisory. A metadata read failure after a successful save
+ * must never turn it into a failed write or trigger a duplicate operation. */
+async function reviewSavedFile(doc: docs.LocalDocument) {
+  const prompts: string[] = []
+  if (isWebsite(doc)) {
+    try {
+      const rows = await msgs.listMessages(doc.accountId, doc.conversationId)
+      for (const message of rows.filter((row) => row.role === 'user').slice(-8)) prompts.push(message.content.slice(0, 4000))
+    } catch { /* The standalone structural checks below still run. */ }
+  }
+  return checkArtifact(doc.kind, doc.content, prompts)
 }
 
 /** Validate + execute a local tool. Returns a JSON-serializable result. Bounded,
@@ -419,7 +438,7 @@ export async function executeLocalTool(
         // model just authored, scored like the script-disabled preview. When the
         // page would hide content or break without JS, surface a concrete verdict
         // so the model fixes it on the next loop pass (not a generic nudge).
-        const artifact = checkArtifact(doc.kind, doc.content)
+        const artifact = await reviewSavedFile(doc)
         return {
           ok: true,
           name: doc.name,
@@ -536,7 +555,7 @@ export async function executeLocalTool(
         doc.content = doc.content.replace(search, () => replace)
         doc.updatedAt = Date.now()
         await docs.putDocument(doc)
-        const artifactEdited = checkArtifact(doc.kind, doc.content)
+        const artifactEdited = await reviewSavedFile(doc)
         return { ok: true, name: doc.name, new_size: doc.content.length, artifact_check: artifactEdited.warning }
       }
       // ---------------- ARTIFACTS (renamed + expanded workspace) ----------------
@@ -566,7 +585,7 @@ export async function executeLocalTool(
           updatedAt: now,
         }
         await docs.putDocument(doc)
-        const artifact = checkArtifact(doc.kind, doc.content)
+        const artifact = await reviewSavedFile(doc)
         return {
           ok: true,
           name: doc.name,
@@ -669,7 +688,7 @@ export async function executeLocalTool(
         doc.content = doc.content.replace(search, () => replace)
         doc.updatedAt = Date.now()
         await docs.putDocument(doc)
-        const artifactEdited = checkArtifact(doc.kind, doc.content)
+        const artifactEdited = await reviewSavedFile(doc)
         return { ok: true, name: doc.name, new_size: doc.content.length, artifact_check: artifactEdited.warning }
       }
       case 'list_artifact_sections': {
@@ -824,7 +843,7 @@ export async function executeLocalTool(
           doc.content.slice(0, target.startChar) + newSectionText + doc.content.slice(target.endChar)
         doc.updatedAt = Date.now()
         await docs.putDocument(doc)
-        const artifactEdited = checkArtifact(doc.kind, doc.content)
+        const artifactEdited = await reviewSavedFile(doc)
         return { ok: true, name: doc.name, new_size: doc.content.length, artifact_check: artifactEdited.warning }
       }
       case 'run_python': {

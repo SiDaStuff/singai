@@ -87,7 +87,7 @@ describe('RegisterPage', () => {
     await user.click(screen.getByRole('checkbox'))
     expect(google).toBeEnabled()
     await user.click(google)
-    await waitFor(() => expect(mocks.startGoogleAuth).toHaveBeenCalledWith('signup', true, 'balanced'))
+    await waitFor(() => expect(mocks.startGoogleAuth).toHaveBeenCalledWith('signup', true, 'balanced', undefined))
   })
 })
 

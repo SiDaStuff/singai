@@ -8,10 +8,8 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
-  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI",
-    Roboto, "Helvetica Neue", Arial, sans-serif;
-  --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas,
-    "Liberation Mono", monospace;
+  --font-sans: system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: ui-monospace, monospace;
 
   /* Brand: a calm indigo/slate identity. */
   --color-brand-50: #eef2ff;
@@ -33,6 +31,7 @@
   --color-ink-900: #18181b;
   --color-ink-700: #3f3f46;
   --color-ink-800: #27272a;
+  --color-ink-600: #52525b;
   --color-ink-500: #60606b;
   --color-ink-400: #676771;
   --color-ink-300: #676771;
@@ -48,6 +47,7 @@
   --color-ink-800: #e4e4e7;
   --color-ink-300: #a6a6af;
   --color-ink-700: #d4d4d8;
+  --color-ink-600: #b8b8c1;
   --color-ink-500: #a1a1aa;
   --color-ink-400: #a6a6af;
 }
@@ -121,7 +121,7 @@ aside[aria-label='Chat sidebar'] {
 
 @media (max-width: 40rem) {
   aside input, main textarea { font-size: 1rem; }
-  [data-testid='add-menu'] { left: max(-4rem, -20vw); }
+  [data-testid='add-menu'] { left: 0; }
   [data-testid='model-select-toggle'], [data-testid='add-button'], [aria-pressed], [data-testid='user-message-actions'] button { min-height: 2.5rem; }
 }
 
@@ -437,7 +437,7 @@ body {
 }
 
 /* ---------------------------------------------------------------------------
-   Skeleton shimmer & calm status pulse (Claude / ChatGPT-grade loading)
+   Skeleton shimmer & calm status pulse
 --------------------------------------------------------------------------- */
 .skeleton-shimmer {
   background: linear-gradient(
@@ -467,7 +467,7 @@ body {
   }
 }
 
-/* Subtle neutral shimmer across "Thinking…" text (Claude/ChatGPT style). */
+/* Subtle neutral shimmer across "Thinking…" text. */
 .thinking-shimmer-text {
   background: linear-gradient(
     90deg,
@@ -625,4 +625,80 @@ body {
   45% {
     stroke-opacity: 1;
   }
+}
+
+/* Keeping the frame mounted lets the user compare an edit with the chat or
+   expand it without losing their place in the generated page. */
+.artifact-dock {
+  flex: 0 0 clamp(48%, 55vw, calc(100% - 24rem));
+  border-inline-start: 1px solid var(--color-surface-3);
+}
+.artifact-toolbar { padding-top: max(var(--safe-top, 0px), .5rem); }
+.artifact-toolbar button { min-height: 2rem; flex-shrink: 0; }
+@media (max-width: 859px) {
+  .chat-layout:has(> .artifact-dock) { flex-direction: column-reverse; }
+  .artifact-dock { flex-basis: 45%; border-inline-start: 0; border-bottom: 1px solid var(--color-surface-3); }
+  .chat-layout:has(> .artifact-dock) .chat-main > header { min-height: 2.5rem; padding-block: 0; }
+  .chat-layout:has(> .artifact-dock) .chat-main { overflow-y: auto; }
+  .chat-layout:has(> .artifact-dock) .chat-main > .relative.flex-1 { min-height: 6rem; }
+}
+@media (max-width: 480px) {
+  .artifact-toolbar { gap: 0; padding-inline: .25rem; }
+  .artifact-toolbar button { padding-inline: .4rem; }
+}
+
+/* Chat typography and layout. Keep controls in the interface typeface. */
+.chat-main { container: chat / inline-size; }
+.chat-main[data-empty="true"] { overflow-y: auto; }
+.chat-greeting { margin-top: auto; padding-block: 1rem 1.25rem; }
+.chat-greeting h1 { font: 600 clamp(1.75rem, 5.4cqw, 2.5rem)/1.18 var(--font-sans); letter-spacing: -.035em; }
+.chat-suggestions { margin-bottom: auto; padding: .25rem .75rem clamp(1rem, 12vh, 8rem); }
+.chat-main[data-empty="true"] .chat-composer > .mx-auto { max-width: 44rem; }
+.chat-main[data-empty="true"] .composer-box { padding: .35rem .25rem; }
+.chat-main[data-empty="true"] .model-popover { max-height: min(44dvh, 23rem); }
+.welcome-fleck { position: absolute; border-radius: 100%; width: 4px; height: 4px; background: currentColor; color: #ee9e3f; top: -3px; left: 8px; opacity: .8; }
+.welcome-fleck:nth-last-child(2) { color: #50af9b; left: -5px; top: 26px; animation-delay: -3s; }
+.welcome-fleck:last-child { color: #9090df; left: 35px; top: 2px; animation-delay: -1s; }
+.composer-box { box-shadow: 0 2px 4px #00000006, 0 6px 18px #00000005; }
+.composer-box:focus-within { border-color: color-mix(in srgb, var(--color-ink-500) 45%, var(--color-surface-3)); box-shadow: 0 3px 16px #0000000b; }
+.chat-prose { font-family: var(--font-sans); font-size: 1rem; line-height: 1.68; overflow-wrap: anywhere; }
+.chat-prose.chat-prose-large { font-size: 1.2rem; }
+.chat-prose :is(button, table, .katex-error) { font-family: var(--font-sans); }
+.chat-prose :is(pre, code, kbd) { font-family: var(--font-mono); }
+.chat-prose > :first-child { margin-top: 0; }
+.message-actions { transition: opacity .15s; }
+@media (hover: hover) and (pointer: fine) {
+  .group:not(:hover):not(:focus-within) > div > .message-actions { opacity: .45; }
+  .group:not(:hover):not(:focus-within) > div > .message-actions button { border-color: transparent; }
+}
+.turn-status { display: flex; align-items: center; gap: .5rem; max-width: 100%; color: var(--color-ink-500); font: 500 .85rem/1.6 var(--font-sans); text-align: start; padding-block: .125rem; }
+.turn-dot { width: .5rem; height: .5rem; border-radius: 50%; flex-shrink: 0; margin: 0 .25rem; background: currentColor; }
+@keyframes chat-breathe { 0%,100% { opacity: .45; transform: scale(.85); } 50% { opacity: 1; transform: scale(1); } }
+@keyframes welcome-float { 0%,100% { transform: translate(0,0); } 50% { transform: translate(-2px,-4px); } }
+@media (prefers-reduced-motion: no-preference) {
+  .welcome-fleck { animation-name: welcome-float; animation-timing-function: ease-in-out; animation-duration: 5s; animation-iteration-count: infinite; }
+  .turn-dot { animation: chat-breathe 1.8s ease-in-out infinite; }
+}
+@container chat (max-width: 33rem) {
+  .composer-accuracy { flex-basis: 100%; order: 5; }
+  .composer-meta { margin-top: 0; }
+  .chat-suggestions { gap: .5rem; }
+  .chat-composer { padding-inline: .7rem; }
+  .chat-prose { font-size: 1.03rem; }
+  .chat-greeting { gap: .55rem; padding-inline: .8rem; }
+}
+@media (max-height: 580px) {
+  .chat-greeting { padding-block: .5rem; }
+  .chat-suggestions { padding-bottom: .4rem; }
+  .chat-greeting h1 { font-size: 1.7rem; }
+  .chat-main[data-empty="true"] .composer-box { padding: 0; }
+}
+
+@media (max-width: 1023px) {
+  .chat-row-actions { min-width: 48px; min-height: 48px; }
+  .conversation-row [role="menuitem"] { min-height: 44px; }
+}
+@container chat (max-width: 27rem) {
+  .chat-greeting { flex-direction: column; gap: .9rem; }
+  .chat-greeting h1 { font-size: clamp(1.5rem, 7.25cqw, 1.9rem); }
 }

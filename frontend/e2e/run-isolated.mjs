@@ -70,6 +70,10 @@ function startBackend() {
       SING_ALLOWED_ORIGINS: `http://127.0.0.1:${FE_PORT},http://localhost:${FE_PORT}`,
       ENVIRONMENT: 'development',
       SING_ENV: 'development',
+      // Exercise only the dev provider, even if this machine has a live key.
+      LOGFARE_API_KEY: '', FREEINFERENCE_API_KEY: '', TAVILY_API_KEY: '',
+      SING_SMTP_ENABLED: 'false', SING_AUTO_PROBE_ENABLED: 'false',
+      SING_TRIAL_DEFAULT_MODEL: 'logfare/auto',
       // Dev-only test master key (isolated DB; never a real credential).
       SING_CREDENTIAL_MASTER_KEY: '0000000000000000000000000000000000000000000000000000000000000000',
     },
@@ -164,7 +168,24 @@ async function main() {
     // cannot hold cleanup forever: if it overruns, we log a diagnosis, mark the
     // run FAILED, and proceed to teardown (our processes are killed in finally
     // and `process.exit` below tears down anything left).
-    const runPromise = run({ base: `http://127.0.0.1:${FE_PORT}` });
+    // Keep the initial account and first response on the shipped starter balance
+    // and rates. The remaining checks stream a long synthetic benchmark. Give
+    // only this disposable mock DB a lower rate for those repeated test passes.
+    async function afterFirstReply() {
+      const { DatabaseSync } = await import('node:sqlite');
+      const temp = new DatabaseSync(DB);
+      try {
+        temp.exec("PRAGMA busy_timeout=5000");
+        // Enable a plan in the disposable DB after the starter-balance check.
+        // The signed-in user must inherit it on first access, exactly once.
+        temp.exec("UPDATE app_config SET value='100000000' WHERE key='credit_default_weekly_allowance'");
+        // The seeded dev chat model is text-only. Advertise the mock's image
+        // transport for the upload test without ever calling a live provider.
+        temp.prepare("UPDATE models SET input_modalities=? WHERE provider='logfare' AND model_identifier='auto'").run(JSON.stringify(['text', 'image']));
+        temp.exec("INSERT INTO model_rates (model_key, rate_version, input_credits_per_1k, output_credits_per_1k, cached_input_credits_per_1k) VALUES ('*', 2, 1000, 3000, 250)");
+      } finally { temp.close(); }
+    }
+    const runPromise = run({ base: `http://127.0.0.1:${FE_PORT}`, afterFirstReply });
     let pass;
     const timer = setTimeout(() => {
       console.error(`\nWATCHDOG: spec exceeded ${RUN_TIMEOUT_MS}ms without finishing.`);
@@ -180,6 +201,18 @@ async function main() {
       new Promise((resolve) => setTimeout(() => resolve(false), RUN_TIMEOUT_MS + 1)),
     ]);
     clearTimeout(timer);
+    if (pass) {
+      // This is the disposable database only. Background title jobs may still be
+      // active, but no closed generation may retain a pending chat credit hold.
+      const { DatabaseSync } = await import('node:sqlite');
+      const temp = new DatabaseSync(DB, { readOnly: true });
+      try {
+        const { held } = temp.prepare("SELECT COUNT(*) AS held FROM credit_reservations c JOIN usage_reservations r ON r.user_id=c.user_id AND r.request_id=c.request_id WHERE c.status='reserved' AND r.status!='active'").get();
+        if (held) throw new Error('Closed requests left ' + held + ' pending credit holds');
+        console.log('  ✓ credits: closed requests have no pending credit holds');
+      } finally { temp.close(); }
+    }
+    if (!pass) process.exitCode = 1;
     console.log(`\n>>> isolated e2e: ${pass ? 'PASS' : 'FAIL'} (temp db ${DB})`);
   } catch (e) {
     console.error('isolated runner error:', e);

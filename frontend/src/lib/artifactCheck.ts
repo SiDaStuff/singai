@@ -8,6 +8,10 @@
 // see. It is intentionally pure + deterministic (no DOM, no network), bounded in
 // size, and cheap — run synchronously after create/edit_document.
 
+import { brokenSectionLinks } from './artifactPreview'
+import { methodForKind } from './fileKinds'
+import { websiteReview } from './websiteReview'
+
 /** Expand internal \n escapes and un-\n-encode a CSS block so multi-line selectors
  *  and rules (common in authored CSS) still match. */
 function unescape(s: string): string {
@@ -95,14 +99,17 @@ function clip(s: string, n = 900): string {
 
 /** Inspect an HTML document and return a bounded, actionable warning when it
  *  would render poorly (or hide content) in the script-disabled preview. */
-export function checkArtifact(kind: string, content: string): ArtifactCheck {
+export function checkArtifact(kind: string, content: string, prompts: string[] = []): ArtifactCheck {
   const hasScripts = /<script\b/i.test(content)
   const base: ArtifactCheck = { hasScripts }
-  if (kind !== 'html' || !/<\/html>/i.test(content) || content.trim() === '') {
+  if (methodForKind(kind) !== 'html' || content.trim() === '') {
     return base
   }
 
   const warnings: string[] = []
+  const broken = brokenSectionLinks(content)
+  if (broken) warnings.push(`${broken} section link(s) have a missing or duplicate target. Match each href fragment to one unique id, including navigation and order links.`)
+  if (prompts.length) warnings.push(...websiteReview(content, prompts))
 
   const hidden = countJsHiddenBlocks(content)
   if (hidden > 0) {

@@ -135,7 +135,7 @@ describe('ChatPageLocal — local-first lifecycle', () => {
     expect(screen.getByLabelText('Message Sing AI')).toHaveValue('')
     await user.upload(document.querySelector<HTMLInputElement>('input[type="file"]')!, new File(['hello'], 'isolated.txt', { type: 'text/plain' }))
     await screen.findByText('isolated.txt')
-    await user.click(screen.getByRole('button', { name: /^Recent chats/ }))
+    expect(screen.getByRole('button', { name: /^Recent chats/ })).toHaveAttribute('aria-expanded', 'true')
     await user.click(screen.getByRole('button', { name: 'Own thread' }))
     expect(screen.getByLabelText('Message Sing AI')).toHaveValue('Next turn')
     expect(screen.queryByText('isolated.txt')).toBeNull()
@@ -146,7 +146,7 @@ describe('ChatPageLocal — local-first lifecycle', () => {
   it.each(['The value is', 'Here is the plan:', 'Computed with', 'I will check the files.'])('accepts clean endpoint stop for %s without a prose override', async (answer) => {
     const user = userEvent.setup()
     renderPage()
-    await user.type(screen.getByPlaceholderText(/Message Sing AI/), 'fixture')
+    await user.type(screen.getByLabelText('Message Sing AI'), 'fixture')
     await user.keyboard('{Enter}')
     await waitFor(() => expect(latest).not.toBeNull())
     act(() => latest!.onEvent({ type: 'done', status: 'success', content: answer, finish_reason: 'stop' }))
@@ -167,7 +167,7 @@ describe('ChatPageLocal — local-first lifecycle', () => {
   it('sends a message: saves the user message locally, streams, and persists the assistant reply', async () => {
     const user = userEvent.setup()
     renderPage()
-    const input = screen.getByPlaceholderText(/Message Sing AI/)
+    const input = screen.getByLabelText('Message Sing AI')
     await user.type(input, 'Hello local')
     await user.keyboard('{Enter}')
 
@@ -208,7 +208,7 @@ describe('ChatPageLocal — local-first lifecycle', () => {
   it('streams a follow-up with the prior conversation as context (context carried from IndexedDB)', async () => {
     const user = userEvent.setup()
     renderPage()
-    const input = screen.getByPlaceholderText(/Message Sing AI/)
+    const input = screen.getByLabelText('Message Sing AI')
     await user.type(input, 'First question')
     await user.keyboard('{Enter}')
     await waitFor(() => expect(inferCalls.length).toBe(1))
@@ -233,7 +233,7 @@ describe('ChatPageLocal — local-first lifecycle', () => {
     // (In the real flow a FileReader produces the Blob; here we verify media layer.)
     const user = userEvent.setup()
     renderPage()
-    const input = screen.getByPlaceholderText(/Message Sing AI/)
+    const input = screen.getByLabelText('Message Sing AI')
     await user.type(input, 'With image')
     await user.keyboard('{Enter}')
     await waitFor(() => expect(inferCalls.length).toBe(1))
@@ -250,7 +250,7 @@ describe('ChatPageLocal — local-first lifecycle', () => {
     const user = userEvent.setup()
     renderPage()
     // Start one conversation.
-    const input = screen.getByPlaceholderText(/Message Sing AI/)
+    const input = screen.getByLabelText('Message Sing AI')
     await user.type(input, 'One')
     await user.keyboard('{Enter}')
     await waitFor(() => expect(inferCalls.length).toBe(1))
@@ -266,7 +266,7 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
   it('a NORMAL completed response removes the generating indicator (stop/disabled gone)', async () => {
     const user = userEvent.setup()
     renderPage()
-    const textarea = screen.getByPlaceholderText(/Message Sing AI/) as HTMLTextAreaElement
+    const textarea = screen.getByLabelText('Message Sing AI') as HTMLTextAreaElement
     await user.type(textarea, 'plan my trip')
     await user.keyboard('{Enter}')
     await waitFor(() => expect(latest).not.toBeNull())
@@ -278,14 +278,14 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
     latest!.onEvent({ type: 'done', status: 'success', content: 'Here is your plan.' })
     // The generating indicator must be gone: stop control removed, input enabled.
     await waitFor(() => expect(screen.queryByTitle(/Stop generating/i)).toBeNull())
-    await waitFor(() => expect((screen.getByPlaceholderText(/Message Sing AI/) as HTMLTextAreaElement).disabled).toBe(false))
+    await waitFor(() => expect((screen.getByLabelText('Message Sing AI') as HTMLTextAreaElement).disabled).toBe(false))
     expect(screen.queryByTestId('assistant-loading')).toBeNull()
   })
 
   it('a response that uses a TASK TOOL before completing clears the indicator', async () => {
     const user = userEvent.setup()
     renderPage()
-    const textarea = screen.getByPlaceholderText(/Message Sing AI/)
+    const textarea = screen.getByLabelText('Message Sing AI')
     await user.type(textarea, 'break it into tasks')
     await user.keyboard('{Enter}')
     await waitFor(() => expect(latest).not.toBeNull())
@@ -299,14 +299,14 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
     latest!.onEvent({ type: 'delta', text: 'Plan created with 3 steps.' })
     latest!.onEvent({ type: 'done', status: 'success', content: 'Plan created with 3 steps.' })
     await waitFor(() => expect(screen.queryByTitle(/Stop generating/i)).toBeNull())
-    await waitFor(() => expect((screen.getByPlaceholderText(/Message Sing AI/) as HTMLTextAreaElement).disabled).toBe(false))
+    await waitFor(() => expect((screen.getByLabelText('Message Sing AI') as HTMLTextAreaElement).disabled).toBe(false))
     expect(screen.queryByTestId('assistant-loading')).toBeNull()
   })
 
   it('a task tool + completing still releases the indicator', async () => {
     const user = userEvent.setup()
     renderPage()
-    const textarea = screen.getByPlaceholderText(/Message Sing AI/)
+    const textarea = screen.getByLabelText('Message Sing AI')
     await user.type(textarea, 'update the plan')
     await user.keyboard('{Enter}')
     await waitFor(() => expect(latest).not.toBeNull())
@@ -314,13 +314,13 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
     latest!.onEvent({ type: 'tool', tool: { id: 'c1', name: 'update_task', status: 'success' } })
     latest!.onEvent({ type: 'done', status: 'success', content: 'Updated.' })
     await waitFor(() => expect(screen.queryByTitle(/Stop generating/i)).toBeNull())
-    expect((screen.getByPlaceholderText(/Message Sing AI/) as HTMLTextAreaElement).disabled).toBe(false)
+    expect((screen.getByLabelText('Message Sing AI') as HTMLTextAreaElement).disabled).toBe(false)
   })
 
   it('persists partial content when the stream errors (interrupted answer recoverable)', async () => {
     const user = userEvent.setup()
     renderPage()
-    const input = screen.getByPlaceholderText(/Message Sing AI/)
+    const input = screen.getByLabelText('Message Sing AI')
     // A long enough delay string so putMessage has flushed by the time we assert.
     await user.type(input, 'hello partial')
     await user.keyboard('{Enter}')
@@ -344,7 +344,7 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
     'drains in-flight persistence before clearing pending for %s', async (terminal) => {
       const user = userEvent.setup()
       renderPage()
-      await user.type(screen.getByPlaceholderText(/Message Sing AI/), 'persistence ordering')
+      await user.type(screen.getByLabelText('Message Sing AI'), 'persistence ordering')
       await user.keyboard('{Enter}')
       await waitFor(() => expect(latest).not.toBeNull())
       const handlers = latest!
@@ -390,7 +390,7 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
   it('ignores an old turn error after a newer turn has started', async () => {
     const user = userEvent.setup()
     renderPage()
-    const input = screen.getByPlaceholderText(/Message Sing AI/)
+    const input = screen.getByLabelText('Message Sing AI')
     await user.type(input, 'first turn')
     await user.keyboard('{Enter}')
     await waitFor(() => expect(latest).not.toBeNull())
@@ -409,7 +409,7 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
   it('coalesces many deltas into far fewer IndexedDB writes via the streaming writer', async () => {
     const user = userEvent.setup()
     renderPage()
-    const input = screen.getByPlaceholderText(/Message Sing AI/)
+    const input = screen.getByLabelText('Message Sing AI')
     await user.type(input, 'coalesce me')
     await user.keyboard('{Enter}')
     await waitFor(() => expect(latest).not.toBeNull())
@@ -433,7 +433,7 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
   it('clears the indicator on a normal completion', async () => {
     const user = userEvent.setup()
     renderPage()
-    const textarea = screen.getByPlaceholderText(/Message Sing AI/)
+    const textarea = screen.getByLabelText('Message Sing AI')
     await user.type(textarea, 'what is the capital of France?')
     await user.keyboard('{Enter}')
     await waitFor(() => expect(latest).not.toBeNull())
@@ -447,7 +447,7 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
   it('shows a targeted error instead of a blank success when the model returns empty content', async () => {
     const user = userEvent.setup()
     renderPage()
-    const textarea = screen.getByPlaceholderText(/Message Sing AI/)
+    const textarea = screen.getByLabelText('Message Sing AI')
     await user.type(textarea, 'do the thing')
     await user.keyboard('{Enter}')
     await waitFor(() => expect(latest).not.toBeNull())
@@ -460,7 +460,7 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
   it('a Stop followed by the SSE abort error settles without double-finalization hangs', async () => {
     const user = userEvent.setup()
     renderPage()
-    const textarea = screen.getByPlaceholderText(/Message Sing AI/)
+    const textarea = screen.getByLabelText('Message Sing AI')
     await user.type(textarea, 'cancel me')
     await user.keyboard('{Enter}')
     await waitFor(() => expect(latest).not.toBeNull())
@@ -485,7 +485,7 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
   it('an explicit `empty` completion does NOT persist a blank assistant message', async () => {
     const user = userEvent.setup()
     renderPage()
-    const textarea = screen.getByPlaceholderText(/Message Sing AI/)
+    const textarea = screen.getByLabelText('Message Sing AI')
     await user.type(textarea, 'empty turn')
     await user.keyboard('{Enter}')
     await waitFor(() => expect(latest).not.toBeNull())
@@ -504,7 +504,7 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
   it('an `activate_capabilities` tool event is treated as plumbing (no crash, still streams to done)', async () => {
     const user = userEvent.setup()
     renderPage()
-    const textarea = screen.getByPlaceholderText(/Message Sing AI/)
+    const textarea = screen.getByLabelText('Message Sing AI')
     await user.type(textarea, 'activate for me')
     await user.keyboard('{Enter}')
     await waitFor(() => expect(latest).not.toBeNull())
@@ -535,7 +535,7 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
   it('shows live named per-subagent status from the SSE tool events', async () => {
     const user = userEvent.setup()
     renderPage()
-    const input = screen.getByPlaceholderText(/Message Sing AI/)
+    const input = screen.getByLabelText('Message Sing AI')
     await user.type(input, 'run subagents')
     await user.keyboard('{Enter}')
     await waitFor(() => expect(latest).not.toBeNull())
@@ -569,7 +569,7 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
   it('an `incomplete` finish_reason (interrupted EOF) shows an incomplete banner, not a complete answer', async () => {
     const user = userEvent.setup()
     renderPage()
-    const textarea = screen.getByPlaceholderText(/Message Sing AI/)
+    const textarea = screen.getByLabelText('Message Sing AI')
     await user.type(textarea, 'interrupt me')
     await user.keyboard('{Enter}')
     await waitFor(() => expect(latest).not.toBeNull())
@@ -593,7 +593,7 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
   it('a clean `stop` finish is NOT marked incomplete', async () => {
     const user = userEvent.setup()
     renderPage()
-    const textarea = screen.getByPlaceholderText(/Message Sing AI/)
+    const textarea = screen.getByLabelText('Message Sing AI')
     await user.type(textarea, 'finish normally')
     await user.keyboard('{Enter}')
     await waitFor(() => expect(latest).not.toBeNull())
@@ -607,7 +607,7 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
   it('continuation extends the ORIGINAL assistant message (same id, no duplicate)', async () => {
     const user = userEvent.setup()
     renderPage()
-    const textarea = screen.getByPlaceholderText(/Message Sing AI/)
+    const textarea = screen.getByLabelText('Message Sing AI')
     await user.type(textarea, 'long answer please')
     await user.keyboard('{Enter}')
     await waitFor(() => expect(latest).not.toBeNull())
@@ -678,7 +678,7 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
   it('shows a unified activity timeline for a tool-using response and completes it', async () => {
     const user = userEvent.setup()
     renderPage()
-    const textarea = screen.getByPlaceholderText(/Message Sing AI/)
+    const textarea = screen.getByLabelText('Message Sing AI')
     await user.type(textarea, 'search the web')
     await user.keyboard('{Enter}')
     await waitFor(() => expect(latest).not.toBeNull())
@@ -736,7 +736,7 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
   it('shows a project file name, exact returned line window, and source when the result arrives', async () => {
     const user = userEvent.setup()
     renderPage()
-    const textarea = screen.getByPlaceholderText(/Message Sing AI/)
+    const textarea = screen.getByLabelText('Message Sing AI')
     await user.type(textarea, 'read the project file')
     await user.keyboard('{Enter}')
     await waitFor(() => expect(latest).not.toBeNull())
@@ -763,7 +763,7 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
   it('switches the live thinking topic to the latest Responses summary paragraph', async () => {
     const user = userEvent.setup()
     renderPage()
-    const textarea = screen.getByPlaceholderText(/Message Sing AI/)
+    const textarea = screen.getByLabelText('Message Sing AI')
     await user.type(textarea, 'review the output')
     await user.keyboard('{Enter}')
     await waitFor(() => expect(latest).not.toBeNull())
@@ -779,7 +779,7 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
   it('ULTRA verification/review stages surface as one review stage and never duplicate the answer', async () => {
     const user = userEvent.setup()
     renderPage()
-    const textarea = screen.getByPlaceholderText(/Message Sing AI/)
+    const textarea = screen.getByLabelText('Message Sing AI')
     await user.type(textarea, 'verify this thoroughly')
     await user.keyboard('{Enter}')
     await waitFor(() => expect(latest).not.toBeNull())
@@ -808,7 +808,7 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
   it('clears active activity (no stale spinner) when the stream errors', async () => {
     const user = userEvent.setup()
     renderPage()
-    const textarea = screen.getByPlaceholderText(/Message Sing AI/)
+    const textarea = screen.getByLabelText('Message Sing AI')
     await user.type(textarea, 'do a failing tool')
     await user.keyboard('{Enter}')
     await waitFor(() => expect(latest).not.toBeNull())
@@ -824,7 +824,7 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
   it('a normal successful turn never flags a false incomplete-execution state', async () => {
     const user = userEvent.setup()
     renderPage()
-    const textarea = screen.getByPlaceholderText(/Message Sing AI/)
+    const textarea = screen.getByLabelText('Message Sing AI')
     await user.type(textarea, 'answer directly')
     await user.keyboard('{Enter}')
     await waitFor(() => expect(latest).not.toBeNull())
@@ -839,7 +839,7 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
   it('flags a declared execution that stops mid-plan with only a LONG announcement and no real task progress', async () => {
     const user = userEvent.setup()
     renderPage()
-    const textarea = screen.getByPlaceholderText(/Message Sing AI/)
+    const textarea = screen.getByLabelText('Message Sing AI')
     await user.type(textarea, 'execute my task plan')
     await user.keyboard('{Enter}')
     await waitFor(() => expect(inferCalls.length).toBe(1))
@@ -895,7 +895,7 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
   it('keeps Continue available when task execution makes progress but leaves work outstanding', async () => {
     const user = userEvent.setup()
     renderPage()
-    const textarea = screen.getByPlaceholderText(/Message Sing AI/)
+    const textarea = screen.getByLabelText('Message Sing AI')
     await user.type(textarea, 'create and run a task plan')
     await user.keyboard('{Enter}')
     await waitFor(() => expect(inferCalls.length).toBe(1))
@@ -936,7 +936,7 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
   it('does NOT show "finished without generating a response" when task tools ran (empty final text but real work)', async () => {
     const user = userEvent.setup()
     renderPage()
-    const textarea = screen.getByPlaceholderText(/Message Sing AI/)
+    const textarea = screen.getByLabelText('Message Sing AI')
     await user.type(textarea, 'test creating tasks')
     await user.keyboard('{Enter}')
     await waitFor(() => expect(inferCalls.length).toBe(1))
@@ -954,7 +954,7 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
   it('does not synthesize a terminal summary when a tool-work turn ends with NO final text', async () => {
     const user = userEvent.setup()
     renderPage()
-    const textarea = screen.getByPlaceholderText(/Message Sing AI/)
+    const textarea = screen.getByLabelText('Message Sing AI')
     await user.type(textarea, 'create and run tasks')
     await user.keyboard('{Enter}')
     await waitFor(() => expect(inferCalls.length).toBe(1))
@@ -985,7 +985,7 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
   it('accepts a clean stop even when the answer ends with a trailing colon', async () => {
     const user = userEvent.setup()
     renderPage()
-    const textarea = screen.getByPlaceholderText(/Message Sing AI/)
+    const textarea = screen.getByLabelText('Message Sing AI')
     await user.type(textarea, 'test subagents')
     await user.keyboard('{Enter}')
     await waitFor(() => expect(latest).not.toBeNull())
@@ -1010,7 +1010,7 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
   it('does NOT flag a complete question-mark-ended answer as interrupted', async () => {
     const user = userEvent.setup()
     renderPage()
-    const textarea = screen.getByPlaceholderText(/Message Sing AI/)
+    const textarea = screen.getByLabelText('Message Sing AI')
     await user.type(textarea, 'subagent test')
     await user.keyboard('{Enter}')
     await waitFor(() => expect(latest).not.toBeNull())
@@ -1034,7 +1034,7 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
   it.each(['success', 'error'])('editing an earlier message keeps an undo action after %s', async (outcome) => {
     const user = userEvent.setup()
     renderPage()
-    const textarea = screen.getByPlaceholderText(/Message Sing AI/)
+    const textarea = screen.getByLabelText('Message Sing AI')
     // First turn.
     await user.type(textarea, 'First question')
     await user.keyboard('{Enter}')
@@ -1081,7 +1081,7 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
   it('regenerating sends the last user turn exactly once (no duplicated prompt)', async () => {
     const user = userEvent.setup()
     renderPage()
-    const textarea = screen.getByPlaceholderText(/Message Sing AI/)
+    const textarea = screen.getByLabelText('Message Sing AI')
     await user.type(textarea, 'Only question')
     await user.keyboard('{Enter}')
     await waitFor(() => expect(inferCalls.length).toBe(1))
@@ -1102,7 +1102,7 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
   it('reverts an assistant reply and restores it with Undo', async () => {
     const user = userEvent.setup()
     renderPage()
-    const textarea = screen.getByPlaceholderText(/Message Sing AI/)
+    const textarea = screen.getByLabelText('Message Sing AI')
     await user.type(textarea, 'Question to revert')
     await user.keyboard('{Enter}')
     await waitFor(() => expect(inferCalls.length).toBe(1))
@@ -1120,7 +1120,7 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
   it('forks the transcript through the selected assistant reply', async () => {
     const user = userEvent.setup()
     renderPage()
-    const textarea = screen.getByPlaceholderText(/Message Sing AI/)
+    const textarea = screen.getByLabelText('Message Sing AI')
     await user.type(textarea, 'Question to branch')
     await user.keyboard('{Enter}')
     await waitFor(() => expect(inferCalls.length).toBe(1))
@@ -1143,7 +1143,7 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
   it('switching chats while a turn streams leaves the other chat input usable', async () => {
     const user = userEvent.setup()
     renderPage()
-    const textarea = screen.getByPlaceholderText(/Message Sing AI/)
+    const textarea = screen.getByLabelText('Message Sing AI')
     await user.type(textarea, 'Streaming question')
     await user.keyboard('{Enter}')
     await waitFor(() => expect(inferCalls.length).toBe(1))
@@ -1161,7 +1161,7 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
       expect(screen.getByTitle(/Another chat is still generating/i)).toBeInTheDocument(),
     )
     expect(screen.queryByTitle(/Stop generating/i)).toBeNull()
-    expect(screen.getByPlaceholderText(/Message Sing AI/)).not.toBeDisabled()
+    expect(screen.getByLabelText('Message Sing AI')).not.toBeDisabled()
   })
 })
 
@@ -1299,7 +1299,7 @@ describe('ChatPageLocal — reconnect after a mid-stream refresh (generation.pen
     // claim "your last response was still being written when this page refreshed".
     const user = userEvent.setup()
     renderPage()
-    const input = screen.getByPlaceholderText(/Message Sing AI/)
+    const input = screen.getByLabelText('Message Sing AI')
     await user.type(input, 'first question')
     await user.keyboard('{Enter}')
     await waitFor(() => expect(inferCalls.length).toBe(1))
@@ -1334,7 +1334,7 @@ describe('ChatPageLocal — persistent document workspace (open/edit/delete)', (
   // event so the documents panel appears.
   async function createDocViaBridge(user: ReturnType<typeof userEvent.setup>) {
     renderPage()
-    const input = screen.getByPlaceholderText(/Message Sing AI/)
+    const input = screen.getByLabelText('Message Sing AI')
     await user.type(input, 'make a report')
     await user.keyboard('{Enter}')
     await waitFor(() => expect(inferCalls.length).toBe(1))
@@ -1442,7 +1442,7 @@ describe('ChatPageLocal — persistent document workspace (open/edit/delete)', (
 
     // And a brand-new docless conversation shows no panel.
     await user.click(screen.getByRole('button', { name: 'New chat' }))
-    const input = screen.getByPlaceholderText(/Message Sing AI/)
+    const input = screen.getByLabelText('Message Sing AI')
     await user.type(input, 'a docless question')
     await user.keyboard('{Enter}')
     await waitFor(() => expect(inferCalls.length).toBe(2))
@@ -1455,7 +1455,7 @@ describe('ChatPageLocal — Auto mode resolved-model secrecy', () => {
   it('never displays the resolved model name in the frontend', async () => {
     const user = userEvent.setup()
     renderPage()
-    const input = screen.getByPlaceholderText(/Message Sing AI/)
+    const input = screen.getByLabelText('Message Sing AI')
     await user.type(input, 'help me')
     await user.keyboard('{Enter}')
     await waitFor(() => expect(inferCalls.length).toBe(1))
@@ -1477,7 +1477,7 @@ describe('ChatPageLocal — Auto mode resolved-model secrecy', () => {
   it('shows no resolved-model indicator at all', async () => {
     const user = userEvent.setup()
     renderPage()
-    const input = screen.getByPlaceholderText(/Message Sing AI/)
+    const input = screen.getByLabelText('Message Sing AI')
     await user.type(input, 'hello')
     await user.keyboard('{Enter}')
     await waitFor(() => expect(inferCalls.length).toBe(1))
@@ -1499,7 +1499,7 @@ it('resumes the last conversation from a new chat and recovers a deleted convers
   expect(screen.getByTestId('session-continuity')).toHaveTextContent('Recoverable')
   await userEvent.click(screen.getByRole('button', { name: 'New chat' }))
   expect(screen.queryByRole('button', { name: /Resume conversation/ })).toBeNull()
-  await userEvent.click(screen.getByRole('button', { name: /^Recent chats/ }))
+  expect(screen.getByRole('button', { name: /^Recent chats/ })).toHaveAttribute('aria-expanded', 'true')
   await userEvent.click(screen.getByRole('button', { name: 'Recoverable' }))
   await screen.findByText('Retained question')
   await userEvent.click(screen.getByRole('button', { name: 'Actions for Recoverable' }))

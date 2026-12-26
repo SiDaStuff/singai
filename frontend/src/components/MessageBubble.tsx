@@ -1,3 +1,5 @@
+import { streamingMarkdown, websiteRequest } from '../lib/chatExperience'
+import { TurnProgress } from './TurnProgress'
 import { RecoveryNotice } from './RecoveryNotice'
 import { AlertTriangle, BrainCircuit, Check, Copy, ExternalLink, FileText, GitBranch, Pencil, RefreshCw, RotateCcw, ThumbsDown, ThumbsUp, Trash2 } from 'lucide-react'
 import { useMemo, useState } from 'react'
@@ -41,6 +43,7 @@ interface BubbleMessage {
   /** When the message was sent. Local path: epoch ms; server path: epoch s.
    *  Shown only when the "Message timestamps" chat setting is on. */
   createdAt?: number
+  trace?: { elapsedMs?: number }
   pending?: boolean
   failed?: boolean
   /** A specific, user-facing failure reason (e.g. a provider error message). */
@@ -78,6 +81,9 @@ interface BubbleMessage {
 }
 
 interface MessageBubbleProps {
+  prompt?: string
+  detailedActivity?: boolean
+  artifactCards?: React.ReactNode
   message: BubbleMessage
   mediaAccountId?: string
   streaming?: boolean
@@ -140,7 +146,7 @@ function CollapsibleText({ text }: { text: string }) {
   )
 }
 
-function MessageBubbleInner({ message, mediaAccountId, streaming, activityGroups, turnSegments, lastEventAt, onViewSubagent, onRegenerate, canRegenerate, onFork, onRevert, onThinkMore, onEditMessage, onContinue, onAskUserAnswer, showPendingQuestion = true, onOpenLightbox, onOpenAttachment, onRemoveAttachment, onReuseAttachment, onFeedback, feedback }: MessageBubbleProps) {
+function MessageBubbleInner({ message, prompt, detailedActivity, artifactCards, mediaAccountId, streaming, activityGroups, turnSegments, lastEventAt, onViewSubagent, onRegenerate, canRegenerate, onFork, onRevert, onThinkMore, onEditMessage, onContinue, onAskUserAnswer, showPendingQuestion = true, onOpenLightbox, onOpenAttachment, onRemoveAttachment, onReuseAttachment, onFeedback, feedback }: MessageBubbleProps) {
   const { copied, copy, label } = useCopy(message.content)
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState('')
@@ -161,7 +167,16 @@ function MessageBubbleInner({ message, mediaAccountId, streaming, activityGroups
   // both roles. All read from the chat-appearance settings (lib/chatUi).
   const rowGap = ui.compactMode ? 'gap-2' : 'gap-3'
   const assistantAvatar = ui.showAvatar ? <AssistantAvatar /> : null
-  const assistantAvatarLive = ui.showAvatar ? <AssistantAvatar variant="generating" /> : null
+  const site = prompt ? websiteRequest(prompt) : undefined
+  // Preserve the full workflow for code, searches and multi-agent tasks. The
+  // common reply and website paths use one summary with inspectable details.
+  const detailedWork = activityGroups?.some((group) => group.entries.some((entry) => !['context', 'request', 'saving', 'thinking', 'capability'].includes(entry.kind)))
+  const compactTurn = prompt !== undefined && !detailedActivity && (!!site || !!artifactCards || !detailedWork)
+  const progress = compactTurn ? (
+    <TurnProgress site={site} groups={activityGroups} streaming={!!streaming} startedAt={message.createdAt}
+      elapsedMs={message.trace?.elapsedMs} hasText={!!message.content.trim()} hasSite={!!artifactCards}
+      stage={message.thinkingTitle} lastEventAt={lastEventAt} onViewSubagent={onViewSubagent} />
+  ) : null
   const textSize = ui.largerText ? 'text-base' : 'text-[0.95rem]'
   const userAlign = ui.alignUserRight ? 'ml-auto' : ''
   const respBorder = ui.messageSeparators ? 'border-b border-surface-2 pb-4' : ''
@@ -259,29 +274,24 @@ function MessageBubbleInner({ message, mediaAccountId, streaming, activityGroups
               </div>
             </div>
           ) : message.content && !(message.content === '[attachment]' && (imageCount || files.length)) ? (
-            <div dir="auto" className={`max-w-full whitespace-pre-wrap rounded-2xl rounded-br-md bg-brand-600 px-4 py-2.5 ${textSize} leading-relaxed text-white shadow-sm [overflow-wrap:anywhere]`}>
+            <div dir="auto" className={`user-prompt max-w-full whitespace-pre-wrap rounded-2xl bg-surface-2 px-4 py-2.5 ${textSize} leading-relaxed text-ink-900 [overflow-wrap:anywhere]`}>
               {message.content}
             </div>
           ) : (
-            <div className="rounded-2xl rounded-br-md bg-brand-600 px-3 py-1.5 text-xs text-white/75 shadow-sm">
+            <div className="rounded-2xl bg-surface-2 px-3 py-1.5 text-xs text-ink-700">
               {imageCount > 0
                 ? `Attached ${imageCount} image${imageCount === 1 ? '' : 's'}`
                 : `Attached ${files.length} file${files.length === 1 ? '' : 's'}`}
             </div>
           )}
-          {/* Message actions: ALWAYS visible (hover-only buttons were undiscoverable
-              — the user reported never seeing Copy/Edit under sent messages). The
-              previous styling used a very low-contrast icon-only button on the
-              page background, which read as invisible; these are now labelled,
-              bordered controls with a real hover state. */}
-          <div className="flex flex-wrap items-center gap-1 pr-1" data-testid="user-message-actions">
+          <div className="message-actions flex flex-wrap items-center gap-1 pr-1" data-testid="user-message-actions">
             {timestamp}
             <button
               onClick={() => {
                 setDraft(message.content)
                 setEditing(true)
               }}
-              className="inline-flex items-center gap-1 rounded-md border border-surface-3 bg-surface-1 px-2 py-1 text-[11px] font-medium text-ink-500 transition-colors hover:border-brand-400 hover:bg-surface-2 hover:text-ink-900"
+              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-ink-500 transition-colors hover:bg-surface-2 hover:text-ink-900"
               title="Edit message"
               disabled={!onEditMessage || editing}
               aria-label="Edit message"
@@ -292,7 +302,7 @@ function MessageBubbleInner({ message, mediaAccountId, streaming, activityGroups
             </button>
             <button
               onClick={copy}
-              className="inline-flex items-center gap-1 rounded-md border border-surface-3 bg-surface-1 px-2 py-1 text-[11px] font-medium text-ink-500 transition-colors hover:border-brand-400 hover:bg-surface-2 hover:text-ink-900"
+              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-ink-500 transition-colors hover:bg-surface-2 hover:text-ink-900"
               title="Copy message"
               aria-label="Copy message"
               data-testid="user-copy-button"
@@ -307,18 +317,19 @@ function MessageBubbleInner({ message, mediaAccountId, streaming, activityGroups
   }
 
   // ----- Assistant placeholder / pending (no tokens yet) -----
-  if (message.pending) {
+  if (message.pending && !(compactTurn && message.content)) {
     return (
       <div className={`animate-fade-in flex ${rowGap} px-2`} role="status" aria-live="polite" data-testid="assistant-loading">
-        {assistantAvatarLive}
+        {assistantAvatar}
         <div className="min-w-0 max-w-full flex-1">
-          {turnSegments && turnSegments.length > 0 ? (
+          {compactTurn ? progress : turnSegments && turnSegments.length > 0 ? (
             <TurnTimeline segments={turnSegments} streaming={streaming} lastEventAt={lastEventAt} onViewSubagent={onViewSubagent} autoOpenThinking={ui.autoOpenThinking} />
           ) : activityGroups && activityGroups.length > 0 ? (
             <ActivityTimeline groups={activityGroups} streaming={streaming} lastEventAt={lastEventAt} onViewSubagent={onViewSubagent} autoOpenThinking={ui.autoOpenThinking} />
           ) : (
             <AssistantThinkingSkeleton />
           )}
+          {artifactCards}
         </div>
       </div>
     )
@@ -334,6 +345,7 @@ function MessageBubbleInner({ message, mediaAccountId, streaming, activityGroups
         {assistantAvatar}
         <div className="min-w-0 w-full max-w-3xl space-y-3">
           {message.content && <div className={`md text-ink-700 [overflow-wrap:anywhere] ${textSize}`}><Markdown content={message.content} /></div>}
+          {artifactCards}
           <RecoveryNotice message={message.errorMessage || (message.emptyResponse ? 'The assistant finished without generating a response. Please try again.' : undefined)} code={message.errorCode} guest={message.isGuest} onRetry={canRegenerate && onRegenerate ? onRegenerate : undefined}>
             {message.content && <button type="button" onClick={copy} className="rounded-lg border border-surface-3 px-3 py-1.5 text-xs hover:bg-surface-2" title="Copy response"><span aria-live="polite">{label}</span></button>}
             <a href="#/support">Get help</a>
@@ -346,22 +358,20 @@ function MessageBubbleInner({ message, mediaAccountId, streaming, activityGroups
   // ----- Completed: normal, empty, or interrupted -----
   const isEmpty = !message.content.trim()
 
-  // While streaming, the generating mark aligns with the bottom of the growing
-  // content (the latest line), not the first line where the activity rows sit.
-  const avatarAlign = streaming ? 'items-end' : 'items-start'
   return (
-    <div className={`group flex ${avatarAlign} ${rowGap} px-2`}>
-      {streaming ? assistantAvatarLive : assistantAvatar}
+    <div className={`group flex items-start ${rowGap} px-2`}>
+      {assistantAvatar}
       <div className="min-w-0 max-w-full flex-1">
-        {turnSegments && turnSegments.length > 0 ? (
+        {compactTurn ? progress : turnSegments && turnSegments.length > 0 ? (
           <TurnTimeline segments={turnSegments} streaming={streaming} lastEventAt={lastEventAt} onViewSubagent={onViewSubagent} autoOpenThinking={ui.autoOpenThinking} />
         ) : activityGroups && activityGroups.length > 0 ? (
           <ActivityTimeline groups={activityGroups} streaming={streaming} lastEventAt={lastEventAt} onViewSubagent={onViewSubagent} autoOpenThinking={ui.autoOpenThinking} />
         ) : null}
+        {artifactCards}
         {/* Legacy (server-backed) path has no activity trace: show the same
             streamlined "Thinking" line the local path renders, never the raw
             chain-of-thought text. */}
-        {(!activityGroups || activityGroups.length === 0) && message.thinkingActive && (
+        {!compactTurn && (!activityGroups || activityGroups.length === 0) && message.thinkingActive && (
           <div className="mb-2 flex items-center gap-2 text-[12px] font-medium" data-testid="thinking-line">
             <span className="thinking-shimmer-text">Thinking</span>
           </div>
@@ -421,22 +431,22 @@ function MessageBubbleInner({ message, mediaAccountId, streaming, activityGroups
             })}
           </div>
         )}
-        {turnSegments && turnSegments.length > 0 ? null : isEmpty ? (
+        {!compactTurn && turnSegments && turnSegments.length > 0 ? null : isEmpty ? (
           // Completed but empty: keep the narrative empty once done; never surface
           // "No response was generated" —
           // that only belongs to the real-error (failed) branch above.
           <div className="text-sm text-ink-400 [overflow-wrap:anywhere]">
-            {message.thinkingActive === true && ui.showTypingIndicator ? <span className="text-ink-400">Working…</span> : null}
+            {!compactTurn && message.thinkingActive === true && ui.showTypingIndicator ? <span className="text-ink-400">Working…</span> : null}
           </div>
         ) : (
           // Render live Markdown while streaming too (bold, code, lists, math),
           // so the stream looks styled as it arrives. rehype-katex/remark are
           // tolerant of partial content; the completed render finalizes it.
-          <div className={`md text-ink-700 dark:text-ink-700 [overflow-wrap:anywhere] ${textSize} ${streaming ? 'streaming-cursor' : ''} ${respBorder}`}>
+          <div className={`md chat-prose text-ink-800 [overflow-wrap:anywhere] ${ui.largerText ? 'chat-prose-large' : ''} ${respBorder}`}>
             {ui.collapseLongResponses && !streaming && message.content.length > 8000 ? (
               <CollapsibleText text={message.content} />
             ) : (
-              <Markdown content={message.content} />
+              <Markdown content={streaming ? streamingMarkdown(message.content) : message.content} />
             )}
           </div>
         )}
@@ -507,7 +517,7 @@ function MessageBubbleInner({ message, mediaAccountId, streaming, activityGroups
             )}
           </div>
         )}
-        <div className="mt-1 flex flex-wrap items-center gap-1.5">
+        <div className={`message-actions mt-1 flex flex-wrap items-center gap-1.5 ${streaming ? 'hidden' : ''}`}>
           {timestamp}
           {!isEmpty && (
             <button

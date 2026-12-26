@@ -654,7 +654,7 @@ export function Composer({
   }
 
   return (
-    <div className="shrink-0 bg-gradient-to-t from-surface-0 via-surface-0/95 to-surface-0/0 px-3 pb-[max(0.875rem,var(--safe-bottom))] pt-3 sm:px-6">
+    <div className="chat-composer shrink-0 bg-surface-0 px-3 pb-[max(0.5rem,var(--safe-bottom))] pt-2 sm:px-5">
       {draggingFiles && (
         <div role="status" className="pointer-events-none fixed inset-4 z-50 flex items-center justify-center rounded-2xl border-2 border-dashed border-brand-400 bg-surface-0/95 p-6 text-center font-medium text-brand-600">
           Drop files to attach to your message
@@ -664,8 +664,7 @@ export function Composer({
       {busyElsewhere && <p role="status" className="mb-2 text-center text-xs text-ink-500">Another chat is generating. You can draft your next message here.</p>}
       {preparingFiles && <p role="status" className="mb-1 text-center text-xs text-ink-500">Preparing attachments...</p>}
       <div className="mx-auto max-w-3xl">
-        {firstMessage && <p className="mb-2 px-1 text-xs font-medium text-ink-500">Start here — ask a question or tell Sing what you’re working on.</p>}
-        <div className={'rounded-2xl border bg-surface-1 shadow-[0_2px_12px_rgba(0,0,0,0.05)] transition-all duration-150 focus-within:border-brand-400/80 focus-within:ring-2 focus-within:ring-brand-500/15 dark:shadow-[0_4px_20px_rgba(0,0,0,0.32)] ' + (firstMessage ? 'border-brand-500/60 ring-2 ring-brand-500/10' : 'border-surface-3/90')}>
+        <div className="composer-box rounded-[1.45rem] border border-surface-3 bg-surface-0 transition-shadow">
           {/* Attachments sit ABOVE the message text, exactly where they will appear
               once sent, so the composer previews the final message layout. */}
           {(attachments.length > 0 || fileErr) && (
@@ -754,77 +753,7 @@ export function Composer({
               )}
             </div>
           )}
-          <textarea
-            ref={taRef}
-            data-chat-input="true"
-            rows={1}
-            value={text}
-            onChange={(e) => { const value = e.target.value; setText(value); setCmdOpen(/^\/[a-z]*$/i.test(value)); setMentionOpen(/^[#@][a-z]*$/i.test(value)) }}
-            onKeyDown={onKeyDown}
-            placeholder={firstMessage ? 'Message Sing AI to start your first chat…' : 'Message Sing AI…'}
-            aria-label="Message Sing AI"
-            disabled={disabled || (streaming && !chatUi.queueWhileBusy)}
-            className="block max-h-[min(200px,35dvh)] w-full resize-none bg-transparent px-4 pb-1 pt-3 text-base text-ink-900 outline-none placeholder:text-ink-400 disabled:cursor-not-allowed"
-          />
-          {mentionOpen && (
-            <div className="relative">
-              <div role="menu" aria-label="Add context" className="absolute bottom-full left-3 z-30 mb-1.5 w-[min(20rem,calc(100%-1.5rem))] rounded-xl border border-surface-3 bg-surface-0 p-1 shadow-lg">
-                {/^@/i.test(text) && <button type="button" role="menuitem" onClick={() => { setMentionOpen(false); setText(''); fileRef.current?.click() }} className="block w-full rounded-lg px-3 py-2 text-left hover:bg-surface-2"><span className="block text-xs font-medium text-ink-800">@file · Attach a file</span><span className="block text-[10px] text-ink-500">Choose a file to add it to this message’s context.</span></button>}
-                {projectFolder && /^#/i.test(text) && <button type="button" role="menuitem" onClick={() => { const remainder = text.replace(/^#project\s*/i, ''); setText(`Use the current workspace project to ${remainder}`.trimEnd()); setMentionOpen(false); taRef.current?.focus() }} className="block w-full rounded-lg px-3 py-2 text-left hover:bg-surface-2"><span className="block text-xs font-medium text-ink-800">#project · Use {projectFolder.name}</span><span className="block text-[10px] text-ink-500">This chat’s bound project folder will be available to Sing.</span></button>}
-              </div>
-            </div>
-          )}
-          {cmdOpen && onCommand && CMD_LIST.some((command) => command.id.startsWith(text.toLowerCase())) && (
-            <div className="relative">
-              <div
-                role="menu"
-                className="absolute bottom-full left-3 z-30 mb-1.5 max-h-[42dvh] w-[min(18rem,calc(100%-1.5rem))] overflow-y-auto rounded-xl border border-surface-3 bg-surface-0 p-1 shadow-lg"
-                data-testid="cmd-menu"
-              >
-                <div className="px-3 pb-1 pt-2 text-[10px] font-semibold uppercase tracking-wide text-ink-400">
-                  Commands
-                </div>
-                {CMD_LIST.filter((c) => c.id.startsWith(text.toLowerCase() || '/')).map((c) => (
-                  <button
-                    key={c.id}
-                    role="menuitem"
-                    type="button"
-                    onClick={() => {
-                      setCmdOpen(false)
-                      setText('')
-                      if (c.action) {
-                        // Action commands: trigger the callback instead of prefilling
-                        onCommand?.({ kind: c.action } as CommandAction)
-                      } else if (c.prompt !== undefined) {
-                        // Prefill commands: set the text
-                        setText(c.prompt)
-                      }
-                    }}
-                    className="flex w-full items-start gap-2 rounded-lg px-3 py-2 text-left text-[12.5px] text-ink-800 transition-colors hover:bg-surface-2"
-                    data-testid={`cmd-${c.id}`}
-                  >
-                    <span className="mt-0.5 shrink-0 font-mono text-brand-500">{c.id}</span>
-                    <span>
-                      <span className="block font-medium text-ink-800">{c.label}</span>
-                      <span className="block text-[11px] leading-snug text-ink-500">{c.hint}</span>
-                    </span>
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
-          <div className="flex items-center justify-between gap-1 px-2 pb-2 pt-1 sm:gap-2 sm:px-3">
-            <div className="flex min-w-0 flex-wrap items-center gap-0 sm:gap-2">
-              <ModelSelect
-                  models={models}
-                  value={model}
-                  onChange={onModelChange}
-                  disabled={!available}
-                  thinkingLevel={currentThinkingLevel}
-                  onThinkingLevel={updateThinkingLevel}
-                  autoVariant={autoVariant}
-                  onAutoVariant={setAutoVariant}
-                />
+          <div className="relative flex min-w-0 items-end gap-0.5 p-1 sm:gap-1 sm:px-1.5">
               {!streaming && (
                 <div ref={addMenuRef} className="relative" onKeyDown={(event) => {
                   if (event.key === 'Escape') {
@@ -842,7 +771,7 @@ export function Composer({
                     }
                     aria-haspopup="menu"
                     aria-expanded={addMenuOpen}
-                    className="inline-flex h-12 w-12 items-center justify-center rounded-lg text-ink-500 transition-colors hover:bg-surface-2 hover:text-ink-700 disabled:opacity-50 lg:h-8 lg:w-8"
+                    className="inline-flex h-12 w-12 items-center justify-center rounded-lg text-ink-500 transition-colors hover:bg-surface-2 hover:text-ink-700 disabled:opacity-50 lg:h-10 lg:w-10"
                     data-testid="add-button"
                   >
                     <Plus size={16} />
@@ -896,6 +825,65 @@ export function Composer({
                   )}
                 </div>
               )}
+          <textarea
+            ref={taRef}
+            data-chat-input="true"
+            rows={1}
+            value={text}
+            onChange={(e) => { const value = e.target.value; setText(value); setCmdOpen(/^\/[a-z]*$/i.test(value)); setMentionOpen(/^[#@][a-z]*$/i.test(value)) }}
+            onKeyDown={onKeyDown}
+            placeholder={firstMessage === false ? 'Reply…' : 'Message Sing AI…'}
+            aria-label="Message Sing AI"
+            disabled={disabled || (streaming && !chatUi.queueWhileBusy)}
+            className="self-center block min-h-10 max-h-[min(200px,30dvh)] min-w-0 flex-1 resize-none bg-transparent px-1 py-2 text-base leading-6 text-ink-900 outline-none placeholder:text-ink-500 disabled:cursor-not-allowed"
+          />
+          {mentionOpen && (
+            <div className="absolute inset-x-0 bottom-full">
+              <div role="menu" aria-label="Add context" className="absolute bottom-full left-3 z-30 mb-1.5 w-[min(20rem,calc(100%-1.5rem))] rounded-xl border border-surface-3 bg-surface-0 p-1 shadow-lg">
+                {/^@/i.test(text) && <button type="button" role="menuitem" onClick={() => { setMentionOpen(false); setText(''); fileRef.current?.click() }} className="block w-full rounded-lg px-3 py-2 text-left hover:bg-surface-2"><span className="block text-xs font-medium text-ink-800">@file · Attach a file</span><span className="block text-[10px] text-ink-500">Choose a file to add it to this message’s context.</span></button>}
+                {projectFolder && /^#/i.test(text) && <button type="button" role="menuitem" onClick={() => { const remainder = text.replace(/^#project\s*/i, ''); setText(`Use the current workspace project to ${remainder}`.trimEnd()); setMentionOpen(false); taRef.current?.focus() }} className="block w-full rounded-lg px-3 py-2 text-left hover:bg-surface-2"><span className="block text-xs font-medium text-ink-800">#project · Use {projectFolder.name}</span><span className="block text-[10px] text-ink-500">This chat’s bound project folder will be available to Sing.</span></button>}
+              </div>
+            </div>
+          )}
+          {cmdOpen && onCommand && CMD_LIST.some((command) => command.id.startsWith(text.toLowerCase())) && (
+            <div className="absolute inset-x-0 bottom-full">
+              <div
+                role="menu"
+                className="absolute bottom-full left-3 z-30 mb-1.5 max-h-[42dvh] w-[min(18rem,calc(100%-1.5rem))] overflow-y-auto rounded-xl border border-surface-3 bg-surface-0 p-1 shadow-lg"
+                data-testid="cmd-menu"
+              >
+                <div className="px-3 pb-1 pt-2 text-[10px] font-semibold uppercase tracking-wide text-ink-400">
+                  Commands
+                </div>
+                {CMD_LIST.filter((c) => c.id.startsWith(text.toLowerCase() || '/')).map((c) => (
+                  <button
+                    key={c.id}
+                    role="menuitem"
+                    type="button"
+                    onClick={() => {
+                      setCmdOpen(false)
+                      setText('')
+                      if (c.action) {
+                        // Action commands: trigger the callback instead of prefilling
+                        onCommand?.({ kind: c.action } as CommandAction)
+                      } else if (c.prompt !== undefined) {
+                        // Prefill commands: set the text
+                        setText(c.prompt)
+                      }
+                    }}
+                    className="flex w-full items-start gap-2 rounded-lg px-3 py-2 text-left text-[12.5px] text-ink-800 transition-colors hover:bg-surface-2"
+                    data-testid={`cmd-${c.id}`}
+                  >
+                    <span className="mt-0.5 shrink-0 font-mono text-brand-500">{c.id}</span>
+                    <span>
+                      <span className="block font-medium text-ink-800">{c.label}</span>
+                      <span className="block text-[11px] leading-snug text-ink-500">{c.hint}</span>
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
               {!streaming && (
                 <button
                   onClick={() => (recording ? stopRecording(true) : void startRecording())}
@@ -906,7 +894,7 @@ export function Composer({
                       : recordErr ?? 'Record audio with your microphone'
                   }
                   aria-pressed={recording}
-                  className={`inline-flex h-12 w-12 items-center justify-center rounded-lg transition-colors disabled:opacity-50 lg:h-8 lg:w-8 ${
+                  className={`inline-flex h-12 w-12 items-center justify-center rounded-lg transition-colors disabled:opacity-50 lg:h-10 lg:w-10 ${
                     recording
                       ? 'animate-pulse bg-red-500/15 text-red-600 hover:bg-red-500/25'
                       : 'text-ink-500 hover:bg-surface-2 hover:text-ink-700'
@@ -916,85 +904,11 @@ export function Composer({
                   {recording ? <Square size={14} /> : <Mic size={16} />}
                 </button>
               )}
-              {transcribing && (
-                <span className="shrink-0 text-[11px] text-ink-500" data-testid="mic-transcribing">
-                  Transcribing…
-                </span>
-              )}
-              {recording && (
-                <span
-                  className="shrink-0 text-[11px] tabular-nums text-red-600"
-                  data-testid="mic-recording-time"
-                  title={onTranscribe ? 'Recording — press the stop button to transcribe' : 'Recording — press the stop button to attach the audio'}
-                >
-                  {Math.floor(recordSeconds / 60)}:{String(recordSeconds % 60).padStart(2, '0')}
-                </span>
-              )}
-              {!streaming && onPickProjectFolder && (
-                projectFolder ? (
-                  <span
-                    className="inline-flex max-w-44 items-center gap-1 rounded-lg border border-surface-3 bg-surface-2/80 pl-2 pr-1 py-1 text-[11.5px] text-ink-700"
-                    title={`Project folder: ${projectFolder.path} (click to change)`}
-                    data-testid="composer-project-folder"
-                  >
-                    <button
-                      type="button"
-                      onClick={onPickProjectFolder}
-                      disabled={!available}
-                      className="inline-flex min-w-0 items-center gap-1 text-left transition-colors hover:text-ink-900 disabled:opacity-50"
-                    >
-                      <FolderOpen size={13} className="shrink-0 text-brand-500" />
-                      <span className="truncate font-medium">{projectFolder.name}</span>
-                    </button>
-                    {onClearProjectFolder && (
-                      <button
-                        type="button"
-                        onClick={onClearProjectFolder}
-                        disabled={!available}
-                        className="shrink-0 rounded p-0.5 text-ink-400 transition-colors hover:bg-surface-3 hover:text-ink-700"
-                        title="Remove project folder from this chat"
-                        aria-label="Remove project folder"
-                      >
-                        <X size={11} />
-                      </button>
-                    )}
-                  </span>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={onPickProjectFolder}
-                    disabled={!available}
-                    title="Attach a project folder to this chat"
-                    className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-[12px] text-ink-500 transition-colors hover:bg-surface-2 hover:text-ink-700 disabled:opacity-50"
-                    data-testid="composer-add-folder"
-                  >
-                    <FolderOpen size={14} />
-                    <span className="hidden sm:inline">Folder</span>
-                  </button>
-                )
-              )}
-              {!streaming && showAgentMode && <AgentModeSelect />}
-              {!streaming && showAgentMode && projectFolder && <span className="hidden max-w-32 truncate text-[10px] text-ink-400 md:inline" title={projectFolder.path}>in {projectFolder.name}</span>}
-              {limits && !limits.unlimited && (
-                <span className="hidden shrink-0 text-[12px] text-ink-400 sm:inline">
-                  {limits.max_concurrent_generations > 0
-                    ? `${limits.max_concurrent_generations} at a time`
-                    : ''}
-                </span>
-              )}
-              {text.trim() && !streaming && <span className="hidden shrink-0 items-center gap-1 text-[10px] text-ink-400 sm:inline-flex" title="Your unsent text is kept while you switch between chats in this session."><span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-brand-400" />Draft</span>}
-            </div>
-            {contextInfo !== undefined && onCommand && (
-              <div className="ml-auto flex shrink-0">
-                <ContextIndicator data={contextInfo} onCompact={() => onCommand({ kind: 'compact' })}
-                  compacting={compacting} disabled={!canCompact || streaming || busyElsewhere || preparingChat || offline} />
-              </div>
-            )}
             {streaming ? (
               <button
                 onClick={onStop}
                 aria-keyshortcuts="Escape" aria-label="Stop generating" title="Stop generating"
-                className="inline-flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-brand-600 text-white transition-opacity hover:bg-brand-500 lg:h-9 lg:w-9"
+                className="inline-flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-brand-600 text-white transition-opacity hover:bg-brand-500 lg:mb-0.5 lg:h-9 lg:w-9"
               >
                 <Square size={15} fill="currentColor" />
               </button>
@@ -1004,7 +918,7 @@ export function Composer({
                 disabled={(!text.trim() && attachments.length === 0) || !canSend || preparingFiles}
                 aria-label="Send"
                 aria-keyshortcuts="Control+Enter Meta+Enter" title={busyElsewhere ? 'Another chat is still generating' : 'Send'}
-                className="inline-flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-brand-600 text-white transition-colors hover:bg-brand-500 disabled:cursor-not-allowed disabled:bg-surface-3 disabled:text-ink-400 lg:h-9 lg:w-9"
+                className="inline-flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-brand-600 text-white transition-colors hover:bg-brand-500 disabled:cursor-not-allowed disabled:bg-surface-3 disabled:text-ink-400 lg:mb-0.5 lg:h-9 lg:w-9"
               >
                 <ArrowUp size={18} />
               </button>
@@ -1070,8 +984,86 @@ export function Composer({
             }}
           />
         </div>
-        <div className="mt-0.5 flex justify-center">
-          <AccuracyInfo />
+        <div className="composer-meta mt-1 flex min-w-0 flex-wrap items-center gap-x-1 px-1">
+              <ModelSelect
+                  models={models}
+                  value={model}
+                  onChange={onModelChange}
+                  disabled={!available}
+                  thinkingLevel={currentThinkingLevel}
+                  onThinkingLevel={updateThinkingLevel}
+                  autoVariant={autoVariant}
+                  onAutoVariant={setAutoVariant}
+                />
+              {transcribing && (
+                <span className="shrink-0 text-[11px] text-ink-500" data-testid="mic-transcribing">
+                  Transcribing…
+                </span>
+              )}
+              {recording && (
+                <span
+                  className="shrink-0 text-[11px] tabular-nums text-red-600"
+                  data-testid="mic-recording-time"
+                  title={onTranscribe ? 'Recording — press the stop button to transcribe' : 'Recording — press the stop button to attach the audio'}
+                >
+                  {Math.floor(recordSeconds / 60)}:{String(recordSeconds % 60).padStart(2, '0')}
+                </span>
+              )}
+              {!streaming && onPickProjectFolder && (
+                projectFolder ? (
+                  <span
+                    className="inline-flex max-w-44 items-center gap-1 rounded-lg border border-surface-3 bg-surface-2/80 pl-2 pr-1 py-1 text-[11.5px] text-ink-700"
+                    title={`Project folder: ${projectFolder.path} (click to change)`}
+                    data-testid="composer-project-folder"
+                  >
+                    <button
+                      type="button"
+                      onClick={onPickProjectFolder}
+                      disabled={!available}
+                      className="inline-flex min-w-0 items-center gap-1 text-left transition-colors hover:text-ink-900 disabled:opacity-50"
+                    >
+                      <FolderOpen size={13} className="shrink-0 text-brand-500" />
+                      <span className="truncate font-medium">{projectFolder.name}</span>
+                    </button>
+                    {onClearProjectFolder && (
+                      <button
+                        type="button"
+                        onClick={onClearProjectFolder}
+                        disabled={!available}
+                        className="shrink-0 rounded p-0.5 text-ink-400 transition-colors hover:bg-surface-3 hover:text-ink-700"
+                        title="Remove project folder from this chat"
+                        aria-label="Remove project folder"
+                      >
+                        <X size={11} />
+                      </button>
+                    )}
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={onPickProjectFolder}
+                    disabled={!available}
+                    title="Attach a project folder to this chat"
+                    className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-[12px] text-ink-500 transition-colors hover:bg-surface-2 hover:text-ink-700 disabled:opacity-50"
+                    data-testid="composer-add-folder"
+                  >
+                    <FolderOpen size={14} />
+                    <span className="hidden sm:inline">Folder</span>
+                  </button>
+                )
+              )}
+              {!streaming && showAgentMode && <AgentModeSelect />}
+              {!streaming && showAgentMode && projectFolder && <span className="hidden max-w-32 truncate text-[10px] text-ink-400 md:inline" title={projectFolder.path}>in {projectFolder.name}</span>}
+          <div className="composer-accuracy flex flex-1 justify-center"><AccuracyInfo /></div>
+          {limits && !limits.unlimited && limits.max_concurrent_generations > 0 && (
+            <span className="sr-only">{limits.max_concurrent_generations} simultaneous generations</span>
+          )}
+            {contextInfo !== undefined && onCommand && (
+              <div className="ml-auto flex shrink-0">
+                <ContextIndicator data={contextInfo} onCompact={() => onCommand({ kind: 'compact' })}
+                  compacting={compacting} disabled={!canCompact || streaming || busyElsewhere || preparingChat || offline} />
+              </div>
+            )}
         </div>
       </div>
     </div>
@@ -1196,12 +1188,14 @@ function ModelSelect({
         onClick={() => !disabled && setOpen((o) => !o)}
         aria-expanded={open}
         disabled={disabled}
-        className="inline-flex max-w-[min(14rem,calc(100vw-15rem))] sm:max-w-[min(14rem,39vw)] items-center gap-1.5 rounded-lg px-2 py-1.5 text-[13px] font-medium text-ink-700 transition-colors hover:bg-surface-2 disabled:opacity-50"
+        title="Choose model and effort"
+        className="inline-flex max-w-[min(16rem,54vw)] items-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium text-ink-600 transition-colors hover:bg-surface-2 disabled:opacity-50"
         data-testid="model-select-toggle"
       >
         <span className="truncate">
           {isAuto ? ({ auto: 'Auto', fast: 'Fast', strong: 'Strong' }[autoVariant] ?? 'Auto') : (current?.display_name ?? value)}
         </span>
+        <span className="shrink-0 text-ink-500">· {efforts.find((option) => option.v === thinkingLevel)?.label ?? thinkingLevel}</span>
         <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
           <path d="m6 9 6 6 6-6" />
         </svg>
@@ -1210,7 +1204,7 @@ function ModelSelect({
         <>
           <div className="fixed inset-0 z-10" onClick={() => setOpen(false)} />
           <div
-            className="absolute bottom-full left-0 z-20 mb-1 max-h-[min(60dvh,26rem)] w-[min(18rem,calc(100vw-3.25rem))] overflow-y-auto rounded-xl border border-surface-3 bg-surface-1 py-1 shadow-lg"
+            className="model-popover absolute bottom-full left-0 z-20 mb-1 max-h-[min(60dvh,26rem)] w-[min(18rem,calc(100vw-3.25rem))] overflow-y-auto rounded-xl border border-surface-3 bg-surface-1 py-1 shadow-lg"
             data-testid="model-panel"
           >
 

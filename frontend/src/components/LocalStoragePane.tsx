@@ -164,7 +164,7 @@ export function LocalStoragePane({
         </div>
       )}
       <p className="mb-3 text-xs text-ink-400">
-        Your conversations and images are saved in this browser. Export a backup here before clearing browser data. The current turn is sent to generate a response.
+        Your conversations and images are saved in this browser. Export a backup here before clearing browser data. Relevant chat history and enabled memories are sent with requests.
       </p>
       <div className="flex flex-wrap gap-2">
         <button type="button" onClick={() => void exportData()} disabled={busy} className="rounded-lg bg-brand-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-brand-500 disabled:opacity-50">

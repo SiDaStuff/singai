@@ -27,14 +27,21 @@ try {
     })
     const answer = 'A **useful answer** with [a link](https://example.org) and café 🪴.\n\n```js\nconst value = 123\n```\n\n' + '長'.repeat(1300)
     const endpoints = {
-      '/api/auth/session': { user: { username: 'Tester', id: 22, email_verified: true, onboarding_completed: true, email: 'example@test.local' } },
+      '/api/auth/session': { user: { username: 'Tester', id: 22, personalization_enabled: width !== 768, email_verified: true, onboarding_completed: true, email: 'example@test.local' } },
       '/api/models': [{ id: 1, full_id: 'auto', display_name: 'Auto', input_modalities: ['text', 'image'] }],
       '/api/limits': { unlimited: true, max_concurrent_generations: 1 },
     }
     await page.route('**/api/**', async (route) => {
       const pathname = new URL(route.request().url()).pathname
       if (pathname !== '/api/chat/infer') return route.fulfill({ json: endpoints[pathname] ?? [] })
-      requests.push(route.request().postDataJSON())
+      const request = route.request().postDataJSON()
+      if (request.organize) {
+        assert.equal(request.auto_variant, 'fast')
+        assert.equal(request.tools_enabled, false)
+        const result = { status: 'success', content: JSON.stringify({ memories: [] }), finish_reason: 'stop' }
+        return route.fulfill({ contentType: 'text/event-stream', body: 'event: done\ndata: ' + JSON.stringify(result) + '\n\n' })
+      }
+      requests.push(request)
       const body = `event: delta\ndata: A useful\n\nevent: done\ndata: ${JSON.stringify({ status: 'success', content: answer, finish_reason: 'stop' })}\n\n`
       await route.fulfill({ contentType: 'text/event-stream', body })
     })
@@ -56,10 +63,12 @@ try {
       if (width < 1024 && await search.isVisible()) await button('Close sidebar').click()
     }
     const rowAction = async (title) => {
-      const control = page.getByTitle(title, { exact: true })
-      if (width >= 1024) await page.locator('.conversation-row').first().hover()
+      const row = page.locator('.conversation-row').first()
+      const control = row.getByRole('button', { name: /^Actions for / })
+      if (width >= 1024) await row.hover()
       else await checkTouchTarget(control)
       await control.click()
+      await page.getByRole('menuitem', { name: title, exact: true }).click()
     }
     try {
       await page.goto(origin + '/#/?prompt=Hello%20world')
@@ -78,9 +87,13 @@ try {
       await input.fill('')
       await page.screenshot({ path: join(tmpdir(), `sing-blank-${width}.png`) })
       await input.press('Control+k')
-      await search.waitFor()
+      await page.locator('[role=dialog] input:focus').waitFor()
+      await page.keyboard.press('Escape')
+      await openSidebar()
+      await search.focus()
       await page.locator('aside input:focus').waitFor()
-      await button('Dark mode').click()
+      await page.getByTitle('Tester', { exact: true }).click()
+      await page.getByRole('menuitemradio', { name: 'Dark', exact: true }).click()
       await closeSidebar()
       await page.getByTestId('model-select-toggle').click()
       await checkBounds(page.getByTestId('model-panel'))
@@ -127,21 +140,23 @@ try {
       await input.press('Enter')
       await page.getByTestId('feedback-like').nth(1).waitFor()
       assert.equal(requests.length, 2)
-      assert.equal(requests[1].context.length, 2)
+      assert.match(requests[1].context[0].content, /^\[Current conversation tool context\]/)
+      assert.deepEqual(requests[1].context.slice(1).map(({ role }) => role), ['user', 'assistant'])
+      assert.equal(requests[1].context[2].content, answer)
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true)
       await openSidebar()
       await rowAction('Rename')
       await page.getByLabel('Conversation title').fill('Revised chat')
       await page.keyboard.press('Enter')
       await button('Revised chat').waitFor()
-      await rowAction('Pin')
-      await page.getByTitle('Unpin', { exact: true }).waitFor()
-      await rowAction('Archive')
+      await rowAction('Pin chat')
+      await page.getByText('Pinned', { exact: true }).waitFor()
+      await rowAction('Archive chat')
       await button('Revised chat').waitFor({ state: 'hidden' })
       await openSidebar()
-      await button('View archive').click()
-      await rowAction('Unarchive')
-      await button('Show recent').click()
+      await button('View archived chats').click()
+      await rowAction('Unarchive chat')
+      await button('Show recent chats').click()
       await rowAction('Delete')
       await page.keyboard.press('Escape')
       await button('Revised chat').waitFor()
@@ -149,7 +164,8 @@ try {
       await page.getByRole('dialog').getByRole('button', { name: 'Delete' }).click()
       await page.getByText('No conversations yet').waitFor()
       await page.reload()
-      await page.getByText('Welcome, Tester').waitFor()
+      const greeting = width === 768 ? /^Good (morning|afternoon|evening)$/ : /^Good (morning|afternoon|evening), Tester$/
+      await page.getByRole('heading', { name: greeting }).waitFor()
       assert.deepEqual(issues, [])
       console.log(`PASS ${width}px: compose, keys, media, controls, SSE, layouts, dark mode, offline, reload, history, delete, zero console errors`)
     } catch (error) {

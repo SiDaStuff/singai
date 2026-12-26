@@ -236,6 +236,76 @@ pub fn media_client() -> Result<reqwest::Client, ToolError> {
         .map_err(|_| ToolError::failure("could not build http client"))
 }
 
+pub enum ImageOperation {
+    Generate,
+    Edit,
+    Variation,
+}
+
+/// Reserve capacity before sending any provider request. Settle the number of
+/// images actually returned by the tool, including partial batches. A failed
+/// response or failed inline download releases the entire reservation.
+pub async fn request_images(
+    db: &SqlitePool,
+    user_id: i64,
+    model: &ResolvedMediaModel,
+    operation: ImageOperation,
+    count: u32,
+    with_body: impl FnOnce(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
+) -> Result<Vec<Value>, ToolError> {
+    let (name, endpoint, label) = match operation {
+        ImageOperation::Generate => ("generate", "text_to_image", "Image generation"),
+        ImageOperation::Edit => ("edit", "image_to_image", "Image edit"),
+        ImageOperation::Variation => ("variation", "image_variation", "Image variation"),
+    };
+    let client = media_client()?;
+    let request = with_body(
+        client
+            .post(model.operation_url(endpoint))
+            .bearer_auth(&model.api_key),
+    );
+    let hold = crate::usage::images::ImageHold::reserve(db, user_id, name, count).await?;
+    let result = async {
+        let resp = request
+            .send()
+            .await
+            .map_err(|_| ToolError::unavailable("Image provider is unavailable."))?;
+        let status = resp.status();
+        let raw = resp
+            .text()
+            .await
+            .map_err(|_| ToolError::failure("Could not read the image provider response."))?;
+        let payload = serde_json::from_str(&raw).unwrap_or(Value::Null);
+        if !status.is_success() {
+            return Err(image_provider_http_error(label, status, &payload, &raw));
+        }
+        if payload.is_null() {
+            return Err(ToolError::failure(
+                "Image provider returned an invalid JSON response.",
+            ));
+        }
+        tracing::debug!(
+            has_url = payload.pointer("/data/0/url").is_some(),
+            has_b64 = payload.pointer("/data/0/b64_json").is_some(),
+            output_format = payload
+                .get("output_format")
+                .and_then(|v| v.as_str())
+                .unwrap_or("-"),
+            "image provider response shape"
+        );
+
+        let mut images = extract_images_with_base(&payload, Some(&model.base_url));
+        images.truncate(count as usize);
+        if images.is_empty() {
+            return Err(ToolError::failure("Image provider returned no images."));
+        }
+        inline_image_urls(&client, images, &model.api_key, &model.base_url).await
+    }
+    .await;
+    hold.finish(result.as_ref().map_or(0, Vec::len)).await?;
+    result
+}
+
 /// Extract generated image refs (url or b64_json) from a provider response `data`.
 ///
 /// Each entry carries a `mime` so the client can build a correct data URL. The
@@ -258,16 +328,17 @@ pub fn extract_images_with_base(payload: &Value, base_url: Option<&str>) -> Vec<
     payload
         .get("data")
         .and_then(|d| d.as_array())
-        .cloned()
-        .unwrap_or_default()
         .into_iter()
-        .flat_map(|img| {
+        .flatten()
+        .filter_map(|img| {
             // Prefer inline `b64_json` when present: providers often return BOTH a
             // `url` and `b64_json`, and the URL may require auth the browser (and
             // sometimes even the endpoint key) cannot supply. Only fall back to a
             // URL when no inline data was provided.
             img.get("b64_json")
                 .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|b64| !b64.is_empty())
                 .map(|b64| {
                     let mime = declared
                         .as_deref()
@@ -278,6 +349,7 @@ pub fn extract_images_with_base(payload: &Value, base_url: Option<&str>) -> Vec<
                 .or_else(|| {
                     img.get("url")
                         .and_then(Value::as_str)
+                        .filter(|url| !url.trim().is_empty())
                         .map(|u| json!({ "url": absolutize(u, base_url) }))
                 })
         })
@@ -405,6 +477,7 @@ pub async fn inline_image_urls(
     base_url: &str,
 ) -> Result<Vec<Value>, ToolError> {
     use base64::Engine as _;
+    const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
     let mut out = Vec::with_capacity(images.len());
     for img in images {
         if let Some(url) = img.get("url").and_then(Value::as_str) {
@@ -462,12 +535,19 @@ pub async fn inline_image_urls(
             let content_type = resp
                 .headers()
                 .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.to_str().ok());
+            if content_type
+                .is_some_and(|v| v.starts_with("text/") || v.starts_with("application/json"))
+            {
+                return Err(ToolError::failure(
+                    "The provider returned text instead of an image.",
+                ));
+            }
+            let content_type = content_type
                 .filter(|v| v.starts_with("image/"))
                 .map(|v| v.split(';').next().unwrap_or(v).trim().to_string())
                 .unwrap_or_else(|| "image/png".to_string());
             // Bound the download so a hostile/huge response cannot exhaust memory.
-            const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
             if resp
                 .content_length()
                 .is_some_and(|n| n as usize > MAX_IMAGE_BYTES)
@@ -477,12 +557,35 @@ pub async fn inline_image_urls(
             let bytes = resp.bytes().await.map_err(|_| {
                 ToolError::failure("could not read the generated image from the provider")
             })?;
+            if bytes.is_empty() {
+                return Err(ToolError::failure("The provider returned an empty image."));
+            }
             if bytes.len() > MAX_IMAGE_BYTES {
                 return Err(ToolError::failure("the generated image is too large"));
             }
             let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
             out.push(json!({ "b64_json": b64, "mime": content_type }));
         } else {
+            // A malformed inline response must also release the hold. Validate
+            // without allocating a second full-size copy of the image.
+            use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
+            let b64 = img
+                .get("b64_json")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let engine = if b64.ends_with('=') {
+                &STANDARD
+            } else {
+                &STANDARD_NO_PAD
+            };
+            let mut reader = base64::read::DecoderReader::new(b64.as_bytes(), engine);
+            let size = std::io::copy(&mut reader, &mut std::io::sink())
+                .map_err(|_| ToolError::failure("The provider returned invalid image data."))?;
+            if size == 0 || size > MAX_IMAGE_BYTES as u64 {
+                return Err(ToolError::failure(
+                    "The provider returned an empty or oversized image.",
+                ));
+            }
             out.push(img);
         }
     }
@@ -580,6 +683,86 @@ mod tests {
 
     /// A 1x1 PNG's base64 (well-known tiny image).
     const TINY_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+    #[tokio::test]
+    async fn image_requests_bill_partial_results_and_release_failures_before_returning() {
+        use axum::{http::StatusCode, routing::post, Json, Router};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let requests = calls.clone();
+        let app = Router::new().route(
+            "/images/generations",
+            post(move || {
+                let index = requests.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    let response = match index {
+                        0 => return (StatusCode::BAD_GATEWAY, Json(json!({"message":"failed"}))),
+                        1 => json!({"data":[{"b64_json":" "},{"url":""}]}),
+                        2 => json!({"data":[{"b64_json":"invalid!"}]}),
+                        _ => json!({"data":[
+                            {"b64_json":TINY_PNG_B64},
+                            {"b64_json":TINY_PNG_B64}
+                        ]}),
+                    };
+                    (StatusCode::OK, Json(response))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let model = ResolvedMediaModel {
+            provider: "mock".into(),
+            model_id: "test".into(),
+            display_name: "Test".into(),
+            base_url: format!("http://{addr}"),
+            api_key: "sk-test".into(),
+            operation_paths: Default::default(),
+        };
+        let db = crate::database::init("sqlite::memory:").await.unwrap();
+        crate::database::run_migrations(&db).await.unwrap();
+        let uid: i64 = sqlx::query_scalar(
+            "INSERT INTO users (email, password_hash) VALUES ('batch@example.test','x') RETURNING id",
+        ).fetch_one(&db).await.unwrap();
+        sqlx::query("UPDATE app_config SET value='4' WHERE key='credit_default_weekly_images'")
+            .execute(&db)
+            .await
+            .unwrap();
+        let generate = |count| {
+            request_images(
+                &db,
+                uid,
+                &model,
+                ImageOperation::Generate,
+                count,
+                move |r| r.json(&json!({"n": count})),
+            )
+        };
+        for _ in 0..3 {
+            assert!(generate(4).await.is_err());
+            let b = crate::usage::images::balance(&db, uid, crate::auth::now_unix())
+                .await
+                .unwrap();
+            assert_eq!((b.used, b.reserved, b.remaining), (0, 0, 4));
+        }
+        assert_eq!(generate(4).await.unwrap().len(), 2);
+        assert_eq!(generate(1).await.unwrap().len(), 1);
+        let error = generate(2).await.unwrap_err();
+        assert!(error.message.contains("1 of 4 image credits available"));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            5,
+            "blocked requests must stop before the provider"
+        );
+        let b = crate::usage::images::balance(&db, uid, crate::auth::now_unix())
+            .await
+            .unwrap();
+        assert_eq!((b.used, b.reserved, b.remaining), (3, 0, 1));
+    }
 
     #[tokio::test]
     async fn url_images_are_downloaded_and_inlined_as_base64() {
