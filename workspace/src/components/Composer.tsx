@@ -27,6 +27,12 @@ export interface PendingAttachment {
   dataUrl: string
 }
 
+export type ComposerDraft = {
+  text: string
+  attachments?: PendingAttachment[]
+  capturing?: boolean
+}
+
 /** Command execution result: immediate action or text prefill. */
 export type CommandAction =
   | { kind: 'newChat' }
@@ -49,7 +55,8 @@ interface ComposerProps {
   initialPrompt?: string
   /** Highlights the input when the user is starting their first turn in a chat. */
   firstMessage?: boolean
-  draft?: { text: string }
+  draft?: ComposerDraft
+  onDraftChange?: (next: ComposerDraft, restoreIfEmpty?: boolean) => void
   preparingChat?: boolean
   /** A previously-attached image from this session (browser memory only) that the
    *  user can re-use with one click, so image edits keep context without a
@@ -216,6 +223,7 @@ export function Composer({
   initialPrompt,
   firstMessage,
   draft,
+  onDraftChange,
   preparingChat,
 }: ComposerProps) {
   const chatUi = useChatUi()
@@ -234,9 +242,6 @@ export function Composer({
       window.removeEventListener('offline', sync)
     }
   }, [])
-  useEffect(() => {
-    if (draft) draft.text = text
-  }, [draft, text])
   // Default effort is LOW: fast, minimal tool use. The user can raise it per turn.
   const [localThinkingLevel, setLocalThinkingLevel] = useState('low')
   const currentThinkingLevel = thinkingLevel ?? localThinkingLevel
@@ -245,7 +250,7 @@ export function Composer({
     onThinkingLevelChange?.(level)
   }
   const [autoVariant, setAutoVariant] = useState('auto')
-  const [attachments, setAttachments] = useState<PendingAttachment[]>([])
+  const [attachments, setAttachments] = useState<PendingAttachment[]>(() => draft?.attachments ?? [])
   const [fileErr, setFileErr] = useState<string | null>(null)
   const fileRef = useRef<HTMLInputElement>(null)
   const cameraRef = useRef<HTMLInputElement>(null)
@@ -412,7 +417,7 @@ export function Composer({
   const atFileLimit = attachments.length >= MAX_FILES_PER_MESSAGE
   /** Mirror of `attachments` for the synchronous file-selection path (a state
    *  updater must stay pure, so the cap/limit checks read this ref instead). */
-  const attachmentsRef = useRef<PendingAttachment[]>([])
+  const attachmentsRef = useRef<PendingAttachment[]>(attachments)
   useEffect(() => {
     attachmentsRef.current = attachments
   }, [attachments])
@@ -421,6 +426,11 @@ export function Composer({
   const fileQueue = useRef(Promise.resolve())
   const pendingBatches = useRef(0)
   const [preparingFiles, setPreparingFiles] = useState(false)
+  useEffect(() => {
+    const capturing = recording || transcribing || cameraOpen || preparingFiles
+    onDraftChange?.({ text, attachments, capturing })
+    if (capturing) return () => onDraftChange?.({ text, attachments })
+  }, [onDraftChange, text, attachments, recording, transcribing, cameraOpen, preparingFiles])
   const [draggingFiles, setDraggingFiles] = useState(false)
   const incomingFiles = useRef<(files: File[]) => void>(() => {})
 
@@ -607,7 +617,7 @@ export function Composer({
     try {
       if (sent && await sent === false) throw new Error()
     } catch {
-      if (draft && !draft.text) draft.text = text
+      onDraftChange?.({ text, attachments: normalized }, true)
       setText((current) => current || text)
       if (normalized.length) {
         attachmentsRef.current = normalized

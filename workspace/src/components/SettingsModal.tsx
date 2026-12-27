@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { Bug, Check, ChevronRight, Cpu, Database, Gauge, Palette, Shield, User, X } from 'lucide-react'
+import { Bug, Check, ChevronRight, Cpu, Database, Download, Gauge, Palette, Shield, User, X } from 'lucide-react'
 import { useAuth } from '../lib/auth'
 import { useTheme, type ThemeMode } from '../lib/theme'
 import { setDevMode, notifyDevMode, useDevMode } from '../lib/devMode'
@@ -11,6 +11,8 @@ import { readAssistantSetup, persistAssistantSetup, ACCENT_COLORS, type Assistan
 import { setSettings } from '../lib/storage/settings'
 import { McpSettings } from './McpSettings'
 import { isDesktop } from '../lib/workspaceBridge'
+import { UpdateDetails, type InstallGuard } from './UpdateBanner'
+import { updates, useUpdates } from '../lib/updateCheck'
 
 /** Common languages for the "assistant always replies in this language" setting. */
 const LANGUAGE_OPTIONS: { value: string; label: string }[] = [
@@ -54,6 +56,7 @@ const SECTIONS = [
   { id: 'assistant', label: 'Assistant', icon: Cpu },
   { id: 'privacy', label: 'Privacy & data', icon: Shield },
   { id: 'usage', label: 'Credits & usage', icon: Database },
+  { id: 'updates', label: 'Updates', icon: Download },
   { id: 'developer', label: 'Developer', icon: Bug },
 ] as const
 
@@ -80,11 +83,15 @@ function ToggleRow({ label, hint, checked, disabled, onChange, testId }: {
 
 export function SettingsModal({
   onClose,
+  updateGuard,
+  openUpdates,
   onLocalDataCleared,
   beforeClear,
   onSaveRequired,
 }: {
   onClose: () => void
+  updateGuard?: InstallGuard
+  openUpdates?: boolean
   beforeClear?: () => void | Promise<void>
   onLocalDataCleared?: () => void | Promise<void>
   onSaveRequired?: () => void
@@ -97,7 +104,8 @@ export function SettingsModal({
     return () => previous?.focus()
   }, [])
   const { mode, setMode } = useTheme()
-  const [section, setSection] = useState<SectionId>('account')
+  const [section, setSection] = useState<SectionId>(openUpdates && updateGuard ? 'updates' : 'account')
+  const sections = updateGuard ? SECTIONS : SECTIONS.filter(s => s.id !== 'updates')
 
   const [username, setUsername] = useState(user?.username ?? '')
   const [usernameError, setUsernameError] = useState<string | null>(null)
@@ -203,8 +211,8 @@ export function SettingsModal({
 
       <div className="flex min-h-0 flex-1 flex-col sm:flex-row">
         {/* Left nav — desktop only */}
-        <nav className="hidden w-60 shrink-0 border-r border-surface-3 py-3 pr-2 pl-3 sm:block" aria-label="Settings sections">
-          {SECTIONS.map((s) => {
+        <nav className="hidden w-60 shrink-0 overflow-y-auto border-r border-surface-3 py-3 pr-2 pl-3 sm:block" aria-label="Settings sections">
+          {sections.map((s) => {
             const Icon = s.icon
             return (
               <button
@@ -226,10 +234,12 @@ export function SettingsModal({
 
         {/* Mobile section tabs — full-width horizontal scroller above content */}
         <div className="flex shrink-0 overflow-x-auto border-b border-surface-3 bg-surface-1 sm:hidden">
-          {SECTIONS.map((s) => (
+          {sections.map((s) => (
             <button
               key={s.id}
               type="button"
+              aria-current={section === s.id ? 'page' : undefined}
+              ref={element => { if (openUpdates && section === s.id) element?.scrollIntoView?.({ inline: 'nearest', block: 'nearest' }) }}
               onClick={() => setSection(s.id)}
               className={`shrink-0 px-3 py-2 text-xs ${section === s.id ? 'border-b-2 border-brand-600 font-medium text-brand-700' : 'text-ink-500'}`}
             >
@@ -421,6 +431,8 @@ export function SettingsModal({
               </section>
             )}
 
+            {section === 'updates' && updateGuard && <UpdateSettings guard={updateGuard} />}
+
             {section === 'developer' && (
               <section className="space-y-6">
                 <SectionHeading title="Developer" hint="Diagnostics and local server connections." />
@@ -435,6 +447,31 @@ export function SettingsModal({
         </main>
       </div>
     </div>
+  )
+}
+
+function UpdateSettings({ guard }: { guard: InstallGuard }) {
+  const state = useUpdates()
+  return (
+    <section className="space-y-6">
+      <SectionHeading title="Updates" hint="Choose how this device receives new versions of Workspace." />
+      <UpdateDetails guard={guard} state={state} />
+      <div className="divide-y divide-surface-2">
+        <ToggleRow label="Automatic updates" checked={state.automatic} disabled={updates.working}
+          hint="Check on launch and every 12 hours. Download supported updates in the background and ask before installing."
+          onChange={value => updates.configure({ automatic: value })} />
+        <label className="flex flex-wrap items-center justify-between gap-3 px-3 py-3">
+          <span className="min-w-40 flex-1 text-sm text-ink-800">Release channel
+            <span className="block text-xs text-ink-500">Beta versions may have bugs. Switching to stable won’t downgrade your installed version.</span>
+          </span>
+          <select aria-label="Release channel" value={state.channel} disabled={updates.working}
+            onChange={event => updates.configure({ channel: event.target.value === 'beta' ? 'beta' : 'stable' })}
+            className="rounded-lg border border-surface-3 bg-surface-0 px-3 py-2 text-sm text-ink-800 disabled:opacity-50">
+            <option value="stable">Stable</option><option value="beta">Beta</option>
+          </select>
+        </label>
+      </div>
+    </section>
   )
 }
 

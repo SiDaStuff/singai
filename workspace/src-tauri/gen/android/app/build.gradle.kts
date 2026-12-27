@@ -81,3 +81,22 @@ dependencies {
 }
 
 apply(from = file("tauri.build.gradle.kts"))
+
+// Workspace Android updates
+val workspacePlayBuild = gradle.startParameter.taskNames.any {
+    it.substringAfterLast(':').startsWith("bundle", ignoreCase = true)
+}
+android.sourceSets {
+    val updater = "../../../android-updater"
+    val channel = if (workspacePlayBuild) "play" else "apk"
+    getByName("main").java.srcDirs("$updater/common", "$updater/$channel")
+    if (!workspacePlayBuild) {
+        for (name in listOf("debug", "release")) {
+            getByName(name).manifest.srcFile("$updater/apk/AndroidManifest.xml")
+        }
+    }
+}
+dependencies {
+    implementation("com.google.android.play:app-update:2.1.0")
+}
+// End Workspace Android updates

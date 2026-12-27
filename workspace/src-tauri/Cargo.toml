@@ -1,6 +1,6 @@
 [package]
 name = "workspace"
-version = "0.1.3"
+version = "0.1.4"
 description = "Workspace — a desktop coding environment by Sing Developments"
 authors = ["Sing Developments"]
 edition = "2021"
@@ -8,6 +8,9 @@ edition = "2021"
 # Tauri build hook: build the React frontend before compiling the Rust crate.
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+
+[dev-dependencies]
+tauri = { version = "~2.12.7", features = ["test"] }
 
 # Tauri mobile (Android/iOS) builds compile the crate as a library and link it
 # into the platform shell, so the app wiring must be a `[lib]` with the mobile
@@ -28,12 +31,17 @@ tauri-plugin-clipboard-manager = "2"
 base64 = "0.22"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+semver = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 
 # Real terminal input is desktop-only: ConPTY on Windows, PTYs on Unix.
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 portable-pty = "0.9"
 uuid = { version = "1", features = ["v4"] }
+tauri-plugin-updater = "2.14.1"
+
+[target.'cfg(target_os = "android")'.dependencies]
+sha2 = "0.10"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

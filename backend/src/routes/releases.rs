@@ -1,10 +1,10 @@
 //! App release / download metadata.
 //!
-//! The admin publishes the current installable version of the Workspace desktop
-//! app per platform, plus the direct download URL for each platform's installer.
-//! The website's download page and the desktop app's update check both read the
-//! PUBLIC `GET /api/releases` endpoint (no auth — it is safe, public metadata).
-//! Only admins can mutate it via `GET/PATCH /api/admin/releases`.
+//! The public download page and older Workspace clients read cached stable
+//! GitHub releases merged with the administrator's per-platform overrides.
+
+mod github;
+pub(crate) use github::spawn_sync;
 
 use axum::extract::State;
 use axum::routing::get;
@@ -18,6 +18,7 @@ use crate::AppState;
 
 /// The `app_config` row key that holds the serialized releases document.
 pub const RELEASES_CONFIG_KEY: &str = "workspace_releases";
+const GITHUB_CACHE_KEY: &str = "workspace_releases_github";
 
 /// One architecture variant of a platform build (e.g. x64 / arm64 / x86).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -79,26 +80,29 @@ pub struct ReleasesConfig {
 }
 
 impl ReleasesConfig {
-    /// Load from `app_config`, falling back to an empty-but-valid document.
-    pub async fn load(db: &sqlx::SqlitePool) -> Self {
-        match sqlx::query_scalar::<_, String>("SELECT value FROM app_config WHERE key = ?")
-            .bind(RELEASES_CONFIG_KEY)
+    async fn read(db: &sqlx::SqlitePool, key: &str) -> Result<Self, ApiError> {
+        let raw = sqlx::query_scalar::<_, String>("SELECT value FROM app_config WHERE key = ?")
+            .bind(key)
             .fetch_optional(db)
-            .await
-        {
-            Ok(Some(raw)) => serde_json::from_str(&raw).unwrap_or_default(),
-            _ => Self::default(),
-        }
+            .await?;
+        Ok(raw
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default())
     }
 
-    /// Persist to `app_config`.
-    pub async fn save(&self, db: &sqlx::SqlitePool) -> Result<(), ApiError> {
+    async fn load(db: &sqlx::SqlitePool) -> Result<Self, ApiError> {
+        let manual = Self::read(db, RELEASES_CONFIG_KEY).await?;
+        let cached = Self::read(db, GITHUB_CACHE_KEY).await?;
+        Ok(github::merge(manual, cached))
+    }
+
+    async fn save(&self, db: &sqlx::SqlitePool, key: &str) -> Result<(), ApiError> {
         let json = serde_json::to_string(self).map_err(|_| ApiError::internal())?;
         sqlx::query(
             "INSERT INTO app_config (key, value, updated_at) VALUES (?, ?, ?)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
         )
-        .bind(RELEASES_CONFIG_KEY)
+        .bind(key)
         .bind(&json)
         .bind(crate::auth::now_unix())
         .execute(db)
@@ -116,7 +120,7 @@ pub fn router() -> Router<AppState> {
 
 /// Public metadata: the website's download page and the desktop update check.
 async fn public_releases(State(state): State<AppState>) -> Result<Json<ReleasesConfig>, ApiError> {
-    Ok(Json(ReleasesConfig::load(&state.db).await))
+    Ok(Json(ReleasesConfig::load(&state.db).await?))
 }
 
 /// Admin: read the current releases document.
@@ -125,7 +129,7 @@ async fn admin_get(
     AuthUser(user): AuthUser,
 ) -> Result<Json<ReleasesConfig>, ApiError> {
     require_admin(&user)?;
-    Ok(Json(ReleasesConfig::load(&state.db).await))
+    Ok(Json(ReleasesConfig::load(&state.db).await?))
 }
 
 /// Admin: replace the releases document.
@@ -136,7 +140,7 @@ async fn admin_set(
 ) -> Result<Json<ReleasesConfig>, ApiError> {
     require_admin(&user)?;
     let cleaned = sanitize(&body);
-    cleaned.save(&state.db).await?;
+    cleaned.save(&state.db, RELEASES_CONFIG_KEY).await?;
     crate::admin::audit::log(
         &state.db,
         user.id,
@@ -149,7 +153,7 @@ async fn admin_set(
     )
     .await
     .ok();
-    Ok(Json(cleaned))
+    Ok(Json(ReleasesConfig::load(&state.db).await?))
 }
 
 /// Trim/normalize input so we never persist junk.

@@ -228,8 +228,26 @@ mod desktop {
     #[derive(Clone, Default)]
     pub struct TerminalSessions {
         inner: Arc<Mutex<Registry>>,
+        // Serialize installation with the window between spawning and registering a PTY.
+        updating: Arc<std::sync::RwLock<()>>,
     }
     impl TerminalSessions {
+        pub fn while_idle<T>(
+            &self,
+            install: impl FnOnce() -> Result<T, String>,
+        ) -> Result<T, String> {
+            const BUSY: &str = "Wait for running terminal commands to finish, then try again.";
+            let _exclusive = self.updating.try_write().map_err(|_| BUSY)?;
+            let registry = self.inner.lock().map_err(|_| BUSY)?;
+            for session in registry.sessions.values() {
+                if session.output.0.lock().map_err(|_| BUSY)?.running {
+                    return Err(BUSY.into());
+                }
+            }
+            drop(registry);
+            install()
+        }
+
         pub fn start(
             &self,
             owner: String,
@@ -240,6 +258,10 @@ mod desktop {
             timeout_secs: u64,
             wait_ms: u64,
         ) -> Result<TerminalSnapshot, String> {
+            let _guard = self
+                .updating
+                .try_read()
+                .map_err(|_| "Workspace is updating")?;
             if owner.is_empty() || owner.len() > 512 {
                 return Err("A local account/conversation session owner is required".into());
             }
@@ -698,6 +720,7 @@ mod desktop {
                     1000,
                 )?;
                 assert!(start.running);
+                assert!(sessions.while_idle(|| Ok(())).is_err());
                 assert!(sessions
                     .read("other-owner", &root, &start.session_id, 0, 0)
                     .is_err());
@@ -735,7 +758,7 @@ mod desktop {
                     text.push_str(&next.output);
                     cursor = next.cursor;
                     if !next.running && text.contains("fixture-result:hello") {
-                        return Ok(());
+                        return sessions.while_idle(|| Ok(()));
                     }
                 }
                 Err(format!("PTY fixture did not finish: {text}"))

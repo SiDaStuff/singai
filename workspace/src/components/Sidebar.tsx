@@ -34,6 +34,7 @@ import { useToast } from '../lib/toast'
 import { useConfirm } from '../lib/confirm'
 import { searchMessages } from '../lib/storage/search'
 import { readAssistantSetup } from '../lib/assistantSetup'
+import { UpdateBanner, type InstallGuard } from './UpdateBanner'
 
 /** A local-first conversation can use a numeric legacy ID or a string UUID. */
 export interface SidebarConversation {
@@ -66,6 +67,8 @@ interface SidebarProps {
   onPin?: (id: number | string, pinned: boolean) => void
   onArchive?: (id: number | string, archived: boolean) => void
   onOpenSettings: () => void
+  onOpenUpdates?: () => void
+  updateGuard?: InstallGuard
   /** True while conversations are hydrating from local storage. */
   loading?: boolean
   onWorkspace?: () => void
@@ -94,6 +97,8 @@ export function Sidebar({
   onPin,
   onArchive,
   onOpenSettings,
+  onOpenUpdates,
+  updateGuard,
   loading,
   onLibrary,
   onWorkspace,
@@ -413,6 +418,7 @@ export function Sidebar({
             <button type="button" onClick={() => setTrashView((value) => !value)} aria-pressed={trashView} className="rounded-lg px-2 py-1.5 text-xs text-ink-700 hover:bg-surface-2">{trashView ? 'Back to conversations' : `Trash (${deletedConversations.length})`}</button>
           </div>
         )}
+        {onOpenUpdates && updateGuard && <UpdateBanner collapsed={collapsed} guard={updateGuard} onDetails={onOpenUpdates} />}
         <div className="border-t border-surface-2 p-2">
           <div className="relative">
             <button

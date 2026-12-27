@@ -195,10 +195,10 @@ export function DownloadPage() {
 
         <section className="mt-10 space-y-1.5 text-[13px] leading-relaxed text-ink-600">
           <p className="font-medium text-ink-800">How updates work</p>
-          <p>Workspace checks for new versions automatically. When a newer release is available,
-            you'll see a notice in the app that links to this page's installer.</p>
+          <p>On supported desktop builds, Workspace can download updates in the background.
+            Choose “Restart to update” when you’re ready. Android may ask you to approve installation.</p>
           <p className="text-ink-500">
-            Installers are hosted on GitHub Releases. Running an installer updates your app in place.
+            If your version only shows a download link, run the latest installer above once to upgrade in place.
           </p>
         </section>
       </main>

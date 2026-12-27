@@ -15,6 +15,10 @@
 //! that the Android/iOS runtime invokes when this crate is built for mobile.
 
 mod agent_mode;
+#[cfg(any(test, target_os = "android"))]
+mod android_release;
+#[cfg(target_os = "android")]
+mod android_updates;
 mod commands;
 mod discovery;
 mod edit_review;
@@ -24,6 +28,11 @@ mod scope;
 mod terminal;
 mod tools;
 mod tree;
+mod updates;
+#[cfg(target_os = "android")]
+use android_updates as app_updates;
+#[cfg(desktop)]
+use updates::desktop as app_updates;
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -51,20 +60,20 @@ pub struct McpState {
 pub fn run() {
     // A separate, immutable sandbox document keeps executable previews out of
     // the privileged app CSP. It never serves project files or accepts paths.
-    let builder = tauri::Builder::default().register_uri_scheme_protocol(
-        "sing-sandbox",
-        |_ctx, _request| {
+    let builder =
+        tauri::Builder::default().register_uri_scheme_protocol("sing-sandbox", |_ctx, _request| {
             tauri::http::Response::builder()
                 .header("Content-Type", "text/html; charset=utf-8")
                 .header("X-Content-Type-Options", "nosniff")
                 .header("Cache-Control", "no-store")
                 .body(include_bytes!("../../public/sandbox/index.html").to_vec())
                 .expect("static sandbox response")
-        },
-    );
+        });
 
     #[cfg(desktop)]
     let builder = builder
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(app_updates::PendingUpdate::default())
         .menu(|handle| {
             let new_chat = MenuItem::with_id(
                 handle,
@@ -130,6 +139,8 @@ pub fn run() {
             let _ = app.emit("workspace-menu-action", action);
         });
 
+    #[cfg(target_os = "android")]
+    let builder = builder.plugin(android_updates::init());
     builder
         .plugin(tauri_plugin_dialog::init())
         // Open external links (http/https/mailto) in the OS browser / default app
@@ -181,6 +192,12 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            #[cfg(any(desktop, target_os = "android"))]
+            app_updates::workspace_check_update,
+            #[cfg(any(desktop, target_os = "android"))]
+            app_updates::workspace_download_update,
+            #[cfg(any(desktop, target_os = "android"))]
+            app_updates::workspace_install_update,
             commands::open_folder,
             commands::set_workspace,
             commands::get_workspace,

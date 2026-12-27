@@ -90,6 +90,7 @@ pub async fn run() -> anyhow::Result<()> {
     let probe_db = state.db.clone();
     let guest_cleanup_db = state.db.clone();
     let probe_config = state.config.clone();
+    routes::releases::spawn_sync(state.db.clone());
 
     let app = Router::new()
         .merge(routes::api_router())

@@ -1,8 +1,4 @@
-// Admin → Downloads: manage the per-platform version + installer URLs that the
-// public download page and the desktop update-check read from `GET /api/releases`.
-// Admins set the current version string, an optional default link, and any
-// number of per-architecture links (x64 / arm64 / x86 / …) per platform — each
-// may be left blank. Typically these are GitHub Release asset URLs.
+// Admin → Downloads: override the stable release links shown on the website.
 import { useEffect, useState } from 'react'
 import { Trash2, Save, Download, ExternalLink, Plus } from 'lucide-react'
 import {
@@ -37,7 +33,7 @@ function emptyRelease(platform: string): PlatformRelease {
     url: '',
     label: PLATFORM_LABEL[platform] ?? platform,
     note: '',
-    enabled: false,
+    enabled: true,
     architectures: [],
   }
 }
@@ -58,7 +54,7 @@ export function DownloadsAdmin() {
       .getReleases()
       .then((c) => {
         if (!live) return
-        // Ensure every known platform has a row (missing → hidden/disabled).
+        // Empty platforms can pick up a future release unless explicitly hidden.
         const merged: PlatformRelease[] = PLATFORMS.map((p) => {
           const found = c.platforms.find((x) => x.platform === p)
           return found ? { ...found, architectures: found.architectures ?? [] } : emptyRelease(p)
@@ -110,12 +106,11 @@ export function DownloadsAdmin() {
   const save = async () => {
     setSaving(true)
     try {
-      // Drop disabled platforms and blank arch rows; keep enabled platforms even
-      // if they only have per-arch links (or only a default link).
+      // Keep explicit opt-outs even if GitHub later ships new installers.
       const cleaned = {
         ...cfg,
         platforms: cfg.platforms
-          .filter((p) => p.enabled)
+          .filter((p) => !p.enabled || p.version || p.url || p.architectures.length)
           .map((p) => ({
             ...p,
             url: p.url.trim(),
@@ -147,8 +142,8 @@ export function DownloadsAdmin() {
         <div>
           <h2 className="font-semibold text-ink-900">App downloads</h2>
           <p className="text-[13px] text-ink-500">
-            Sets the version + installer links shown on the public download page and checked by the
-            desktop app. Add one link per architecture, or leave a platform blank.
+            The download page checks GitHub every five minutes for stable releases. You can edit
+            links until the next version ships. Uncheck a platform to keep it hidden across releases.
           </p>
         </div>
       </div>
@@ -306,7 +301,7 @@ export function DownloadsAdmin() {
           <Save size={15} /> {saving ? 'Saving…' : 'Save downloads'}
         </button>
         <span className="text-[12px] text-ink-500">
-          {loading ? 'Loading…' : 'Published to the public download page + desktop update check.'}
+          {loading ? 'Loading…' : 'Only checked platforms with installer links appear on the download page.'}
         </span>
       </div>
     </div>

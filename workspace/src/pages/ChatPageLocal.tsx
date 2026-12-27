@@ -5,12 +5,13 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { lazy, Suspense } from 'react'
 import { Menu, PanelRight, AlertTriangle, FolderTree, MoreHorizontal, Eye, EyeOff } from 'lucide-react'
 import { metaApi, ApiError, getLocalToolHandler, inferChat, transcribeAudio, feedbackApi, postToolResult, type LimitInfo, type ModelInfo, type ToolActivity, type AttachmentInput } from '../lib/api'
-import { Composer, type PendingAttachment } from '../components/Composer'
+import { Composer, type ComposerDraft, type PendingAttachment } from '../components/Composer'
 import { AskUserPanel } from '../components/AskUserPanel'
 import { MessageBubble } from '../components/MessageBubble'
 import { Sidebar } from '../components/Sidebar'
 import { CommandPalette } from '../components/CommandPalette'
-import { UpdateBanner } from '../components/UpdateBanner'
+import { canUpdate, updates } from '../lib/updateCheck'
+import { openDB } from '../lib/storage/database'
 import { registerBackHandler } from '../lib/androidBack'
 import { SettingsModal } from '../components/SettingsModal'
 import { ImageLightbox } from '../components/ImageLightbox'
@@ -182,8 +183,37 @@ function chatTitle(text: string, attachments?: PendingAttachment[]) {
   return conversationTitle(label)
 }
 
+type RestartDrafts = {
+  activeId: string | null
+  newChatId: string
+  drafts: Map<string, ComposerDraft>
+  pendingProject: WorkspaceInfo | null
+  newProjectGroup: string
+}
+
+// Handoff is account-scoped, only written for a confirmed install, and
+// consumed once. Waiting here avoids racing the first keystrokes on restart.
 export function ChatPageLocal() {
   const { user } = useAuth()
+  const key = String(user?.id ?? 'guest') + ':restart-drafts'
+  const [saved, setSaved] = useState<RestartDrafts | null | undefined>(canUpdate ? undefined : null)
+  useEffect(() => {
+    if (!canUpdate) return
+    let canceled = false
+    void openDB().then(db => db.get('settings', key)).then(value => {
+      if (!canceled) setSaved(value?.drafts instanceof Map ? value : null)
+    }).catch(() => { if (!canceled) setSaved(null) })
+    return () => { canceled = true }
+  }, [key])
+  if (saved === undefined) return null
+  return <ChatSession saved={saved} restartKey={key} />
+}
+
+function ChatSession({ saved, restartKey }: { saved: RestartDrafts | null; restartKey: string }) {
+  const { user } = useAuth()
+  useEffect(() => {
+    if (saved) void openDB().then(db => db.delete('settings', restartKey)).catch(() => undefined)
+  }, [saved, restartKey])
   const [assistantSetup, setAssistantSetup] = useState(readAssistantSetup)
   const chatUi = useChatUi()
   const toast = useToast()
@@ -206,7 +236,9 @@ export function ChatPageLocal() {
         ? new URLSearchParams(window.location.hash.split('?')[1])
         : null
       if (q?.get('conv')) return q.get('conv')
-      if (q?.get('prompt') || getChatUi().openNewChatOnStart) return null
+      if (q?.get('prompt')) return null
+      if (saved) return saved.activeId
+      if (getChatUi().openNewChatOnStart) return null
       return localStorage.getItem(`singai:localactive:${accountId}`) || null
     } catch {
       return null
@@ -224,10 +256,16 @@ export function ChatPageLocal() {
   const [model, setModel] = useState('')
   const [headerEffort, setHeaderEffort] = useState('low')
   const [draftPrompt, setDraftPrompt] = useState('')
-  const [newChatId, setNewChatId] = useState(() => newId())
-  const drafts = useRef(new Map<string, { text: string }>())
+  const [newChatId, setNewChatId] = useState(() => saved?.newChatId ?? newId())
+  const drafts = useRef(saved?.drafts ?? new Map<string, ComposerDraft>())
+  const runningTools = useRef(0)
   const draftId = activeId ?? newChatId
   if (!drafts.current.has(draftId)) drafts.current.set(draftId, { text: '' })
+  const saveDraft = useCallback((next: ComposerDraft, restoreIfEmpty = false) => {
+    const current = drafts.current.get(draftId)
+    if (!current || (restoreIfEmpty && (current.text || current.attachments?.length))) return
+    drafts.current.set(draftId, next)
+  }, [draftId])
   const { run, state, sessions, generatingIds, unreadIds } = useConversationRun<ViewMessage>(draftId)
   const { messages, streaming, preparingChat, pendingSubmission, attachmentEmbedding, activityGroups,
     turnSegments, reconnectNotice, incompleteExecution, devStats, contextInfo, queue, paused } = state
@@ -253,14 +291,14 @@ export function ChatPageLocal() {
       window.removeEventListener(MEMORY_CHANGE, invalidate)
     }
   }, [accountId, personalized, sessions])
-  const [showSettings, setShowSettings] = useState(false)
+  const [showSettings, setShowSettings] = useState<boolean | 'updates'>(false)
   const [library, setLibrary] = useState<LibraryView | null>(null)
-  const [newProjectGroup, setNewProjectGroup] = useState('')
+  const [newProjectGroup, setNewProjectGroup] = useState(saved?.newProjectGroup ?? '')
   const requestedFile = useRef<docStore.LibraryFile | null>(null)
   /** Workspace extension: the project explorer modal (desktop only). */
   const [showProject, setShowProject] = useState(false)
   /** Desktop only: folder chosen for a new chat before its first message is sent. */
-  const [pendingProject, setPendingProject] = useState<WorkspaceInfo | null>(null)
+  const [pendingProject, setPendingProject] = useState<WorkspaceInfo | null>(saved?.pendingProject ?? null)
   const [error, setError] = useState<string | null>(null)
   /** The live task plan for the active conversation (re-read on change; undefined = none). */
   const [taskPlan, setTaskPlan] = useState<TaskPlanRecord | undefined>(undefined)
@@ -321,7 +359,7 @@ export function ChatPageLocal() {
       [!!lightbox, () => setLightbox(null)],
       [!!editingDoc, () => setEditingDoc(null)],
       [showProject, () => setShowProject(false)],
-      [showSettings, () => setShowSettings(false)],
+      [!!showSettings, () => setShowSettings(false)],
     ]
     const open = closers.find(([isOpen]) => isOpen)
     if (!open) return
@@ -1036,7 +1074,7 @@ export function ChatPageLocal() {
   // ----------------------------------------------------------------------
 
   const sendMessage = async (content: string, level: string, variant?: string, attachments?: PendingAttachment[], steer = false) => {
-    if (!navigator.onLine || run.disposed) return false
+    if (!navigator.onLine || run.disposed || updates.snapshot().phase === 'installing') return false
     if (run.state.streaming || run.preparing.current || run.state.queue.length || run.busy) {
       const input = { text: content.trim() || '[attachment]', level, variant, attachments }
       run.enqueue(input, item => sendIn(run.id, item.text, {
@@ -1110,7 +1148,7 @@ export function ChatPageLocal() {
       continuePartial?: { assistantId: string; priorContent: string }
     },
   ) => {
-    if (run.disposed || convId !== run.id || run.state.streaming || turnConvRef.current || !navigator.onLine) return false
+    if (run.disposed || convId !== run.id || run.state.streaming || turnConvRef.current || !navigator.onLine || updates.snapshot().phase === 'installing') return false
     if (opts?.thinkingLevel) lastEffortRef.current = opts.thinkingLevel
     if (opts?.autoVariant) lastVariantRef.current = opts.autoVariant
     // The foreground response always has priority over optional bookkeeping.
@@ -1169,7 +1207,13 @@ export function ChatPageLocal() {
     }
     // Capture this handler chain before the first await. Registering another
     // conversation later cannot redirect a local tool request into that chat.
-    const toolHandler = getLocalToolHandler()
+    const handler = getLocalToolHandler()
+    // A local tool can still be finishing after its stream was stopped.
+    const toolHandler: typeof handler = handler && (async request => {
+      runningTools.current++
+      try { return await handler(request) }
+      finally { runningTools.current-- }
+    })
     if (activeRef.current === convId) scroll.jumpToLatest()
     const appendUser = opts?.appendUser ?? true
     // Follow-up turns inherit the user's selected effort (never silently Medium).
@@ -2760,9 +2804,37 @@ export function ChatPageLocal() {
     setApprovalResolver(null)
   }, [accountId])
 
+  const blocked = generatingIds.length || preparingChat || compactingId || queue.length
+    ? 'Finish active tasks and queued messages before updating.'
+    : editingDoc ? 'Save or close the open editor before updating.' : ''
+  const updateGuard = canUpdate ? {
+    blocked,
+    prepare: async () => {
+      const assertIdle = () => {
+        if (blocked) throw new Error(blocked)
+        if (runningTools.current || [...sessions.values()].some(item => item.busy || item.state.queue.length || item.turnConvRef.current || item.answeringRef.current)) {
+          throw new Error('Finish active tasks and queued messages in all chats before updating.')
+        }
+        if (drafts.current.get(draftId)?.capturing) throw new Error('Finish recording or adding files before updating.')
+      }
+      assertIdle()
+      await Promise.all([...sessions.values()].map(item => item.turnFinalizationRef.current))
+      const db = await openDB()
+      const discard = () => { void db.delete('settings', restartKey).catch(() => undefined) }
+      const snapshot: RestartDrafts = {
+        activeId, newChatId, pendingProject, newProjectGroup,
+        drafts: new Map([...drafts.current].filter(([, draft]) => draft.text || draft.attachments?.length)),
+      }
+      await db.put('settings', snapshot, restartKey).catch(() => {
+        throw new Error('Couldn’t save drafts. Free up storage and retry the update.')
+      })
+      try { assertIdle() } catch (error) { discard(); throw error }
+      return discard
+    },
+  } : undefined
+
   return (
     <div className={`flex h-full flex-col overflow-hidden ${chatUi.darkCodeBlocks ? 'md-code-dark' : ''} ${chatUi.reduceMotion ? 'md-reduce-motion' : ''}`}>
-      <UpdateBanner />
       <div className="chat-layout flex h-full min-h-0 overflow-hidden">
         <div className={chatUi.focusMode || (previewDocked && !workspaceOpen) ? 'hidden' : 'contents'}>
         <Sidebar
@@ -2787,6 +2859,8 @@ export function ChatPageLocal() {
         onWorkspace={toggleWorkspace}
         onLibrary={(view) => { setSidebarOpen(false); setLibrary(view) }}
           onOpenSettings={() => setShowSettings(true)}
+          updateGuard={updateGuard}
+          onOpenUpdates={() => { setSidebarOpen(false); setShowSettings('updates') }}
           onOpenProject={isDesktop() ? () => setShowProject(true) : undefined}
           loading={loadingConversations}
         />
@@ -3069,6 +3143,7 @@ export function ChatPageLocal() {
         <Composer
           key={draftId}
           draft={drafts.current.get(draftId)}
+          onDraftChange={saveDraft}
           preparingChat={preparingChat || loadingMessages || loadingConversations}
           models={models}
           model={model}
@@ -3156,6 +3231,8 @@ export function ChatPageLocal() {
         {showSettings && (
           <SettingsModal
             onClose={() => setShowSettings(false)}
+            updateGuard={updateGuard}
+            openUpdates={showSettings === 'updates'}
             beforeClear={async () => {
               const all = [...sessions.values()]
               if (all.some(item => item.busy) || compactingId) {
