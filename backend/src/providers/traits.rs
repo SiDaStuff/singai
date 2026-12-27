@@ -24,6 +24,8 @@ pub struct ModelInfo {
 /// A request for a chat completion.
 #[derive(Debug, Clone)]
 pub struct ChatRequest {
+    /// Request displayable milestones only on interactive turns, independently of tool access.
+    pub public_progress: bool,
     pub model: String,
     pub messages: Vec<ChatMessage>,
     /// Overrides the user's default output-token cap; `None` means the

@@ -65,6 +65,30 @@ export async function getDocument(
   return undefined
 }
 
+/** Serialize concurrent edits in IndexedDB so each sees the last committed
+ * source. Keep the transform synchronous while the transaction is active. */
+export async function editDocumentContent(
+  accountId: string,
+  conversationId: string,
+  name: string,
+  edit: (content: string) => string | { error: string; hint?: string },
+): Promise<LocalDocument | { error: string; hint?: string } | undefined> {
+  const db = await openDB()
+  const tx = db.transaction('documents', 'readwrite')
+  const id = key(accountId, conversationId, name)
+  const legacyId = pk(accountId, name)
+  const current = await tx.store.get(id) as LocalDocument | undefined
+  const doc = current ?? await tx.store.get(legacyId) as LocalDocument | undefined
+  if (!doc || doc.conversationId !== conversationId || String(doc.accountId) !== accountId || doc.name !== name) return
+  const content = edit(doc.content)
+  if (typeof content !== 'string') return content
+  const updated = { ...doc, accountId, content, updatedAt: Date.now() }
+  await tx.store.put(updated, id)
+  if (!current) await tx.store.delete(legacyId)
+  await tx.done
+  return updated
+}
+
 /** List every document in a conversation (for the chat rendering / preview list). */
 export async function listConversationDocuments(
   accountId: string | number,

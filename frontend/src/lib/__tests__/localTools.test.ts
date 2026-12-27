@@ -12,6 +12,7 @@ import { type LocalToolRequest, postToolResult, setLocalToolHandler } from '../a
 import { enableLocalToolBridge, executeLocalTool } from '../localTools'
 import * as tp from '../storage/taskPlans'
 import * as docs from '../storage/documents'
+import * as python from '../python'
 
 // The executor closure isn't exported; expose it via a small internal seam.
 vi.mock('../api', async (importOriginal) => {
@@ -589,7 +590,54 @@ describe('artifact tools', () => {
     const second = await executeLocalTool(aid, cid, req('read_artifact', {
       name: 'big.html', offset: first.next_offset,
     })) as { content?: string; truncated?: boolean }
-    expect(second.content!.length).toBeGreaterThan(0)
+    expect(first.content! + second.content!).toBe(body)
+  })
+
+  it('retains the complete source after reopening the store and paging a long section', async () => {
+    const name = 'mixed.md'
+    const section = '# Source\r\n' + ' '.repeat(480) + '🧭\t \r\n' + '  value += 1\r\n'.repeat(5000) + '\n\tend()  \r\n\r\n'
+    const content = '# Intro\r\n' + section
+    const created = await executeLocalTool(aid, cid, req('create_artifact', { name, kind: 'markdown', content })) as {
+      preview_text: string; size: number
+    }
+    expect(created.size).toBe(content.length)
+    expect(created.preview_text).toBe(content.slice(0, 499))
+    await closeDB()
+    expect((await docs.listConversationDocuments(aid, cid))[0].content).toBe(content)
+    let restored = ''
+    let from_char = 0
+    for (let i = 0; i < 4; i++) {
+      const page = await executeLocalTool(aid, cid, req('view_artifact_section', { name, section: 'Source', from_char })) as {
+        content: string; total_chars: number; next_offset?: number
+      }
+      expect(page.total_chars).toBe(section.length)
+      restored += page.content
+      if (page.next_offset === undefined) break
+      expect(page.next_offset).toBeGreaterThan(from_char)
+      from_char = page.next_offset
+    }
+    expect(restored).toBe(section)
+  })
+
+  it('passes Python complete files beyond 20 entries and 60k characters, with explicit omissions by UTF-8 size', async () => {
+    const run = vi.spyOn(python, 'runPython').mockResolvedValue({ ok: true })
+    try {
+      const content = '  value += 1\r\n'.repeat(5100) + '\tend()  \r\n'
+      for (let i = 0; i < 23; i++) {
+        await docs.putDocument({ id: String(i), accountId: aid, conversationId: cid, name: i + '.py', kind: 'py',
+          content: i < 2 ? '🧭'.repeat(250_000) : content, createdAt: i, updatedAt: i })
+      }
+      await docs.putDocument({ id: 'old', accountId: aid, conversationId: cid, name: 'old.txt', kind: 'text',
+        content: '界'.repeat(500_000), createdAt: -1, updatedAt: -1 })
+      await executeLocalTool(aid, cid, req('run_python', { code: 'print(omitted_artifacts)' }))
+      const input = run.mock.calls[0][0]
+      expect(Object.keys(input.artifacts)).toHaveLength(23)
+      expect(input.artifacts['2.py']).toBe(content)
+      expect(input.artifacts['0.py']).toBe('🧭'.repeat(250_000))
+      expect(input.omittedArtifacts).toEqual(['old.txt'])
+    } finally {
+      run.mockRestore()
+    }
   })
 
   it('edit_artifact makes a targeted replacement', async () => {
@@ -600,6 +648,18 @@ describe('artifact tools', () => {
     expect(res.ok).toBe(true)
     expect((await docs.getDocument(aid, 'edit.html', cid))?.content)
       .toBe('before REPLACED after')
+  })
+
+  it('retains every successful edit when tools write to one artifact concurrently', async () => {
+    const name = 'parallel.md'
+    await seedArtifact(name, 'markdown', '# Code\nfirst\nsecond\nthird\n')
+    const results = await Promise.all(['edit_document', 'edit_artifact', 'edit_artifact_section'].map((tool, i) =>
+      executeLocalTool(aid, cid, req(tool, {
+        name, section: 'Code', search: ['first', 'second', 'third'][i], replace: '  ' + i + '  ',
+      })),
+    ))
+    for (const result of results) expect(result).toMatchObject({ ok: true })
+    expect((await docs.getDocument(aid, name, cid))?.content).toBe('# Code\n  0  \n  1  \n  2  \n')
   })
 
   it('list_artifact_sections returns a compact index', async () => {
@@ -641,9 +701,34 @@ describe('artifact tools', () => {
     })) as { ok?: boolean }
     expect(res.ok).toBe(true)
     const edited = (await docs.getDocument(aid, 'sp.html', cid))!.content
-    expect(edited).toContain('Revised intro.')
-    // The Footer section + everything outside Header is untouched.
-    expect(edited).toContain('Keep\nthis.')
+    expect(edited).toBe('# Header\n\nRevised intro.\n\n## Footer\n\nKeep\nthis.')
+  })
+
+  it.each([true, false])('preserves all whitespace outside an edit and literal replacement code (exact = %s)', async exact => {
+    const name = 'code.py'
+    const before = "\r\n# Before\npass\n\n# Code\r\n\r\n\tfirst('🧭  ok')  \r\n"
+    const original = '\told(\r\n        42\r\n    )'
+    const after = '  \r\n\r\n    last()\r\n\r\n# Footer\r\n\tkeep()  \r\n\r\n'
+    const replace = "\tif True:\r\n\t\tprint(\"$& $$ $` $'\")  \r\n\r\n\tfinish()  "
+    await seedArtifact(name, 'py', before + original + after)
+    const res = await executeLocalTool(aid, cid, req('edit_artifact_section', {
+      name, section: 'Code', search: exact ? original : 'old( 42 )', replace,
+    }))
+    expect(res).toMatchObject({ ok: true })
+    expect((await docs.getDocument(aid, name, cid))!.content).toBe(before + (exact ? '' : '\t') + replace + after)
+  })
+
+  it('rejects ambiguous and empty matches without overwriting saved source', async () => {
+    const name = 'unchanged.md'
+    const content = '# Header\naaa\nalpha  beta\nalpha\tbeta\n'
+    await seedArtifact(name, 'markdown', content)
+    for (const tool of ['edit_artifact_section', 'edit_artifact', 'edit_document']) {
+      for (const search of ['', 'aa', 'alpha beta']) {
+        const res = await executeLocalTool(aid, cid, req(tool, { name, section: 'Header', search, replace: 'wrong' }))
+        expect(res).toHaveProperty('error')
+      }
+    }
+    expect((await docs.getDocument(aid, name, cid))!.content).toBe(content)
   })
 
   it('edit_artifact_section refuses a section that does not exist', async () => {

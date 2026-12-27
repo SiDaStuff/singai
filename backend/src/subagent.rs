@@ -597,6 +597,7 @@ impl SubagentRunner {
             let permitted: std::collections::HashSet<_> =
                 model_tools.iter().map(|tool| tool.name.clone()).collect();
             let req = ChatRequest {
+                public_progress: true,
                 model: self.model.clone(),
                 messages: messages.clone(),
                 max_output_tokens: Some(8000),
@@ -935,13 +936,16 @@ impl SubagentRunner {
                     Err(ref e) => (e.message.clone(), "error"),
                 };
                 // Keep built-in guides in model context, out of the public activity log.
-                if call.name == crate::tools::definitions::skill::ID && status == "success" {
-                    finish(status, "");
-                } else {
-                    finish(status, &txt);
-                }
-                let node =
-                    json!({ "tool": call.name, "out": txt.chars().take(4000).collect::<String>() });
+                let out =
+                    if call.name == crate::tools::definitions::skill::ID && status == "success" {
+                        finish(status, "");
+                        // Compiled guides have a bounded size. Preserve their final checks.
+                        txt
+                    } else {
+                        finish(status, &txt);
+                        txt.chars().take(4000).collect::<String>()
+                    };
+                let node = json!({ "tool": call.name, "out": out });
                 tool_results.push(node.to_string());
             }
 

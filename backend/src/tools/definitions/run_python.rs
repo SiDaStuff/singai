@@ -1,7 +1,6 @@
 //! `run_python` — run a short Python snippet in the BROWSER via
-//! Pyodide (WebAssembly). The code never leaves the user's machine — it executes
-//! in the webview with no network access — so it is private and needs no server
-//! sandbox. Loads Pyodide lazily from its CDN on first use.
+//! Pyodide (WebAssembly). Each invocation gets a fresh isolated worker with
+//! a bundled interpreter. Optional packages require a network connection.
 //!
 //! This is a local-only tool: it is registered here so the model knows its
 //! schema, but execution happens client-side in `frontend/src/lib/localTools.ts`
@@ -61,13 +60,13 @@ pub fn register(reg: &mut ToolRegistry) {
         id: "run_python",
         display_name: "Run Python",
         description:
-            "Run Python 3 in local Pyodide. Optional packages install from PyPI with micropip (max 5; package installation needs network access). Execution accepts model-set timeout_seconds (1-60, default 20) and max_output_chars (1000-20000, default 8000). Uploaded extractable files are available as uploads keyed by filename and files_by_id keyed by attachment id; entries include id, name, mime, and text. Current conversation artifacts are available read-only as artifacts keyed by filename. Use known attachment ids to select files. Call singai_render_png(base64_string) to render a PNG inline. No general filesystem or shell access.",
+            "Run Python 3 in local Pyodide. Optional packages install from PyPI with micropip (max 5; package installation needs network access). Execution accepts model-set timeout_seconds (1-60, default 20) and max_output_chars (1000-20000, default 8000). Uploaded extractable files are available as uploads keyed by filename and files_by_id keyed by attachment id; entries include id, name, mime, and text. Current conversation artifacts are available read-only as complete text in artifacts keyed by filename. Check omitted_artifacts for filenames that did not fit the combined 4 MiB UTF-8 limit. Use known attachment ids to select files. Call singai_render_png(base64_string) to render a PNG inline. No general filesystem or shell access.",
         params,
         timeout: std::time::Duration::from_secs(60),
         run: |_ctx: &ToolContext, _args: Value| {
             Box::pin(async move {
                 Err(ToolError::unavailable(
-                    "run_python is a browser-side tool. It runs via the local tool bridge in the web/desktop app, not on the server.",
+                    "run_python is a browser-side tool. It runs via the local tool bridge in the web, desktop or Android app, not on the server.",
                 ))
             })
         },

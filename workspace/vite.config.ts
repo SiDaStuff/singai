@@ -4,6 +4,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { defineConfig } from 'vite'
 import { inlineEntryCss } from './scripts/inline-entry-css.mjs'
+import { pythonRuntime } from './scripts/python-runtime.mjs'
 
 // Tauri expects a fixed dev port and does not clear the screen so Rust errors
 // stay visible. The Tauri CLI drives this config via `beforeDevCommand`.
@@ -12,7 +13,7 @@ import { inlineEntryCss } from './scripts/inline-entry-css.mjs'
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
 export default defineConfig({
-  plugins: [react(), tailwindcss(), inlineEntryCss()],
+  plugins: [react(), tailwindcss(), inlineEntryCss(), pythonRuntime()],
   resolve: {
     alias: [
       // lucide-react's barrel re-exports ALL ~1400 icons as one eager module,

@@ -101,7 +101,7 @@ export function ThinkingLine({ activity, autoOpen }: { activity: Activity; autoO
     <div className="activity-heading" data-testid={active ? 'activity-active' : undefined}>
       <button type="button" className="activity-action max-w-full" disabled={!hasText} onClick={toggle} aria-expanded={hasText ? open : undefined}>
         <Sparkles size={14} aria-hidden="true" />
-        {topic && !open ? <>
+        {topic && (active || !open) ? <>
           {active && <span className="sr-only">Thinking</span>}
           <span data-testid="thinking-topic" title={topic} dir="auto" aria-live={active ? 'polite' : undefined} aria-atomic="true"
             className={`min-w-0 truncate ${active && ui.showTypingIndicator ? 'thinking-shimmer-text' : ''}`}>

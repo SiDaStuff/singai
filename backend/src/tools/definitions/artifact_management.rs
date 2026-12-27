@@ -80,12 +80,13 @@ pub fn register(reg: &mut ToolRegistry) {
         id: "view_artifact_section",
         display_name: "View artifact section",
         description:
-            "Read ONE targeted part of a saved artifact without loading the whole file: either a named section (from list_artifact_sections) or a line range. Use this to inspect or revise a specific part of a large artifact. Returns the section text with `offset`/`next_offset` so you can page a long section. Prefer this over reading the entire artifact.",
+            "Read a named section (from list_artifact_sections) or a line range. To read the next page, repeat the same selection with `from_char` set to the returned `next_offset`.",
         params: vec![
             params::string("name", "the artifact's filename", true),
             params::string("section", "an exact section title from list_artifact_sections; when given, `start_line`/`end_line` are ignored", false),
             params::integer("start_line", "1-based first line to view (inclusive); use with end_line, or give `section` instead", false, 1),
             params::integer("end_line", "1-based last line to view (inclusive); omit to view one line", false, 0),
+            params::integer("from_char", "absolute character cursor from next_offset for the same selection", false, 0),
             params::integer("limit", "max characters to return in one call (paged)", false, 30000),
         ],
         timeout: std::time::Duration::from_secs(30),
@@ -96,7 +97,7 @@ pub fn register(reg: &mut ToolRegistry) {
         id: "edit_artifact_section",
         display_name: "Edit artifact section",
         description:
-            "Make a TARGETED, proximity-aware edit to ONE named section of a saved artifact (from list_artifact_sections). Replaces the first exact `search` in the COLLAPSED (whitespace/line-break-normalized) text of that section with `replace`. Use this to refine a specific part of a large artifact without touching the rest. `search` must match exactly once within the section. Pass `replace` as an explicit empty string \"\" to delete the matched text.",
+            "Edit one uniquely named section from list_artifact_sections. Copy `search` exactly from view_artifact_section. It must match once. If no exact match exists, a unique match differing only in whitespace is accepted. The replacement is inserted verbatim and all text outside the match stays unchanged. Pass an empty string to delete the match.",
         params: vec![
             params::string("name", "the artifact's filename", true),
             params::string("section", "the exact section title from list_artifact_sections to edit inside", true),
@@ -106,4 +107,29 @@ pub fn register(reg: &mut ToolRegistry) {
         timeout: std::time::Duration::from_secs(30),
         run: local_only_run,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::chat::stream::validate_local_tool_args;
+    use serde_json::json;
+
+    #[test]
+    fn artifact_bridge_preserves_source_and_accepts_section_cursors() {
+        let tools = crate::tools::definitions::build_registry();
+        let source = format!(
+            "\r\n{}\treturn '🧭'  \r\n\r\n",
+            "  value += 1\n".repeat(5000)
+        );
+        let create = json!({"name":"code.py", "kind":"py", "content":source});
+        let edit = json!({"name":"code.py", "section":"run", "search":"old", "replace":source});
+        for (name, args) in [("create_artifact", create), ("edit_artifact_section", edit)] {
+            let validated = validate_local_tool_args(&tools, name, &args.to_string()).unwrap();
+            assert_eq!(validated, args);
+        }
+        let page = json!({"name":"code.py", "section":"run", "from_char":30010});
+        let validated =
+            validate_local_tool_args(&tools, "view_artifact_section", &page.to_string()).unwrap();
+        assert_eq!(validated["from_char"], 30010);
+    }
 }

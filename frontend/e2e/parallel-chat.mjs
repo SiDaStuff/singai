@@ -92,7 +92,38 @@ try {
   await page.goto(origin + '/#/')
   const input = page.getByLabel('Message Sing AI', { exact: true })
   const submit = async text => { await input.fill(text); await input.press('Enter') }
-  if (process.argv.includes('--tasks')) {
+  if (process.argv.includes('--source')) {
+    const name = 'report.py'
+    const code = '\r\n# Generated file\n' + '\t# sample  \r\n'.repeat(12000) + 'print(42)\r\n\n'
+    await submit('Write report.py')
+    const t = await turn(0)
+    await file(t, 'full-source', name, code)
+    const source = page.getByTestId('artifact-source')
+    assert.equal(await source.textContent(), code)
+    const args = { name, search:'print(42)', replace:'if True:\n\tprint(43)  ' }
+    const expected = code.replace(args.search, args.replace)
+    const edit = { name:'edit_artifact', id:'update' }
+    t.event('tool', { ...edit, args, status:'start' })
+    t.event('client_tool_request', { request_id:edit.id, tool_call_id:edit.id, tool_id:edit.name, args })
+    await until(() => saved.has(edit.id), 'source edit')
+    assert.equal(saved.get(edit.id).ok, true, JSON.stringify(saved.get(edit.id)))
+    t.event('tool', { ...edit, status:'success', result:JSON.stringify(saved.get(edit.id)) })
+    t.finish('Saved report.py.')
+    await source.filter({hasText:'print(43)'}).waitFor()
+    assert.equal(await source.textContent(), expected)
+    await page.getByTestId('message-fork').waitFor()
+    await page.setViewportSize({ width: 375, height: 740 })
+    assert.equal(await page.evaluate(() => document.body.scrollWidth > innerWidth), false)
+    const [download] = await Promise.all([page.waitForEvent('download'), page.getByTestId('preview-export').click()])
+    assert.equal(download.suggestedFilename(), name)
+    assert((await readFile(await download.path())).equals(Buffer.from(expected)))
+    await button('Close preview').click()
+    await page.reload()
+    await page.getByTestId('artifact-card').click()
+    assert.equal(await source.textContent(), expected)
+    assert.deepEqual(issues, [])
+    console.log('PASS source through chat, live edit, export, mobile layout and reload', Buffer.byteLength(expected), 'bytes')
+  } else if (process.argv.includes('--tasks')) {
     const toggle = button('Toggle workspace panel')
     const dot = page.getByTestId('workspace-unread')
     const panel = page.getByTestId('workspace-panel')
@@ -351,8 +382,9 @@ try {
     await button('New chat').click()
     await submit('Design a portfolio site.')
     const design = await turn(5)
-    const skill = { name: 'skill', id: 'auto-skill-design', status: 'success', args: { name: 'design' } }
+    const skill = { name: 'skill', id: 'design-call', status: 'start', args: { name: 'design' } }
     design.event('tool', skill)
+    design.event('tool', { ...skill, status: 'success' })
     const guide = page.getByText('Using design skill', { exact: true })
     await guide.waitFor()
     design.event('thinking_summary', 'Checking the page layout')

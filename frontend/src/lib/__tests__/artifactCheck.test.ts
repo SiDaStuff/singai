@@ -45,6 +45,10 @@ describe('checkArtifact (script-disabled preview verification)', () => {
     expect(r.warning).toMatch(/inject/i)
   })
 
+  it('allows sibling styles and JavaScript in multi-file previews', () => {
+    expect(checkArtifact('html', '<link rel="stylesheet" href="style.css"><script src="app.js"></script>').warning).toBeUndefined()
+  })
+
   it('flags unbalanced container tags', () => {
     const html = '<!DOCTYPE html><html><body><section><h1>X</h1></body></html>'
     const r = checkArtifact('html', html)

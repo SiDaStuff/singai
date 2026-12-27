@@ -472,11 +472,10 @@ impl OpenAiCompatProvider {
         {
             body["reasoning"] =
                 serde_json::json!({ "effort": if level == "ultra" { "max" } else { level } });
-            // Interactive passes can supply public summaries. Background tasks
-            // (compaction, organization, probes) have no tools and stay unchanged.
-            if stream && level != "none" && request.tools.as_ref().is_some_and(|t| !t.is_empty()) {
-                body["reasoning"]["summary"] = serde_json::json!("auto");
-            }
+        }
+        if stream && request.public_progress && request.reasoning_effort.as_deref() != Some("none")
+        {
+            body["reasoning"]["summary"] = serde_json::json!("auto");
         }
         body
     }
@@ -734,6 +733,9 @@ impl Provider for OpenAiCompatProvider {
             if body.pointer("/reasoning/summary").is_some() && rejects_summary(status, &text) {
                 if let Some(options) = body["reasoning"].as_object_mut() {
                     options.remove("summary");
+                    if options.is_empty() {
+                        body.as_object_mut().unwrap().remove("reasoning");
+                    }
                     continue;
                 }
             }
@@ -959,12 +961,13 @@ fn stream_openai_events(
                             yield StreamEvent::ToolCall(call);
                         }
                     }
+                    LineOutcome::PublicSummary(text) => {
+                        sent_thinking_start = true;
+                        yield StreamEvent::Thinking(text);
+                    }
                     LineOutcome::Thinking(text) => {
-                        // Only the Responses summary events carry public-facing text.
-                        // A Chat Completions reasoning delta never leaves this adapter.
-                        if matches!(protocol, ChatProtocol::Responses) {
-                            yield StreamEvent::Thinking(text);
-                        } else if !sent_thinking_start && !text.trim().is_empty() {
+                        // Raw reasoning only signals that the phase has started.
+                        if !sent_thinking_start && !text.trim().is_empty() {
                             sent_thinking_start = true;
                             yield StreamEvent::ThinkingStarted;
                         }
@@ -1577,6 +1580,7 @@ struct LineOutcomes {
 
 #[derive(Debug)]
 enum LineOutcome {
+    PublicSummary(String),
     Delta(String),
     Thinking(String),
     /// One or more COMPLETE tool calls (emitted when `finish_reason` signals the
@@ -1950,14 +1954,14 @@ fn parse_response_data_line(
                 .and_then(|v| v.as_str())
             {
                 if let Some(delta) = tools.reasoning_text(&event, text, snapshot) {
-                    out.push(LineOutcome::Thinking(delta));
+                    out.push(LineOutcome::PublicSummary(delta));
                 }
             }
         }
         "response.reasoning_summary_part.added" | "response.reasoning_summary_part.done" => {
             if let Some(text) = event.pointer("/part/text").and_then(|v| v.as_str()) {
                 if let Some(delta) = tools.reasoning_text(&event, text, true) {
-                    out.push(LineOutcome::Thinking(delta));
+                    out.push(LineOutcome::PublicSummary(delta));
                 }
             }
         }
@@ -2062,8 +2066,24 @@ fn parse_data_line(
         .get("choices")
         .and_then(|c| c.get(0))
         .and_then(|c| c.get("delta"));
-    // Reasoning content → Thinking event (kept strictly separate from the answer
-    // channel). Does NOT early-return: sibling content/tool-calls are still parsed.
+    // Only explicitly public fields qualify. Some relays send a typed summary
+    // alongside private text/encrypted details and answer deltas in one frame.
+    if let Some(d) = delta {
+        if let Some(text) = d
+            .get("reasoning_summary")
+            .and_then(|v| v.as_str())
+            .or_else(|| d.get("summary_text").and_then(|v| v.as_str()))
+            .filter(|s| !s.is_empty())
+        {
+            out.push(LineOutcome::PublicSummary(text.to_owned()));
+        } else if let Some(details) = d.get("reasoning_details").and_then(|v| v.as_array()) {
+            for detail in details.iter().filter(|v| v["type"] == "reasoning.summary") {
+                if let Some(text) = detail["summary"].as_str().filter(|s| !s.is_empty()) {
+                    out.push(LineOutcome::PublicSummary(text.to_owned()));
+                }
+            }
+        }
+    }
     if let Some(t) = delta.and_then(|d| {
         d.get("reasoning_content")
             .or_else(|| d.get("reasoning"))
@@ -2815,6 +2835,7 @@ mod http_tests {
 
     fn sample_request() -> ChatRequest {
         ChatRequest {
+            public_progress: true,
             model: "logfare/auto".into(),
             max_output_tokens: None,
             think_more: false,
@@ -2874,6 +2895,7 @@ mod http_tests {
         let mut tool = ChatMessage::new(ChatRole::Tool, "4");
         tool.tool_call_id = Some("call-1".into());
         let request = ChatRequest {
+            public_progress: true,
             model: "wire/model-x".into(),
             messages: vec![
                 ChatMessage::new(ChatRole::System, "Be concise."),
@@ -2910,6 +2932,9 @@ mod http_tests {
             .is_none());
         let mut no_tools = request.clone();
         no_tools.tools = None;
+        no_tools.reasoning_effort = None;
+        assert_eq!(p.body(&no_tools, true)["reasoning"]["summary"], "auto");
+        no_tools.public_progress = false;
         assert!(p
             .body(&no_tools, true)
             .pointer("/reasoning/summary")
@@ -2950,6 +2975,36 @@ mod http_tests {
             StatusCode::INTERNAL_SERVER_ERROR,
             "summary not available"
         ));
+    }
+
+    #[test]
+    fn chat_public_summary_is_allowlisted_and_preserves_sibling_answer() {
+        let mut tools = ToolCallAssembler::default();
+        for payload in [
+            r#"{"reasoning_summary":"Checking dates","reasoning_content":"private"}"#,
+            r#"{"summary_text":"Checking dates","reasoning":"private"}"#,
+            r#"{"reasoning_details":[{"type":"reasoning.text","text":"private"},{"type":"reasoning.summary","summary":"Checking dates"}]}"#,
+        ] {
+            let mut delta: serde_json::Value = serde_json::from_str(payload).unwrap();
+            delta["content"] = serde_json::json!("Answer");
+            let data = serde_json::json!({"choices":[{"delta":delta}]});
+            let events = parse_data_line(
+                format!("data: {data}").as_bytes(),
+                &mut None,
+                &mut None,
+                &mut None,
+                &mut tools,
+            )
+            .events;
+            let public = events
+                .iter()
+                .filter_map(|e| match e {
+                    LineOutcome::PublicSummary(t) | LineOutcome::Delta(t) => Some(t.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(public, ["Checking dates", "Answer"]);
+        }
     }
 
     #[tokio::test]
@@ -3036,7 +3091,7 @@ mod http_tests {
         assert!(matches!(&text[0], LineOutcome::Delta(value) if value == "Ready."));
         let thought = parse(br#"data: {"type":"response.reasoning_summary_text.delta","delta":"Checking the result."}"#, &mut input, &mut output, &mut reasoning, &mut cached, &mut tools, &mut saw_text);
         assert!(
-            matches!(&thought[0], LineOutcome::Thinking(value) if value == "Checking the result.")
+            matches!(&thought[0], LineOutcome::PublicSummary(value) if value == "Checking the result.")
         );
         parse(br#"data: {"type":"response.output_item.added","output_index":1,"item":{"id":"fc_item_1","type":"function_call","call_id":"call_1","name":"calculator","arguments":""}}"#, &mut input, &mut output, &mut reasoning, &mut cached, &mut tools, &mut saw_text);
         parse(br#"data: {"type":"response.function_call_arguments.delta","item_id":"fc_item_1","delta":"{\"expression\":"}"#, &mut input, &mut output, &mut reasoning, &mut cached, &mut tools, &mut saw_text);
@@ -3107,7 +3162,7 @@ mod http_tests {
             )
             .events
             {
-                if let LineOutcome::Thinking(text) = outcome {
+                if let LineOutcome::PublicSummary(text) = outcome {
                     summary.push_str(&text);
                 }
             }

@@ -62,21 +62,6 @@ function countContentInjectingScripts(content: string): number {
   return n
 }
 
-/** Count external resources the opaque-origin preview cannot load reliably
- *  (relative paths resolve against the app origin, not the document). */
-function countBrokenRelativeAssets(content: string): number {
-  const css = unescape(content)
-  const re = /(?:src|href)\s*=\s*["'](?!https?:|data:|#|mailto:|tel:|\/\/)([^"']+)["']/gi
-  let n = 0
-  let m: RegExpExecArray | null
-  while ((m = re.exec(css)) !== null) {
-    // Ignore in-page anchors and empty values.
-    if (m[1].trim() === '') continue
-    n++
-  }
-  return n
-}
-
 function countTags(s: string, tag: string): { open: number; close: number } {
   const open = (s.match(new RegExp(`<${tag}\\b`, 'gi')) || []).length
   const close = (s.match(new RegExp(`</${tag}>`, 'gi')) || []).length
@@ -98,7 +83,7 @@ function clip(s: string, n = 900): string {
 }
 
 /** Inspect an HTML document and return a bounded, actionable warning when it
- *  would render poorly (or hide content) in the script-disabled preview. */
+ *  could fail in the isolated preview. */
 export function checkArtifact(kind: string, content: string, prompts: string[] = []): ArtifactCheck {
   const hasScripts = /<script\b/i.test(content)
   const base: ArtifactCheck = { hasScripts }
@@ -122,13 +107,6 @@ export function checkArtifact(kind: string, content: string, prompts: string[] =
   if (inject > 0) {
     warnings.push(
       `${inject} <script> block(s) inject visible text (textContent/innerHTML/write). If a script throws, those slots render blank. Prefer static text in the markup and let the script only update it (e.g. <span id="year">2026</span>).`
-    )
-  }
-
-  const relative = countBrokenRelativeAssets(content)
-  if (relative > 0) {
-    warnings.push(
-      `${relative} asset reference(s) use a relative path (src/href). The preview runs the document from an isolated origin, so relative files are not available — inline the asset (data: URL) or use an absolute https:// URL.`
     )
   }
 

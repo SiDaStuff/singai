@@ -182,9 +182,11 @@ from the message history saved in IndexedDB.
 
 Web and Workspace show the latest public topic on a single line. Select the
 line for the available summary, or enable **Expand live thinking summaries**
-under chat settings. Without public text the label stays **Thinking**.
-On streamed, tool-enabled Responses requests with reasoning enabled, the
-adapter asks for a public summary and can retry once without that option
+under chat settings. With no public text, an active plan task is labeled
+separately. Private reasoning can only start the phase. Chat streams accept
+explicit summary deltas and typed `reasoning.summary` entries. Interactive
+Responses requests ask for a summary even when no tools are enabled or the
+provider chooses the default effort. The adapter can retry once without it
 if the endpoint rejects it. A model can also start a pass with short
 `[[focus:TOPIC]]` lines in the reply language. These labels never invoke a
 tool, enter the answer or expose the provider's private reasoning fields.
@@ -198,6 +200,32 @@ Only actual body fragments advance line counts. If everything arrives in a
 single frame, the summary keeps total turn time without attributing the
 preceding silence to a specific tool.
 
+### Artifacts and local Python
+
+The Source view, Copy source and file export use the saved document. Only the
+isolated preview gets the storage shim, internal link handling and embedded
+sibling scripts or styles. Standalone CSS opens on its source with an optional
+sample. Select Run to execute standalone JavaScript. Single-document edits
+read and write the current source in one IndexedDB transaction. When an
+exact section match fails, whitespace matching locates the original span and
+preserves all unrelated bytes.
+
+Both Vite builds serve the same pinned Pyodide files from the installed npm
+package. The interpreter starts in a fresh worker inside an opaque frame.
+Keep the dedicated frame headers in `frontend/public/_headers` and the
+native `sing-sandbox` protocol in sync with `public/sandbox/index.html`.
+Only optional packages need third-party network access. The execution clock
+starts after setup. Python receives complete files from this chat, newest
+first, up to 4 MiB combined. `omitted_artifacts` lists any files that did
+not fit. Use the paginated artifact tools to read those files.
+
+From `frontend`, `node e2e/runtime.mjs` tests a production bundle in Edge.
+Add `--packages` for the online NumPy check. The optional `--android` mode
+expects a WebView test host on CDP port 39222, with port 38419 reversed to
+this machine. Map `https://tauri.localhost/` to the test server and
+`https://sing-sandbox.localhost/` to its `/sandbox/index.html` route.
+Use a disposable profile. The harness never needs an account or a live API.
+
 ### Built-in skills
 
 Migration `0046_skill.sql` registers `skill` as a default-on tool. Its 40
@@ -207,11 +235,9 @@ Markdown guides are compiled into the server from
 entry, then rebuild the backend. The tool accepts only a catalog name such
 as `{"name":"design"}`. It cannot access arbitrary files or URLs.
 
-Before the first inference pass the server matches up to two guides against
-explicit English task phrases in the current request. It does so before
-folding in memory or attachments. The model can call `skill` itself for
-other languages, follow-ups and additional specialties. Automatic and native
-calls use the same server permissions. Administrators can disable Skills
+The initial request advertises the tool and its catalog of IDs. Only a
+model-initiated call can load a guide. No topic matching or website-specific
+prompt injection runs on the server. Administrators can disable Skills
 for everyone or for individual users. A request such as “Do not use skills”
 also disables the tool for the turn. Background organization skips skills.
 

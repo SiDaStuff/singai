@@ -963,6 +963,7 @@ mod tool_sentinel_tests {
 
     fn req(content: &str) -> ChatRequest {
         ChatRequest {
+            public_progress: false,
             model: "mock/auto".into(),
             messages: vec![ChatMessage::new(ChatRole::User, content)],
             max_output_tokens: None,

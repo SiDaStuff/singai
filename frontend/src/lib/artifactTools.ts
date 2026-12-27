@@ -17,6 +17,32 @@ export interface ArtifactSection {
   endChar: number
 }
 
+/** Locate a single edit in the original UTF-16 text, including overlapping
+ * occurrences. Only section searches tolerate differences in whitespace. */
+export function findEditRange(text: string, search: string, tolerateWhitespace = false):
+  { start: number; end: number } | 'missing' | 'ambiguous' {
+  if (!search) return 'missing'
+  const start = text.indexOf(search)
+  if (start !== -1) {
+    if (text.indexOf(search, start + 1) !== -1) return 'ambiguous'
+    return { start, end: start + search.length }
+  }
+  if (!tolerateWhitespace || !search.trim()) return 'missing'
+
+  // Collapse only for lookup. Walk the original runs in order to restore the
+  // raw offsets, including CRLF pairs, before splicing the literal replacement.
+  const collapse = (value: string) => value.replace(/\s+/g, ' ')
+  const range = findEditRange(collapse(text), collapse(search.trim()))
+  if (typeof range === 'string') return range
+  for (const run of text.matchAll(/\s{2,}/g)) {
+    if (run.index >= range.end) break
+    const skipped = run[0].length - 1
+    if (run.index < range.start) range.start += skipped
+    range.end += skipped
+  }
+  return range
+}
+
 /**
  * Index the named sections of a text artifact.
  *

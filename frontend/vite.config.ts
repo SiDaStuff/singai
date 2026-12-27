@@ -4,13 +4,14 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { defineConfig } from 'vitest/config'
 import { inlineEntryCss } from '../workspace/scripts/inline-entry-css.mjs'
+import { pythonRuntime } from '../workspace/scripts/python-runtime.mjs'
 
 // Sing AI frontend build configuration.
 // In development, API requests are proxied to the local Axum backend.
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
 export default defineConfig({
-  plugins: [react(), tailwindcss(), inlineEntryCss()],
+  plugins: [react(), tailwindcss(), inlineEntryCss(), pythonRuntime()],
   // Desktop regression tests import workspace modules; keep hooks and the test
   // renderer on one React instance despite the desktop's separate dependencies.
   resolve: {
@@ -43,6 +44,13 @@ export default defineConfig({
     ],
   },
   server: {
+    // The desktop regression suite imports the real Workspace tool bridge.
+    // Permit its single raw worker asset only inside the test server.
+    ...(process.env.VITEST ? { fs: { allow: [
+      __dirname,
+      path.resolve(__dirname, '../workspace/src/lib/pythonWorker.js'),
+      path.resolve(__dirname, '../workspace/src/lib/pythonWorker.js?raw'),
+    ] } } : {}),
     port: 5173,
     proxy: {
       '/api': {

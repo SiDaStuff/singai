@@ -9,6 +9,22 @@ vi.mock('../Markdown', () => ({
   Markdown: ({ content }: { content: string }) => <h1>{content.replace(/^#\s*/, '')}</h1>,
 }))
 
+const channel = vi.hoisted(() => ({ postMessage: vi.fn(), close: vi.fn(), ready: () => {} }))
+vi.mock('../../lib/sandbox', () => ({
+  sandboxUrl: () => '/sandbox/index.html',
+  connectSandbox: (_frame: HTMLIFrameElement, receive: (data: unknown) => void) => {
+    channel.ready = () => receive('ready')
+    return channel
+  },
+}))
+function delivered(frame: HTMLIFrameElement | null): string {
+  expect(frame?.getAttribute('src')).toBe('/sandbox/index.html')
+  expect(frame?.hasAttribute('srcdoc')).toBe(false)
+  fireEvent.load(frame!)
+  channel.ready()
+  return channel.postMessage.mock.lastCall?.[0].html
+}
+
 describe('HtmlPreviewModal', () => {
   it('renders a complete HTML document in a full-size isolated iframe', () => {
     const onClose = vi.fn()
@@ -25,7 +41,7 @@ describe('HtmlPreviewModal', () => {
     expect(sandbox).toContain('allow-scripts')
     expect(sandbox).not.toContain('allow-same-origin')
     expect(iframe?.getAttribute('referrerpolicy')).toBe('no-referrer')
-    expect(iframe?.getAttribute('srcDoc')).toContain('<h1>Hi</h1>')
+    expect(delivered(iframe)).toContain('<h1>Hi</h1>')
     // Full-size: the frame fills the dialog instead of a small fixed box.
     expect(iframe?.className).toContain('h-full')
     expect(iframe?.className).toContain('w-full')
@@ -38,7 +54,7 @@ describe('HtmlPreviewModal', () => {
         <HtmlPreviewModal name="page.html" kind="html" content="<html><head><title>t</title></head><body><script>localStorage.setItem('a','b')</script></body></html>" onClose={vi.fn()} />
       </ThemeProvider>,
     )
-    const srcdoc = container.querySelector('iframe')?.getAttribute('srcDoc') ?? ''
+    const srcdoc = delivered(container.querySelector('iframe'))
     // The shim is installed before the page's own script.
     const shimAt = srcdoc.indexOf('install(\'localStorage\')')
     const pageScriptAt = srcdoc.indexOf("localStorage.setItem('a','b')")
@@ -46,17 +62,44 @@ describe('HtmlPreviewModal', () => {
     expect(pageScriptAt).toBeGreaterThan(shimAt)
   })
 
-  it('escapes a non-HTML (text) document so nothing executes', () => {
+  it.each(['txt', 'py', 'json', 'css', 'js'])('shows %s as the original, inert source', kind => {
+    const content = '\n\t<script>alert(1)</script>\r\n  { "x": 12345678901234567890 }\n\n'
     const { container } = render(
       <ThemeProvider>
-        <HtmlPreviewModal name="notes.txt" kind="text" content="<script>alert(1)</script>" onClose={vi.fn()} />
+        <HtmlPreviewModal name={`notes.${kind}`} kind={kind} content={content} onClose={vi.fn()} />
       </ThemeProvider>,
     )
-    const iframe = container.querySelector('iframe')
-    const srcdoc = iframe?.getAttribute('srcDoc') ?? ''
-    // The script tag is escaped, never rendered as live HTML.
-    expect(srcdoc).not.toContain('<script>')
-    expect(srcdoc).toContain('&lt;script&gt;')
+    expect(container.querySelector('iframe, script')).toBeNull()
+    expect(screen.getByTestId('artifact-source').textContent).toBe(content)
+    expect(screen.getByText('5 lines')).toBeInTheDocument()
+  })
+
+  it('keeps every line through source, copy, a file update and preview', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    const old = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
+    try {
+      const content = '\r\n' + '\t<!-- a < b -->  \r\n'.repeat(12000) + '<script src="./x.js"></script>\r\n\n'
+      const view = (value: string) => <ThemeProvider>
+        <HtmlPreviewModal name="page.html" kind="html" content={value} onClose={vi.fn()}
+          assets={[{ name: 'x.js', kind: 'js', content: 'window.x = 42' }]} />
+      </ThemeProvider>
+      const { container, rerender } = render(view(content))
+      expect(delivered(container.querySelector('iframe'))).toContain('data:text/javascript')
+      fireEvent.click(screen.getByRole('button', { name: 'Source' }))
+      expect(screen.getByTestId('artifact-source').textContent).toBe(content)
+      expect(container.querySelector('iframe')).toBeNull()
+      fireEvent.click(screen.getByRole('button', { name: 'Copy source' }))
+      await screen.findByText('Copied')
+      expect(writeText).toHaveBeenCalledWith(content)
+      rerender(view(content + '<p>Last edit</p>\n'))
+      expect(screen.getByTestId('artifact-source').textContent).toBe(content + '<p>Last edit</p>\n')
+      fireEvent.click(screen.getByRole('button', { name: 'Preview' }))
+      expect(delivered(container.querySelector('iframe'))).toContain('Last edit')
+    } finally {
+      if (old) Object.defineProperty(navigator, 'clipboard', old)
+      else Reflect.deleteProperty(navigator, 'clipboard')
+    }
   })
 
   it('renders Markdown artifacts with the app Markdown renderer', async () => {
@@ -78,7 +121,7 @@ describe('HtmlPreviewModal', () => {
     expect(container.querySelector('iframe')).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: /run/i }))
     const iframe = container.querySelector('iframe')
-    const srcdoc = iframe?.getAttribute('srcDoc') ?? ''
+    const srcdoc = delivered(iframe)
     expect(iframe?.getAttribute('sandbox')).toContain('allow-scripts')
     expect(iframe?.getAttribute('sandbox')).not.toContain('allow-same-origin')
     expect(srcdoc).toContain("connect-src 'none'")

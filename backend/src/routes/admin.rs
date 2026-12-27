@@ -1166,6 +1166,7 @@ async fn test_provider_connection(
     .flatten()
     .unwrap_or_else(|| "auto".to_string());
     let req = crate::providers::ChatRequest {
+        public_progress: false,
         model,
         messages: vec![crate::providers::ChatMessage::new(
             crate::providers::ChatRole::User,

@@ -210,6 +210,7 @@ export function humanizeTool(id: string): string {
     inspect_image: 'Inspecting image',
     file_analysis: 'Reading file',
     python_sandbox: 'Running code',
+    run_python: 'Running Python',
     ask_user: 'Asking you',
     discover_mcp: 'Discovering MCP servers',
     mcp_request: 'Calling an MCP server',
@@ -329,6 +330,8 @@ export function toolNarrative(id: string, args?: Record<string, unknown>): strin
       const n = str('name') ?? str('filename')
       return n ? `Reading ${n}` : 'Reading file'
     }
+    case 'run_python':
+      return 'Running Python'
     case 'python_sandbox':
       return 'Running code'
     case 'delegate_to_agent': {

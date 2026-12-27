@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval' blob: data: https://cdn.jsdelivr.net; worker-src blob:; style-src 'unsafe-inline' data: https:; img-src data: blob: https:; font-src data: https:; media-src data: blob:; connect-src blob: data: https://cdn.jsdelivr.net https://pypi.org https://files.pythonhosted.org; frame-src 'self' about: blob: data:; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<style>html,body,iframe{display:block;width:100%;height:100%;margin:0;border:0}</style></head>
+<body><script>
+// This fixed shell can only operate inside an opaque iframe. No app API,
+// origin storage or credentials are passed to the preview or Python worker.
+if (parent !== self && self.origin === 'null') {
+  addEventListener('message', function receive(event) {
+    if (event.source !== parent || event.data !== 'sing-sandbox' || !event.ports[0]) return
+    removeEventListener('message', receive)
+    const port = event.ports[0]
+    port.onmessage = ({ data }) => {
+      if (data.type === 'preview') {
+        const frame = document.createElement('iframe')
+        frame.title = 'Artifact content'
+        frame.sandbox = 'allow-scripts allow-forms allow-modals allow-popups allow-downloads allow-pointer-lock'
+        frame.referrerPolicy = 'no-referrer'
+        let loaded = false
+        frame.onload = () => {
+          port.postMessage(loaded ? 'navigated' : 'loaded')
+          loaded = true
+        }
+        frame.srcdoc = data.html
+        document.body.replaceChildren(frame)
+      } else if (data.type === 'python') {
+        let worker
+        const finish = result => { worker?.terminate(); port.postMessage(result); port.close() }
+        try {
+          const url = URL.createObjectURL(new Blob([data.worker], {type:'text/javascript'}))
+          worker = new Worker(url)
+          URL.revokeObjectURL(url)
+          worker.onerror = e => finish({ok:false, error: e.message || 'Could not start Python worker'})
+          worker.onmessageerror = () => finish({ok:false, error:'Invalid Python worker result'})
+          worker.onmessage = ({data}) => {
+            if (data === 'installing' || data?.ready) port.postMessage(data)
+            else finish(data)
+          }
+          worker.postMessage(data.input, Object.values(data.input.runtime))
+          addEventListener('pagehide', () => worker.terminate(), {once:true})
+        } catch (e) { finish({ok:false, error: String(e)}) }
+      }
+    }
+    port.postMessage('ready')
+  })
+}
+</script></body></html>

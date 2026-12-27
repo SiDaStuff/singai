@@ -2615,6 +2615,9 @@ export function ChatPageLocal() {
                     key={m.id}
                     message={{ ...m, isGuest: user?.role === 'guest' }}
                     prompt={turnPrompts.get(m.id)}
+                    currentTask={m.streaming && taskPlan && taskPlan.conversationId === activeId && taskPlan.accountId === String(accountId)
+                      ? taskPlan.tasks.find(task => task.status === 'in_progress' || task.status === 'reviewing')?.title
+                      : undefined}
                     detailedActivity={devMode}
                     previewFile={(name) => {
                       const doc = documents.find(file => file.name === name && file.conversationId === activeId && file.accountId === String(accountId))

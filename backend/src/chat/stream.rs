@@ -835,16 +835,9 @@ fn run_tool_loop(
         };
 
         // ------------------------------------------------------------------
-        // Match the actual user request before adding memory, files or other context.
-        // Only catalog IDs can cross into the trusted system message.
-        let suggested_skills = if model_supports_tools && !prompt.organizing {
-            let request = messages.last().filter(|m| m.role == ChatRole::User)
-                .map(|m| m.content.as_str()).unwrap_or_default();
-            skill::library::select(request)
-        } else {
-            None
-        };
-        if !prompt.organizing { super::website::guide_website_turn(&mut messages); }
+        // Offer the schema only. No guide is read until the provider calls the tool.
+        let skills_enabled = model_supports_tools && !prompt.organizing
+            && !messages.last().is_some_and(|m| m.role == ChatRole::User && skill::library::opted_out(&m.content));
         // Keep memory adjacent to the current turn through compaction, outside
         // trusted instructions and separate from both the request and its files.
         if let Some(block) = prompt.memory_block {
@@ -1057,7 +1050,7 @@ fn run_tool_loop(
                 // `ask_user` needs a real pause-and-resume (only the stateless/local-first
                 // path has one). Exclude it on the legacy path (no pause mechanism).
                 .filter(|(id, _)| !(id == "ask_user" && !is_stateless))
-                .filter(|(id, _)| id != skill::ID || suggested_skills.is_some())
+                .filter(|(id, _)| id != skill::ID || skills_enabled)
                 .filter(|(id, _)| id != "personal_memory" || prompt.allow_memory)
                 // Tools whose data lives in the browser (personal memory, conversation
                 // search, historical message retrieval) are executed client-side on
@@ -1130,26 +1123,7 @@ fn run_tool_loop(
             "\n\n## Session capabilities\nAvailable tools: {}. Tool schemas are authoritative. Do not call or require tools absent from this list. Optional tools being unavailable must not prevent work supported by the available tools.",
             active_tools.join(", ")
         );
-        let mut session_frame = session_frame + workspace_command_policy(workspace_agent_mode);
-        // Use the same validated, permission-gated tool as a native call. These
-        // are local reads, so relevant guides are available on the very first pass.
-        if permitted_map.contains_key(skill::ID) {
-            session_frame.push_str("\nUse the skill tool proactively for specialized work not covered by active guides. Apply relevant advice as reference material, respecting the user's brief and existing constraints. Never load the same guide twice or recite it in the answer.");
-            for selected in suggested_skills.unwrap_or_default() {
-                if *cancel_rx.borrow() { break; }
-                let args = serde_json::json!({"name": selected.name});
-                let Ok(document) = run_tool_call(&tools, &tool_ctx, skill::ID, &args, &mut budget).await else { continue };
-                let Some(guide) = document["guide"].as_str() else { continue };
-                session_frame.push_str(&format!("\n\nActive skill (already loaded): {}\n{}", selected.name, guide));
-                completed_calls.insert(tool_call_key(skill::ID, &args.to_string()), skill::ALREADY_LOADED.to_owned());
-                total_tool_calls += 1;
-                let event = serde_json::json!({
-                    "id": format!("auto-skill-{}", selected.name), "name": skill::ID,
-                    "status": "success", "args": args,
-                });
-                yield Ok(Event::default().event("tool").data(event.to_string()));
-            }
-        }
+        let session_frame = session_frame + workspace_command_policy(workspace_agent_mode);
         if let Some(first) = messages.first_mut().filter(|m| m.role == ChatRole::System) {
             if has_desktop_project {
                 append_project_guidance(&mut first.content);
@@ -1285,7 +1259,7 @@ fn run_tool_loop(
                             break;
                         }
                     }
-                    let summary_request = ChatRequest { model:model.clone(), messages:plan.request.clone(), max_output_tokens:Some(plan.max_output_tokens.min(model_max_output_tokens.unwrap_or(plan.max_output_tokens))), think_more:false, reasoning_effort:Some("low".into()), tools:None };
+                    let summary_request = ChatRequest { public_progress:false, model:model.clone(), messages:plan.request.clone(), max_output_tokens:Some(plan.max_output_tokens.min(model_max_output_tokens.unwrap_or(plan.max_output_tokens))), think_more:false, reasoning_effort:Some("low".into()), tools:None };
                     let mut summary_text = String::new();
                     let mut summary_usage = None;
                     let mut complete = false;
@@ -1426,6 +1400,7 @@ fn run_tool_loop(
             }
 
             let provider_req = ChatRequest {
+                public_progress: !prompt.organizing,
                 model: model.clone(),
                 messages: messages.clone(),
                 max_output_tokens: requested_max_output.map(|v| v.min(model_max_output_tokens.unwrap_or(v))),
@@ -3740,7 +3715,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn skill_preloads_before_inference_only_when_permitted() {
+    async fn skills_offer_only_the_schema_until_the_model_requests_a_guide() {
         let task = "Design a responsive landing page for a local bakery";
         let design = super::skill::library::lookup("design").unwrap();
         for (prompt, enabled, expect) in [
@@ -3761,7 +3736,8 @@ mod tests {
             assert_eq!(requests.len(), 1);
             let req = &requests[0];
             let system = req["input"][0]["content"].as_str().unwrap();
-            assert_eq!(system.contains(design.guide), expect);
+            assert!(!system.contains(design.guide));
+            assert!(!system.contains("Website creation and revision"));
             assert!(!system.contains(super::skill::library::lookup("travel").unwrap().guide));
             assert_eq!(
                 req["tools"]
@@ -3769,7 +3745,7 @@ mod tests {
                     .is_some_and(|list| list.iter().any(|tool| tool["name"] == super::skill::ID)),
                 expect
             );
-            assert_eq!(stream.contains("auto-skill-design"), expect);
+            assert!(!stream.contains("event: tool"));
             assert!(!stream.contains("# Interface design"));
             assert!(stream.contains("Ready."));
         }
@@ -3787,7 +3763,7 @@ mod tests {
         ],vec![answered()]], true, None, None, "low", false, "Design a website").await;
         assert_eq!(requests.len(), 2);
         let follow_up = requests[1]["input"].to_string();
-        assert!(follow_up.contains("already_loaded"));
+        assert!(!follow_up.contains("already_loaded"));
         assert_eq!(follow_up.matches("# Interface design").count(), 1);
         assert!(!follow_up.contains("Checking the layout"));
         assert_eq!(stream.matches("event: thinking_summary").count(), 2);

@@ -26,6 +26,50 @@ export function artifactTitle(file: FileInfo): string {
 const htmlTokens = /<!--[\s\S]*?(?:-->|$)|<(script|style|textarea|title|xmp|iframe)\b(?:[^>"']|"[^"]*"|'[^']*')*>(?:[\s\S]*?)(?:<\/\1\s*>|$)|<[a-z][\w:.-]*(?:[^>"']|"[^"]*"|'[^']*')*>/gi
 const attributes = /(\s+)([^\s="'<>/]+)(\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s"'<>]+))/g
 
+type Asset = { name: string; kind: string; content: string }
+
+function assetPath(ref: string, from = '') {
+  // Resolve within the current conversation's virtual tree. Never fetch paths
+  // from disk or substitute files with matching suffixes from other folders.
+  if (/^(?:[a-z][\w+.-]*:|\/\/|#)/i.test(ref)) return
+  const parts = ref.startsWith('/') ? [] : from.split('/').slice(0, -1)
+  try {
+    for (const part of decodeURIComponent(ref.split(/[?#]/, 1)[0]).replaceAll('\\', '/').split('/')) {
+      if (part === '..') { if (!parts.pop()) return }
+      else if (part && part !== '.') parts.push(part)
+    }
+    return parts.join('/')
+  } catch { return }
+}
+
+/** Resolve only real tag attributes. Skip quoted examples inside scripts,
+ * comments, raw text, and foreign URLs. Encode bytes, including quotes. */
+export function withLocalAssets(html: string, name: string, assets: Asset[]): string {
+  if (!assets.length) return html
+  const files = new Map(assets.map(asset => [assetPath(asset.name), asset]))
+  const cached = new Map<Asset, string>()
+  return html.replace(htmlTokens, tag => {
+    if (!/^<(?:link|script|img|source|audio|video)\s/i.test(tag)) return tag
+    const start = /^<(?:[^>"']|"[^"]*"|'[^']*')*>/.exec(tag)?.[0]
+    if (!start) return tag
+    return start.replace(attributes, (full, space, key, equals, double, single, bare) => {
+      if (!/^(?:href|src)$/i.test(key)) return full
+      const path = assetPath((double ?? single ?? bare).trim(), name)
+      const asset = path && files.get(path)
+      if (!asset) return full
+      let url = cached.get(asset)
+      if (!url) {
+        const mime = /\.css$/i.test(asset.name) || asset.kind === 'css' ? 'text/css'
+          : /\.[cm]?js$/i.test(asset.name) || /^(?:javascript|[cm]?js)$/i.test(asset.kind) ? 'text/javascript' : undefined
+        url = mime ? `data:${mime};charset=utf-8,${encodeURIComponent(asset.content)}` : binarySource(asset)?.src
+        if (!url) return full
+        cached.set(asset, url)
+      }
+      return `${space}${key}${equals}"${url}"`
+    }) + tag.slice(start.length)
+  })
+}
+
 export function previewSectionLinks(source: string, name: string): string {
   const filename = name.split(/[/\\]/).pop()
   return source.replace(htmlTokens, (tag) => {

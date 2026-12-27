@@ -168,18 +168,7 @@ jobs:
       - name: Generate Tauri config override
         shell: bash
         run: |
-          cat > gen-csp.cjs <<'JSEOF'
-          const fs = require('fs')
-          const origin = process.env.VITE_API_BASE_URL || 'https://alpha.singdevelopments.com'
-          const csp =
-            "default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; " +
-            "img-src 'self' data: blob: " + origin + "; " +
-            "font-src 'self' data:; frame-src 'self' blob: data:; " +
-            "connect-src 'self' http://127.0.0.1:8080 http://localhost:8080 " + origin + " https://cdn.jsdelivr.net ws://127.0.0.1:1420"
-          fs.writeFileSync('tauri.override.json', JSON.stringify({ app: { security: { csp } } }, null, 2))
-          console.log('CSP override for API origin:', origin)
-          JSEOF
-          node gen-csp.cjs
+          node scripts/release-csp.mjs --write
 
       # Windows: Git for Windows ships its own `link.exe` (a POSIX hardlink tool)
       # at C:\Program Files\Git\usr\bin, which is on the runner PATH and shadows
@@ -594,18 +583,7 @@ jobs:
           ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
         shell: bash
         run: |
-          cat > gen-csp.cjs <<'JSEOF'
-          const fs = require('fs')
-          const origin = process.env.VITE_API_BASE_URL || 'https://alpha.singdevelopments.com'
-          const csp =
-            "default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; " +
-            "img-src 'self' data: blob: " + origin + "; " +
-            "font-src 'self' data:; frame-src 'self' blob: data:; " +
-            "connect-src 'self' http://127.0.0.1:8080 http://localhost:8080 " + origin + " https://cdn.jsdelivr.net ws://127.0.0.1:1420"
-          fs.writeFileSync('tauri.override.json', JSON.stringify({ app: { security: { csp } } }, null, 2))
-          console.log('CSP override for API origin:', origin)
-          JSEOF
-          node gen-csp.cjs
+          node scripts/release-csp.mjs --write
           npm run tauri -- android build --ci --target aarch64 armv7 x86_64 i686 --apk --aab --split-per-abi --config tauri.override.json
 
       - name: Collect versioned Android packages

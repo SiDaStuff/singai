@@ -199,6 +199,32 @@ for (const [name, api] of [['web', web], ['workspace', workspace]] as const) {
       expect(fetch).toHaveBeenCalledTimes(1)
     })
 
+    it('delivers every source line through a large client tool frame split inside UTF-8 and CRLF', async () => {
+      const encoder = new TextEncoder()
+      const content = '\r\n\t🧭\\n  \r\n' + '    log("hello")  \n'.repeat(9000) + '\r\n\tend()  \n\n'
+      const args = { name: 'source.py', kind: 'py', content }
+      const payload = JSON.stringify({ request_id: 'source', tool_id: 'create_artifact', args })
+      const frame = encoder.encode('event: client_tool_request\r\ndata: ' + payload + '\r\n\r\n')
+      const split = frame.indexOf(0xf0) + 2
+      let stream!: ReadableStreamDefaultController<Uint8Array>
+      const body = new ReadableStream<Uint8Array>({ start(c) {
+        stream = c
+        c.enqueue(frame.slice(0, split))
+        c.enqueue(frame.slice(split, -1))
+        c.enqueue(frame.slice(-1))
+      } })
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(body)))
+      const execute = vi.fn((_req: web.LocalToolRequest) => {
+        stream.enqueue(encoder.encode('event: done\ndata: {"status":"success"}\n\n'))
+        stream.close()
+      })
+      await new Promise<void>((resolve, reject) => {
+        api.inferChat('fixture', 'auto', 'hello', [], u => { if (u.type === 'done') resolve() }, reject, { toolHandler: execute })
+      })
+      expect(execute).toHaveBeenCalledTimes(1)
+      expect(execute.mock.calls[0][0].args).toEqual(args)
+    })
+
     it('executes a repeated client-tool request id at most once', async () => {
       let stream!: ReadableStreamDefaultController<Uint8Array>
       const frame = 'event: client_tool_request\ndata: {"request_id":"duplicate","tool_id":"create_file","args":{}}\n\n'

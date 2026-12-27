@@ -39,10 +39,21 @@ for (const [surface, Progress] of [['web', TurnProgress], ['workspace', DesktopP
       expect(topic).toHaveTextContent('Comparing the breakpoints')
       expect(topic).not.toHaveTextContent(first)
       await user.click(topic)
+      rerender(view(first + '\n\nComparing the breakpoints\n\nTesting narrow widths'))
+      expect(screen.getByTestId('thinking-topic')).toHaveTextContent('Testing narrow widths')
       expect(screen.getByTestId('thinking-text')).toHaveTextContent(first)
       expect(screen.getByTestId('thinking-text')).toHaveTextContent('Comparing the breakpoints')
       await user.click(screen.getByRole('button', { expanded: true }))
-      expect(screen.getByTestId('thinking-topic')).toHaveTextContent('Comparing the breakpoints')
+      expect(screen.getByTestId('thinking-topic')).toHaveTextContent('Testing narrow widths')
+    })
+
+    it('labels an active task as context until a public topic arrives', () => {
+      const view = (text: string) => <ThemeProvider><Progress streaming currentTask="Check navigation" segments={[{ ...thinking, text }]} /></ThemeProvider>
+      const { rerender } = render(view(''))
+      expect(screen.getByTestId('thinking-task')).toHaveTextContent('Task · Check navigation')
+      rerender(view('Checking anchor targets'))
+      expect(screen.queryByTestId('thinking-task')).toBeNull()
+      expect(screen.getByTestId('thinking-topic')).toHaveTextContent('Checking anchor targets')
     })
 
     it('shows one timed turn for a buffered 354-line call, including saved traces without an elapsed field', () => {
@@ -131,7 +142,7 @@ describe('progressive turn disclosure', () => {
     await user.click(screen.getByRole('button', { name: /Searching files/ }))
     rerender(turn([...inspect, thinking]))
     expect(screen.getByLabelText('Tool response')).toHaveTextContent('Found app.ts')
-    await user.click(screen.getByRole('button', { name: 'Thinking' }))
+    await user.click(screen.getByRole('button', { name: /two candidate files/, expanded: true }))
     expect(screen.queryByTestId('thinking-text')).toBeNull()
     await user.click(screen.getByRole('button', { name: /two candidate files/ }))
     rerender(turn([...inspect, { ...thinking, status: 'completed' }], false))

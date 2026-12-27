@@ -13,10 +13,12 @@ const PREFIXES: [&str; 2] = [TOOL, FOCUS];
 const MAX_TOPICS: usize = 8;
 const MAX_HEADER: usize = 256;
 const MAX_NOTICES: usize = 32;
-const GUIDE: &str = concat!(
+const FOCUS_GUIDE: &str = concat!(
     "\nLive progress: For substantial work, begin with [[focus:TOPIC]] on a separate line before tool notices or answer text when a new milestone starts. ",
     "Replace TOPIC with a short public activity label in the reply language, such as Checking the page layout. ",
     "Describe current work only. Omit reasoning, private data, names, code, and commands. Skip simple replies and repeated updates. Never send progress alone. ",
+);
+const TOOL_GUIDE: &str = concat!(
     "\nTool streaming: Before native calls, send one [[sing:TOOL]] line per call in order, using the exact tool name. ",
     "For file tools use [[sing:TOOL|FILENAME]] with only the relative filename. Immediately issue the actual native calls in the SAME response. ",
     "Put name or path first and content or replace last in file arguments. Omit notices if mixed text and calls are unsupported. Never send a notice alone or in a final answer."
@@ -44,12 +46,18 @@ pub(super) struct Notices {
 
 impl Notices {
     pub(super) fn for_request(request: &mut ChatRequest) -> Option<Self> {
-        let tools = request.tools.as_ref().filter(|t| !t.is_empty())?;
+        if !request.public_progress {
+            return None;
+        }
+        let tools = request.tools.as_deref().unwrap_or_default();
         let system = request
             .messages
             .iter_mut()
             .find(|m| m.role == ChatRole::System)?;
-        system.content.push_str(GUIDE);
+        system.content.push_str(FOCUS_GUIDE);
+        if !tools.is_empty() {
+            system.content.push_str(TOOL_GUIDE);
+        }
         Some(Self {
             permitted: tools.iter().map(|t| t.name.clone()).collect(),
             ..Self::default()
@@ -70,12 +78,14 @@ impl Notices {
             || !text.chars().any(char::is_alphabetic)
             || !text
                 .chars()
-                .all(|c| c.is_alphanumeric() || " ,-–—’'&，、。".contains(c))
+                .all(|c| c.is_alphanumeric() || " .,:()!?+%-–—’'&，、。！？：（）".contains(c))
         {
             return None;
         }
         let topic = text.split_whitespace().collect::<Vec<_>>().join(" ");
         if topic == "TOPIC"
+            || topic.contains("://")
+            || topic.contains("www.")
             || self
                 .topics
                 .iter()

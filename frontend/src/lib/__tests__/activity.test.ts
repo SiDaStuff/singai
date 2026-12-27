@@ -217,6 +217,7 @@ describe('activity narrative labels', () => {
 
   it('falls back to a humanized tool name', () => {
     expect(toolNarrative('python_sandbox')).toBe('Running code')
+    expect(toolNarrative('run_python')).toBe('Running Python')
     expect(toolNarrative('some_new_tool')).toBe('Some New Tool')
     expect(humanizeTool('web_search')).toBe('Web search')
   })

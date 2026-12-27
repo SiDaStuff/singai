@@ -17,7 +17,6 @@ const adaptations = new Map(Object.entries({
   'components/LocalStoragePane.tsx': 'Workspace exports backups through the native save dialog.',
   'components/SettingsModal.tsx': 'Workspace adds native MCP server settings.',
   'components/Sidebar.tsx': 'Workspace adds the project explorer entry point.',
-  'lib/localTools.ts': 'Workspace uses native Python execution instead of browser Python.',
   'lib/storage/conversations.ts': 'Workspace persists a per-chat project folder.',
   'pages/ChatPageLocal.tsx': 'Workspace adds project/command/MCP bridges, edit review, updates, Android Back, and native saves.',
   'pages/HomePage.tsx': 'The website advertises downloading the already-installed app.',
@@ -44,6 +43,9 @@ const inventory = (dir) => new Set(sourceFiles(dir).map((path) => relative(dir, 
 const webFiles = inventory(web)
 const workspaceFiles = inventory(workspace)
 const failures = []
+for (const path of ['public/sandbox/index.html', 'public/sandbox-popup.js']) {
+  if (text(join(root, 'frontend', path)) !== text(join(root, 'workspace', path))) failures.push(path)
+}
 let identical = 0
 for (const file of [...new Set([...webFiles, ...workspaceFiles])].sort()) {
   if (!webFiles.has(file)) {

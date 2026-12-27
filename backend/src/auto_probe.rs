@@ -249,6 +249,7 @@ async fn run_probe(
 ) {
     // Short-lived streaming-free completion used for a speed + completion probe.
     let make_req = || ChatRequest {
+        public_progress: false,
         model: model_ref.to_string(),
         messages: vec![
             ChatMessage::new(ChatRole::System, probe.system),

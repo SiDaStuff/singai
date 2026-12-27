@@ -15,7 +15,7 @@ function elapsed(ms: number) {
 
 /** One clock for this turn. During generation the timeline follows the stream.
  * Once settled, narration and activity fold together above the canonical reply. */
-export function TurnProgress({ groups = [], segments, streaming, startedAt, elapsedMs, onViewSubagent, stage, lastEventAt, rate, answer, preview, commentary, interrupted, detailed, children }: {
+export function TurnProgress({ groups = [], segments, streaming, startedAt, elapsedMs, onViewSubagent, stage, currentTask, lastEventAt, rate, answer, preview, commentary, interrupted, detailed, children }: {
   groups?: ActivityGroup[]
   segments?: TurnSegment[]
   streaming: boolean
@@ -23,6 +23,7 @@ export function TurnProgress({ groups = [], segments, streaming, startedAt, elap
   elapsedMs?: number
   onViewSubagent?: (callId: string) => void
   stage?: string
+  currentTask?: string
   lastEventAt?: () => number
   rate?: number
   answer?: string
@@ -67,6 +68,9 @@ export function TurnProgress({ groups = [], segments, streaming, startedAt, elap
   const waiting = quiet || (!streamingText && (!hasWork || !lastEvent))
   const status = agents ? `${agents} ${agents === 1 ? 'agent' : 'agents'} running`
     : active.length && !onlyThinking ? undefined : phase ?? (waiting ? 'Thinking' : undefined)
+  // A named active task is public plan state. It is a fallback only, never
+  // stored as a model summary or extrapolated from private reasoning.
+  const context = status === 'Thinking' ? currentTask?.trim() : undefined
   const showRate = ui.showGenerationSpeed && rate != null
   const summary = `${stopped ? 'Stopped after ' : failed ? '' : 'Completed '}${steps.length} ${steps.length === 1 ? 'step' : 'steps'}${timing ? ' in ' + timing : ''}${failed ? ' · ' + failed + ' failed' : ''}`
   // The bubble renders only the last text after a reasoning boundary. Keep
@@ -87,6 +91,7 @@ export function TurnProgress({ groups = [], segments, streaming, startedAt, elap
       {children}
       {streaming && (status || showRate) && <div className="turn-status activity-footer" role="status" data-testid="turn-footer">
         {status && <span className={ui.showTypingIndicator ? 'thinking-shimmer-text' : ''}>{status}</span>}
+        {context && <span className="min-w-0 truncate" dir="auto" data-testid="thinking-task" title={context}>Task · {context}</span>}
         {timing && <span className="activity-time" aria-live="off" data-testid="turn-elapsed">{timing}</span>}
         {showRate && <span className="activity-time" aria-live="off" title="Last model pass, including startup time">{rate < 1 ? '<1' : Math.round(rate)} tok/s</span>}
       </div>}

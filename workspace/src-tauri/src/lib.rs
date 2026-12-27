@@ -49,7 +49,19 @@ pub struct McpState {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let builder = tauri::Builder::default();
+    // A separate, immutable sandbox document keeps executable previews out of
+    // the privileged app CSP. It never serves project files or accepts paths.
+    let builder = tauri::Builder::default().register_uri_scheme_protocol(
+        "sing-sandbox",
+        |_ctx, _request| {
+            tauri::http::Response::builder()
+                .header("Content-Type", "text/html; charset=utf-8")
+                .header("X-Content-Type-Options", "nosniff")
+                .header("Cache-Control", "no-store")
+                .body(include_bytes!("../../public/sandbox/index.html").to_vec())
+                .expect("static sandbox response")
+        },
+    );
 
     #[cfg(desktop)]
     let builder = builder

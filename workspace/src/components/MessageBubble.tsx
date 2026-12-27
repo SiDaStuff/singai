@@ -83,6 +83,7 @@ interface BubbleMessage {
 
 interface MessageBubbleProps {
   prompt?: string
+  currentTask?: string
   detailedActivity?: boolean
   previewFile?: FilePreview
   artifactCards?: React.ReactNode
@@ -148,7 +149,7 @@ function CollapsibleText({ text }: { text: string }) {
   )
 }
 
-function MessageBubbleInner({ message, prompt, detailedActivity, previewFile, artifactCards, mediaAccountId, streaming, activityGroups, turnSegments, lastEventAt, onViewSubagent, onRegenerate, canRegenerate, onFork, onRevert, onThinkMore, onEditMessage, onContinue, onAskUserAnswer, showPendingQuestion = true, onOpenLightbox, onOpenAttachment, onRemoveAttachment, onReuseAttachment, onFeedback, feedback }: MessageBubbleProps) {
+function MessageBubbleInner({ message, prompt, currentTask, detailedActivity, previewFile, artifactCards, mediaAccountId, streaming, activityGroups, turnSegments, lastEventAt, onViewSubagent, onRegenerate, canRegenerate, onFork, onRevert, onThinkMore, onEditMessage, onContinue, onAskUserAnswer, showPendingQuestion = true, onOpenLightbox, onOpenAttachment, onRemoveAttachment, onReuseAttachment, onFeedback, feedback }: MessageBubbleProps) {
   const { copied, copy, label } = useCopy(message.content)
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState('')
@@ -180,7 +181,7 @@ function MessageBubbleInner({ message, prompt, detailedActivity, previewFile, ar
     <TurnProgress groups={activityGroups} segments={turnSegments} streaming={!!streaming} startedAt={message.createdAt}
       elapsedMs={message.trace?.elapsedMs} lastEventAt={lastEventAt} rate={message.passRate} answer={answer}
       interrupted={message.trace?.stopped || message.outputTruncated || message.failed || message.emptyResponse} detailed={detailedActivity}
-      stage={message.thinkingTitle} onViewSubagent={onViewSubagent} preview={previewFile} commentary={message.trace?.commentary}>
+      currentTask={currentTask} stage={message.thinkingTitle} onViewSubagent={onViewSubagent} preview={previewFile} commentary={message.trace?.commentary}>
       {children}
     </TurnProgress>
   )

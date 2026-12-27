@@ -507,6 +507,7 @@ mod tests {
 
     fn a_request() -> ChatRequest {
         ChatRequest {
+            public_progress: false,
             model: "auto".into(),
             messages: vec![],
             max_output_tokens: None,

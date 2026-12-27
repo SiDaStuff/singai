@@ -12,32 +12,13 @@
 // in-memory storage shims and a cookie shim, so ordinary pages run normally
 // while remaining unable to reach anything real.
 import { useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { X, Trash2, ExternalLink, Play, Download, Pencil, Maximize2, Minimize2, RotateCcw } from 'lucide-react'
-import { artifactTitle, binarySource, previewSectionLinks } from '../lib/artifactPreview'
+import { useCopy } from '../lib/useCopy'
+import { Check, Copy, X, Trash2, ExternalLink, Play, Download, Pencil, Maximize2, Minimize2, RotateCcw } from 'lucide-react'
+import { artifactTitle, binarySource, previewSectionLinks, withLocalAssets } from '../lib/artifactPreview'
 import { methodForKind } from '../lib/fileKinds'
 import type { DocumentKind } from '../lib/storage/documents'
 import { Markdown } from './Markdown'
-
-interface PreviewPolicy {
-  createHTML(value: string): unknown
-}
-
-interface PreviewTrustedTypes {
-  createPolicy(name: string, rules: { createHTML(value: string): string }): PreviewPolicy
-}
-
-let previewPolicy: PreviewPolicy | undefined
-
-function trustedPreviewHtml(markup: string): string {
-  const trustedTypes = typeof window === 'undefined'
-    ? undefined
-    : (window as Window & { trustedTypes?: PreviewTrustedTypes }).trustedTypes
-  if (!trustedTypes) return markup
-  previewPolicy ??= trustedTypes.createPolicy('singai-preview', { createHTML: (value: string) => value })
-  // Keep the TrustedHTML object intact at runtime; React's DOM types expose
-  // iframe.srcdoc as a string even on browsers enforcing Trusted Types.
-  return previewPolicy.createHTML(markup) as unknown as string
-}
+import { connectSandbox, sandboxUrl } from '../lib/sandbox'
 
 /** Bootstrap injected at the very top of the previewed document.
  *
@@ -80,7 +61,7 @@ const PREVIEW_BOOTSTRAP = `<script>(function(){
 /** Insert the bootstrap as the first thing the parser executes. */
 function withBootstrap(html: string): string {
   // Prefer right after <head> so the shim exists before any page script runs.
-  const head = /<head[^>]*>/i.exec(html)
+  const head = /<head\b[^>]*>/i.exec(html)
   if (head) {
     const at = head.index + head[0].length
     return html.slice(0, at) + PREVIEW_BOOTSTRAP + html.slice(at)
@@ -89,19 +70,6 @@ function withBootstrap(html: string): string {
   const script = /<script\b/i.exec(html)
   if (script) return html.slice(0, script.index) + PREVIEW_BOOTSTRAP + html.slice(script.index)
   return PREVIEW_BOOTSTRAP + html
-}
-
-function withLocalAssets(html: string, assets: { name: string; kind: string; content: string }[]): string {
-  const byName = new Map(assets.map((asset) => [asset.name, asset]))
-  return html.replace(/(href|src)=("|')([^"']+)("|')/gi, (full, attr, quote, ref) => {
-    if (/^(?:https?:|data:|blob:|#|\/\/)/i.test(ref)) return full
-    const normalizedRef = ref.replace(/^\.\//, '')
-    const asset = byName.get(ref) || byName.get(normalizedRef) || assets.find((candidate) => candidate.name.endsWith(`/${normalizedRef}`))
-    if (!asset) return full
-    const mime = asset.kind.toLowerCase() === 'css' ? 'text/css' : asset.kind.toLowerCase() === 'js' ? 'text/javascript' : 'text/plain'
-    const data = `data:${mime};charset=utf-8,${encodeURIComponent(asset.content)}`
-    return `${attr}=${quote}${data}${quote}`
-  })
 }
 
 function escapeHtml(s: string): string {
@@ -113,19 +81,24 @@ function isMarkdown(kind: string): boolean {
 }
 
 function isJavaScript(kind: string): boolean {
-  return ['js', 'mjs', 'cjs'].includes(kind.toLowerCase())
+  return ['js', 'mjs', 'cjs', 'javascript'].includes(kind.toLowerCase())
 }
 
-function formatJson(content: string): string {
-  try { return JSON.stringify(JSON.parse(content), null, 2) } catch { return content }
+// Count line breaks without allocating an array of snippets for large files.
+function lineCount(text: string) {
+  let lines = text ? 1 : 0
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === '\n' || (text[i] === '\r' && text[i + 1] !== '\n')) lines++
+  }
+  return lines
 }
 
 /** JavaScript runs in the same opaque-origin sandbox as HTML previews. CSP
  *  blocks network access and nested browsing; the script can only interact with
  *  this isolated preview document. */
-function withJavaScriptRunner(source: string): string {
+function withJavaScriptRunner(source: string, module: boolean): string {
   const encodedSource = JSON.stringify(source).replace(/</g, '\\u003c')
-  return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; connect-src 'none'; img-src data: blob:; form-action 'none'; base-uri 'none'"><style>body{margin:0;padding:16px;font:13px/1.5 ui-monospace,monospace;color:#1f2937;background:#fff}pre{white-space:pre-wrap;overflow-wrap:anywhere}.error{color:#b91c1c}.label{font:11px system-ui;color:#6b7280;margin-bottom:8px}</style></head><body><div class="label">Sandboxed JavaScript output</div><pre id="output"></pre><script>const output=document.getElementById('output');const write=(kind,args)=>{const row=document.createElement('div');if(kind==='error')row.className='error';row.textContent=args.map(v=>{try{return typeof v==='string'?v:JSON.stringify(v)}catch{return String(v)}}).join(' ');output.appendChild(row)};const safeConsole={log:(...a)=>write('log',a),info:(...a)=>write('info',a),warn:(...a)=>write('warn',a),error:(...a)=>write('error',a),table:(...a)=>write('log',a),clear:()=>{output.replaceChildren()}};window.addEventListener('error',e=>write('error',[e.message]));window.addEventListener('unhandledrejection',e=>write('error',[e.reason]));try{new Function('console','document','window',${encodedSource})(safeConsole,document,window)}catch(e){write('error',[e&&e.stack||e])}</script></body></html>`
+  return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; img-src data: blob:; form-action 'none'; base-uri 'none'"><style>body{margin:0;padding:16px;font:13px/1.5 ui-monospace,monospace;color:#1f2937;background:#fff}pre{white-space:pre-wrap;overflow-wrap:anywhere}.error{color:#b91c1c}.label{font:11px system-ui;color:#6b7280;margin-bottom:8px}</style></head><body><div class="label">Sandboxed JavaScript output</div><pre id="output"></pre><script>(()=>{const output=document.getElementById('output');const write=(kind,args)=>{const row=document.createElement('div');if(kind==='error')row.className='error';row.textContent=args.map(v=>{try{return typeof v==='string'?v:JSON.stringify(v)}catch{return String(v)}}).join(' ');output.appendChild(row)};const safeConsole={log:(...a)=>write('log',a),info:(...a)=>write('info',a),warn:(...a)=>write('warn',a),error:(...a)=>write('error',a),table:(...a)=>write('log',a),clear:()=>{output.replaceChildren()}};window.addEventListener('error',e=>write('error',[e.message]));window.addEventListener('unhandledrejection',e=>write('error',[e.reason]));window.console=safeConsole;const script=document.createElement('script');if(${module})script.type='module';script.textContent=${encodedSource};document.body.appendChild(script)})()</script></body></html>`
 }
 
 export function HtmlPreviewModal({
@@ -151,38 +124,53 @@ export function HtmlPreviewModal({
 }) {
   const [runState, setRunState] = useState<{ name: string; kind: string; content: string; count: number } | null>(null)
   const runCount = runState?.name === name && runState.kind === kind && runState.content === content ? runState.count : 0
-  const javascript = isJavaScript(kind)
-  const binary = methodForKind(kind) === 'binary'
+  const javascript = isJavaScript(kind) || /\.[cm]?js$/i.test(name)
+  const stylesheet = kind.toLowerCase() === 'css' || /\.css$/i.test(name)
+  const method = methodForKind(kind)
+  const binary = method === 'binary'
+  const markdown = isMarkdown(kind)
+  const hasPreview = method === 'html' || markdown || stylesheet || javascript
+  const [view, setView] = useState<{ name: string; kind: string; source: boolean } | null>(null)
+  const source = !binary && (!hasPreview || (javascript && !runCount) || (
+    view?.name === name && view.kind === kind ? view.source : stylesheet
+  ))
+  const interactive = !binary && !markdown && !source
+  const lines = useMemo(() => binary ? 0 : lineCount(content), [binary, content])
+  const { copy, copied, label } = useCopy(content)
   const media = useMemo(() => binarySource({ name, kind, content }), [name, kind, content])
   const [expanded, setExpanded] = useState(false)
   const [navigated, setNavigated] = useState(false)
   const split = docked && !expanded
   const title = useMemo(() => artifactTitle({ name, content, kind }), [name, content, kind])
   const srcDoc = useMemo(() => {
-    if (binary) return ''
+    if (binary || source) return ''
     if (methodForKind(kind) === 'html') {
-      const html = withLocalAssets(previewSectionLinks(content, name), assets)
+      const html = withLocalAssets(previewSectionLinks(content, name), name, assets)
       // Static pages need no executable bootstrap under the site's script policy.
       return /<script\b|\son\w+\s*=/i.test(html) ? withBootstrap(html) : html
     }
-    if (javascript) return withBootstrap(withJavaScriptRunner(content))
-    // Non-HTML: show as plain text (escaped) so nothing is executed.
-    const text = kind.toLowerCase() === 'json' || kind.toLowerCase() === 'json5' ? formatJson(content) : content
-    return '<!doctype html><meta charset="utf-8"><pre style="font:12px/1.5 ui-monospace,monospace;white-space:pre-wrap;word-break:break-word;padding:16px">'
-      + escapeHtml(text)
-      + '</pre>'
-  }, [kind, name, content, javascript, assets, binary])
-  const previewFrame = useRef<HTMLIFrameElement>(null)
-  const loaded = useRef(false)
+    if (javascript) return withBootstrap(withJavaScriptRunner(content, /\.mjs$/i.test(name)))
+    if (stylesheet) {
+      const sheet = `data:text/css;charset=utf-8,${encodeURIComponent(content)}`
+      return `<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="${sheet}"></head>
+<body><main class="container"><section class="card"><h1>Style preview</h1><p>Sample paragraph with <strong>bold text</strong> and a <a href="about:srcdoc#sample">link</a>.</p><label id="sample">Name <input placeholder="Sample text"></label> <button class="btn primary">Button</button></section></main></body></html>`
+    }
+    return ''
+  }, [kind, name, content, javascript, assets, binary, stylesheet, source])
+  const channel = useRef<MessagePort | null>(null)
+  const latest = useRef(srcDoc)
   function restore() {
-    loaded.current = false
     setNavigated(false)
-    if (previewFrame.current) previewFrame.current.srcdoc = trustedPreviewHtml(srcDoc)
+    channel.current?.postMessage({ type: 'preview', html: latest.current })
   }
-  const trustedDocument = useMemo(() => trustedPreviewHtml(srcDoc), [srcDoc])
   useLayoutEffect(() => {
-    loaded.current = false
-  }, [kind, runCount, srcDoc])
+    latest.current = srcDoc
+    channel.current?.postMessage({ type: 'preview', html: srcDoc })
+  }, [runCount, srcDoc])
+  useLayoutEffect(() => () => {
+    channel.current?.close()
+    channel.current = null
+  }, [interactive, name, kind])
 
   /** Open a local blob wrapper in a top-level tab without uploading anything.
    *
@@ -190,8 +178,8 @@ export function HtmlPreviewModal({
    *  inside an opaque-origin sandbox (never `allow-same-origin`) so agent HTML
    *  cannot access the app's storage. `noopener` also severs the opener. */
   const openInTab = () => {
-    const doc = srcDoc
-    // Escape the document so it is inert as a `srcdoc` attribute value; the
+    const doc = markdown ? '<pre>' + escapeHtml(content) + '</pre>' : srcDoc
+    // Escape the document so it is inert as text inside the wrapper. The
     // wrapper itself carries only static markup + this escaped string.
     const escaped = doc
       .replace(/&/g, '&amp;')
@@ -204,9 +192,9 @@ export function HtmlPreviewModal({
       '</title><style>html,body{margin:0;height:100%;background:#fff}' +
       'iframe{display:block;width:100%;height:100%;border:0}</style>' +
       '<iframe sandbox="allow-scripts allow-forms allow-modals allow-popups allow-downloads" ' +
-      'referrerpolicy="no-referrer" srcdoc="' +
-      escaped +
-      '"></iframe>'
+      'referrerpolicy="no-referrer" data-sandbox="' + escapeHtml(sandboxUrl()) + '"></iframe>' +
+      '<div hidden id="source">' + escaped + '</div><script src="' +
+      escapeHtml(new URL('/sandbox-popup.js', location.href).href) + '"></script>'
     const blob = new Blob([wrapper], { type: 'text/html' })
     const url = URL.createObjectURL(blob)
     window.open(url, '_blank', 'noopener,noreferrer')
@@ -232,12 +220,11 @@ export function HtmlPreviewModal({
         <div className="artifact-toolbar flex shrink-0 items-center gap-1 border-b border-surface-2 px-2 py-2 sm:px-3">
           <div className="min-w-0 flex-1 px-1" title={name}>
             <div className="truncate text-sm font-medium text-ink-900">{title}</div>
-            {docked && <div className="truncate text-[11px] text-ink-500">Preview · Saved on this device</div>}
+            {docked && <div className="truncate text-[11px] text-ink-500">{source ? 'Source' : 'Preview'} · Saved on this device</div>}
           </div>
-          {onExport && <button type="button" onClick={onExport} className="inline-flex items-center gap-1.5 rounded-lg border border-surface-3 px-2.5 py-1.5 text-xs font-medium text-ink-800 hover:bg-surface-2" title={`Export ${name}`} data-testid="preview-export"><Download size={14} /> Export</button>}
+          {onExport && <button type="button" onClick={onExport} className="inline-flex items-center gap-1.5 rounded-lg border border-surface-3 px-2.5 py-1.5 text-xs font-medium text-ink-800 hover:bg-surface-2" aria-label={`Export ${name}`} title={`Export ${name}`} data-testid="preview-export"><Download size={14} /><span className="hidden sm:inline">Export</span></button>}
           {!binary && onEdit && <button type="button" onClick={() => { setExpanded(false); onEdit() }} className="rounded-lg p-2 text-ink-500 hover:bg-surface-2" title="Edit source" aria-label="Edit source"><Pencil size={15} /></button>}
-          {javascript && <button type="button" onClick={() => setRunState((current) => ({ name, kind, content, count: current?.name === name && current.kind === kind && current.content === content ? current.count + 1 : 1 }))} className="inline-flex items-center gap-1 rounded-lg bg-brand-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-brand-700" data-testid="artifact-run"><Play size={12} /> Run</button>}
-          {!binary && <button
+          {!binary && !source && <button
             onClick={openInTab}
             className="rounded-lg p-2 text-ink-500 hover:bg-surface-2" aria-label="Open in a new tab"
             title="Open in a new tab"
@@ -257,18 +244,37 @@ export function HtmlPreviewModal({
             <X size={18} />
           </button>
         </div>
-        {navigated && <div role="status" className="flex items-center justify-between gap-2 bg-surface-1 px-3 py-2 text-xs text-ink-600">
+        {!binary && <div className="flex shrink-0 items-center gap-1 border-b border-surface-2 px-3 py-1.5 text-xs text-ink-600">
+          {hasPreview && <div role="group" aria-label="Artifact view" className="flex items-center gap-1">
+            {(!javascript || runCount > 0) && <button type="button" onClick={() => setView({ name, kind, source: false })} aria-pressed={!source} className="rounded-md px-2 py-1.5 hover:bg-surface-1 aria-pressed:bg-surface-2 aria-pressed:font-medium aria-pressed:text-ink-900">
+              {stylesheet ? 'Sample' : javascript ? 'Output' : 'Preview'}
+            </button>}
+            <button type="button" onClick={() => setView({ name, kind, source: true })} aria-pressed={source} className="rounded-md px-2 py-1.5 hover:bg-surface-1 aria-pressed:bg-surface-2 aria-pressed:font-medium aria-pressed:text-ink-900">Source</button>
+          </div>}
+          <span className="ml-auto truncate px-1 text-[11px] tabular-nums text-ink-500">{lines.toLocaleString()} {lines === 1 ? 'line' : 'lines'}</span>
+          {source && <button type="button" onClick={copy} aria-label="Copy source" title={label} className="inline-flex shrink-0 items-center gap-1.5 rounded-md px-2 py-1.5 hover:bg-surface-2 hover:text-ink-900">
+            {copied ? <Check size={14} /> : <Copy size={14} />}<span aria-live="polite">{label}</span>
+          </button>}
+          {javascript && <button type="button" onClick={() => {
+            setView({ name, kind, source: false })
+            setRunState({ name, kind, content, count: runCount + 1 })
+          }} className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-brand-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-brand-700" data-testid="artifact-run"><Play size={12} /> Run</button>}
+        </div>}
+        {interactive && navigated && <div role="status" className="flex items-center justify-between gap-2 bg-surface-1 px-3 py-2 text-xs text-ink-600">
           <span>The preview opened a link.</span>
           <button type="button" className="flex items-center gap-1 rounded-md px-2 py-1 font-medium text-ink-900 hover:bg-surface-2" onClick={restore}><RotateCcw size={14} /> Restore preview</button>
         </div>}
-        <div className={`min-h-0 flex-1 overflow-auto ${binary || isMarkdown(kind) ? 'bg-surface-0 p-5 sm:p-8' : 'bg-white'}`}>
+        <div className={`min-h-0 flex-1 overflow-auto ${source ? 'bg-surface-0' : binary || markdown ? 'bg-surface-0 p-5 sm:p-8' : 'bg-white'}`}>
           {binary ? <div data-testid="binary-preview" className="flex h-full flex-col items-center justify-center gap-4 text-center text-sm text-ink-700">
             {media?.type.startsWith('image/') ? <img alt={name} src={media.src} className="max-h-[75%] max-w-full object-contain" />
               : media?.type.startsWith('audio/') ? <audio controls src={media.src} className="max-w-full" />
                 : media?.type.startsWith('video/') ? <video controls src={media.src} className="max-h-[75%] max-w-full" />
                   : <span>Export this file to open it in a compatible application.</span>}
             <span className="max-w-full break-all text-xs text-ink-500">{name} · {(media?.bytes.length ?? new Blob([content]).size).toLocaleString()} bytes</span>
-          </div> : isMarkdown(kind) ? <div className="md mx-auto max-w-3xl text-ink-800"><Markdown content={content} /></div> : javascript && runCount === 0 ? <div className="flex h-full items-center justify-center text-sm text-ink-500">Run this JavaScript file in an isolated preview sandbox.</div> : <iframe
+          </div> : source ? (
+            <pre dir="ltr" tabIndex={0} aria-label={`Source of ${name}`} className="m-0 min-w-full w-max select-text whitespace-pre p-4 font-mono text-[13px] leading-5 text-ink-800 [tab-size:4]"><code data-testid="artifact-source">{content}</code></pre>
+          ) : markdown ? <div className="md mx-auto max-w-3xl text-ink-800"><Markdown content={content} /></div> : <iframe
+            key={name + kind}
             title={name}
             // Scripts run (ordinary pages need them) but the frame stays an
             // opaque origin: no same-origin access to the app. Forms, modals,
@@ -276,18 +282,17 @@ export function HtmlPreviewModal({
             // of them can reach host data from an opaque origin.
             sandbox="allow-scripts allow-forms allow-modals allow-popups allow-downloads allow-pointer-lock"
             referrerPolicy="no-referrer"
-            ref={previewFrame}
-            srcDoc={trustedDocument}
-            onLoad={() => {
-              // Hash jumps stay in the same document. A second load means the
-              // opaque frame navigated, possibly to a site which rejects embeds.
-              setNavigated(loaded.current)
-              loaded.current = true
+            src={sandboxUrl()}
+            onLoad={event => {
+              if (channel.current) return
+              channel.current = connectSandbox(event.currentTarget, data => {
+                if (data === 'ready') restore()
+                if (data === 'loaded' || data === 'navigated') setNavigated(data === 'navigated')
+              })
             }}
             onError={() => setNavigated(true)}
             className="block h-full w-full border-0"
             data-testid="preview-frame"
-            key={javascript ? runCount : kind}
           />}
         </div>
       </div>

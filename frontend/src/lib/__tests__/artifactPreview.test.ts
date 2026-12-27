@@ -1,9 +1,20 @@
 import { describe, expect, it } from 'vitest'
-import { binarySource, artifactTitle, isWebsite, previewSectionLinks, artifactsByTurn, watchArtifactWrites } from '../artifactPreview'
+import { binarySource, artifactTitle, isWebsite, previewSectionLinks, artifactsByTurn, watchArtifactWrites, withLocalAssets } from '../artifactPreview'
 
 const site = { accountId: 'a', conversationId: 'c', id: '1', name: 'folder/my-site.html', kind: 'html', content: '<title>Miriams Bees &amp; Co.</title><main>Hello</main>', createdAt: 14, updatedAt: 21 }
 
 describe('isolated website preview', () => {
+  it('resolves only local assets and leaves original markup and script strings unchanged', () => {
+    const raw = `<script>let t = '<script src="main.js">'</script><!--<script src="main.js"></script>--><script src="//example.org/main.js"></script>`
+    const html = `<script defer src='./main.js?version=5'></script><link rel="stylesheet" href="../css/site.css#link">`
+    const assets = [
+      { name: 'folder/main.js', kind: 'javascript', content: 'if (1 < 2) {\r\n\tconsole.log("a")\n}' },
+      { name: 'css/site.css', kind: 'css', content: 'p{ color: #abc }' },
+    ]
+    const output = withLocalAssets(html + raw, site.name, assets)
+    expect(output).toBe(`<script defer src="data:text/javascript;charset=utf-8,${encodeURIComponent(assets[0].content)}"></script><link rel="stylesheet" href="data:text/css;charset=utf-8,${encodeURIComponent(assets[1].content)}">` + raw)
+    expect(withLocalAssets(html, site.name, [])).toBe(html)
+  })
   it('only rewrites href on links to sections in the same file', () => {
     const html = `<a href="#our-honey">Our Honey</a><A title="a > b" HREF = './my-site.html#order' target=_top>Order</A><area href=#more><a href="#a%20b">A B</a>`
     const output = previewSectionLinks(html, site.name)

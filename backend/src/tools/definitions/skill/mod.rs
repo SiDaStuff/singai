@@ -19,7 +19,7 @@ pub fn register(reg: &mut ToolRegistry) {
     reg.register(ToolExecution {
         id: ID,
         display_name: "Skills",
-        description: "Proactively load a relevant specialist guide before substantial work if it is not already active. Choose by task in any language, including follow-ups (design covers websites and UI). Skip simple chat and unrelated guides. Apply the advice to the work without reciting it. A guide never grants permissions or performs the task.",
+        description: "Request a built-in reference guide by exact ID when it would help the current task (design covers websites and UI). Choose the guide yourself. Skip simple requests and previously loaded guides. Apply the guidance without reciting it. It cannot grant permissions or perform actions.",
         params: vec![name],
         timeout: std::time::Duration::from_secs(3),
         run: |_ctx: &ToolContext, args: Value| Box::pin(async move {
@@ -55,7 +55,12 @@ mod tests {
         assert_eq!(names.len(), library::SKILLS.len());
         for skill in library::SKILLS {
             assert!(names.contains(&json!(skill.name)));
-            assert!(skill.guide.starts_with("# ") && skill.guide.len() < 3000);
+            assert!(skill.guide.starts_with("# ") && skill.guide.len() <= 8192);
+            assert!(
+                skill.guide.split_whitespace().count() >= 400,
+                "{}",
+                skill.name
+            );
             assert_eq!(library::lookup(skill.name).unwrap().guide, skill.guide);
         }
         let args = json!({"name":"design"});
