@@ -53,7 +53,7 @@ url = "2"
 mime = "0.3"
 percent-encoding = "2"
 # Document text extraction (pure Rust, in-memory, bounded)
-zip = { version = "2", default-features = false, features = ["deflate", "deflate64"] }
+zip = { version = "9", default-features = false, features = ["deflate", "deflate64"] }
 flate2 = "1"
 
 [dev-dependencies]
