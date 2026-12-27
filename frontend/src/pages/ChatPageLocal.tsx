@@ -1178,7 +1178,7 @@ export function ChatPageLocal() {
       }
       const thinkingTitle = liveMsg?.thinkingTitle
       const activities = activityTrace.current.items
-        .filter((a) => a.kind !== 'request')
+        .filter(a => a.kind !== 'request' && !(a.kind === 'thinking' && a.status === 'completed' && !a.text?.trim()))
         .slice(0, 200)
         .map((a) => ({
           id: a.id,
@@ -1509,7 +1509,7 @@ export function ChatPageLocal() {
           const activityId = tool.subagent || tool.name === 'delegate_to_agent'
             ? `subagent-${tool.subagent?.call_id ?? tool.id}` : `tool-${tool.id}`
           const previousTool = activityTrace.current.items.find(a => a.id === activityId)
-          const draft = previousTool ? undefined : toolDrafts.take(tool, activityId)
+          const draft = previousTool ? undefined : toolDrafts.take(tool, activityId, contextStartedAt)
           const isImageTool = tool.name === 'generate_image' || tool.name === 'image_edit' || tool.name === 'generate_image_variation'
           if (tool.subagent) {
             // Subagent work belongs in the same narrative as tools. Keep one

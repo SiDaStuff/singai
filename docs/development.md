@@ -174,11 +174,20 @@ from the message history saved in IndexedDB.
 
 | SSE event | Contract |
 | --- | --- |
-| `thinking_start` | Signals a reasoning phase without disclosing text. |
+| `thinking_start` | Signals a live reasoning phase without disclosing text. An empty completed phase does not count as a step. |
 | `thinking_summary` | Carries a provider-designated public summary. The equivalent field on a delegated tool event is `subagent.thinking_summary`. Clients discard text from the old `thinking` event and field. |
-| `tool_progress` | Reports a permitted tool's index and name with an optional file and streamed line count. It has no execution or authorization effect. |
-| `tool` | Starts or settles the actual operation. Its result determines success. |
+| `tool_progress` | Identifies a permitted draft by pass-local `index`. The call `id`, filename, measured line count, query or command can follow. A `cancelled` preview disappears without entering history. |
+| `tool` | Starts or settles the actual operation. Optional `preparation_ms` measures time from the first observed preview to assembly of that call. Its result determines success. |
 | `pass_rate` | Reports positive output tokens per second using a provider count and the elapsed model pass, including startup. Omitted for unmeasured or very short passes. |
+
+Some providers stream text before they release native tool arguments. On
+streamed requests with tools, the adapter accepts leading `[[sing:TOOL]]` or
+`[[sing:TOOL|FILENAME]]` notices from the model. They only announce a draft.
+The adapter links a matching native call to the same row and drops notices
+from the answer. A notice cannot invoke a tool or authorize an operation.
+Only actual body fragments advance line counts. If everything arrives in a
+single frame, the summary keeps total turn time without attributing the
+preceding silence to a specific tool.
 
 Use `complete_task` for verified work, including a task that is still `ready`.
 Send `plan_id`, `task_id` and a concrete `summary`. The optional `also_completed`

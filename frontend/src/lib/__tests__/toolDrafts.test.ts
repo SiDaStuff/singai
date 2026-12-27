@@ -27,6 +27,21 @@ for (const [surface, track] of [['web', trackToolDrafts], ['workspace', desktopD
       expect(steps).toEqual([expect.objectContaining({ id: 'tool-b' })])
     })
 
+    it('accounts for batched SSE delivery without double counting or dating work before the turn', () => {
+      vi.useFakeTimers({ now: 100_000 })
+      let steps: TurnSegment[] = []
+      const drafts = track(fn => { steps = fn(steps) }, () => true)
+      const name = 'create_artifact'
+      drafts.record({ index: 0, name, file: 'index.html' })
+      vi.advanceTimersByTime(1000)
+      drafts.record({ index: 0, name, id: 'real', lines: 354 })
+      const started = drafts.take({ name, id: 'real', status: 'start', preparationMs: 37_000 }, 'tool-real', 63_000)
+      expect(started).toMatchObject({ startedAt: 64_000, label: 'Creating index.html', detail: '354 lines' })
+      drafts.record({ index: 0, name: 'web_search' })
+      const search = drafts.take({ name: 'web_search', id: 'next', status: 'start', preparationMs: 150_000 }, 'tool-next', 63_000)
+      expect(search?.startedAt).toBe(63_000)
+    })
+
     it('does not revive a stopped turn or consume a newer preview on late cancellation', () => {
       vi.useFakeTimers()
       let steps: TurnSegment[] = []

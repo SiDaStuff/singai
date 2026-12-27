@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { ChevronRight } from 'lucide-react'
 import type { ActivityGroup, TurnSegment } from '../lib/activity'
-import { running, savedSegments, setup, type Step } from '../lib/activityDisplay'
+import { emptyThinking, recordedDuration, running, savedSegments, setup, showSegment, type Step } from '../lib/activityDisplay'
 import { useChatUi } from '../lib/chatUi'
 import { SILENCE_MS, TurnTimeline, type FilePreview } from './ActivityTimeline'
 import { ActivityFold } from './ActivityFold'
@@ -40,7 +40,8 @@ export function TurnProgress({ groups = [], segments, streaming, startedAt, elap
     const timer = window.setInterval(() => setNow(Date.now()), 1000)
     return () => window.clearInterval(timer)
   }, [streaming])
-  const source = useMemo(() => segments?.length ? segments : savedSegments(groups, commentary), [segments, groups, commentary])
+  const trace = useMemo(() => segments?.length ? segments : savedSegments(groups, commentary), [segments, groups, commentary])
+  const source = useMemo(() => trace.filter(showSegment), [trace])
   const start = source.find(s => s.kind === 'activity' && s.id === 'context-prep')
   const clock = start && start.kind !== 'text' ? start.startedAt : startedAt
   const steps = source.filter((s): s is Step => s.kind !== 'text' && !setup(s))
@@ -53,19 +54,25 @@ export function TurnProgress({ groups = [], segments, streaming, startedAt, elap
   const pinned = [...choices.choices.values()].some(Boolean)
   const expanded = choices.choices.get('turn') ?? (!!detailed || pinned)
   const visible = !!(streaming || (showDetails && expanded))
-  const timing = streaming && clock ? elapsed(now - clock) : elapsedMs != null ? elapsed(elapsedMs) : ''
+  const duration = streaming ? (clock ? now - clock : elapsedMs) : elapsedMs ?? recordedDuration(trace)
+  const timing = duration != null ? elapsed(duration) : ''
   const phase = stage && /^(?:Retrying|Compacting task context|Reviewing the answer|Verifying the answer)$/.test(stage) ? stage : undefined
   const agents = active.filter(s => s.kind === 'activity' && s.subagentCallId).length
-  const onlyThinking = active.length === 1 && active[0].kind === 'thinking' && !active[0].text
-  // The text or active row is already the live indicator. Only show a
-  // separate label during a genuine pause or a provider-reported phase.
-  const lastEvent = lastEventAt?.()
+  const onlyThinking = streaming && active.length === 1 && emptyThinking(active[0])
+  // Show Thinking right away at startup. After a tool, wait through short
+  // handoffs so an empty reasoning signal can't flash between two rows.
+  const lastEvent = lastEventAt?.() ?? (last?.kind === 'text' ? undefined : last?.endedAt ?? last?.startedAt)
   const quiet = !!lastEvent && now - lastEvent >= SILENCE_MS
-  const status = onlyThinking ? 'Thinking' : agents ? `${agents} ${agents === 1 ? 'agent' : 'agents'} running`
-    : active.length ? undefined : phase ?? (!streamingText || quiet ? 'Thinking' : undefined)
+  const hasWork = steps.length > (onlyThinking ? 1 : 0)
+  const waiting = quiet || (!streamingText && (!hasWork || !lastEvent))
+  const status = agents ? `${agents} ${agents === 1 ? 'agent' : 'agents'} running`
+    : active.length && !onlyThinking ? undefined : phase ?? (waiting ? 'Thinking' : undefined)
   const showRate = ui.showGenerationSpeed && rate != null
   const summary = `${stopped ? 'Stopped after ' : failed ? '' : 'Completed '}${steps.length} ${steps.length === 1 ? 'step' : 'steps'}${timing ? ' in ' + timing : ''}${failed ? ' · ' + failed + ' failed' : ''}`
-  const history = !steps.length ? (detailed ? source.filter(s => s.kind !== 'text') : [])
+  // The bubble renders only the last text after a reasoning boundary. Keep
+  // the earlier prose even when the boundary itself has no public summary.
+  const separated = steps.length > 0 || trace.length !== source.length
+  const history = !separated ? (detailed ? source.filter(s => s.kind !== 'text') : [])
     : last?.kind === 'text' && last.text === answer ? source.slice(0, -1) : source
   return <ActivityChoices.Provider value={choices}>
     <div className="turn-progress min-w-0" data-testid={streaming || showDetails ? 'turn-progress' : undefined}>
@@ -75,7 +82,7 @@ export function TurnProgress({ groups = [], segments, streaming, startedAt, elap
         <span>{summary}</span>
       </button>}
       <ActivityFold open={visible}>
-        <TurnTimeline segments={onlyThinking ? history.filter(step => step !== active[0]) : history} streaming={streaming} phaseEnded={!!(streamingText || onlyThinking)} embedded onViewSubagent={onViewSubagent} autoOpenThinking={ui.autoOpenThinking} preview={preview} />
+        <TurnTimeline segments={history} streaming={streaming} phaseEnded={!!(streamingText || (onlyThinking && waiting))} embedded onViewSubagent={onViewSubagent} autoOpenThinking={ui.autoOpenThinking} preview={preview} />
       </ActivityFold>
       {children}
       {streaming && (status || showRate) && <div className="turn-status activity-footer" role="status" data-testid="turn-footer">

@@ -1493,6 +1493,9 @@ fn run_tool_loop(
             let mut calls_this_pass: Vec<ProviderToolCall> = Vec::new();
             // Only an assembled call can proceed to validation and execution.
             let mut previews = PreviewSlots::default();
+            // Measure only observed input preparation. Freeze at assembly so
+            // time spent executing earlier tools is never added to later calls.
+            let mut preparation_ms = std::collections::HashMap::new();
             let mut done_tokens: Option<(Option<i64>, Option<i64>)> = None;
             // Never inherit finality from an earlier tool pass when this stream
             // closes without a terminal event of its own.
@@ -1570,7 +1573,9 @@ fn run_tool_loop(
                             provider_error_message = Some("This response tried to use a tool, but tools are unavailable for this request. Try a text-only question or check your account access.".to_string());
                             break;
                         }
-                        if permitted_map.contains_key(call.name.as_str()) && !previews.take(&call) {
+                        if let Some(elapsed) = previews.take(&call) {
+                            preparation_ms.insert(call.id.clone(), elapsed.as_millis() as u64);
+                        } else if permitted_map.contains_key(call.name.as_str()) {
                             // Buffered providers skip argument deltas altogether.
                             let index = previews.allocate();
                             if let Some(StreamEvent::ToolProgress { id, name, file, lines, query, command, .. }) =
@@ -1991,7 +1996,7 @@ fn run_tool_loop(
                     }
                     for call in &delegates {
                         handled_delegate_ids.push(call.id.clone());
-                        let json = serde_json::json!({ "id": call.id, "name": call.name, "status": "start" });
+                        let json = serde_json::json!({ "id": call.id, "name": call.name, "status": "start", "preparation_ms": preparation_ms.get(&call.id) });
                         yield Ok(Event::default().event("tool").data(json.to_string()));
                     }
                     let subagent_runner = tool_ctx.subagents.clone();
@@ -2142,6 +2147,7 @@ fn run_tool_loop(
                     let tool_json = serde_json::json!({
                         "id": call.id,
                         "name": call.name,
+                        "preparation_ms": preparation_ms.get(&call.id),
                         "status": "error",
                         "result": prior,
                         "display_result": prior,
@@ -2165,6 +2171,7 @@ fn run_tool_loop(
                     let tool_json = serde_json::json!({
                         "id": call.id,
                         "name": call.name,
+                        "preparation_ms": preparation_ms.get(&call.id),
                         "status": "success",
                         "result": prior,
                         "args": bounded_args(&call.arguments),
@@ -2183,6 +2190,7 @@ fn run_tool_loop(
                 let tool_json = serde_json::json!({
                     "id": call.id,
                     "name": call.name,
+                    "preparation_ms": preparation_ms.get(&call.id),
                     "status": "start",
                     "args": bounded_args(&call.arguments),
                 });
@@ -2966,6 +2974,7 @@ struct PreviewSlots {
 }
 
 struct PreviewSlot {
+    began: std::time::Instant,
     source: usize,
     name: String,
     id: Option<String>,
@@ -2994,6 +3003,7 @@ impl PreviewSlots {
         self.pending.insert(
             index,
             PreviewSlot {
+                began: std::time::Instant::now(),
                 source,
                 name: name.to_owned(),
                 id: id.map(str::to_owned),
@@ -3002,12 +3012,16 @@ impl PreviewSlots {
         index
     }
 
-    fn take(&mut self, call: &crate::providers::traits::ProviderToolCall) -> bool {
-        let index = self.pending.iter().find_map(|(&index, slot)| {
-            (slot.name == call.name && slot.id.as_deref() == Some(call.id.as_str()))
-                .then_some(index)
-        });
-        index.and_then(|i| self.pending.remove(&i)).is_some()
+    fn take(&mut self, call: &ProviderToolCall) -> Option<std::time::Duration> {
+        // Prefer a confirmed ID over an older tentative row of the same type.
+        let (&index, _) = self
+            .pending
+            .iter()
+            .filter(|(_, slot)| {
+                slot.name == call.name && slot.id.as_ref().is_none_or(|id| id == &call.id)
+            })
+            .min_by_key(|(_, slot)| slot.id.is_none())?;
+        self.pending.remove(&index).map(|slot| slot.began.elapsed())
     }
 }
 
@@ -3521,9 +3535,30 @@ mod tests {
         context_window: Option<u64>,
         effort: &str,
     ) -> (String, Vec<serde_json::Value>) {
-        use axum::response::IntoResponse;
-        use std::sync::{Arc, Mutex};
+        responses_turn_fixture(
+            replies,
+            tools_enabled,
+            requested_output,
+            context_window,
+            effort,
+            false,
+        )
+        .await
+    }
 
+    async fn responses_turn_fixture(
+        replies: Vec<Vec<serde_json::Value>>,
+        tools_enabled: bool,
+        requested_output: Option<u64>,
+        context_window: Option<u64>,
+        effort: &str,
+        gate_first_call: bool,
+    ) -> (String, Vec<serde_json::Value>) {
+        use axum::response::IntoResponse;
+        use futures::StreamExt;
+        use std::sync::{Arc, Mutex};
+        let received = Arc::new(tokio::sync::Notify::new());
+        let gate = received.clone();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let captured = requests.clone();
         let replies = Arc::new(Mutex::new(std::collections::VecDeque::from(replies)));
@@ -3531,6 +3566,8 @@ mod tests {
             "/responses",
             axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
                 captured.lock().unwrap().push(body);
+                let wait = gate_first_call && captured.lock().unwrap().len() == 1;
+                let gate = gate.clone();
                 let reply = replies
                     .lock()
                     .unwrap()
@@ -3543,6 +3580,17 @@ mod tests {
                             axum::Json(error.clone()),
                         )
                             .into_response();
+                    }
+                    if wait {
+                        // The real function call is unavailable until our *outgoing*
+                        // SSE consumer has received the early tool preview.
+                        let frames = async_stream::stream! {
+                            for (i, event) in reply.into_iter().enumerate() {
+                                if i == 1 { gate.notified().await; }
+                                yield Ok::<_, std::convert::Infallible>(format!("data: {event}\n\n"));
+                            }
+                        };
+                        return ([("content-type", "text/event-stream")], axum::body::Body::from_stream(frames)).into_response();
                     }
                     let text = reply
                         .into_iter()
@@ -3621,14 +3669,22 @@ mod tests {
             None,
         );
         let response = axum::response::Sse::new(stream).into_response();
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            axum::body::to_bytes(response.into_body(), 1_000_000),
-        )
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut body = response.into_body().into_data_stream();
+            let mut bytes = Vec::new();
+            while let Some(chunk) = body.next().await {
+                let chunk = chunk.unwrap();
+                if gate_first_call && chunk.starts_with(b"event: tool_progress\n") {
+                    received.notify_one();
+                }
+                bytes.extend_from_slice(&chunk);
+                assert!(bytes.len() <= 1_000_000);
+            }
+            bytes
+        })
         .await;
         server.abort();
-        let text =
-            String::from_utf8(result.expect("turn must terminate").unwrap().to_vec()).unwrap();
+        let text = String::from_utf8(result.expect("turn must terminate")).unwrap();
         let requests = requests.lock().unwrap().clone();
         (text, requests)
     }
@@ -3656,6 +3712,41 @@ mod tests {
             .contains("Effort mode: ULTRA"));
         assert!(text.contains("The result is 4."));
         assert_eq!(text.matches("event: done").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn buffered_call_announces_before_arguments_and_hands_off_once() {
+        use serde_json::json;
+        let (text, requests) = responses_turn_fixture(vec![vec![
+            json!({"type":"response.output_text.delta", "delta":"[[sing:calculator]]\n"}),
+            response_complete(json!([{"id":"math", "type":"function_call", "call_id":"one", "name":"calculator", "arguments":"{\"expression\":\"2+2\"}"}]))
+        ], vec![response_complete(json!([{"type":"message", "content":[{"type":"output_text", "text":"Four."}]}]))]], true, None, None, "low", true).await;
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0]["input"][0]
+            .to_string()
+            .contains("[[sing:TOOL]]"));
+        assert!(!text.contains("[[sing:"), "{text}");
+        let frames = |kind: &str| -> Vec<serde_json::Value> {
+            text.split(&format!("event: {kind}\n"))
+                .skip(1)
+                .map(|part| {
+                    serde_json::from_str(
+                        part.lines().next().unwrap().strip_prefix("data: ").unwrap(),
+                    )
+                    .unwrap()
+                })
+                .collect()
+        };
+        let previews = frames("tool_progress");
+        assert_eq!(previews.len(), 2, "{text}");
+        assert!(previews[0]["id"].is_null());
+        assert_eq!(previews[0]["index"], previews[1]["index"]);
+        assert_eq!(previews[1]["id"], "one");
+        let calls = frames("tool");
+        assert_eq!(calls.len(), 2, "{text}");
+        assert_eq!(calls[0]["status"], "start");
+        assert!(calls[0]["preparation_ms"].is_u64());
+        assert_eq!(calls[1]["status"], "success");
     }
 
     #[tokio::test]

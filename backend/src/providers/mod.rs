@@ -8,6 +8,7 @@ pub mod freeinference;
 pub mod logfare;
 pub mod mock;
 pub mod rotate;
+mod tool_notice;
 pub(crate) mod tool_progress;
 pub mod traits;
 

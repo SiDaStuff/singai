@@ -95,6 +95,21 @@ for (const [name, api] of [['web', web], ['workspace', workspace]] as const) {
       expect(execute).not.toHaveBeenCalled()
     })
 
+    it('only accepts valid observed preparation milliseconds', async () => {
+      const body = [37_000, -1, 0.25, '99', null].map((preparation_ms, i) =>
+        `event: tool\ndata: ${JSON.stringify({ name: 'create_file', status: 'start', id: String(i), preparation_ms })}\n\n`
+      ).join('') + 'event: done\ndata: {"status":"success"}\n\n'
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(body)))
+      const times: Array<number | undefined> = []
+      await new Promise<void>((resolve, reject) => {
+        api.inferChat('fixture', 'auto', 'hello', [], u => {
+          if (u.type === 'tool') times.push(u.tool?.preparationMs)
+          if (u.type === 'done') resolve()
+        }, reject)
+      })
+      expect(times).toEqual([37_000, undefined, undefined, undefined, undefined])
+    })
+
     it('does not read again after an explicit terminal even when the socket stays open', async () => {
       const read = vi.fn().mockResolvedValueOnce({ done: false, value: new TextEncoder().encode('event: done\ndata: {"status":"success","finish_reason":"stop","content":"ends with"}\n\n') })
         .mockImplementation(() => new Promise(() => {}))

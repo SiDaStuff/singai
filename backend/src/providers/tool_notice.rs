@@ -1,0 +1,351 @@
+//! Some relays stream assistant text but buffer native function arguments until
+//! the end of a response. An optional leading notice can start the same live
+//! row earlier. It never constructs a call, changes arguments or grants access.
+use futures::{Stream, StreamExt};
+
+use super::tool_progress::{Field, Progress};
+use super::traits::{ChatRequest, ChatRole, FinishReason, StreamEvent};
+
+const PREFIX: &str = "[[sing:";
+const MAX_HEADER: usize = 256;
+const MAX_NOTICES: usize = 32;
+const GUIDE: &str = concat!(
+    "\nTool streaming: When making native calls, start the assistant text with one [[sing:TOOL]] line per call in order, using the exact tool name. ",
+    "For file tools use [[sing:TOOL|FILENAME]] with only the relative filename. Immediately issue the actual native calls in the SAME response. ",
+    "Put name or path first and content or replace last in file arguments. Omit notices if mixed text and calls are unsupported. Never send a notice alone or in a final answer."
+);
+
+struct Notice {
+    name: String,
+    file: Option<String>,
+    source: Option<usize>,
+    id: Option<String>,
+}
+
+#[derive(Default)]
+pub(super) struct Notices {
+    permitted: Vec<String>,
+    pending: String,
+    slots: Vec<Notice>,
+    seen_notice: bool,
+    past_header: bool,
+}
+
+impl Notices {
+    pub(super) fn for_request(request: &mut ChatRequest) -> Option<Self> {
+        let tools = request.tools.as_ref().filter(|t| !t.is_empty())?;
+        let system = request
+            .messages
+            .iter_mut()
+            .find(|m| m.role == ChatRole::System)?;
+        system.content.push_str(GUIDE);
+        Some(Self {
+            permitted: tools.iter().map(|t| t.name.clone()).collect(),
+            ..Self::default()
+        })
+    }
+
+    // Both adapters emit dense, zero-based indexes. Keep the temporary notice
+    // indexes separate. The chat layer assigns compact, client-facing indexes.
+    fn index(position: usize) -> usize {
+        usize::MAX - position
+    }
+
+    fn header(&mut self, mut text: String) -> Vec<StreamEvent> {
+        if !self.pending.is_empty() {
+            self.pending.push_str(&text);
+            text = std::mem::take(&mut self.pending);
+        }
+        let mut events = Vec::new();
+        let mut rest = text.as_str();
+        loop {
+            if self.seen_notice {
+                rest = rest.trim_start_matches(['\r', '\n']);
+            }
+            if rest.is_empty() {
+                break;
+            }
+            // A relay may send a blank line or indentation as its own delta.
+            // Only consume that whitespace when a complete marker follows.
+            let candidate = rest.trim_start();
+            if !candidate.starts_with(PREFIX) {
+                if rest.len() < MAX_HEADER && PREFIX.starts_with(candidate) {
+                    self.pending.push_str(rest);
+                } else {
+                    // Once normal output starts, even literal markers in code
+                    // or quoted examples are plain assistant text.
+                    self.past_header = true;
+                    events.push(StreamEvent::Delta(rest.to_owned()));
+                }
+                break;
+            }
+            rest = candidate;
+            let bytes = &rest.as_bytes()[..rest.len().min(MAX_HEADER)];
+            let Some(end) = bytes.windows(2).position(|w| w == b"]]") else {
+                if rest.len() < MAX_HEADER && !rest.contains('\n') {
+                    self.pending.push_str(rest);
+                } else {
+                    self.past_header = true;
+                    events.push(StreamEvent::Delta(rest.to_owned()));
+                }
+                break;
+            };
+            self.seen_notice = true;
+            let header = &rest[PREFIX.len()..end];
+            rest = &rest[end + 2..];
+            let (name, file) = header.split_once('|').unwrap_or((header, ""));
+            let name = name.trim();
+            if self.slots.len() >= MAX_NOTICES || !self.permitted.iter().any(|t| t == name) {
+                continue;
+            }
+            let mut progress = Progress::default();
+            if Field::for_tool(name, "path") == Field::File {
+                progress.raw_label(Field::File, file);
+            }
+            let Some(event) = progress.report(Self::index(self.slots.len()), "", name) else {
+                continue;
+            };
+            if let StreamEvent::ToolProgress { ref file, .. } = event {
+                self.slots.push(Notice {
+                    name: name.to_owned(),
+                    file: file.clone(),
+                    source: None,
+                    id: None,
+                });
+                events.push(event);
+            }
+        }
+        events
+    }
+
+    fn bind(&mut self, event: &mut StreamEvent) {
+        let StreamEvent::ToolProgress {
+            index,
+            name,
+            id,
+            file,
+            ..
+        } = event
+        else {
+            return;
+        };
+        let matching = |n: &Notice| n.name == *name && n.source.is_none();
+        let position = self
+            .slots
+            .iter()
+            .position(|n| {
+                n.source == Some(*index) && n.name == *name && (n.id.is_none() || n.id == *id)
+            })
+            .or_else(|| {
+                self.slots
+                    .iter()
+                    .position(|n| matching(n) && file.is_some() && n.file == *file)
+            })
+            .or_else(|| self.slots.iter().position(matching));
+        if let Some(position) = position {
+            let notice = &mut self.slots[position];
+            notice.source = Some(*index);
+            if notice.id.is_none() {
+                notice.id.clone_from(id);
+            }
+            *index = Self::index(position);
+        }
+    }
+
+    pub(super) fn observe(
+        self,
+        input: impl Stream<Item = anyhow::Result<StreamEvent>> + Send,
+    ) -> impl Stream<Item = anyhow::Result<StreamEvent>> + Send {
+        async_stream::try_stream! {
+            futures::pin_mut!(input);
+            let mut notices = self;
+            let mut has_output = false;
+            while let Some(item) = input.next().await {
+                let mut event = item?;
+                if !notices.past_header {
+                    if let StreamEvent::Delta(text) = event {
+                        for part in notices.header(text) {
+                            if let StreamEvent::Delta(ref text) = part { has_output |= !text.trim().is_empty(); }
+                            yield part;
+                        }
+                        continue;
+                    }
+                }
+                match &mut event {
+                    StreamEvent::Delta(text) if !has_output => has_output = !text.trim().is_empty(),
+                    StreamEvent::ToolProgress { .. } => notices.bind(&mut event),
+                    StreamEvent::ToolCall(_) => has_output = true,
+                    StreamEvent::Done { finish_reason, .. } => {
+                        let incomplete_header = notices.pending.trim_start().starts_with(PREFIX);
+                        if !notices.pending.is_empty() && !incomplete_header && !(notices.seen_notice && notices.pending.trim().is_empty()) {
+                            has_output = true;
+                            yield StreamEvent::Delta(std::mem::take(&mut notices.pending));
+                        }
+                        // A notice without a call is never success. Reuse the
+                        // existing bounded empty-interruption recovery path.
+                        if !has_output && (notices.seen_notice || incomplete_header) {
+                            *finish_reason = FinishReason::Incomplete;
+                        }
+                    }
+                    _ => {}
+                }
+                yield event;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::providers::traits::ProviderToolCall;
+    use futures::{stream, TryStreamExt};
+
+    fn observe(events: Vec<StreamEvent>) -> impl Stream<Item = anyhow::Result<StreamEvent>> {
+        Notices {
+            permitted: vec!["create_artifact".into(), "web_search".into()],
+            ..Default::default()
+        }
+        .observe(stream::iter(events.into_iter().map(Ok)))
+    }
+
+    fn done() -> StreamEvent {
+        StreamEvent::Done {
+            input_tokens: None,
+            output_tokens: None,
+            reasoning_tokens: None,
+            cached_input_tokens: None,
+            finish_reason: FinishReason::Stop,
+        }
+    }
+
+    #[tokio::test]
+    async fn early_filename_and_real_counts_share_one_slot_until_the_actual_call() {
+        let mut events = vec![StreamEvent::ThinkingStarted];
+        events.extend(
+            "\n  [[sing:create_artifact|café.html]]\r\n "
+                .chars()
+                .map(|c| StreamEvent::Delta(c.to_string())),
+        );
+        let mut progress = Progress::default();
+        let mut args = r#"{"name":"café.html","content":""#.to_owned();
+        for n in 1..=354 {
+            args.push_str("<div/>\\n");
+            if matches!(n, 8 | 9 | 354) {
+                events.push(
+                    progress
+                        .update(3, "real", "create_artifact", &args)
+                        .unwrap(),
+                );
+            }
+        }
+        args.push_str("\"}");
+        let call = ProviderToolCall {
+            id: "real".into(),
+            name: "create_artifact".into(),
+            arguments: args,
+        };
+        events.extend([StreamEvent::ToolCall(call.clone()), done()]);
+        let out = observe(events).try_collect::<Vec<_>>().await.unwrap();
+        assert_eq!(out.len(), 7);
+        assert!(matches!(out[0], StreamEvent::ThinkingStarted));
+        for (event, count) in out[1..5].iter().zip([None, Some(8), Some(9), Some(354)]) {
+            let StreamEvent::ToolProgress {
+                index,
+                id,
+                file,
+                lines,
+                ..
+            } = event
+            else {
+                panic!()
+            };
+            assert_eq!(*index, Notices::index(0));
+            assert_eq!(id.as_deref(), count.map(|_| "real"));
+            assert_eq!(file.as_deref(), Some("café.html"));
+            assert_eq!(*lines, count);
+        }
+        assert!(matches!(&out[5], StreamEvent::ToolCall(actual) if actual == &call));
+    }
+
+    #[tokio::test]
+    async fn parallel_notices_follow_native_slots_and_late_ids() {
+        let preview = |slot, id, file| {
+            Progress::default()
+                .update(
+                    slot,
+                    id,
+                    "create_artifact",
+                    &serde_json::json!({"name":file}).to_string(),
+                )
+                .unwrap()
+        };
+        let out = observe(vec![
+            StreamEvent::Delta(
+                "  [[sing:create_artifact|a.rs]]\n  [[sing:create_artifact|b.rs]]".into(),
+            ),
+            preview(0, "", "b.rs"),
+            preview(1, "a", "a.rs"),
+            preview(0, "b", "b.rs"),
+            done(),
+        ])
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+        let indexes = out
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::ToolProgress { index, .. } => Some(*index),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(indexes, [0, 1, 1, 0, 1].map(Notices::index));
+    }
+
+    #[tokio::test]
+    async fn notices_never_execute_and_cannot_expose_other_fields() {
+        let out = observe(vec![
+            StreamEvent::Delta("[[sing:unknown]]\n[[sing:web_search|private]]\n".into()),
+            done(),
+        ])
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+        assert!(matches!(out.as_slice(), [
+            StreamEvent::ToolProgress { name, file: None, query: None, command: None, lines: None, .. },
+            StreamEvent::Done { finish_reason: FinishReason::Incomplete, .. }
+        ] if name == "web_search"));
+    }
+
+    #[tokio::test]
+    async fn preserves_ordinary_text_code_and_partial_brackets() {
+        for text in [
+            "[",
+            "[[si",
+            "[[1, 2]]",
+            "\n   [Ordinary link](#link)",
+            "   indented text",
+            "```\n[[sing:web_search]]\n```",
+            "Here's an example\n[[sing:web_search]]",
+        ] {
+            let mut events: Vec<_> = text
+                .chars()
+                .map(|c| StreamEvent::Delta(c.to_string()))
+                .collect();
+            events.push(done());
+            let out = observe(events).try_collect::<Vec<_>>().await.unwrap();
+            let visible: String = out
+                .into_iter()
+                .map(|e| match e {
+                    StreamEvent::Delta(t) => t,
+                    StreamEvent::Done {
+                        finish_reason: FinishReason::Stop,
+                        ..
+                    } => String::new(),
+                    _ => panic!("unexpected event"),
+                })
+                .collect();
+            assert_eq!(visible, text);
+        }
+    }
+}

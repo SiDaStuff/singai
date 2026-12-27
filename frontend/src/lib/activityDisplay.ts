@@ -5,6 +5,24 @@ export type ToolStep = Extract<Step, { kind: 'activity' }>
 export const running = (step: Step) => step.status === 'active' || step.status === 'queued'
 export const setup = (s: TurnSegment) => s.kind === 'activity' && (s.id === 'context-prep' || /^(?:Preparing|Building) conversation context/i.test(s.label))
 
+/** A private reasoning signal is a live status, never a completed step.
+ * Keep public summaries, failures and cancellations in the timeline. */
+export const emptyThinking = (s: TurnSegment) => s.kind === 'thinking' && !s.text.trim()
+export const showSegment = (s: TurnSegment) => s.kind === 'text' || s.status !== 'completed' || !emptyThinking(s)
+
+/** Older traces may lack the overall elapsed time. Include hidden pauses but
+ * never add overlapping tool durations or count time since a saved chat. */
+export function recordedDuration(segments: TurnSegment[]) {
+  let start = Infinity
+  let end = 0
+  for (const step of segments) {
+    if (step.kind === 'text' || !step.startedAt) continue
+    start = Math.min(start, step.startedAt)
+    if (step.endedAt) end = Math.max(end, step.endedAt)
+  }
+  return end > start ? end - start : undefined
+}
+
 /** Rehydrate only public summaries. Older aggregate thinking fields have no
  * reliable provenance or phase boundary and must never be auto-expanded. */
 export function savedSegments(groups: ActivityGroup[], commentary?: Array<{ before: string; text: string }>): TurnSegment[] {
@@ -30,7 +48,7 @@ export function precedingCommentary(segments: TurnSegment[], answer: string) {
     if (remaining <= 0 || result.length >= 200) break
     if (step.kind === 'text') {
       if (step.text !== answer) text += step.text.slice(0, remaining - text.length)
-    } else if (text && !setup(step)) {
+    } else if (text && !setup(step) && showSegment(step)) {
       result.push({ before: step.id, text })
       remaining -= text.length
       text = ''
@@ -116,9 +134,11 @@ export function fmtElapsed(startedAt?: number, endedAt?: number): string {
   // Older saved feeds have no clock; zero is their explicit unknown-time sentinel.
   if (startedAt === undefined || startedAt === 0) return ''
   const ms = (endedAt ?? Date.now()) - startedAt
-  if (ms < 0) return ''
+  // If a provider buffered a call, the client may only have observed the
+  // final write. Don't present that fraction of a second as the whole job.
+  if (ms < 0 || (endedAt != null && ms < 1000)) return ''
   if (ms < 1000) return '<1s'
-  const s = Math.round(ms / 1000)
+  const s = Math.floor(ms / 1000)
   if (s < 60) return `${s}s`
   const m = Math.floor(s / 60)
   const rest = s % 60

@@ -1,11 +1,12 @@
-import { describe, it, expect, afterEach } from 'vitest'
+import { describe, it, expect, afterEach, vi } from 'vitest'
 import { act, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { ThemeProvider } from '../../lib/theme'
 import { DEFAULT_CHAT_UI, setChatUi } from '../../lib/chatUi'
-import type { TurnSegment } from '../../lib/activity'
+import type { ActivityGroup, TurnSegment } from '../../lib/activity'
 import { precedingCommentary } from '../../lib/activityDisplay'
 import { TurnProgress } from '../TurnProgress'
+import { TurnProgress as DesktopProgress } from '../../../../workspace/src/components/TurnProgress'
 
 const inspect: TurnSegment[] = [
   { kind: 'activity', id: 'a', label: 'Searching files for "app"', status: 'completed', output: 'Found app.ts' },
@@ -17,7 +18,67 @@ const turn = (segments: TurnSegment[], streaming = true) => <ThemeProvider><Turn
 
 afterEach(() => act(() => setChatUi(DEFAULT_CHAT_UI)))
 
+for (const [surface, Progress] of [['web', TurnProgress], ['workspace', DesktopProgress]] as const) {
+  describe(`${surface} tool timing`, () => {
+    it('shows one timed turn for a buffered 354-line call, including saved traces without an elapsed field', () => {
+      const groups: ActivityGroup[] = [{ label: 'Work', done: true, entries: [
+        { id: 'pre', kind: 'thinking', label: 'Thinking', status: 'completed', startedAt: 1000, endedAt: 39000 },
+        { id: 'file', kind: 'tool', label: 'Creating index.html', detail: '354 lines', status: 'completed', startedAt: 39000, endedAt: 39065 },
+        { id: 'post', kind: 'thinking', label: 'Thinking', text: '  \n', status: 'completed', startedAt: 39065, endedAt: 39500 },
+      ] }]
+      const { container } = render(<ThemeProvider><Progress groups={groups} detailed streaming={false} /></ThemeProvider>)
+      expect(screen.getByTestId('turn-summary')).toHaveTextContent('Completed 1 step in 38s')
+      expect(container.querySelectorAll('li.activity-step')).toHaveLength(1)
+      expect(screen.getByTestId('turn-timeline')).toHaveTextContent(/Creating index\.html.*354 lines/)
+      expect(container).not.toHaveTextContent(/Thinking|<1s/)
+    })
+
+    it('updates the live draft in place, keeps its real timing, and waits through short tool handoffs', () => {
+      vi.useFakeTimers()
+      try {
+        const start = Date.now()
+        const before: TurnSegment = { ...thinking, text: '', startedAt: start - 1000, endedAt: start, status: 'completed' }
+        const file: TurnSegment = { kind: 'activity', id: 'draft-0', label: 'Creating index.html', status: 'active', startedAt: start }
+        const view = (segments: TurnSegment[], at: number) => <ThemeProvider><Progress streaming segments={segments} startedAt={start - 1000} lastEventAt={() => at} /></ThemeProvider>
+        const { rerender } = render(view([before, { ...file, detail: '8 lines' }], start))
+        const draft = screen.getByTestId('tool-progress')
+        expect(draft).toHaveTextContent('8 lines')
+        expect(screen.queryByText('Thinking')).toBeNull()
+        act(() => vi.advanceTimersByTime(3900))
+        rerender(view([before, { ...file, detail: '9 lines' }], Date.now()))
+        expect(screen.getByTestId('tool-progress')).toBe(draft)
+        expect(draft).toHaveTextContent('9 lines')
+        const after = Date.now()
+        const done: TurnSegment = { ...file, id: 'file', status: 'completed', endedAt: after, detail: '354 lines' }
+        rerender(view([before, done], after))
+        expect(screen.queryByText('Thinking')).toBeNull()
+        rerender(view([before, done, { ...thinking, startedAt: after, text: '' }], after))
+        expect(screen.getByTestId('activity-elapsed')).toHaveTextContent('3s')
+        expect(screen.queryByText('Thinking')).toBeNull()
+        act(() => vi.advanceTimersByTime(2500))
+        expect(screen.getByTestId('turn-footer')).toHaveTextContent('Thinking')
+        expect(screen.queryByTestId('thinking-row')).toBeNull()
+      } finally { vi.useRealTimers() }
+    })
+  })
+}
+
 describe('progressive turn disclosure', () => {
+  it('keeps narration and groups adjacent tools across empty pauses, preserving terminal error states', () => {
+    const pause: TurnSegment = { ...thinking, text: '', status: 'completed' }
+    const segments: TurnSegment[] = [{ kind: 'text', text: 'Checking.' }, pause, inspect[0], { ...pause, id: 'other' }, inspect[1]]
+    expect(precedingCommentary(segments, 'Result')).toEqual([{ before: 'a', text: 'Checking.' }])
+    const { rerender } = render(turn(segments, false))
+    expect(screen.getByTestId('turn-summary')).toHaveTextContent('Completed 2 steps in 14s')
+    rerender(<ThemeProvider><TurnProgress detailed streaming={false} segments={segments} /></ThemeProvider>)
+    expect(screen.getByTestId('work-summary')).toHaveTextContent('Ran 2 file searches')
+    rerender(turn([pause], false))
+    expect(screen.queryByTestId('turn-summary')).toBeNull()
+    rerender(turn([{ ...pause, status: 'failed' }], false))
+    expect(screen.getByTestId('turn-summary')).toHaveTextContent('1 failed')
+    rerender(turn([{ ...pause, status: 'cancelled' }], false))
+    expect(screen.getByTestId('turn-summary')).toHaveTextContent('Stopped after 1 step')
+  })
   it('folds related calls at a phase boundary, then summarizes the entire turn', async () => {
     const user = userEvent.setup()
     const { rerender } = render(turn(inspect))
@@ -90,6 +151,16 @@ describe('progressive turn disclosure', () => {
     rerender(turn([{ kind: 'activity', id: 'draft-0', label: 'Creating notes.md', status: 'active' }]))
     expect(screen.getByTestId('tool-progress')).toHaveTextContent('Creating notes.md')
     expect(screen.queryByTestId('turn-footer')).toBeNull()
+  })
+  it('keeps earlier prose visible exactly once across a hidden reasoning boundary', () => {
+    render(turn([
+      { kind: 'text', text: 'Earlier prose.' },
+      { ...thinking, status: 'completed', text: '' },
+      { kind: 'text', text: 'Result' },
+    ]))
+    expect(screen.getAllByText('Earlier prose.')).toHaveLength(1)
+    expect(screen.getAllByText('Result')).toHaveLength(1)
+    expect(screen.queryByTestId('thinking-row')).toBeNull()
   })
   it('stores only bounded commentary and never duplicates a final answer', () => {
     const history = precedingCommentary([{ kind: 'text', text: 'Checking.' }, ...inspect, { kind: 'text', text: 'Result' }], 'Result')

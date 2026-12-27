@@ -54,7 +54,7 @@ export function trackToolDrafts(apply: Apply, current: () => boolean) {
       else throttle.schedule(refresh)
       return !prev
     },
-    take(tool: ToolActivity, activityId: string) {
+    take(tool: ToolActivity, activityId: string, turnStart = 0) {
       if (!pending.size) return
       const candidates = [...pending.values()].filter(d => d.name === tool.name && (!d.id || d.id === tool.id))
       // Older streams omit IDs. Prefer a matching public argument over arrival
@@ -66,6 +66,12 @@ export function trackToolDrafts(apply: Apply, current: () => boolean) {
         ?? candidates[0]
       if (!draft) return
       pending.delete(draft.index)
+      // A proxy or a suspended tab can deliver several seconds of work in
+      // one read. Use the longer observed interval, never add the two clocks.
+      if (tool.preparationMs) {
+        const observedStart = Math.max(turnStart, Date.now() - tool.preparationMs)
+        draft.startedAt = Math.min(draft.startedAt, observedStart)
+      }
       const step = row(draft)
       apply(steps => steps.map(s => s.kind === 'activity' && s.id === step.id ? { ...step, id: activityId } : s))
       return step

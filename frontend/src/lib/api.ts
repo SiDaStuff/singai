@@ -942,6 +942,8 @@ export interface ToolActivity {
   id: string
   name: string
   status: 'start' | 'success' | 'error'
+  /** Time observed by the server between tool preparation and complete inputs. */
+  preparationMs?: number
   /** Serialized result text, present on success/error. */
   result?: string
   /** Concise user-facing result; `result` may include model-only retry guidance. */
@@ -1475,6 +1477,8 @@ function handleFrame(frame: string, onEvent: (u: StreamUpdate) => void, dispatch
           id: parsed.id ?? '',
           name: parsed.name ?? 'tool',
           status: parsed.status === 'error' ? 'error' : parsed.status === 'success' ? 'success' : 'start',
+          preparationMs: Number.isSafeInteger(parsed.preparation_ms) && parsed.preparation_ms >= 0
+            ? parsed.preparation_ms : undefined,
           result: parsed.result,
           display_result: parsed.display_result,
           // The proposed arguments let the UI name the work in plain language

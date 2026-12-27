@@ -369,6 +369,17 @@ describe('TurnTimeline (interleaved transcript)', () => {
     expect(screen.getByTestId('working-row')).toHaveTextContent('Thinking')
   })
 
+  it('shows elapsed time without private pauses or phantom ongoing clocks in saved activity', () => {
+    const steps: TurnSegment[] = [
+      { kind: 'thinking', id: 'pre', text: '', status: 'completed', startedAt: 1000, endedAt: 39000 },
+      { kind: 'activity', id: 'create', label: 'Creating index.html', status: 'completed', startedAt: 39000 },
+    ]
+    render(<ThemeProvider><TurnTimeline segments={steps} /></ThemeProvider>)
+    expect(screen.queryByTestId('thinking-row')).toBeNull()
+    expect(screen.queryByTestId('activity-elapsed')).toBeNull()
+    expect(screen.getByTestId('turn-timing')).toHaveTextContent(/^Elapsed 38s$/)
+  })
+
   it('shows measured setup, thinking, and tool work in the turn overview', () => {
     const timed: TurnSegment[] = [
       { kind: 'activity', id: 'context-prep', label: 'Conversation context ready', detail: 'Task plan and 2 local documents loaded', status: 'completed', startedAt: 1000, endedAt: 2500 },
@@ -443,7 +454,7 @@ describe('TurnTimeline (interleaved transcript)', () => {
     expect(screen.getByTestId('activity-output')).toHaveTextContent('test result: ok. 12 passed')
   })
 
-  it('preserves concurrent active states and shows Working… after a settled trailing tool step while streaming', () => {
+  it('preserves concurrent states and suppresses brief Thinking flashes between tools', () => {
     const multiActive: TurnSegment[] = [
       {
         kind: 'thinking',
@@ -469,8 +480,8 @@ describe('TurnTimeline (interleaved transcript)', () => {
     expect(screen.getAllByTestId('activity-active')).toHaveLength(2)
     unmount()
 
-    // When the trailing segment is a settled tool call and the turn is still
-    // streaming, the live Working… spinner appears at the bottom immediately.
+    // A settled tool often hands off to another tool or to the answer
+    // immediately. Only show another live status if the gap persists.
     const settledTrailing: TurnSegment[] = [
       {
         kind: 'activity',
@@ -481,11 +492,14 @@ describe('TurnTimeline (interleaved transcript)', () => {
         endedAt: 1500,
       },
     ]
-    render(
+    const { rerender } = render(
       <ThemeProvider>
         <TurnTimeline segments={settledTrailing} streaming lastEventAt={() => Date.now()} />
       </ThemeProvider>,
     )
+    expect(screen.queryByTestId('working-row')).toBeNull()
+    expect(screen.queryByTestId('turn-timing')).toBeNull()
+    rerender(<ThemeProvider><TurnTimeline segments={settledTrailing} streaming lastEventAt={() => Date.now() - 3000} /></ThemeProvider>)
     expect(screen.getByTestId('working-row')).toBeInTheDocument()
     expect(screen.getAllByTestId('activity-active')).toHaveLength(1)
   })

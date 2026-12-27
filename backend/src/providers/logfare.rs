@@ -504,7 +504,24 @@ impl OpenAiCompatProvider {
             let mut request = self
                 .with_headers(self.client.post(url).bearer_auth(&self.api_key))
                 .json(body);
-            if body.get("stream").and_then(|v| v.as_bool()) != Some(true) {
+            if body.get("stream").and_then(|v| v.as_bool()) == Some(true) {
+                // Avoid waiting for a compressor or intermediary to fill a block
+                // before forwarding small function argument deltas. Respect
+                // endpoint-specific overrides, including mixed-case keys.
+                for (name, value) in [
+                    ("accept", "text/event-stream"),
+                    ("accept-encoding", "identity"),
+                    ("cache-control", "no-cache, no-transform"),
+                ] {
+                    if !self
+                        .extra_headers
+                        .iter()
+                        .any(|(k, _)| k.eq_ignore_ascii_case(name))
+                    {
+                        request = request.header(name, value);
+                    }
+                }
+            } else {
                 request = request.timeout(self.request_timeout);
             }
             let sent = tokio::select! {
@@ -688,6 +705,8 @@ impl Provider for OpenAiCompatProvider {
         request: ChatRequest,
         cancellation: watch::Receiver<bool>,
     ) -> anyhow::Result<BoxStream<'static, anyhow::Result<StreamEvent>>> {
+        let mut request = request;
+        let notices = super::tool_notice::Notices::for_request(&mut request);
         let body = self.body(&request, true);
         let url = self.operation_url("chat");
 
@@ -719,7 +738,10 @@ impl Provider for OpenAiCompatProvider {
             self.meta.name.clone(),
             self.chat_protocol,
         );
-        Ok(Box::pin(stream))
+        match notices {
+            Some(notices) => Ok(Box::pin(notices.observe(stream))),
+            None => Ok(Box::pin(stream)),
+        }
     }
 }
 
@@ -1057,6 +1079,39 @@ fn synthetic_call_id() -> String {
     format!("call_{}", uuid::Uuid::new_v4().simple())
 }
 
+fn tool_id<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    value
+        .get(key)?
+        .as_str()
+        .filter(|s| !s.is_empty() && *s != "null")
+}
+
+// A relay may send a final message or output item after streaming some or
+// all of its arguments. Never append that snapshot to the deltas, or let an
+// empty placeholder clear them when a name or ID arrives late.
+fn apply_argument_snapshot(
+    arguments: &mut String,
+    progress: &mut super::tool_progress::Progress,
+    value: &serde_json::Value,
+) {
+    let serialized;
+    let snapshot = match value {
+        serde_json::Value::String(s) if !s.is_empty() => s.as_str(),
+        serde_json::Value::Object(_) | serde_json::Value::Array(_) => {
+            serialized = value.to_string();
+            &serialized
+        }
+        _ => return,
+    };
+    if !snapshot.starts_with(arguments.as_str()) {
+        *progress = Default::default();
+    }
+    if snapshot != arguments {
+        arguments.clear();
+        arguments.push_str(snapshot);
+    }
+}
+
 impl ToolCallAssembler {
     /// Absorb one `delta.tool_calls` fragment, accumulating it into the
     /// per-index call. Does NOT emit yet: OpenAI streams `id`+`name` first and
@@ -1069,56 +1124,58 @@ impl ToolCallAssembler {
     ///   arrives after an existing named call, otherwise appends to the latest slot.
     /// - JSON-object `arguments` instead of a JSON string.
     fn absorb(&mut self, entry: &serde_json::Value) {
-        let entry_id = entry
-            .get("id")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty() && *s != "null");
-        let entry_name = entry
-            .get("function")
-            .and_then(|f| f.get("name"))
+        self.absorb_part(entry, None);
+    }
+
+    fn absorb_part(&mut self, entry: &serde_json::Value, snapshot: Option<usize>) {
+        let entry_id = tool_id(entry, "id").or_else(|| tool_id(entry, "call_id"));
+        // Some compatible relays flatten the function into the tool call
+        // itself, or use a nested name followed by flat argument deltas.
+        let function = entry.get("function").unwrap_or(entry);
+        let entry_name = function
+            .get("name")
+            .or_else(|| entry.get("name"))
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty());
 
-        let index = match entry.get("index").and_then(|v| v.as_u64()) {
-            Some(i) => i as usize,
-            None => {
-                // Provider omitted `index` (common on Gemini / DeepSeek OpenAI-compat relays).
-                // IMPORTANT: Some relays echo the SAME `id` and/or `function.name` on
-                // every argument delta for a call. Only start a new slot when:
-                //   * a DIFFERENT non-empty `id` arrives, OR
-                //   * a new `name` arrives after the previous slot already accumulated
-                //     a complete JSON object/array (or when the name differs).
-                if self.calls.is_empty() {
-                    0
-                } else if let Some(id) = entry_id {
-                    if let Some(existing) = self.calls.iter().position(|c| c.id == id) {
-                        existing
-                    } else if self.calls.last().unwrap().id.is_empty() {
-                        self.calls.len() - 1
-                    } else {
-                        self.calls.len()
-                    }
-                } else {
-                    let last = self.calls.last().unwrap();
-                    let last_args_complete = entry_name.is_some()
-                        && matches!(
-                            last.arguments.trim_end().as_bytes().last(),
-                            Some(b'}' | b']')
-                        )
-                        && serde_json::from_str::<serde_json::Value>(last.arguments.trim())
-                            .map(|v| v.is_object() || v.is_array())
-                            .unwrap_or(false);
-                    let is_new_call = match entry_name {
-                        Some(n) if !last.name.is_empty() => n != last.name || last_args_complete,
-                        _ => false,
-                    };
-                    if is_new_call {
-                        self.calls.len()
-                    } else {
-                        self.calls.len() - 1
-                    }
-                }
+        let supplied_args = function
+            .get("arguments")
+            .or_else(|| function.get("parameters"))
+            .or_else(|| entry.get("arguments"))
+            .or_else(|| entry.get("parameters"));
+        let index = if let Some(i) = entry.get("index").and_then(|v| v.as_u64()) {
+            i as usize
+        } else if let Some(i) = entry_id.and_then(|id| self.calls.iter().position(|c| c.id == id)) {
+            i
+        } else if let Some(position) = snapshot {
+            // A late snapshot may contain only a subset of the calls. Don't
+            // overwrite another identified call just because the array shifted.
+            if entry_id.is_some() && self.calls.get(position).is_some_and(|c| !c.id.is_empty()) {
+                self.calls.len()
+            } else {
+                position
             }
+        } else if let Some(last) = self.calls.last() {
+            // Missing index: an unmatched ID starts a new call unless the
+            // current draft has no ID yet. Repeated names can be fragments.
+            let new_id = entry_id.is_some() && !last.id.is_empty();
+            let new_name = entry_name.is_some_and(|n| !last.name.is_empty() && n != last.name);
+            let complete = entry_name.is_some()
+                && supplied_args.is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
+                && !last.name.is_empty()
+                && matches!(
+                    last.arguments.trim_end().as_bytes().last(),
+                    Some(b'}' | b']')
+                )
+                && serde_json::from_str::<serde_json::Value>(last.arguments.trim())
+                    .is_ok_and(|v| v.is_object() || v.is_array());
+            if new_id || new_name || complete {
+                self.calls.len()
+            } else {
+                self.calls.len() - 1
+            }
+        } else {
+            0
         };
         if index >= 256 {
             return;
@@ -1128,26 +1185,24 @@ impl ToolCallAssembler {
         }
         let call = &mut self.calls[index];
         if let Some(id) = entry_id {
-            if call.id.is_empty() || (call.id != id && !call.id.ends_with(id)) {
+            if snapshot.is_some() || id.starts_with(&call.id) {
+                id.clone_into(&mut call.id);
+            } else if !call.id.ends_with(id) {
                 call.id.push_str(id);
             }
         }
-        if let Some(f) = entry.get("function") {
-            if let Some(name) = entry_name {
-                if call.name.is_empty() || (call.name != name && !call.name.ends_with(name)) {
-                    call.name.push_str(name);
-                }
+        if let Some(name) = entry_name {
+            if snapshot.is_some() || name.starts_with(&call.name) {
+                name.clone_into(&mut call.name);
+            } else if !call.name.ends_with(name) {
+                call.name.push_str(name);
             }
-            if let Some(args_val) = f
-                .get("arguments")
-                .or_else(|| f.get("parameters"))
-                .or_else(|| entry.get("arguments"))
-            {
-                if let Some(args) = args_val.as_str() {
-                    call.arguments.push_str(args);
-                } else if args_val.is_object() || args_val.is_array() {
-                    call.arguments.push_str(&args_val.to_string());
-                }
+        }
+        if let Some(value) = supplied_args {
+            if let (None, Some(delta)) = (snapshot, value.as_str()) {
+                call.arguments.push_str(delta);
+            } else {
+                apply_argument_snapshot(&mut call.arguments, &mut call.progress, value);
             }
         }
     }
@@ -1517,7 +1572,7 @@ struct ResponseInProgressCall {
     call_id: String,
     name: String,
     arguments: String,
-    output_index: usize,
+    output_index: Option<u64>,
 }
 
 impl ResponseToolCallAssembler {
@@ -1570,63 +1625,122 @@ impl ResponseToolCallAssembler {
         })
     }
 
-    fn absorb_item(&mut self, item: &serde_json::Value, output_index: usize) {
-        if item.get("type").and_then(|v| v.as_str()) != Some("function_call") {
-            return;
-        }
-        let item_id = item.get("id").and_then(|v| v.as_str()).unwrap_or_default();
-        if item_id.is_empty() {
-            return;
-        }
-        let idx = self
+    // Prefer the two stable IDs. Some relays initially send only output_index,
+    // and the final output array may reorder items. Use a position only when it
+    // identifies a single compatible slot. Never guess between parallel calls.
+    fn slot(
+        &mut self,
+        item_id: Option<&str>,
+        call_id: Option<&str>,
+        output_index: Option<u64>,
+        full_item: bool,
+    ) -> Option<&mut ResponseInProgressCall> {
+        let mut exact = self
             .calls
             .iter()
-            .position(|call| call.item_id == item_id)
-            .unwrap_or_else(|| {
-                self.calls.push(ResponseInProgressCall {
-                    item_id: item_id.to_string(),
-                    output_index,
-                    ..Default::default()
-                });
-                self.calls.len() - 1
-            });
-        let call = &mut self.calls[idx];
-        call.output_index = output_index;
-        if let Some(value) = item.get("call_id").and_then(|v| v.as_str()) {
-            call.call_id = value.to_string();
-        }
-        if let Some(value) = item.get("name").and_then(|v| v.as_str()) {
-            call.name = value.to_string();
-        }
-        if let Some(value) = item.get("arguments").and_then(|v| v.as_str()) {
-            if !value.starts_with(&call.arguments) {
-                call.progress = Default::default();
+            .enumerate()
+            .filter(|(_, c)| item_id == Some(&c.item_id) || call_id == Some(&c.call_id));
+        let compatible = |c: &ResponseInProgressCall| {
+            item_id.is_none_or(|id| c.item_id.is_empty() || c.item_id == id)
+                && call_id.is_none_or(|id| c.call_id.is_empty() || c.call_id == id)
+        };
+        let index = if let Some((i, matched)) = exact.next() {
+            if !compatible(matched) {
+                return None;
             }
-            call.arguments = value.to_string();
+            if let Some((j, other)) = exact.next() {
+                // A relay can send the name under an item ID and then stream
+                // arguments under only a call ID. Only an authoritative named
+                // snapshot linking both halves may reconcile them. Never splice
+                // fragments or shift the indexes of unrelated parallel calls.
+                if !full_item
+                    || !compatible(other)
+                    || exact.next().is_some()
+                    || matched.item_id.is_empty() == other.item_id.is_empty()
+                    || matched.call_id.is_empty() == other.call_id.is_empty()
+                {
+                    return None;
+                }
+                let (keep, discard) = if matched.name.is_empty()
+                    || (!other.name.is_empty() && !other.call_id.is_empty())
+                {
+                    (j, i)
+                } else {
+                    (i, j)
+                };
+                self.calls[discard] = ResponseInProgressCall::default();
+                Some(keep)
+            } else {
+                Some(i)
+            }
+        } else if let Some(position) = output_index {
+            let mut candidates = self
+                .calls
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.output_index == Some(position) && compatible(c));
+            let index = candidates.next().map(|(i, _)| i);
+            if candidates.next().is_some() {
+                return None;
+            }
+            index
+        } else if item_id.is_some() || call_id.is_some() {
+            None
+        } else {
+            return None;
+        };
+        let index = match index {
+            Some(i) => i,
+            None if self.calls.len() < 256 => {
+                self.calls.push(ResponseInProgressCall::default());
+                self.calls.len() - 1
+            }
+            None => return None,
+        };
+        let call = &mut self.calls[index];
+        if let Some(id) = item_id {
+            id.clone_into(&mut call.item_id);
         }
+        if let Some(id) = call_id {
+            id.clone_into(&mut call.call_id);
+        }
+        call.output_index = output_index.or(call.output_index);
+        Some(call)
     }
 
-    fn append_arguments(&mut self, item_id: &str, delta: &str) {
-        let idx = self
-            .calls
-            .iter()
-            .position(|call| call.item_id == item_id)
-            .unwrap_or_else(|| {
-                self.calls.push(ResponseInProgressCall {
-                    item_id: item_id.to_string(),
-                    ..Default::default()
-                });
-                self.calls.len() - 1
-            });
-        self.calls[idx].arguments.push_str(delta);
-    }
-
-    fn set_arguments(&mut self, item_id: &str, arguments: &str) {
-        if let Some(call) = self.calls.iter_mut().find(|call| call.item_id == item_id) {
-            if !arguments.starts_with(&call.arguments) {
-                call.progress = Default::default();
-            }
-            call.arguments = arguments.to_string();
+    fn absorb(&mut self, event: &serde_json::Value, position: Option<u64>) {
+        let item = event.get("item").unwrap_or(event);
+        let item_id = match item.get("type").and_then(|v| v.as_str()) {
+            Some("function_call") => tool_id(item, "id").or_else(|| tool_id(event, "item_id")),
+            Some(
+                "response.function_call_arguments.delta" | "response.function_call_arguments.done",
+            ) => tool_id(event, "item_id"),
+            _ => return,
+        };
+        let call_id = tool_id(item, "call_id").or_else(|| tool_id(event, "call_id"));
+        let output_index = event
+            .get("output_index")
+            .and_then(|v| v.as_u64())
+            .or(position);
+        let full_item = item["type"] == "function_call"
+            && tool_id(item, "name").is_some()
+            && item
+                .get("arguments")
+                .is_some_and(|v| v.is_object() || v.as_str().is_some_and(|s| !s.trim().is_empty()));
+        let Some(call) = self.slot(item_id, call_id, output_index, full_item) else {
+            return;
+        };
+        if let Some(name) = item
+            .get("name")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            name.clone_into(&mut call.name);
+        }
+        if let Some(delta) = item.get("delta").and_then(|v| v.as_str()) {
+            call.arguments.push_str(delta);
+        } else if let Some(value) = item.get("arguments") {
+            apply_argument_snapshot(&mut call.arguments, &mut call.progress, value);
         }
     }
 
@@ -1806,32 +1920,11 @@ fn parse_response_data_line(
                 }
             }
         }
-        "response.output_item.added" | "response.output_item.done" => {
-            if let Some(item) = event.get("item") {
-                tools.absorb_item(
-                    item,
-                    event
-                        .get("output_index")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0) as usize,
-                );
-            }
-        }
-        "response.function_call_arguments.delta" => {
-            if let (Some(item_id), Some(delta)) = (
-                event.get("item_id").and_then(|v| v.as_str()),
-                event.get("delta").and_then(|v| v.as_str()),
-            ) {
-                tools.append_arguments(item_id, delta);
-            }
-        }
-        "response.function_call_arguments.done" => {
-            if let (Some(item_id), Some(arguments)) = (
-                event.get("item_id").and_then(|v| v.as_str()),
-                event.get("arguments").and_then(|v| v.as_str()),
-            ) {
-                tools.set_arguments(item_id, arguments);
-            }
+        "response.output_item.added"
+        | "response.output_item.done"
+        | "response.function_call_arguments.delta"
+        | "response.function_call_arguments.done" => {
+            tools.absorb(&event, None);
         }
         "response.completed" | "response.incomplete" | "response.done" => {
             let completed = event_type == "response.completed"
@@ -1854,7 +1947,7 @@ fn parse_response_data_line(
                 for (index, item) in items.iter().enumerate() {
                     if completed || item.get("status").and_then(|v| v.as_str()) == Some("completed")
                     {
-                        tools.absorb_item(item, index);
+                        tools.absorb(item, Some(index as u64));
                     }
                 }
             }
@@ -1943,23 +2036,28 @@ fn parse_data_line(
     // provider signals the call(s) are complete via `finish_reason="tool_calls"`
     // (or `"stop"` / `[DONE]`). Also accept `choices[0].message.tool_calls`
     // (non-delta relays) and legacy `delta.function_call`.
-    if let Some(tc) = delta
+    if let Some(calls) = delta
         .and_then(|d| d.get("tool_calls"))
-        .or_else(|| {
-            parsed
-                .get("choices")
-                .and_then(|c| c.get(0))
-                .and_then(|c| c.get("message"))
-                .and_then(|m| m.get("tool_calls"))
-        })
         .and_then(|v| v.as_array())
     {
-        for entry in tc {
+        for entry in calls {
             tools.absorb(entry);
         }
-    }
-    if let Some(fc) = delta.and_then(|d| d.get("function_call")) {
+    } else if let Some(call) = delta.and_then(|d| d.get("tool_call")) {
+        tools.absorb(call);
+    } else if let Some(fc) = delta.and_then(|d| d.get("function_call")) {
+        // A legacy function call is always a single slot, even for split names.
         tools.absorb(&serde_json::json!({ "index": 0, "function": fc }));
+    }
+    if let Some(calls) = parsed
+        .pointer("/choices/0/message/tool_calls")
+        .and_then(|v| v.as_array())
+    {
+        for (index, entry) in calls.iter().enumerate() {
+            tools.absorb_part(entry, Some(index));
+        }
+    } else if let Some(call) = parsed.pointer("/choices/0/message/function_call") {
+        tools.absorb_part(call, Some(0));
     }
     // Normal answer content → Delta event (never dropped because reasoning was
     // present in the same chunk).
@@ -2237,9 +2335,9 @@ mod tests {
         chat.absorb(
             &serde_json::json!({"index":0,"function":{"name":"read_document","arguments":"{}"}}),
         );
-        responses.absorb_item(
+        responses.absorb(
             &serde_json::json!({"type":"function_call","id":"a","name":"edit_artifact_section"}),
-            0,
+            Some(0),
         );
         let c = &mut responses.calls[0];
         assert!(matches!(
@@ -2254,7 +2352,7 @@ mod tests {
             .progress
             .update(0, "test", &c.name, &c.arguments)
             .is_none());
-        responses.append_arguments("a", r#"{"name":"a.md","replace":"one\ntwo"#);
+        responses.absorb(&serde_json::json!({"type":"response.function_call_arguments.delta","item_id":"a","delta":r#"{"name":"a.md","replace":"one\ntwo"#}), None);
         let c = &mut responses.calls[0];
         assert!(matches!(
             c.progress.update(0, "test", &c.name, &c.arguments),
@@ -3413,17 +3511,170 @@ mod http_tests {
         )));
     }
 
+    #[test]
+    fn flat_and_nested_chat_fragments_keep_distinct_slots_through_late_snapshots() {
+        use serde_json::json;
+        let mut tools = ToolCallAssembler::default();
+        tools.absorb(&json!({"name":"web_search", "arguments":{"query":"first"}}));
+        tools.absorb(&json!({"call_id":"b", "function":{"name":"create_file"}}));
+        tools.absorb(&json!({"call_id":"b", "arguments":r#"{"path":"b.md"}"#}));
+        tools.absorb_part(
+            &json!({"id":"b", "name":"create_file", "arguments":""}),
+            Some(0),
+        );
+        let calls = tools.finish_calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].name, "web_search");
+        assert_eq!(calls[0].arguments, r#"{"query":"first"}"#);
+        assert_eq!(calls[1].id, "b");
+        assert_eq!(calls[1].arguments, r#"{"path":"b.md"}"#);
+    }
+
+    #[test]
+    fn responses_snapshot_links_separate_item_and_call_id_fragments_once() {
+        use serde_json::json;
+        let mut tools = ResponseToolCallAssembler::default();
+        tools.absorb(&json!({"type":"response.output_item.added","item":{"type":"function_call","id":"i","name":"create_file"}}), None);
+        tools.absorb(&json!({"type":"response.function_call_arguments.delta","call_id":"c","delta":"partial"}), None);
+        tools.absorb(&json!({"type":"function_call","id":"other","call_id":"second","name":"web_search","arguments":{"query":"test"}}), Some(2));
+        let snapshot = json!({"type":"function_call","id":"i","call_id":"c","name":"create_file","arguments":r#"{"path":"index.html","content":"hi"}"#});
+        tools.absorb(&snapshot, Some(0));
+        tools.absorb(&snapshot, Some(0));
+        let calls = tools.finish();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].id, "c");
+        assert_eq!(calls[0].arguments, snapshot["arguments"]);
+        assert_eq!(calls[1].id, "second");
+        assert!(matches!(
+            &tools.final_previews[..],
+            [
+                StreamEvent::ToolProgress {
+                    index: 0,
+                    lines: Some(1),
+                    ..
+                },
+                StreamEvent::ToolProgress { index: 2, .. }
+            ]
+        ));
+    }
+
+    #[test]
+    fn responses_route_parallel_calls_without_item_ids_and_ignore_ambiguous_frames() {
+        use serde_json::json;
+        let mut tools = ResponseToolCallAssembler::default();
+        let mut send = |event| tools.absorb(&event, None);
+        send(json!({"type":"response.output_item.added","output_index":2,
+            "item":{"type":"function_call","name":"web_search","call_id":"search"}}));
+        send(
+            json!({"type":"response.function_call_arguments.delta","output_index":5,
+            "delta":r#"{"path":"a.md","content":"one"#}),
+        );
+        send(json!({"type":"response.output_item.added","output_index":5,
+            "item":{"type":"function_call","id":"file-item","name":"create_file","arguments":""}}));
+        send(
+            json!({"type":"response.function_call_arguments.delta","call_id":"search",
+            "delta":r#"{"query":"weather"}"#}),
+        );
+        send(
+            json!({"type":"response.function_call_arguments.delta","item_id":"file-item",
+            "call_id":"write","delta":r#"\ntwo"}"#}),
+        );
+        // A conflicting pair, a missing position, and an ambiguous position
+        // must never splice a different call's arguments into these drafts.
+        send(
+            json!({"type":"response.function_call_arguments.delta","item_id":"file-item",
+            "call_id":"search","delta":"bad"}),
+        );
+        send(json!({"type":"response.function_call_arguments.delta","delta":"bad"}));
+        send(json!({"type":"response.output_item.done","output_index":2,
+            "item":{"type":"function_call","call_id":"write","arguments":""}}));
+        send(
+            json!({"type":"response.function_call_arguments.delta","output_index":2,"delta":"bad"}),
+        );
+        assert_eq!(tools.calls.len(), 2);
+        let calls = tools.finish();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].id, "search");
+        assert_eq!(calls[0].arguments, r#"{"query":"weather"}"#);
+        assert_eq!(calls[1].id, "write");
+        assert_eq!(
+            calls[1].arguments,
+            r#"{"path":"a.md","content":"one\ntwo"}"#
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_requests_ask_for_unbuffered_sse_and_respect_endpoint_overrides() {
+        use axum::http::HeaderMap;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new().route(
+            "/chat/completions",
+            post(move |headers: HeaderMap| async move {
+                tx.send(headers).unwrap();
+                "data: [DONE]\n\n"
+            }),
+        );
+        let base = start_server(app).await;
+        let mut provider = provider(&base);
+        let url = provider.operation_url("chat");
+        let mut cancel = watch::channel(false).1;
+        for stream in [false, true, true] {
+            let body = provider.body(&sample_request(), stream);
+            provider
+                .post_chat(&url, &body, &mut cancel, 1)
+                .await
+                .unwrap();
+            let headers = rx.recv().await.unwrap();
+            if !stream {
+                assert!(!headers.contains_key("cache-control"));
+            } else if provider.extra_headers.is_empty() {
+                assert_eq!(headers["accept"], "text/event-stream");
+                assert_eq!(headers["accept-encoding"], "identity");
+                assert_eq!(headers["cache-control"], "no-cache, no-transform");
+                provider.extra_headers = vec![("Accept-Encoding".into(), "gzip".into())];
+            } else {
+                assert_eq!(headers.get_all("accept-encoding").iter().count(), 1);
+                assert_eq!(headers["accept-encoding"], "gzip");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn file_counts_arrive_before_the_tool_can_execute_on_both_protocols() {
         use axum::body::Body;
         use serde_json::json;
-        for protocol in [ChatProtocol::ChatCompletions, ChatProtocol::Responses] {
+        for (protocol, relay) in [
+            (ChatProtocol::ChatCompletions, false),
+            (ChatProtocol::ChatCompletions, true),
+            (ChatProtocol::Responses, false),
+            (ChatProtocol::Responses, true),
+        ] {
             let first = r#"{"name":"notes.md","content":"1\n2\n3\n4\n5\n6\n7\n8"#;
             let last = r#"\n9"}"#;
             let full = format!("{first}{last}");
             let second = std::sync::Arc::new(tokio::sync::Notify::new());
             let finish = std::sync::Arc::new(tokio::sync::Notify::new());
             let (path, begin, more, terminal) = match protocol {
+                ChatProtocol::ChatCompletions if relay => (
+                    "/chat/completions",
+                    format!(
+                        "data: {}\n\n",
+                        json!({"choices":[{"delta":{"tool_calls":[{"name":"create_document","arguments":first}]}}]})
+                    ),
+                    json!({"choices":[{"delta":{"tool_calls":[{"call_id":"a","arguments":last}]}}]}),
+                    json!({"choices":[{"message":{"tool_calls":[{"id":"a","name":"create_document","arguments":full}]},"finish_reason":"tool_calls"}]}),
+                ),
+                ChatProtocol::Responses if relay => {
+                    let add = json!({"type":"response.output_item.added","output_index":3,
+                        "item":{"type":"function_call","name":"create_document","call_id":"a"}});
+                    let start = json!({"type":"response.function_call_arguments.delta","output_index":3,"delta":first});
+                    (
+                        "/responses",
+                        format!("data: {add}\n\ndata: {start}\n\n"),
+                        json!({"type":"response.function_call_arguments.delta","call_id":"a","delta":last}),
+                        json!({"type":"response.completed","response":{"output":[{"type":"function_call","id":"late","call_id":"a","name":"create_document","arguments":""}]}}),
+                    )
+                }
                 ChatProtocol::ChatCompletions => (
                     "/chat/completions",
                     format!(
@@ -3504,7 +3755,7 @@ mod http_tests {
                 .unwrap()
                 .unwrap()
                 .unwrap();
-            assert!(matches!(call, StreamEvent::ToolCall(c) if c.arguments == full));
+            assert!(matches!(call, StreamEvent::ToolCall(c) if c.id == "a" && c.arguments == full));
             assert!(matches!(
                 events.next().await,
                 Some(Ok(StreamEvent::Done { .. }))

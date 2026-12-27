@@ -8,7 +8,7 @@ import { Markdown } from './Markdown'
 import { streamingMarkdown } from '../lib/chatExperience'
 import { ActivityFold } from './ActivityFold'
 import { ActivityChoices, useDisclosure } from '../lib/activityChoices'
-import { activityFamily, describeSteps, fmtElapsed, groupSteps, running, savedSegments, setup, type Step, type ToolStep } from '../lib/activityDisplay'
+import { activityFamily, describeSteps, emptyThinking, fmtElapsed, groupSteps, recordedDuration, running, savedSegments, setup, showSegment, type Step, type ToolStep } from '../lib/activityDisplay'
 
 function ToolIcon({ label }: { label: string }) {
   const name = label.trim().toLowerCase()
@@ -164,13 +164,19 @@ export function WorkingLine({ since, label = 'Thinking' }: { since?: number; lab
   )
 }
 
-function TurnTiming({ segments, now }: { segments: TurnSegment[]; now: number }) {
-  const elapsed = (start?: number, end?: number) => start === undefined ? 0 : Math.max(0, (end ?? now) - start)
-  const format = (ms: number) => ms < 1000 ? '<1s' : `${Math.round(ms / 1000)}s`
-  const thinking = segments.reduce((sum, item) => item.kind === 'thinking' ? sum + elapsed(item.startedAt, item.endedAt) : sum, 0)
-  const setup = segments.reduce((sum, item) => item.kind === 'activity' && /conversation context/i.test(item.label) ? sum + elapsed(item.startedAt, item.endedAt) : sum, 0)
-  const work = segments.reduce((sum, item) => item.kind === 'activity' && !/conversation context/i.test(item.label) ? sum + elapsed(item.startedAt, item.endedAt) : sum, 0)
-  const parts = [thinking ? `Thinking ${format(thinking)}` : '', work ? `Working ${format(work)}` : '', setup ? `Setup ${format(setup)}` : ''].filter(Boolean)
+function TurnTiming({ segments, now, total }: { segments: TurnSegment[]; now: number; total?: number }) {
+  const format = (ms: number) => `${Math.floor(ms / 1000)}s`
+  let thinking = 0, work = 0, context = 0
+  for (const step of segments) {
+    if (step.kind === 'text' || !step.startedAt) continue
+    const end = step.endedAt ?? (running(step) ? now : step.startedAt)
+    const ms = Math.max(0, end - step.startedAt)
+    if (step.kind === 'thinking') thinking += ms
+    else if (setup(step)) context += ms
+    else work += ms
+  }
+  const parts = [thinking >= 1000 ? `Thinking ${format(thinking)}` : '', work >= 1000 ? `Working ${format(work)}` : '', context >= 1000 ? `Setup ${format(context)}` : ''].filter(Boolean)
+  if (!parts.length && total && total >= 1000) parts.push(`Elapsed ${format(total)}`)
   if (!parts.length) return null
   return <div className="mb-1 text-[10px] tabular-nums text-ink-400" aria-label="Turn timing" data-testid="turn-timing">{parts.join(' · ')}</div>
 }
@@ -193,28 +199,6 @@ function useTicker(active: boolean | undefined) {
   return now
 }
 
-/**
- * Report whether the turn is running with nothing visible happening. `lastEventAt`
- * is a getter for the most recent stream event (including server heartbeats), so a
- * long provider pass or tool call is explained instead of looking frozen.
- */
-function useSilence(
-  streaming: boolean | undefined,
-  lastEventAt: (() => number) | undefined,
-): boolean {
-  // `now` is state (not a render-time clock read) so the component stays pure.
-  const [now, setNow] = useState(() => Date.now())
-  useEffect(() => {
-    if (!streaming) return
-    const timer = window.setInterval(() => setNow(Date.now()), 500)
-    return () => window.clearInterval(timer)
-  }, [streaming])
-  if (!streaming) return false
-  const at = lastEventAt?.() ?? 0
-  if (!at) return true
-  return now - at >= SILENCE_MS
-}
-
 interface TimelineProps {
   streaming?: boolean
   lastEventAt?: () => number
@@ -231,13 +215,18 @@ export function TurnTimeline({ segments, streaming, lastEventAt, onViewSubagent,
   const devMode = useDevMode()
   const standalone = streaming && !embedded
   const now = useTicker(standalone)
-  const silent = useSilence(standalone, lastEventAt)
-  const visible = segments.filter(s => (devMode || !setup(s)) && (!ui.focusMode || s.kind === 'text' || running(s) || s.status === 'failed'))
+  const at = standalone ? lastEventAt?.() : undefined
+  const silent = !at || now - at >= SILENCE_MS
+  // In a live turn, only one status line should indicate a private pause.
+  // The parent footer (or standalone WorkingLine) already handles silence.
+  const visible = segments.filter(s => showSegment(s)
+    && !(streaming && s.kind === 'thinking' && running(s) && emptyThinking(s))
+    && (devMode || !setup(s)) && (!ui.focusMode || s.kind === 'text' || running(s) || s.status === 'failed'))
   const blocks = groupSteps(visible, !!streaming && !phaseEnded)
   const active = visible.some(s => s.kind !== 'text' && running(s))
-  if (!blocks.length) return standalone ? <WorkingLine since={lastEventAt?.()} /> : null
+  if (!blocks.length) return standalone ? <WorkingLine since={at} /> : null
   return <div className="activity-stream" data-testid="turn-timeline">
-    {!embedded && <TurnTiming segments={visible} now={now} />}
+    {!embedded && <TurnTiming segments={visible} now={now} total={!streaming ? recordedDuration(segments) : undefined} />}
     {blocks.map((block, i) => {
       if (block.kind === 'steps') {
         return <ul key={block.id} className="activity-list" data-testid="activity-timeline">
@@ -249,7 +238,7 @@ export function TurnTimeline({ segments, streaming, lastEventAt, onViewSubagent,
         <Markdown streaming={live} content={live ? streamingMarkdown(block.text) : block.text} />
       </div>
     })}
-    {standalone && !active && (silent || blocks.at(-1)?.kind !== 'text') && <WorkingLine since={lastEventAt?.()} />}
+    {standalone && !active && silent && <WorkingLine since={at} />}
   </div>
 }
 

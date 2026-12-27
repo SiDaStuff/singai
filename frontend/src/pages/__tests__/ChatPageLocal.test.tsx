@@ -1348,6 +1348,45 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
     })
   })
 
+  it('persists one timed 354-line file action across empty thinking phases and a batched handoff', async () => {
+    renderPage()
+    await userEvent.type(screen.getByLabelText('Message Sing AI'), 'Build the page{Enter}')
+    await waitFor(() => expect(inferCalls).toHaveLength(1))
+    const { onEvent } = latest!
+    const name = 'create_artifact'
+    const file = 'index.html'
+    const tool = { id: 'page', name, args: { name: file } }
+    const now = Date.now()
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
+    try {
+      act(() => onEvent({ type: 'thinking_start' }))
+      clock.mockReturnValue(now + 38_000)
+      act(() => {
+        onEvent({ type: 'tool_progress', progress: { index: 0, name, file } })
+        onEvent({ type: 'tool_progress', progress: { index: 0, name, id: tool.id, lines: 354 } })
+        onEvent({ type: 'tool', tool: { ...tool, status: 'start', preparationMs: 37_000 } })
+        onEvent({ type: 'tool', tool: { ...tool, status: 'success' } })
+        onEvent({ type: 'thinking_start' })
+        onEvent({ type: 'delta', text: 'Saved.' })
+        onEvent({ type: 'done', status: 'success', content: 'Saved.' })
+      })
+      await screen.findByText('Saved.')
+      await waitFor(async () => {
+        const messages = await msgs.listMessages('7', inferCalls[0].convId)
+        const trace = messages.find(m => m.role === 'assistant')?.trace
+        const rows = trace?.activities ?? []
+        expect(rows.some(a => a.kind === 'thinking')).toBe(false)
+        expect(rows.filter(a => a.label.includes(file))).toEqual([
+          expect.objectContaining({ detail: '354 lines', status: 'completed', startedAt: now + 1000, endedAt: now + 38_000 }),
+        ])
+        expect(trace?.elapsedMs).toBeGreaterThanOrEqual(38_000)
+      })
+      expect(screen.getByTestId('turn-summary')).toHaveTextContent(/Completed 1 step in 38s/)
+    } finally {
+      clock.mockRestore()
+    }
+  })
+
   it('shows real 8 to 9 line progress, with no website filler or stale draft on completion', async () => {
     renderPage()
     await userEvent.type(screen.getByLabelText('Message Sing AI'), 'Make a website{Enter}')
