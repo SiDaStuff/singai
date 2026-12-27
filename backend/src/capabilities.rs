@@ -69,6 +69,7 @@ pub const GROUP_TOOLS: &[(&str, &[&str])] = &[
     (
         "utilities",
         &[
+            "skill",
             "calculator",
             "date_time",
             "unit_converter",
@@ -118,7 +119,7 @@ pub const GROUP_DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "utilities",
-        "calculator, date/time, unit conversion, weather, and asking the user questions",
+        "task guides, calculator, date/time, unit conversion, weather, and asking the user questions",
     ),
     (
         "artifacts",
@@ -149,6 +150,7 @@ fn tool_gloss(id: &str) -> &str {
         "personal_memory" => "save/read personal memory",
         "conversation_search" => "search past conversations",
         "historical_message_retrieval" => "retrieve past messages",
+        "skill" => "load a task guide",
         "calculator" => "calculate",
         "date_time" => "get date/time",
         "unit_converter" => "convert units",
@@ -209,6 +211,7 @@ pub fn group_names() -> Vec<&'static str> {
 /// Gating them behind `activate_capabilities` meant the model rarely used them.
 pub const CORE_TOOLS: &[&str] = &[
     "delegate_to_agent",
+    "skill",
     "calculator",
     "date_time",
     "unit_converter",

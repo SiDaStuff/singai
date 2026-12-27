@@ -934,7 +934,12 @@ impl SubagentRunner {
                     Ok(v) => (v.to_string(), "success"),
                     Err(ref e) => (e.message.clone(), "error"),
                 };
-                finish(status, &txt);
+                // Keep built-in guides in model context, out of the public activity log.
+                if call.name == crate::tools::definitions::skill::ID && status == "success" {
+                    finish(status, "");
+                } else {
+                    finish(status, &txt);
+                }
                 let node =
                     json!({ "tool": call.name, "out": txt.chars().take(4000).collect::<String>() });
                 tool_results.push(node.to_string());

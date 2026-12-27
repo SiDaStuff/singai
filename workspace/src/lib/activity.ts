@@ -188,6 +188,7 @@ export function groupTrace(t: ActivityTrace): ActivityGroup[] {
 export function humanizeTool(id: string): string {
   const known: Record<string, string> = {
     web_search: 'Web search',
+    skill: 'Using a skill',
     calculator: 'Calculator',
     date_time: 'Date & time',
     unit_converter: 'Unit converter',
@@ -250,6 +251,11 @@ export function toolNarrative(id: string, args?: Record<string, unknown>): strin
     return typeof v === 'string' && v.trim() ? v.trim() : undefined
   }
   switch (id) {
+    case 'skill': {
+      const name = str('name')
+      return name && /^[a-z][a-z0-9_-]{0,63}$/i.test(name)
+        ? `Using ${name.replace(/[_-]+/g, ' ')} skill` : humanizeTool(id)
+    }
     case 'read_project_file':
     case 'read_project_file_page': return str('path') ? `Reading ${str('path')}` : 'Reading file'
     case 'read_multiple_files': {
@@ -523,34 +529,33 @@ export function segmentsText(segs: TurnSegment[]): string {
     .join('')
 }
 
-/**
- * A short, human-readable "what is it thinking about" phrase derived from the
- * streamed reasoning text. Used as the secondary line under a Thinking row so
- * the user sees a topic instead of a bare repeated label.
- *
- * Deliberately shallow: the first sentence-ish fragment, stripped of markdown
- * noise and truncated. It is a *preview*, never the full chain of thought.
- */
+/** A single line from the latest provider-designated public summary. Never
+ * infer a topic from the request or expose a private reasoning channel. */
 export function thinkingTopic(text?: string): string | undefined {
   if (!text) return undefined
-  // Responses streams multiple summary paragraphs during one reasoning phase.
-  // The current paragraph describes what is happening NOW, not the first topic.
-  const current = text.trim().split(/\n\s*\n/).filter((part) => part.trim()).at(-1) ?? text
-  const cleaned = current
-    .replace(/```[\s\S]*?```/g, ' ')
-    .replace(/[*_`#>]+/g, ' ')
-    // List bullets / numbering are structure, not topic.
-    .replace(/(^|\s)[-+\u2022]\s+/g, ' ')
-    .replace(/(^|\s)\d+[.)]\s+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-  if (!cleaned) return undefined
-  // Prefer the first MEANINGFUL sentence: a phase can begin mid-thought ("in
-  // prose. Simpler: ask directly."), and a 2-word fragment is not a topic.
-  const sentences = cleaned.split(/(?<=[.!?])\s+/)
-  const topic =
-    sentences.find((s) => s.trim().length >= 12) ?? sentences[0] ?? cleaned
-  return truncate(topic.replace(/[.,;:]+$/, '').trim(), 72)
+  // Keep work bounded as a long summary streams. Checkpoints can be headings,
+  // single newlines, or several sentences in the same paragraph.
+  const parts = text.slice(-2048)
+    .replace(/```[\s\S]*?(?:```|$)/g, ' ')
+    .replace(/\[([^\]\n]+)\]\([^\n)]*\)/g, '$1')
+    .replace(/[*`]+|(?<!\w)_+|_+(?!\w)/g, '')
+    .split(/[\r\n]+|(?<=[.!?])\s+|(?<=[。！？])/u)
+  let fragment: string | undefined
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const line = parts[i].trim().replace(/^(?:#{1,6}|>|[-+•]|\d+[.)])\s+/, '')
+      .replace(/\s+/g, ' ').replace(/[.,;:。]+$/, '').trim()
+    if (!/[\p{L}\p{N}]/u.test(line)) continue
+    // Don't switch back to a bare label (or a single letter) as the next
+    // heading starts arriving. The first topic can appear immediately.
+    fragment ??= line
+    if (line.length < 4 && !/\P{ASCII}/u.test(line)) continue
+    if (line.length <= 96) return line
+    // A long unpunctuated sentence should still move as new words arrive.
+    const tail = Array.from(line).slice(-88).join('')
+    const space = tail.indexOf(' ')
+    return '…' + (space >= 0 && space < 22 ? tail.slice(space + 1) : tail)
+  }
+  return fragment
 }
 
 function truncate(s: string, n: number): string {

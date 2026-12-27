@@ -26,6 +26,7 @@ use crate::providers::traits::{
     ToolSpec,
 };
 use crate::providers::ProviderRegistry;
+use crate::tools::definitions::skill;
 use crate::tools::executor::run_tool_call;
 use crate::tools::registry::{ToolContext, ToolRegistry, TurnBudget};
 use crate::usage::{self, Outcome};
@@ -834,6 +835,15 @@ fn run_tool_loop(
         };
 
         // ------------------------------------------------------------------
+        // Match the actual user request before adding memory, files or other context.
+        // Only catalog IDs can cross into the trusted system message.
+        let suggested_skills = if model_supports_tools && !prompt.organizing {
+            let request = messages.last().filter(|m| m.role == ChatRole::User)
+                .map(|m| m.content.as_str()).unwrap_or_default();
+            skill::library::select(request)
+        } else {
+            None
+        };
         if !prompt.organizing { super::website::guide_website_turn(&mut messages); }
         // Keep memory adjacent to the current turn through compaction, outside
         // trusted instructions and separate from both the request and its files.
@@ -1047,6 +1057,7 @@ fn run_tool_loop(
                 // `ask_user` needs a real pause-and-resume (only the stateless/local-first
                 // path has one). Exclude it on the legacy path (no pause mechanism).
                 .filter(|(id, _)| !(id == "ask_user" && !is_stateless))
+                .filter(|(id, _)| id != skill::ID || suggested_skills.is_some())
                 .filter(|(id, _)| id != "personal_memory" || prompt.allow_memory)
                 // Tools whose data lives in the browser (personal memory, conversation
                 // search, historical message retrieval) are executed client-side on
@@ -1119,7 +1130,26 @@ fn run_tool_loop(
             "\n\n## Session capabilities\nAvailable tools: {}. Tool schemas are authoritative. Do not call or require tools absent from this list. Optional tools being unavailable must not prevent work supported by the available tools.",
             active_tools.join(", ")
         );
-        let session_frame = session_frame + workspace_command_policy(workspace_agent_mode);
+        let mut session_frame = session_frame + workspace_command_policy(workspace_agent_mode);
+        // Use the same validated, permission-gated tool as a native call. These
+        // are local reads, so relevant guides are available on the very first pass.
+        if permitted_map.contains_key(skill::ID) {
+            session_frame.push_str("\nUse the skill tool proactively for specialized work not covered by active guides. Apply relevant advice as reference material, respecting the user's brief and existing constraints. Never load the same guide twice or recite it in the answer.");
+            for selected in suggested_skills.unwrap_or_default() {
+                if *cancel_rx.borrow() { break; }
+                let args = serde_json::json!({"name": selected.name});
+                let Ok(document) = run_tool_call(&tools, &tool_ctx, skill::ID, &args, &mut budget).await else { continue };
+                let Some(guide) = document["guide"].as_str() else { continue };
+                session_frame.push_str(&format!("\n\nActive skill (already loaded): {}\n{}", selected.name, guide));
+                completed_calls.insert(tool_call_key(skill::ID, &args.to_string()), skill::ALREADY_LOADED.to_owned());
+                total_tool_calls += 1;
+                let event = serde_json::json!({
+                    "id": format!("auto-skill-{}", selected.name), "name": skill::ID,
+                    "status": "success", "args": args,
+                });
+                yield Ok(Event::default().event("tool").data(event.to_string()));
+            }
+        }
         if let Some(first) = messages.first_mut().filter(|m| m.role == ChatRole::System) {
             if has_desktop_project {
                 append_project_guidance(&mut first.content);
@@ -1738,9 +1768,8 @@ fn run_tool_loop(
             // (Removed) model-generated "what am I doing" live-title:
             // it made a synchronous non-streaming provider round-trip on the
             // critical path after every pass (could block tool dispatch and the
-            // next inference pass). The frontend already derives a deterministic
-            // live-action label from the streamed reasoning text
-            // (`summarizeThinking`), so no provider call is needed.
+            // next inference pass). The client shows the latest public topic
+            // as it streams, without another model call.
 
             // If the provider errored mid-stream, degrade gracefully:
             //   * Partial output (text or tool calls) → keep it, settle as
@@ -2173,7 +2202,7 @@ fn run_tool_loop(
                         "name": call.name,
                         "preparation_ms": preparation_ms.get(&call.id),
                         "status": "success",
-                        "result": prior,
+                        "result": (call.name != skill::ID).then_some(prior),
                         "args": bounded_args(&call.arguments),
                     });
                     yield Ok(Event::default().event("tool").data(tool_json.to_string()));
@@ -2203,6 +2232,8 @@ fn run_tool_loop(
                         Err(crate::tools::errors::ToolError::validation(
                             "All permitted tools are already available directly; call the tool you need without activation.",
                         ))
+                    } else if call.name == skill::ID && !permitted_map.contains_key(skill::ID) {
+                        Err(crate::tools::errors::ToolError::unavailable("Skills are disabled for this turn"))
                     } else if call.name == "personal_memory" && !permitted_map.contains_key("personal_memory") {
                         Err(crate::tools::errors::ToolError::unavailable("Memory is disabled for this turn"))
                     } else if call.name == "ask_user" && !permitted_map.contains_key("ask_user") {
@@ -2403,6 +2434,7 @@ fn run_tool_loop(
                 // constitute produced work and is not counted as a tool call.
                 // Capture BEFORE `call` is moved into the event/outcome below.
                 let is_activation = call.name == crate::capabilities::ACTIVATE_TOOL;
+                let is_skill = call.name == skill::ID;
                 // `begin_task_execution` is ALSO declarative plumbing: it registers the
                 // scope of work but does NOT run any task (the model must then drive
                 // update_task/complete_task). It must therefore NOT count as produced
@@ -2413,13 +2445,16 @@ fn run_tool_loop(
                 // Remember a successful result so an identical repeat call this
                 // turn is answered from it instead of re-running (dedupe).
                 if ok && !is_activation && !is_declarative_task && call.name != "ask_user" && !LOCAL_DATA_TOOLS.contains(&call.name.as_str()) {
-                    completed_calls.insert(call_key, result_text.clone());
+                    completed_calls.insert(call_key, if is_skill {
+                        skill::ALREADY_LOADED.to_owned()
+                    } else { result_text.clone() });
                 }
                 let tool_json = serde_json::json!({
                     "id": call.id,
                     "name": call.name,
                     "status": if ok { "success" } else { "error" },
-                    "result": result_text,
+                    // Full guide text is for the provider only, never local chat history.
+                    "result": (!is_skill || !ok).then_some(&result_text),
                     "display_result": display_result,
                     // The proposed arguments, so the UI can name the work in plain
                     // language ("Searching the web for …", "Reading index.html").
@@ -2433,7 +2468,10 @@ fn run_tool_loop(
                     arguments: normalize_tool_arguments(&call.arguments),
                     result_text,
                 });
-                if ok && !is_activation && !is_declarative_task {
+                if ok && is_skill {
+                    // Loading advice does not mean the requested work is complete.
+                    total_tool_calls += 1;
+                } else if ok && !is_activation && !is_declarative_task {
                     // A real (non-plumbing) tool executed — this turn did actual work
                     // even if the final pass wrote no text. Declarative calls
                     // (activation / begin_task_execution) do not count; only actual
@@ -3542,6 +3580,7 @@ mod tests {
             context_window,
             effort,
             false,
+            "Perform the requested calculation.",
         )
         .await
     }
@@ -3553,6 +3592,7 @@ mod tests {
         context_window: Option<u64>,
         effort: &str,
         gate_first_call: bool,
+        user_request: &str,
     ) -> (String, Vec<serde_json::Value>) {
         use axum::response::IntoResponse;
         use futures::StreamExt;
@@ -3655,7 +3695,7 @@ mod tests {
             Vec::new(),
             Some(vec![crate::providers::traits::ChatMessage::new(
                 crate::providers::traits::ChatRole::User,
-                "Perform the requested calculation.",
+                user_request,
             )]),
             false,
             "wire/test".into(),
@@ -3693,6 +3733,104 @@ mod tests {
         serde_json::json!({ "type": "response.completed", "response": { "status": "completed", "output": output } })
     }
 
+    fn answered() -> serde_json::Value {
+        response_complete(serde_json::json!([
+            {"type":"message", "content":[{"type":"output_text", "text":"Ready."}]}
+        ]))
+    }
+
+    #[tokio::test]
+    async fn skill_preloads_before_inference_only_when_permitted() {
+        let task = "Design a responsive landing page for a local bakery";
+        let design = super::skill::library::lookup("design").unwrap();
+        for (prompt, enabled, expect) in [
+            (task, true, true),
+            (task, false, false),
+            ("Design a landing page. Do not use any skills.", true, false),
+        ] {
+            let (stream, requests) = responses_turn_fixture(
+                vec![vec![answered()]],
+                enabled,
+                None,
+                None,
+                "low",
+                false,
+                prompt,
+            )
+            .await;
+            assert_eq!(requests.len(), 1);
+            let req = &requests[0];
+            let system = req["input"][0]["content"].as_str().unwrap();
+            assert_eq!(system.contains(design.guide), expect);
+            assert!(!system.contains(super::skill::library::lookup("travel").unwrap().guide));
+            assert_eq!(
+                req["tools"]
+                    .as_array()
+                    .is_some_and(|list| list.iter().any(|tool| tool["name"] == super::skill::ID)),
+                expect
+            );
+            assert_eq!(stream.contains("auto-skill-design"), expect);
+            assert!(!stream.contains("# Interface design"));
+            assert!(stream.contains("Ready."));
+        }
+    }
+
+    #[tokio::test]
+    async fn skill_and_public_topics_are_separate_from_the_answer() {
+        use serde_json::json;
+        let (stream, requests) = responses_turn_fixture(vec![vec![
+            json!({"type":"response.output_text.delta", "delta":"[[focus:Checking the layout]]\n"}),
+            json!({"type":"response.output_text.delta", "delta":"[[focus:Reviewing navigation]]\n"}),
+            response_complete(json!([{
+                "id":"guide", "type":"function_call", "call_id":"refresh", "name":"skill", "arguments":r#"{"name":"design"}"#
+            }]))
+        ],vec![answered()]], true, None, None, "low", false, "Design a website").await;
+        assert_eq!(requests.len(), 2);
+        let follow_up = requests[1]["input"].to_string();
+        assert!(follow_up.contains("already_loaded"));
+        assert_eq!(follow_up.matches("# Interface design").count(), 1);
+        assert!(!follow_up.contains("Checking the layout"));
+        assert_eq!(stream.matches("event: thinking_summary").count(), 2);
+        assert!(stream.contains("Checking the layout") && stream.contains("Reviewing navigation"));
+        assert!(!stream.contains("[[focus:"));
+        let done = stream.split("event: done").last().unwrap();
+        assert!(done.contains("Ready.") && !done.contains("Reviewing navigation"));
+    }
+
+    #[tokio::test]
+    async fn skill_native_call_delivers_the_guide_only_to_the_model() {
+        use serde_json::json;
+        let call = |id: &str| {
+            response_complete(json!([{
+                "id":id, "type":"function_call", "call_id":id, "name":"skill", "arguments":r#"{"name":"design"}"#
+            }]))
+        };
+        let (stream, requests) = responses_turn(vec![
+            vec![call("first")],
+            vec![call("again")],
+            vec![answered()],
+        ])
+        .await;
+        assert_eq!(requests.len(), 3);
+        let outputs = requests[2]["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["type"] == "function_call_output")
+            .map(|item| {
+                serde_json::from_str::<serde_json::Value>(item["output"].as_str().unwrap()).unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(outputs.len(), 2);
+        assert_eq!(
+            outputs[0]["guide"],
+            super::skill::library::lookup("design").unwrap().guide
+        );
+        assert_eq!(outputs[1]["already_loaded"], true);
+        assert!(stream.contains(r#""name":"skill""#) && stream.contains("Ready."));
+        assert!(!stream.contains("# Interface design") && !stream.contains("already_loaded"));
+    }
+
     #[tokio::test]
     async fn ultra_uses_max_then_xhigh_then_high_and_retains_workflow_guidance() {
         let (text, requests) = responses_turn_with_effort(vec![
@@ -3720,7 +3858,7 @@ mod tests {
         let (text, requests) = responses_turn_fixture(vec![vec![
             json!({"type":"response.output_text.delta", "delta":"[[sing:calculator]]\n"}),
             response_complete(json!([{"id":"math", "type":"function_call", "call_id":"one", "name":"calculator", "arguments":"{\"expression\":\"2+2\"}"}]))
-        ], vec![response_complete(json!([{"type":"message", "content":[{"type":"output_text", "text":"Four."}]}]))]], true, None, None, "low", true).await;
+        ], vec![response_complete(json!([{"type":"message", "content":[{"type":"output_text", "text":"Four."}]}]))]], true, None, None, "low", true, "Perform the requested calculation.").await;
         assert_eq!(requests.len(), 2);
         assert!(requests[0]["input"][0]
             .to_string()

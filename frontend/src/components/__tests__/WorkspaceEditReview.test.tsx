@@ -28,8 +28,8 @@ beforeEach(() => {
 })
 
 describe('workspace edit review, command response viewer, and thinking defaults', () => {
-  it('opens public summaries while active by default', () => {
-    expect(DEFAULT_CHAT_UI.autoOpenThinking).toBe(true)
+  it('shows compact public summaries by default', () => {
+    expect(DEFAULT_CHAT_UI.autoOpenThinking).toBe(false)
   })
 
   it('expands a command row when clicked to display the command response', async () => {

@@ -314,19 +314,23 @@ describe('turn segments (interleaved transcript)', () => {
 })
 
 describe('thinkingTopic', () => {
-  it('derives a short topic from streamed reasoning', () => {
-    expect(thinkingTopic('I need to check the weather first. Then answer.')).toBe(
-      'I need to check the weather first',
-    )
+  it('follows the latest sentence, including when it is in the same paragraph', () => {
+    expect(thinkingTopic('Checking the route. Comparing later trains.')).toBe('Comparing later trains')
+    expect(thinkingTopic('正在检查路线。比较其他方案。')).toBe('比较其他方案')
   })
 
-  it('strips markdown noise and collapses whitespace', () => {
-    expect(thinkingTopic('**Plan**\n- step one')).toBe('Plan step one')
+  it('strips markdown noise and keeps the previous topic until the new heading has substance', () => {
+    expect(thinkingTopic('**Plan**\n- step one')).toBe('step one')
+    expect(thinkingTopic('**First step**\n\n**S')).toBe('First step')
+    expect(thinkingTopic('**First step**\n\n## Comparing [results](url)')).toBe('Comparing results')
+    expect(thinkingTopic('Comparing results\n```js\nlet x = 2')).toBe('Comparing results')
+    expect(thinkingTopic('**  \n#')).toBeUndefined()
   })
 
-  it('skips a mid-thought fragment and picks the first meaningful sentence', () => {
-    // A reasoning phase can begin mid-sentence; a 2-word fragment is not a topic.
-    expect(thinkingTopic('in prose. Simpler: ask directly.')).toBe('Simpler: ask directly')
+  it('keeps the most recent words of a long streaming paragraph', () => {
+    const topic = thinkingTopic('earlier words '.repeat(1000) + 'checking weather near the station')
+    expect(topic).toMatch(/checking weather near the station$/)
+    expect(topic!.length).toBeLessThanOrEqual(96)
   })
 
   it('switches to the latest Responses summary part instead of the first topic', () => {

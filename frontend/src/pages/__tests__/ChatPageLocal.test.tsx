@@ -799,8 +799,7 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
     await waitFor(() => expect(latest).not.toBeNull())
 
     act(() => latest!.onEvent({ type: 'thinking', text: '**Preparing frontend review**' }))
-    expect(screen.getByTestId('thinking-text')).toHaveTextContent('Preparing frontend review')
-    await user.click(screen.getByRole('button', { name: 'Thinking', expanded: true }))
+    expect(screen.queryByTestId('thinking-text')).not.toBeInTheDocument()
     expect(screen.getByTestId('thinking-topic')).toHaveTextContent('Preparing frontend review')
     act(() => latest!.onEvent({ type: 'thinking', text: '\n\n**Capturing command output**' }))
     await waitFor(() => expect(screen.getByTestId('thinking-topic')).toHaveTextContent('Capturing command output'))

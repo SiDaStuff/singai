@@ -20,6 +20,31 @@ afterEach(() => act(() => setChatUi(DEFAULT_CHAT_UI)))
 
 for (const [surface, Progress] of [['web', TurnProgress], ['workspace', DesktopProgress]] as const) {
   describe(`${surface} tool timing`, () => {
+    it('updates one compact public topic in place and keeps the full summary available on demand', async () => {
+      const user = userEvent.setup()
+      const view = (text: string) => <ThemeProvider><Progress streaming segments={[{ ...thinking, text }]} /></ThemeProvider>
+      const { rerender } = render(view(''))
+      expect(screen.queryByTestId('thinking-row')).toBeNull()
+      expect(screen.getByTestId('turn-footer')).toHaveTextContent('Thinking')
+      const first = 'Checking the page layout'
+      rerender(view(first))
+      const topic = screen.getByTestId('thinking-topic')
+      expect(topic).toHaveTextContent(first)
+      expect(topic).toHaveClass('truncate')
+      expect(screen.getByRole('button', { name: /Thinking/, expanded: false })).toBeVisible()
+      expect(screen.queryByTestId('turn-footer')).toBeNull()
+      expect(screen.queryByTestId('thinking-text')).toBeNull()
+      rerender(view(first + '\n\nComparing the breakpoints'))
+      expect(screen.getByTestId('thinking-topic')).toBe(topic)
+      expect(topic).toHaveTextContent('Comparing the breakpoints')
+      expect(topic).not.toHaveTextContent(first)
+      await user.click(topic)
+      expect(screen.getByTestId('thinking-text')).toHaveTextContent(first)
+      expect(screen.getByTestId('thinking-text')).toHaveTextContent('Comparing the breakpoints')
+      await user.click(screen.getByRole('button', { expanded: true }))
+      expect(screen.getByTestId('thinking-topic')).toHaveTextContent('Comparing the breakpoints')
+    })
+
     it('shows one timed turn for a buffered 354-line call, including saved traces without an elapsed field', () => {
       const groups: ActivityGroup[] = [{ label: 'Work', done: true, entries: [
         { id: 'pre', kind: 'thinking', label: 'Thinking', status: 'completed', startedAt: 1000, endedAt: 39000 },
@@ -86,7 +111,8 @@ describe('progressive turn disclosure', () => {
     expect(screen.getByText('project root')).toBeVisible()
     rerender(turn([...inspect, thinking]))
     expect(screen.getByTestId('work-summary')).toHaveTextContent('Ran 2 file searches, listed 1 directory')
-    expect(screen.getByTestId('thinking-text')).toHaveTextContent('Checking paths')
+    expect(screen.getByTestId('thinking-topic')).toHaveTextContent('There are two candidate files')
+    expect(screen.queryByTestId('thinking-text')).toBeNull()
     const terminal = [...inspect, { ...thinking, status: 'completed' as const, endedAt: 4000 }, { kind: 'text' as const, text: 'Result' }]
     rerender(turn(terminal, false))
     expect(screen.queryByTestId('turn-footer')).toBeNull()
@@ -100,13 +126,14 @@ describe('progressive turn disclosure', () => {
   })
   it('respects opened tool details and explicit thinking choices across regrouping and completion', async () => {
     const user = userEvent.setup()
+    act(() => setChatUi({ autoOpenThinking: true }))
     const { rerender } = render(turn(inspect.slice(0, 1)))
     await user.click(screen.getByRole('button', { name: /Searching files/ }))
     rerender(turn([...inspect, thinking]))
     expect(screen.getByLabelText('Tool response')).toHaveTextContent('Found app.ts')
     await user.click(screen.getByRole('button', { name: 'Thinking' }))
     expect(screen.queryByTestId('thinking-text')).toBeNull()
-    await user.click(screen.getByRole('button', { name: /Checking paths/ }))
+    await user.click(screen.getByRole('button', { name: /two candidate files/ }))
     rerender(turn([...inspect, { ...thinking, status: 'completed' }], false))
     expect(screen.getByTestId('thinking-text')).toHaveTextContent('two candidate files')
     expect(screen.getByTestId('turn-summary')).toHaveAttribute('aria-expanded', 'true')

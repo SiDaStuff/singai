@@ -233,6 +233,11 @@ impl Provider for MockProvider {
 /// "wants" to call for it, from its sentinels. This is the only place that maps
 /// sentinels → tools.
 fn wanted_tool(content_lower: &str) -> Option<ProviderToolCall> {
+    // The attachment manifest includes IDs, punctuation and MIME types. Match
+    // only the request itself so a file ID cannot trigger the calculator.
+    let content_lower = content_lower
+        .split_once("[files attached to this message")
+        .map_or(content_lower, |(request, _)| request);
     if content_lower.contains("stalktest") {
         // "stalktest": reproduce the reported stall â€” the model runs a REAL tool
         // (here generate_image via the media capability) and then writes only a
@@ -712,32 +717,21 @@ fn decide_tool_calls(request: &ChatRequest) -> Vec<ProviderToolCall> {
     }]
 }
 
-/// A simulated reasoning passage streamed before the answer, so the thinking UI
-/// is visible and testable without a live provider. Gets longer when asked to
-/// "think more".
+/// Exercise the same public milestone UI as a live provider without copying
+/// the user's message or a potentially large attachment into the activity log.
 fn build_thinking(request: &ChatRequest, think_more: bool) -> String {
-    let last_user = request
+    let mut summary = String::from("Reviewing the request");
+    if request
         .messages
-        .iter()
-        .rev()
-        .find(|m| m.role == ChatRole::User)
-        .map(|m| m.content.clone())
-        .unwrap_or_default();
-    let base = format!(
-        "Let me think about your request.\n\n\
-Iâ€™ll address â€œ{last_user}â€ step by step, keep the reply concise, and present it cleanly.\n\n\
-(Iâ€™m the Sing AI mock assistant streaming my reasoning before the answer.)"
-    );
-    if think_more {
-        format!(
-            "{base}\n\n\
-Since you asked me to think harder, let me reconsider a few angles, double-check the \
-steps, and make sure nothing is missed before answering. The extra reasoning shows up \
-here so you can watch the chain of thought stream in as it happens."
-        )
-    } else {
-        base
+        .last()
+        .is_some_and(|m| m.role == ChatRole::Tool)
+    {
+        summary.push_str("\n\nChecking the tool result");
     }
+    if think_more {
+        summary.push_str("\n\nChecking the response against the requirements");
+    }
+    summary
 }
 
 fn build_reply(request: &ChatRequest) -> String {
@@ -980,6 +974,20 @@ mod tool_sentinel_tests {
                 parameters: serde_json::json!({}),
             }]),
         }
+    }
+
+    #[test]
+    fn attachments_are_data_only_and_never_echoed_in_progress() {
+        let content = "what is in the file?\n\n[files attached to this message (in context now, each with a stable id):\n- id `file-123` (text/csv)]\nprivate contents,42";
+        assert!(wanted_tool(content).is_none());
+        assert_eq!(
+            wanted_tool(&format!("calculate 2+2 {content}"))
+                .unwrap()
+                .name,
+            "calculator"
+        );
+        assert!(!build_thinking(&req(content), true).contains("private contents"));
+        assert!(build_reply(&req(content)).contains("private contents"));
     }
 
     #[test]

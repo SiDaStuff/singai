@@ -175,10 +175,19 @@ from the message history saved in IndexedDB.
 | SSE event | Contract |
 | --- | --- |
 | `thinking_start` | Signals a live reasoning phase without disclosing text. An empty completed phase does not count as a step. |
-| `thinking_summary` | Carries a provider-designated public summary. The equivalent field on a delegated tool event is `subagent.thinking_summary`. Clients discard text from the old `thinking` event and field. |
+| `thinking_summary` | Carries a provider-designated public summary or a model-authored public activity label. The equivalent field on a delegated tool event is `subagent.thinking_summary`. Clients discard text from the old `thinking` event and field. |
 | `tool_progress` | Identifies a permitted draft by pass-local `index`. The call `id`, filename, measured line count, query or command can follow. A `cancelled` preview disappears without entering history. |
 | `tool` | Starts or settles the actual operation. Optional `preparation_ms` measures time from the first observed preview to assembly of that call. Its result determines success. |
 | `pass_rate` | Reports positive output tokens per second using a provider count and the elapsed model pass, including startup. Omitted for unmeasured or very short passes. |
+
+Web and Workspace show the latest public topic on a single line. Select the
+line for the available summary, or enable **Expand live thinking summaries**
+under chat settings. Without public text the label stays **Thinking**.
+On streamed, tool-enabled Responses requests with reasoning enabled, the
+adapter asks for a public summary and can retry once without that option
+if the endpoint rejects it. A model can also start a pass with short
+`[[focus:TOPIC]]` lines in the reply language. These labels never invoke a
+tool, enter the answer or expose the provider's private reasoning fields.
 
 Some providers stream text before they release native tool arguments. On
 streamed requests with tools, the adapter accepts leading `[[sing:TOOL]]` or
@@ -188,6 +197,42 @@ from the answer. A notice cannot invoke a tool or authorize an operation.
 Only actual body fragments advance line counts. If everything arrives in a
 single frame, the summary keeps total turn time without attributing the
 preceding silence to a specific tool.
+
+### Built-in skills
+
+Migration `0046_skill.sql` registers `skill` as a default-on tool. Its 40
+Markdown guides are compiled into the server from
+`backend/src/tools/definitions/skill/`. Each guide has a stable ID in
+`library.rs`. To add one, add the corresponding Markdown file and catalog
+entry, then rebuild the backend. The tool accepts only a catalog name such
+as `{"name":"design"}`. It cannot access arbitrary files or URLs.
+
+Before the first inference pass the server matches up to two guides against
+explicit English task phrases in the current request. It does so before
+folding in memory or attachments. The model can call `skill` itself for
+other languages, follow-ups and additional specialties. Automatic and native
+calls use the same server permissions. Administrators can disable Skills
+for everyone or for individual users. A request such as “Do not use skills”
+also disables the tool for the turn. Background organization skips skills.
+
+The server reports successful loads through `tool` events with the skill name.
+Only the model receives the guide. Repeating the same request in one turn
+returns a short acknowledgment. Loading a guide alone never counts as a
+completed task.
+
+| Task | Guide IDs and source documents |
+| --- | --- |
+| Interfaces and games | [`design`](../backend/src/tools/definitions/skill/design.md), [`accessibility`](../backend/src/tools/definitions/skill/accessibility.md), [`games`](../backend/src/tools/definitions/skill/games.md) |
+| Software engineering | [`coding`](../backend/src/tools/definitions/skill/coding.md), [`debugging`](../backend/src/tools/definitions/skill/debugging.md), [`testing`](../backend/src/tools/definitions/skill/testing.md), [`architecture`](../backend/src/tools/definitions/skill/architecture.md), [`databases`](../backend/src/tools/definitions/skill/databases.md), [`operations`](../backend/src/tools/definitions/skill/operations.md) |
+| Research and learning | [`research`](../backend/src/tools/definitions/skill/research.md), [`science`](../backend/src/tools/definitions/skill/science.md), [`math`](../backend/src/tools/definitions/skill/math.md), [`teaching`](../backend/src/tools/definitions/skill/teaching.md) |
+| Data and reporting | [`analysis`](../backend/src/tools/definitions/skill/analysis.md), [`visualization`](../backend/src/tools/definitions/skill/visualization.md), [`spreadsheets`](../backend/src/tools/definitions/skill/spreadsheets.md), [`documents`](../backend/src/tools/definitions/skill/documents.md), [`presentations`](../backend/src/tools/definitions/skill/presentations.md) |
+| Writing and language | [`writing`](../backend/src/tools/definitions/skill/writing.md), [`editing`](../backend/src/tools/definitions/skill/editing.md), [`creative_writing`](../backend/src/tools/definitions/skill/creative_writing.md), [`translation`](../backend/src/tools/definitions/skill/translation.md), [`summarization`](../backend/src/tools/definitions/skill/summarization.md), [`email`](../backend/src/tools/definitions/skill/email.md) |
+| Projects and business | [`planning`](../backend/src/tools/definitions/skill/planning.md), [`product`](../backend/src/tools/definitions/skill/product.md), [`marketing`](../backend/src/tools/definitions/skill/marketing.md), [`support`](../backend/src/tools/definitions/skill/support.md), [`career`](../backend/src/tools/definitions/skill/career.md) |
+| Media | [`images`](../backend/src/tools/definitions/skill/images.md), [`video`](../backend/src/tools/definitions/skill/video.md), [`audio`](../backend/src/tools/definitions/skill/audio.md) |
+| Everyday planning | [`travel`](../backend/src/tools/definitions/skill/travel.md), [`shopping`](../backend/src/tools/definitions/skill/shopping.md), [`cooking`](../backend/src/tools/definitions/skill/cooking.md), [`fitness`](../backend/src/tools/definitions/skill/fitness.md), [`budgeting`](../backend/src/tools/definitions/skill/budgeting.md) |
+| Specialist information | [`health`](../backend/src/tools/definitions/skill/health.md), [`legal`](../backend/src/tools/definitions/skill/legal.md), [`finance`](../backend/src/tools/definitions/skill/finance.md) |
+
+### Tasks and Workspace
 
 Use `complete_task` for verified work, including a task that is still `ready`.
 Send `plan_id`, `task_id` and a concrete `summary`. The optional `also_completed`

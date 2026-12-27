@@ -1,16 +1,23 @@
 //! Some relays stream assistant text but buffer native function arguments until
 //! the end of a response. An optional leading notice can start the same live
-//! row earlier. It never constructs a call, changes arguments or grants access.
+//! row earlier. Public focus lines use the same leading header, even on a
+//! text answer. Neither kind constructs a call, changes arguments or grants access.
 use futures::{Stream, StreamExt};
 
 use super::tool_progress::{Field, Progress};
 use super::traits::{ChatRequest, ChatRole, FinishReason, StreamEvent};
 
-const PREFIX: &str = "[[sing:";
+const TOOL: &str = "[[sing:";
+const FOCUS: &str = "[[focus:";
+const PREFIXES: [&str; 2] = [TOOL, FOCUS];
+const MAX_TOPICS: usize = 8;
 const MAX_HEADER: usize = 256;
 const MAX_NOTICES: usize = 32;
 const GUIDE: &str = concat!(
-    "\nTool streaming: When making native calls, start the assistant text with one [[sing:TOOL]] line per call in order, using the exact tool name. ",
+    "\nLive progress: For substantial work, begin with [[focus:TOPIC]] on a separate line before tool notices or answer text when a new milestone starts. ",
+    "Replace TOPIC with a short public activity label in the reply language, such as Checking the page layout. ",
+    "Describe current work only. Omit reasoning, private data, names, code, and commands. Skip simple replies and repeated updates. Never send progress alone. ",
+    "\nTool streaming: Before native calls, send one [[sing:TOOL]] line per call in order, using the exact tool name. ",
     "For file tools use [[sing:TOOL|FILENAME]] with only the relative filename. Immediately issue the actual native calls in the SAME response. ",
     "Put name or path first and content or replace last in file arguments. Omit notices if mixed text and calls are unsupported. Never send a notice alone or in a final answer."
 );
@@ -29,6 +36,10 @@ pub(super) struct Notices {
     slots: Vec<Notice>,
     seen_notice: bool,
     past_header: bool,
+    skipping_header: bool,
+    topics: Vec<String>,
+    has_summary: bool,
+    last_was_focus: bool,
 }
 
 impl Notices {
@@ -51,6 +62,35 @@ impl Notices {
         usize::MAX - position
     }
 
+    // A model-authored public checkpoint is plain display text. Never decode
+    // tool arguments, links, markup, commands or private reasoning as a topic.
+    fn focus(&mut self, text: &str) -> Option<StreamEvent> {
+        if self.topics.len() >= MAX_TOPICS
+            || text.chars().count() > 96
+            || !text.chars().any(char::is_alphabetic)
+            || !text
+                .chars()
+                .all(|c| c.is_alphanumeric() || " ,-–—’'&，、。".contains(c))
+        {
+            return None;
+        }
+        let topic = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if topic == "TOPIC"
+            || self
+                .topics
+                .iter()
+                .any(|old| old.eq_ignore_ascii_case(&topic))
+        {
+            return None;
+        }
+        let separator = if self.has_summary { "\n\n" } else { "" };
+        self.has_summary = true;
+        self.last_was_focus = true;
+        let event = StreamEvent::Thinking(format!("{separator}{topic}"));
+        self.topics.push(topic);
+        Some(event)
+    }
+
     fn header(&mut self, mut text: String) -> Vec<StreamEvent> {
         if !self.pending.is_empty() {
             self.pending.push_str(&text);
@@ -59,6 +99,21 @@ impl Notices {
         let mut events = Vec::new();
         let mut rest = text.as_str();
         loop {
+            if self.skipping_header {
+                // Ignore an oversized control line without retaining its body
+                // or letting it spill into the answer on the next network read.
+                let close = rest.find("]]");
+                let newline = rest.find(['\r', '\n']);
+                let Some(end) = close.into_iter().chain(newline).min() else {
+                    if rest.ends_with(']') {
+                        self.pending.push(']');
+                    }
+                    break;
+                };
+                rest = &rest[end + if close == Some(end) { 2 } else { 1 }..];
+                self.skipping_header = false;
+                continue;
+            }
             if self.seen_notice {
                 rest = rest.trim_start_matches(['\r', '\n']);
             }
@@ -68,8 +123,8 @@ impl Notices {
             // A relay may send a blank line or indentation as its own delta.
             // Only consume that whitespace when a complete marker follows.
             let candidate = rest.trim_start();
-            if !candidate.starts_with(PREFIX) {
-                if rest.len() < MAX_HEADER && PREFIX.starts_with(candidate) {
+            let Some(prefix) = PREFIXES.into_iter().find(|p| candidate.starts_with(p)) else {
+                if rest.len() < MAX_HEADER && PREFIXES.iter().any(|p| p.starts_with(candidate)) {
                     self.pending.push_str(rest);
                 } else {
                     // Once normal output starts, even literal markers in code
@@ -78,21 +133,30 @@ impl Notices {
                     events.push(StreamEvent::Delta(rest.to_owned()));
                 }
                 break;
-            }
-            rest = candidate;
-            let bytes = &rest.as_bytes()[..rest.len().min(MAX_HEADER)];
-            let Some(end) = bytes.windows(2).position(|w| w == b"]]") else {
-                if rest.len() < MAX_HEADER && !rest.contains('\n') {
-                    self.pending.push_str(rest);
-                } else {
-                    self.past_header = true;
-                    events.push(StreamEvent::Delta(rest.to_owned()));
-                }
-                break;
             };
             self.seen_notice = true;
-            let header = &rest[PREFIX.len()..end];
+            rest = candidate;
+            let bytes = &rest.as_bytes()[..rest.len().min(MAX_HEADER)];
+            let Some(end) = bytes
+                .windows(2)
+                .position(|w| w == b"]]")
+                .filter(|end| !rest[..*end].contains(['\r', '\n']))
+            else {
+                if rest.len() < MAX_HEADER && !rest.contains(['\r', '\n']) {
+                    self.pending.push_str(rest);
+                    break;
+                }
+                self.skipping_header = true;
+                continue;
+            };
+            let header = &rest[prefix.len()..end];
             rest = &rest[end + 2..];
+            if prefix == FOCUS {
+                if let Some(topic) = self.focus(header) {
+                    events.push(topic);
+                }
+                continue;
+            }
             let (name, file) = header.split_once('|').unwrap_or((header, ""));
             let name = name.trim();
             if self.slots.len() >= MAX_NOTICES || !self.permitted.iter().any(|t| t == name) {
@@ -173,15 +237,22 @@ impl Notices {
                 }
                 match &mut event {
                     StreamEvent::Delta(text) if !has_output => has_output = !text.trim().is_empty(),
+                    StreamEvent::Thinking(text) if !text.is_empty() => {
+                        if notices.last_was_focus && !text.starts_with("\n\n") {
+                            text.insert_str(0, "\n\n");
+                        }
+                        notices.has_summary = true;
+                        notices.last_was_focus = false;
+                    }
                     StreamEvent::ToolProgress { .. } => notices.bind(&mut event),
                     StreamEvent::ToolCall(_) => has_output = true,
                     StreamEvent::Done { finish_reason, .. } => {
-                        let incomplete_header = notices.pending.trim_start().starts_with(PREFIX);
+                        let incomplete_header = notices.skipping_header || PREFIXES.iter().any(|p| notices.pending.trim_start().starts_with(p));
                         if !notices.pending.is_empty() && !incomplete_header && !(notices.seen_notice && notices.pending.trim().is_empty()) {
                             has_output = true;
                             yield StreamEvent::Delta(std::mem::take(&mut notices.pending));
                         }
-                        // A notice without a call is never success. Reuse the
+                        // A header alone is never an answer. Reuse the
                         // existing bounded empty-interruption recovery path.
                         if !has_output && (notices.seen_notice || incomplete_header) {
                             *finish_reason = FinishReason::Incomplete;
@@ -217,6 +288,73 @@ mod tests {
             cached_input_tokens: None,
             finish_reason: FinishReason::Stop,
         }
+    }
+
+    #[tokio::test]
+    async fn focus_updates_are_public_paragraphs_and_do_not_consume_tool_slots() {
+        let mut input = vec![StreamEvent::ThinkingStarted];
+        input.extend("[[focus:Checking  3 routes]]\r\n[[focus:Checking 3 routes]]\n[[focus:Vérification des horaires]]\n[[sing:web_search]]\n"
+            .chars().map(|c| StreamEvent::Delta(c.to_string())));
+        input.extend([
+            StreamEvent::Thinking("Cross-checking".into()),
+            StreamEvent::Thinking(" dates".into()),
+            StreamEvent::Delta("[[focus:Comparing schedules]]\nAnswer".into()),
+            done(),
+        ]);
+        let out = observe(input).try_collect::<Vec<_>>().await.unwrap();
+        assert!(matches!(out.as_slice(), [
+            StreamEvent::ThinkingStarted,
+            StreamEvent::Thinking(first), StreamEvent::Thinking(second),
+            StreamEvent::ToolProgress { index, name, .. },
+            StreamEvent::Thinking(third), StreamEvent::Thinking(suffix),
+            StreamEvent::Thinking(fourth), StreamEvent::Delta(answer),
+            StreamEvent::Done { finish_reason: FinishReason::Stop, .. }
+        ] if first == "Checking 3 routes" && second == "\n\nVérification des horaires"
+            && *index == Notices::index(0) && name == "web_search"
+            && third == "\n\nCross-checking" && suffix == " dates"
+            && fourth == "\n\nComparing schedules" && answer == "Answer"));
+    }
+
+    #[tokio::test]
+    async fn invalid_or_oversized_focus_cannot_spill_into_the_answer() {
+        let out = observe(vec![
+            StreamEvent::Delta(
+                "[[focus:TOPIC]]\n[[focus:https://example.test]]\n[[focus:<b>code</b>]]".into(),
+            ),
+            StreamEvent::Delta(format!("[[focus:{}]", "x".repeat(MAX_HEADER))),
+            StreamEvent::Delta(
+                "]\n[[focus:unterminated\nAnswer with literal [[focus:example]]".into(),
+            ),
+            done(),
+        ])
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+        assert!(
+            matches!(out.as_slice(), [StreamEvent::Delta(answer), StreamEvent::Done { finish_reason: FinishReason::Stop, .. }]
+            if answer == "Answer with literal [[focus:example]]")
+        );
+    }
+
+    #[tokio::test]
+    async fn focus_only_is_never_a_successful_response() {
+        let out = observe(vec![
+            StreamEvent::Delta("[[focus:Checking dates]]".into()),
+            done(),
+        ])
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+        assert!(matches!(
+            out.as_slice(),
+            [
+                StreamEvent::Thinking(_),
+                StreamEvent::Done {
+                    finish_reason: FinishReason::Incomplete,
+                    ..
+                }
+            ]
+        ));
     }
 
     #[tokio::test]

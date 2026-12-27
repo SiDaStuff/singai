@@ -29,6 +29,8 @@ export function toolPresentation(tool: string, args: Record<string, unknown> = {
   detail?: string
   output?: string
 } {
+  // Skill documents are model context. Only show the validated skill name.
+  if (tool === 'skill') return { label: toolNarrative(tool, args) }
   let parsed = result
   if (typeof result === 'string') {
     try { parsed = JSON.parse(result) } catch { /* Plain-text results are valid. */ }

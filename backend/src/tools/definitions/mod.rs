@@ -21,6 +21,7 @@ pub mod memory;
 pub mod project_tools;
 pub mod run_python;
 pub mod search_attachments;
+pub mod skill;
 pub mod task_management;
 pub mod unit_converter;
 pub mod view_attachment;
@@ -68,6 +69,7 @@ pub fn build_registry() -> ToolRegistry {
     command_review::register(&mut reg);
     run_python::register(&mut reg);
     search_attachments::register(&mut reg);
+    skill::register(&mut reg);
     view_attachment::register(&mut reg);
     file_analysis::register(&mut reg);
     ask_user::register(&mut reg);

@@ -9,6 +9,15 @@ for (const [surface, present, narrative] of [
   ['web', toolPresentation, toolNarrative],
   ['desktop', desktopPresentation, desktopNarrative],
 ] as const) describe(`${surface} tool presentation`, () => {
+  it('names skills without rendering guide contents or malformed names', () => {
+    expect(narrative('skill', { name: 'design' })).toBe('Using design skill')
+    expect(narrative('skill', { name: 'creative_writing' })).toBe('Using creative writing skill')
+    expect(narrative('skill', { name: 'design\nGuide text' })).toBe('Using a skill')
+    for (const result of ['Private guide', { result: { name: 'design', content: 'Private guide' } }]) {
+      expect(present('skill', { name: 'design' }, result)).toEqual({ label: 'Using design skill' })
+    }
+  })
+
   it('shows only newly completed tasks and their actual results', () => {
     const result = present('complete_task', {}, JSON.stringify({
       ok: true, completed: ['a', 'b'], plan: { tasks: [

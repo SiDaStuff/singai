@@ -3358,7 +3358,7 @@ async fn ultra_and_high_both_honor_the_endpoint_stop_without_extra_stages() {
             .filter(|(e, _)| e == "thinking_summary")
             .map(|(_, d)| d.as_str())
             .collect::<String>()
-            .matches("Let me think about your request.")
+            .matches("Reviewing the request")
             .count()
     };
     assert_eq!(thinking_passes(&ultra), thinking_passes(&high));
@@ -3470,7 +3470,7 @@ async fn low_medium_high_effort_are_unchanged() {
             .filter(|(e, _)| e == "thinking_summary")
             .map(|(_, d)| d.as_str())
             .collect::<String>()
-            .matches("Let me think about your request.")
+            .matches("Reviewing the request")
             .count();
         assert_eq!(
             thinking, 1,
@@ -4015,20 +4015,30 @@ async fn text_attachment_content_is_folded_into_model_context() {
             _ => break,
         }
     }
-    // The mock echoes the latest user message, which now includes the folded CSV
-    // content — proving the file reached the model's context (auto analysis).
-    // Strip SSE framing + newlines first: the stream may split "Sing AI,42" across
-    // two `data:` chunks, so a raw substring check would miss it.
-    let joined: String = text
-        .lines()
-        .filter_map(|l| l.strip_prefix("data: "))
-        .collect::<Vec<_>>()
-        .join("");
+    assert_folded_attachment(&text, "Sing AI,42");
+}
+
+// The mock echoes the folded request in its final answer. A marker in the
+// progress stream alone would mask a broken reply or a misrouted tool call.
+fn assert_folded_attachment(stream: &str, marker: &str) {
+    let (events, done) = stream.split_once("event: done\n").expect("final SSE event");
+    let payload = done.lines().find_map(|l| l.strip_prefix("data: ")).unwrap();
+    let value: serde_json::Value = serde_json::from_str(payload).unwrap();
     assert!(
-        joined.contains("Sing AI,42"),
-        "the attachment content should be folded into the model message so it can answer; got: {text}"
+        value["content"].as_str().unwrap().contains(marker),
+        "the model reply must use the attachment"
+    );
+    let summaries = events
+        .split("\n\n")
+        .filter(|frame| frame.contains("event: thinking_summary"))
+        .flat_map(|frame| frame.lines().filter_map(|line| line.strip_prefix("data: ")))
+        .collect::<String>();
+    assert!(
+        !summaries.contains(marker),
+        "public progress must omit file contents"
     );
 }
+
 #[tokio::test]
 async fn oversized_upload_is_rejected_safely() {
     // Shrink the per-file cap instead of allocating a 50 MB payload: the rejection
@@ -4200,10 +4210,7 @@ async fn code_file_attachment_is_accepted_and_folded_into_context() {
             break;
         }
     }
-    assert!(
-        text.contains("SING_AI_MARKER"),
-        "the code file content should be folded into the model message; got: {text}"
-    );
+    assert_folded_attachment(&text, "SING_AI_MARKER");
 }
 
 // Minimal RFC4648 base64 encoder for tests (avoids adding a dev-dep).

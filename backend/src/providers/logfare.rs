@@ -472,6 +472,11 @@ impl OpenAiCompatProvider {
         {
             body["reasoning"] =
                 serde_json::json!({ "effort": if level == "ultra" { "max" } else { level } });
+            // Interactive passes can supply public summaries. Background tasks
+            // (compaction, organization, probes) have no tools and stay unchanged.
+            if stream && level != "none" && request.tools.as_ref().is_some_and(|t| !t.is_empty()) {
+                body["reasoning"]["summary"] = serde_json::json!("auto");
+            }
         }
         body
     }
@@ -707,22 +712,33 @@ impl Provider for OpenAiCompatProvider {
     ) -> anyhow::Result<BoxStream<'static, anyhow::Result<StreamEvent>>> {
         let mut request = request;
         let notices = super::tool_notice::Notices::for_request(&mut request);
-        let body = self.body(&request, true);
+        let mut body = self.body(&request, true);
         let url = self.operation_url("chat");
 
         let mut cancel_retry = cancellation.clone();
-        let resp = self.post_chat(&url, &body, &mut cancel_retry, 1000).await?;
-
-        let status = resp.status();
-        if status != StatusCode::OK {
+        let resp = loop {
+            let resp = self.post_chat(&url, &body, &mut cancel_retry, 1000).await?;
+            let status = resp.status();
+            if status == StatusCode::OK {
+                break resp;
+            }
             let retry_after = resp
                 .headers()
                 .get("retry-after")
                 .and_then(|v| v.to_str().ok())
                 .map(|s| s.to_string());
             let text = resp.text().await.unwrap_or_default();
+            // Only retry a rejected request when this optional field was the
+            // problem. Removing the field bounds fallback to one attempt and
+            // keeps the selected effort, tools and messages intact.
+            if body.pointer("/reasoning/summary").is_some() && rejects_summary(status, &text) {
+                if let Some(options) = body["reasoning"].as_object_mut() {
+                    options.remove("summary");
+                    continue;
+                }
+            }
             return Err(self.http_error_with_retry(status, &text, retry_after.as_deref()));
-        }
+        };
 
         let input_tokens: Option<u64> = None;
         // Development diagnostics — timestamps only, no credentials/messages.
@@ -743,6 +759,31 @@ impl Provider for OpenAiCompatProvider {
             None => Ok(Box::pin(stream)),
         }
     }
+}
+
+fn rejects_summary(status: StatusCode, detail: &str) -> bool {
+    if !matches!(
+        status,
+        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
+    ) {
+        return false;
+    }
+    let detail = detail.to_ascii_lowercase();
+    (detail.contains("summary") || detail.contains("reasoning summaries"))
+        && [
+            "unsupported",
+            "not support",
+            "unknown",
+            "unrecognized",
+            "not permitted",
+            "not allowed",
+            "not available",
+            "extra_forbidden",
+            "invalid value",
+            "must be verified",
+        ]
+        .iter()
+        .any(|reason| detail.contains(reason))
 }
 
 /// Turn an upstream response body into a [`StreamEvent`] stream.
@@ -2862,11 +2903,106 @@ mod http_tests {
         assert_eq!(body["input"][4]["output"], "4");
         assert_eq!(body["tools"][0]["name"], "calculator");
         assert_eq!(body["reasoning"]["effort"], "max");
+        assert_eq!(body["reasoning"]["summary"], "auto");
+        assert!(p
+            .body(&request, false)
+            .pointer("/reasoning/summary")
+            .is_none());
+        let mut no_tools = request.clone();
+        no_tools.tools = None;
+        assert!(p
+            .body(&no_tools, true)
+            .pointer("/reasoning/summary")
+            .is_none());
+        let mut disabled = request.clone();
+        disabled.reasoning_effort = Some("none".into());
+        assert!(p
+            .body(&disabled, true)
+            .pointer("/reasoning/summary")
+            .is_none());
         assert_eq!(body["max_output_tokens"], 2048);
         assert_eq!(p.operation_url("chat"), "https://example.test/v1/responses");
         assert_eq!(
             p.operation_url("vision"),
             "https://example.test/v1/responses"
+        );
+    }
+
+    #[test]
+    fn summary_fallback_requires_an_explicit_parameter_rejection() {
+        assert!(rejects_summary(
+            StatusCode::BAD_REQUEST,
+            "Unsupported parameter: reasoning.summary"
+        ));
+        assert!(rejects_summary(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{\"loc\":[\"reasoning\",\"summary\"],\"type\":\"extra_forbidden\"}"
+        ));
+        assert!(!rejects_summary(
+            StatusCode::BAD_REQUEST,
+            "Unsupported reasoning effort"
+        ));
+        assert!(!rejects_summary(
+            StatusCode::UNAUTHORIZED,
+            "summary not allowed"
+        ));
+        assert!(!rejects_summary(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "summary not available"
+        ));
+    }
+
+    #[tokio::test]
+    async fn responses_retries_without_unsupported_summary_and_still_streams_focus() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new().route(
+            "/responses",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let tx = tx.clone();
+                async move {
+                    let requested = body.pointer("/reasoning/summary").is_some();
+                    tx.send(body).unwrap();
+                    if requested {
+                        return (axum::http::StatusCode::BAD_REQUEST, "Unsupported field: reasoning.summary");
+                    }
+                    (axum::http::StatusCode::OK, concat!(
+                        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"[[focus:Checking routes]]\\nAnswer\"}\n\n",
+                        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n"
+                    ))
+                }
+            }),
+        );
+        let base = start_server(app).await;
+        let p = OpenAiCompatProvider::from_endpoint(EndpointConfig {
+            chat_protocol: ChatProtocol::Responses,
+            ..EndpointConfig::new("wire", "key", base)
+        });
+        let mut req = sample_request();
+        req.messages
+            .insert(0, ChatMessage::new(ChatRole::System, "Be concise."));
+        req.reasoning_effort = Some("medium".into());
+        req.tools = Some(vec![ToolSpec {
+            name: "calculator".into(),
+            description: "Compute".into(),
+            parameters: serde_json::json!({"type": "object"}),
+        }]);
+        let (_tx, cancel) = watch::channel(false);
+        let events = p
+            .stream(req, cancel)
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        let mut first = rx.try_recv().unwrap();
+        assert_eq!(first["reasoning"]["summary"], "auto");
+        first["reasoning"]
+            .as_object_mut()
+            .unwrap()
+            .remove("summary");
+        assert_eq!(first, rx.try_recv().unwrap());
+        assert!(rx.try_recv().is_err());
+        assert!(
+            matches!(events.as_slice(), [Ok(StreamEvent::Thinking(t)), Ok(StreamEvent::Delta(d)), Ok(StreamEvent::Done { .. })] if t == "Checking routes" && d == "Answer")
         );
     }
 

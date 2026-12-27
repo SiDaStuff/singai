@@ -48,7 +48,7 @@ export const DEFAULT_CHAT_UI: ChatUiPreferences = {
   showTimestamps: false,
   compactMode: false,
   showAvatar: true,
-  autoOpenThinking: true,
+  autoOpenThinking: false,
   largerText: false,
   showTypingIndicator: true,
   showGenerationSpeed: false,

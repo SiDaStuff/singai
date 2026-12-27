@@ -3021,9 +3021,9 @@ function _restoredGroupsCompute(m: ViewMessage): import('../lib/activity').Activ
   const items = (m.toolActivity ?? []).map((t) => ({
     id: String(t.id),
     kind: 'tool' as const,
-    label: t.name,
-    detail: t.display_result,
-    output: typeof t.result === 'string' ? t.result : undefined,
+    label: t.name === 'skill' ? toolNarrative(t.name, t.args) : t.name,
+    detail: t.name === 'skill' ? undefined : t.display_result,
+    output: t.name !== 'skill' && typeof t.result === 'string' ? t.result : undefined,
     status: (t.status === 'error' ? 'failed' : t.status === 'start' ? 'active' : 'completed') as
       | 'failed'
       | 'active'

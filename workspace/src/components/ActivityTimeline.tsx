@@ -1,7 +1,7 @@
 import { useContext, useEffect, useState } from 'react'
 import { useChatUi } from '../lib/chatUi'
 import { useDevMode } from '../lib/devMode'
-import { ExternalLink, AlertTriangle, Ban, ChevronRight, Sparkles, Search, Globe, Terminal, Calculator, Code2, FileText, Image, Bot, Wrench, Clock3, ShieldCheck, ListChecks } from 'lucide-react'
+import { ExternalLink, AlertTriangle, Ban, ChevronRight, Sparkles, Search, Globe, Terminal, Calculator, Code2, FileText, Image, Bot, Wrench, Clock3, ShieldCheck, ListChecks, BookOpen } from 'lucide-react'
 import { streamingMarkdown } from '../lib/chatExperience'
 import { thinkingTopic, type Activity, type ActivityGroup, type ActivityStatus, type TurnSegment } from '../lib/activity'
 import { SubagentTaskCard } from './SubagentTaskCard'
@@ -16,6 +16,7 @@ import { activityFamily, describeSteps, emptyThinking, fmtElapsed, groupSteps, r
 function ToolIcon({ label }: { label: string }) {
   const name = label.trim().toLowerCase()
   const Icon = activityFamily(label) === 'tasks' ? ListChecks
+    : /^using .+ skill$/.test(name) ? BookOpen
     : /^(searching the web|web search|research|brows|fetch)/.test(name) ? Globe
     : /^(running:|running command|opening terminal|connecting .+ over ssh|reading terminal|sending .*terminal|typing .*terminal|pressing .*terminal|stopping terminal)/.test(name) ? Terminal
     : /^(calculat|math|unit convert|convert)/.test(name) ? Calculator
@@ -112,7 +113,7 @@ export function ThinkingLine({ activity, autoOpen }: { activity: Activity; autoO
   const current = parts.at(-1) ?? ''
   const previous = parts.at(-2)
   const heading = previous && /^\*\*[^*]+\*\*$/.test(previous) && !current.startsWith('**') ? previous : ''
-  const topic = thinkingTopic(heading || current)
+  const topic = thinkingTopic(active ? text : heading || text)
   const hasText = Boolean(text.trim())
   const { open, manual, toggle } = useDisclosure(activity.id, Boolean(active && autoOpen && hasText))
   const elapsed = fmtElapsed(activity.startedAt, activity.endedAt)
@@ -122,10 +123,15 @@ export function ThinkingLine({ activity, autoOpen }: { activity: Activity; autoO
   const summary = manual === true ? text : title === current ? '' : current.slice(-640)
   return <li className="activity-step" data-testid="thinking-row" data-status={activity.status}>
     <div className="activity-heading" data-testid={active ? 'activity-active' : undefined}>
-      <button type="button" className="activity-action" disabled={!hasText} onClick={toggle} aria-expanded={hasText ? open : undefined}>
+      <button type="button" className="activity-action max-w-full" disabled={!hasText} onClick={toggle} aria-expanded={hasText ? open : undefined}>
         <Sparkles size={14} aria-hidden="true" />
-        {(active || open || !topic) && <span className={active && ui.showTypingIndicator ? 'thinking-shimmer-text' : ''}>Thinking</span>}
-        {topic && !open && <span className="truncate" data-testid="thinking-topic">{topic}</span>}
+        {topic && !open ? <>
+          {active && <span className="sr-only">Thinking</span>}
+          <span data-testid="thinking-topic" title={topic} dir="auto" aria-live={active ? 'polite' : undefined} aria-atomic="true"
+            className={`min-w-0 truncate ${active && ui.showTypingIndicator ? 'thinking-shimmer-text' : ''}`}>
+            {topic}
+          </span>
+        </> : <span className={active && ui.showTypingIndicator ? 'thinking-shimmer-text' : ''}>Thinking</span>}
         {hasText && <ChevronRight size={12} className={open ? 'activity-chevron open' : 'activity-chevron'} />}
       </button>
       {elapsed && <span className="activity-time" data-testid="thinking-elapsed">{elapsed}</span>}
