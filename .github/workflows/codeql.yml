@@ -1,34 +1,45 @@
 name: "CodeQL"
+
 on:
-  push: { branches: [main] }
-  pull_request: { branches: [main] }
-  schedule: [{ cron: "0 6 * * 1" }]
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "0 6 * * 1" # weekly, Mondays 06:00 UTC
 
 jobs:
   analyze:
+    name: Analyze (${{ matrix.language }})
     runs-on: ubuntu-latest
+    timeout-minutes: 360
     permissions:
       security-events: write
       contents: read
       actions: read
+
     strategy:
       fail-fast: false
       matrix:
-        language: [javascript-typescript, python, actions, java-kotlin]
-    steps:
-      - uses: actions/checkout@v4
+        # No java-kotlin: the repo has no Java/Kotlin code.
+        # backend/ is Rust (Cargo.toml), frontend/ is JS/TS.
+        language: [javascript-typescript, rust, actions]
 
-      - uses: github/codeql-action/init@v3
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v3
         with:
           languages: ${{ matrix.language }}
 
-      # Build step — only for java-kotlin, must be AFTER init, BEFORE analyze
-      - name: Build (Java/Kotlin)
-        if: matrix.language == 'java-kotlin'
-        working-directory: ./path-to-java-module   # remove if repo root
-        run: ./gradlew classes          # Gradle:  ./gradlew classes
-        # Maven instead:   mvn -B compile -DskipTests
+      # Rust needs no build step here — CodeQL traces `cargo` automatically.
+      # (If a future scan ever reports "No build command found" for rust,
+      # add: working-directory: backend + run: cargo build --release
+      # between init and analyze.)
 
-      - uses: github/codeql-action/analyze@v3
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@v3
         with:
           category: "/language:${{ matrix.language }}"
