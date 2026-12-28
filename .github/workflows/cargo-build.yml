@@ -438,10 +438,19 @@ jobs:
               echo "::error::Invalid or unsigned $arch APK. Check Android signing settings."
               exit 1
             fi
-            if ! grep -Fxq "Signer #1 certificate SHA-256 digest: $CERT" "$RUNNER_TEMP/apk-cert"; then
-              echo "::error::The $arch APK does not match the Workspace Android signing certificate."
+            # Build Tools 36 labels signers "Signer #1", 37 uses "V2 Signer:"
+            # and reports each signature scheme. Require one distinct fingerprint.
+            actual=$(awk '/certificate SHA-256 digest:/ { sub(/\r$/, ""); print tolower($NF) }' "$RUNNER_TEMP/apk-cert" | sort -u)
+            if [[ -z "$actual" ]]; then
+              echo "::error::No signing certificate SHA-256 found for the $arch APK using $SIGNER."
               exit 1
             fi
+            if [[ "$actual" != "$CERT" ]]; then
+              echo "::error::Unexpected signing certificate for the $arch APK. Expected SHA-256 $CERT."
+              echo "$actual" | grep -Ex '[0-9a-f]{64}' | sed 's/^/Found SHA-256 /' || true
+              exit 1
+            fi
+            echo "Verified $arch APK signing certificate SHA-256 $actual"
             "$(dirname "$SIGNER")/aapt" dump badging "$apk" > "$RUNNER_TEMP/package-info"
             grep -F "package: name='com.singdevelopments.workspace'" "$RUNNER_TEMP/package-info"
             grep -F "versionName='$VERSION'" "$RUNNER_TEMP/package-info"
