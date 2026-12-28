@@ -1,0 +1,43 @@
+name: Frontend build for Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'frontend/package*.json'
+      - 'frontend/vite.config.ts'
+      - 'frontend/tsconfig*.json'
+      - '.github/workflows/frontend-build.yml'
+  pull_request:
+    paths:
+      - 'frontend/package*.json'
+      - 'frontend/vite.config.ts'
+      - 'frontend/tsconfig*.json'
+      - '.github/workflows/frontend-build.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      # Install from the committed lockfile on Linux so missing native
+      # packages cannot be masked by a developer's existing node_modules.
+      - run: npm ci --progress=false
+      - run: npm run build
+        env:
+          VITE_LOCAL_CHAT: '1'
+          VITE_API_BASE_URL: https://alpha.singdevelopments.com
