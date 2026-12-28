@@ -21,7 +21,8 @@ Required environment variables:
   ANDROID_KEY_PASSWORD      password for the key
   ANDROID_KEYSTORE_PASSWORD password for the keystore (defaults to the key password)
 
-Usage: python3 android-signing.py [--gen-dir src-tauri/gen/android]
+Optional: ANDROID_RELEASE_CERT_SHA256 pins the expected release certificate.
+Usage: python3 android-signing.py [--legacy-properties] [--gen-dir src-tauri/gen/android]
 """
 
 from __future__ import annotations
@@ -32,6 +33,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 
 SIGNING_BLOCK = """android {
     signingConfigs {
@@ -46,6 +48,25 @@ SIGNING_BLOCK = """android {
     }
 """
 
+# Preserve the input semantics of the 0.1.5 properties file without writing it.
+# Keep in sync with AndroidSigningCheck.value(). New stores use literal values.
+PROPERTIES_BLOCK = r"""android {
+    signingConfigs {
+        create("release") {
+            fun signingValue(raw: String): String = Properties().apply {
+                load("value=$raw\n".byteInputStream())
+            }.getProperty("value")
+            val key = providers.environmentVariable("ANDROID_KEY_PASSWORD").get()
+            val store = providers.environmentVariable("ANDROID_KEYSTORE_PASSWORD").orNull
+            storeFile = rootProject.file("workspace-release.keystore")
+            storePassword = signingValue(if (store.isNullOrEmpty()) key else store)
+            keyAlias = signingValue(providers.environmentVariable("ANDROID_KEY_ALIAS").get())
+            keyPassword = signingValue(key)
+        }
+    }
+"""
+
+
 def require_env(name: str) -> str:
     value = os.environ.get(name, "")
     if not value:
@@ -53,35 +74,36 @@ def require_env(name: str) -> str:
     return value
 
 
-def verify_keystore(keystore_path: str) -> None:
-    """Check the store password and alias without logging or persisting secrets."""
-    env = os.environ.copy()
-    env["ANDROID_KEYSTORE_PASSWORD"] = (
-        env.get("ANDROID_KEYSTORE_PASSWORD") or require_env("ANDROID_KEY_PASSWORD")
-    )
+def verify_keystore(keystore_path: str, legacy: bool) -> None:
+    """Run the JDK check without exposing provider messages, aliases or passwords."""
+    checker = os.path.join(os.path.dirname(__file__), "AndroidSigningCheck.java")
     try:
         result = subprocess.run(
-            ["keytool", "-list", "-keystore", keystore_path,
-             "-storepass:env", "ANDROID_KEYSTORE_PASSWORD",
-             "-alias", require_env("ANDROID_KEY_ALIAS")],
-            env=env, capture_output=True, timeout=30,
+            ["java", checker, keystore_path, "properties" if legacy else "literal"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30,
         )
     except (OSError, subprocess.TimeoutExpired):
-        sys.exit("error: keystore preflight could not run; install Java/keytool and retry")
+        sys.exit("error: keystore preflight could not run. Check JDK 17 or newer.")
     if result.returncode:
-        # Do not echo tool output: aliases and provider diagnostics can contain
-        # sensitive data. Never try other passwords or replace the signing key.
-        sys.exit(
-            "error: keystore preflight failed; check ANDROID_KEYSTORE_BASE64, "
-            "ANDROID_KEY_ALIAS and ANDROID_KEYSTORE_PASSWORD (falls back to "
-            "ANDROID_KEY_PASSWORD when unset or empty). Keep the existing release key."
-        )
+        store_secret = ("ANDROID_KEYSTORE_PASSWORD" if os.environ.get("ANDROID_KEYSTORE_PASSWORD")
+                        else "ANDROID_KEY_PASSWORD (store password fallback)")
+        reason = {
+            10: "Invalid or empty signing value after parsing.",
+            11: f"Could not open ANDROID_KEYSTORE_BASE64 with {store_secret}.",
+            12: "ANDROID_KEY_ALIAS does not identify a signing key in this keystore.",
+            13: "Could not unlock the signing key with ANDROID_KEY_PASSWORD.",
+            14: "The selected certificate does not match the existing Workspace release.",
+        }.get(result.returncode, "Could not run AndroidSigningCheck.java. Check JDK 17 or newer.")
+        sys.exit(f"error: keystore preflight failed. {reason} Keep the existing release key.")
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--gen-dir", default="src-tauri/gen/android")
+    parser.add_argument("--legacy-properties", action="store_true",
+                        help="Use the Java Properties format of existing Workspace release secrets")
     args = parser.parse_args()
+    block = PROPERTIES_BLOCK if args.legacy_properties else SIGNING_BLOCK
 
     gen = args.gen_dir
     app_kts = os.path.join(gen, "app", "build.gradle.kts")
@@ -102,30 +124,33 @@ def main() -> int:
         legacy_start = src.find(SIGNING_BLOCK.splitlines()[0] + "\n    signingConfigs {")
         legacy_end = src.find("\n    }", legacy_start)
         if "keystorePropsFile" in src and legacy_start >= 0 and legacy_end >= 0:
-            src = src[:legacy_start] + SIGNING_BLOCK.rstrip("\n") + src[legacy_end + len("\n    }"):]
-        elif SIGNING_BLOCK.replace(
-            '                .map { it.ifEmpty { providers.environmentVariable("ANDROID_KEY_PASSWORD").get() } }\n',
-            "",
-        ).strip() in src:
-            old_block = SIGNING_BLOCK.replace(
+            src = src[:legacy_start] + block.rstrip("\n") + src[legacy_end + len("\n    }"):]
+        else:
+            previous = SIGNING_BLOCK.replace(
                 '                .map { it.ifEmpty { providers.environmentVariable("ANDROID_KEY_PASSWORD").get() } }\n',
                 "",
-            ).strip()
-            src = src.replace(old_block, SIGNING_BLOCK.strip(), 1)
-        elif SIGNING_BLOCK.strip() not in src:
-            sys.exit("error: unrecognized signing config; migrate it to environment-based signing")
+            )
+            for known in (previous, SIGNING_BLOCK, PROPERTIES_BLOCK):
+                if known.strip() in src:
+                    src = src.replace(known.strip(), block.strip(), 1)
+                    break
+            else:
+                sys.exit("error: unrecognized signing config; migrate it to environment-based signing")
     else:
         if not re.search(r"^android \{", src, re.M):
             sys.exit("error: could not find `android {` in app/build.gradle.kts")
         if not re.search(r'getByName\("release"\)\s*\{', src):
             sys.exit('error: could not find getByName("release") build type')
-        src = re.sub(r"^android \{", lambda _: SIGNING_BLOCK.rstrip("\n"), src, count=1, flags=re.M)
+        src = re.sub(r"^android \{", lambda _: block.rstrip("\n"), src, count=1, flags=re.M)
         src = re.sub(
             r'(getByName\("release"\)\s*\{)',
             r'\1\n            signingConfig = signingConfigs.getByName("release")',
             src,
             count=1,
         )
+
+    if args.legacy_properties and not re.search(r"^import java\.util\.Properties$", src, re.M):
+        src = "import java.util.Properties\n" + src
 
     try:
         keystore_bytes = base64.b64decode(keystore_b64, validate=True)
@@ -137,12 +162,14 @@ def main() -> int:
     # The encrypted keystore is needed by Gradle; restrict it to the build user.
     # The CI runner must also use a private workspace/ACL on Windows.
     keystore_path = os.path.join(gen, "workspace-release.keystore")
-    fd = os.open(keystore_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb") as fh:
-        os.chmod(keystore_path, 0o600)
-        fh.write(keystore_bytes)
-
-    verify_keystore(keystore_path)
+    # Stage privately. A failed preflight must not overwrite a good local store.
+    with tempfile.TemporaryDirectory(dir=gen) as staging:
+        candidate = os.path.join(staging, "candidate.keystore")
+        with open(candidate, "xb") as fh:
+            os.chmod(candidate, 0o600)
+            fh.write(keystore_bytes)
+        verify_keystore(candidate, args.legacy_properties)
+        os.replace(candidate, keystore_path)
 
     # Remove clear-text properties left by older versions of this script.
     props_path = os.path.join(gen, "keystore.properties")
