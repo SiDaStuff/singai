@@ -5,10 +5,10 @@
 // modals (SettingsModal / StorageModal) and reusing the app's SyntaxBlock for
 // code display. The chat experience is untouched — this adds project navigation
 // alongside it.
-import { useCallback, useEffect, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { ChevronRight, FileCode2, FolderOpen, RefreshCw, X, Copy, Check } from 'lucide-react'
 import { workspaceApi, type FileContent, type TreeNode, type WorkspaceInfo } from '../lib/workspaceBridge'
-import { setProject } from '../lib/projectTools'
+import { inWorkspace } from '../lib/projectScope'
 import { SyntaxBlock } from './SyntaxBlock'
 
 const backdrop = 'fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4'
@@ -82,57 +82,50 @@ function TreeRow({
 }
 
 export function WorkspaceExplorer({
+  workspace,
   onClose,
   onProjectChanged,
   embedded = false,
 }: {
+  workspace: WorkspaceInfo | null
   onClose: () => void
-  onProjectChanged?: (ws: WorkspaceInfo) => void
+  onProjectChanged: (ws: WorkspaceInfo) => Promise<void>
   embedded?: boolean
 }) {
-  const [workspace, setWorkspace] = useState<WorkspaceInfo | null>(null)
+  const path = workspace?.path
   const [tree, setTree] = useState<TreeNode[] | null>(null)
-  const [loading, setLoading] = useState(true)
+  const [loading, setLoading] = useState(!!path)
   const [error, setError] = useState<string | null>(null)
   const [file, setFile] = useState<FileContent | null>(null)
   const [copied, setCopied] = useState(false)
 
-  const loadTree = useCallback(async (ws: WorkspaceInfo) => {
-    setWorkspace(ws)
+  const [revision, setRevision] = useState(0)
+  const refreshTree = () => {
+    setError(null)
     setLoading(true)
     setTree(null)
     setFile(null)
-    // Register the project so the AI's read-only project tools are scoped to it.
-    void setProject(ws)
-    try {
-      setTree(await workspaceApi.listTree())
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
-    } finally {
-      setLoading(false)
-    }
-  }, [])
+    setRevision((n) => n + 1)
+  }
 
-  // Restore the last project on open.
+  // The chat owns the root. Never reopen a different chat's persisted folder.
   useEffect(() => {
-    void (async () => {
-      try {
-        const ws = await workspaceApi.getWorkspace()
-        if (ws) await loadTree(ws)
-        else setLoading(false)
-      } catch {
-        setLoading(false)
-      }
-    })()
-  }, [loadTree])
+    if (!path) return
+    let cancelled = false
+    void inWorkspace(path, () => !cancelled, () => workspaceApi.listTree())
+      .then((nodes) => { if (!cancelled) setTree(nodes) })
+      .catch((e) => { if (!cancelled) setError(e instanceof Error ? e.message : String(e)) })
+      .finally(() => { if (!cancelled) setLoading(false) })
+    return () => { cancelled = true }
+  }, [path, revision])
 
   const openFolder = async () => {
     setError(null)
     try {
       const ws = await workspaceApi.openFolder()
       if (ws) {
-        onProjectChanged?.(ws)
-        await loadTree(ws)
+        await onProjectChanged(ws)
+        if (ws.path === path) refreshTree()
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
@@ -142,7 +135,7 @@ export function WorkspaceExplorer({
   const openFile = async (node: TreeNode) => {
     setError(null)
     try {
-      setFile(await workspaceApi.readFile(node.rel))
+      setFile(await inWorkspace(path, () => true, () => workspaceApi.readFile(node.rel)))
       setCopied(false)
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
@@ -180,7 +173,7 @@ export function WorkspaceExplorer({
             <div className="flex shrink-0 items-center gap-0.5">
               {workspace && (
                 <button
-                  onClick={() => workspace && void loadTree(workspace)}
+                  onClick={refreshTree}
                   className="rounded p-1.5 text-ink-400 hover:bg-surface-2 hover:text-ink-700"
                   title="Refresh"
                 >

@@ -35,7 +35,7 @@ import { buildStickyAttachments } from '../lib/attachmentContext'
 import { messageViewCache } from '../lib/chatViewCache'
 import { enableLocalToolBridge, disableLocalToolBridge } from '../lib/localTools'
 import { conversationTitle } from '../lib/chatExperience'
-import { precedingCommentary, subToolArguments } from '../lib/activityDisplay'
+import { emptyThinking, precedingCommentary, subToolArguments } from '../lib/activityDisplay'
 import { TurnProgress } from '../components/TurnProgress'
 import { ArtifactCard } from '../components/ArtifactCard'
 import { binarySource, artifactsByTurn, watchArtifactWrites } from '../lib/artifactPreview'
@@ -1433,8 +1433,13 @@ export function ChatPageLocal() {
           const first = !thinkingPhaseRef.current
           if (first) thinkingPhaseRef.current = `thinking-${++thinkingPhaseSeq.current}`
           pendingThinking += u.text ?? ''
-          if (first) applyAssistantUI()
-          else uiThrottle.schedule(applyAssistantUI)
+          // A start signal may have opened an empty phase long before the first
+          // public words. Publish that first update and each new checkpoint now.
+          const phase = turnSegmentsRef.current.at(-1)
+          if (first || (phase?.kind === 'thinking' && phase.text.length < 32 && emptyThinking(phase)) || pendingThinking.includes('\n\n')) {
+            uiThrottle.stop()
+            applyAssistantUI()
+          } else uiThrottle.schedule(applyAssistantUI)
         } else if (u.type === 'activity' && u.activity) {
           if (['Continuing the work', 'Verifying the answer', 'Reviewing the answer'].includes(u.activity) && thinkingPhaseRef.current) {
             const phase = thinkingPhaseRef.current
@@ -2676,7 +2681,7 @@ export function ChatPageLocal() {
                 ))}
                 {pending && <div className="space-y-6 px-2" data-testid="send-acknowledgment">
                   <div dir="auto" className="user-prompt ml-auto w-fit max-w-[90%] whitespace-pre-wrap rounded-2xl bg-surface-2 px-4 py-2.5 text-ink-900 [overflow-wrap:anywhere]">{pending.text}</div>
-                  <TurnProgress startedAt={pending.startedAt} streaming />
+                  <TurnProgress startedAt={pending.startedAt} request={pending.text} streaming />
                 </div>}
               </div>
             )}

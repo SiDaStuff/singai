@@ -20,6 +20,38 @@ afterEach(() => act(() => setChatUi(DEFAULT_CHAT_UI)))
 
 for (const [surface, Progress] of [['web', TurnProgress], ['workspace', DesktopProgress]] as const) {
   describe(`${surface} tool timing`, () => {
+    it('keeps one live line from startup through split headings, tools and new checkpoints', () => {
+      const view = (segments: TurnSegment[]) => <ThemeProvider><Progress streaming request="Build an offline game" segments={segments} /></ThemeProvider>
+      const { rerender } = render(view([]))
+      expect(screen.getByTestId('thinking-context')).toHaveTextContent('Request · Build an offline game')
+      rerender(view([{ ...thinking, text: '**' }]))
+      expect(screen.getByTestId('thinking-context')).toBeVisible()
+      rerender(view([{ ...thinking, text: '**Preparing offline DDA raycasting**' }]))
+      expect(screen.queryByTestId('thinking-context')).toBeNull()
+      const row = screen.getByTestId('thinking-topic')
+      expect(row).toHaveTextContent('Preparing offline DDA raycasting')
+      rerender(view([{ ...thinking, text: '**Preparing offline DDA raycasting**\n\nBuilding a playable block sandbox' }]))
+      expect(screen.getByTestId('thinking-topic')).toBe(row)
+      expect(row).toHaveTextContent('Building a playable block sandbox')
+      expect(screen.queryByTestId('thinking-text')).toBeNull()
+      rerender(view([{ ...thinking, status: 'completed', text: '**Preparing offline DDA raycasting**\n\nBuilding a playable block sandbox' }]))
+      expect(screen.getByTestId('thinking-topic')).toHaveTextContent('Building a playable block sandbox')
+      const tool: TurnSegment = { kind: 'activity', label: 'Creating block-grove.html', id: 'draft-1', status: 'active' }
+      rerender(view([tool]))
+      expect(screen.queryByTestId('turn-footer')).toBeNull()
+      rerender(view([{ ...tool, status: 'completed' }, { ...thinking, text: '', startedAt: Date.now() }]))
+      expect(screen.getByTestId('thinking-context')).toHaveTextContent('Last step · Creating block-grove.html')
+      rerender(view([{ ...tool, status: 'completed' }, { ...thinking, text: 'Checking controls' }]))
+      expect(screen.getByTestId('thinking-topic')).toHaveTextContent('Checking controls')
+      expect(screen.queryByTestId('turn-footer')).toBeNull()
+    })
+
+    it('does not repeat secrets or hidden prompt lines in the fallback', () => {
+      render(<ThemeProvider><Progress streaming request={'Use this API key abc\nprivate notes'} /></ThemeProvider>)
+      expect(screen.getByTestId('thinking-context')).toHaveTextContent('Current request')
+      expect(screen.getByTestId('turn-footer')).not.toHaveTextContent(/abc|private/)
+    })
+
     it('updates one compact public topic in place and keeps the full summary available on demand', async () => {
       const user = userEvent.setup()
       const view = (text: string) => <ThemeProvider><Progress streaming segments={[{ ...thinking, text }]} /></ThemeProvider>
@@ -129,7 +161,7 @@ describe('progressive turn disclosure', () => {
     expect(screen.queryByTestId('turn-footer')).toBeNull()
     expect(screen.queryByTestId('turn-timeline')).toBeNull()
     await user.click(screen.getByRole('button', { name: 'Completed 4 steps in 14s' }))
-    expect(screen.getByTestId('thinking-topic')).toHaveTextContent('Checking paths')
+    expect(screen.getByTestId('thinking-topic')).toHaveTextContent('There are two candidate files')
     expect(screen.getAllByText('Result')).toHaveLength(1)
     await user.click(screen.getByTestId('work-summary').querySelector('button')!)
     await user.click(screen.getByRole('button', { name: /Listing project root/ }))

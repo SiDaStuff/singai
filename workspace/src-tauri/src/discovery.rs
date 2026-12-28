@@ -11,6 +11,7 @@ use std::path::Path;
 use serde::Serialize;
 
 use crate::scope::{is_excluded_dir, is_forbidden_file};
+use crate::tree::{ignored_by, load_ignore, IgnoreRule};
 
 /// One detected project type (language + framework + tooling).
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -37,6 +38,9 @@ pub struct ProjectInfo {
     pub name: String,
     /// Detected kinds (usually one, occasionally two e.g. JS+Rust hybrid).
     pub kinds: Vec<ProjectKind>,
+    /// A sample of the visible top-level layout, even for non-code folders.
+    pub root_dirs: Vec<String>,
+    pub root_files: Vec<String>,
     /// Manifest files found (e.g. "Cargo.toml", "package.json").
     pub manifests: Vec<String>,
     /// Likely entry points, relative paths (e.g. "src/main.rs").
@@ -50,7 +54,10 @@ pub struct ProjectInfo {
 }
 
 /// One bounded directory scan collecting candidate names + source dirs.
+#[derive(Default)]
 struct Scan {
+    visited: usize,
+    root_dirs: Vec<String>,
     file_names: Vec<String>,
     /// Relative paths of directories that look like source roots.
     source_dirs: Vec<String>,
@@ -61,65 +68,69 @@ const MAX_SCAN_ENTRIES: usize = 600;
 const MAX_SCAN_DEPTH: usize = 3;
 
 fn scan(root: &Path) -> Scan {
-    let mut out = Scan {
-        file_names: Vec::new(),
-        source_dirs: Vec::new(),
-        file_count: 0,
-    };
-    scan_dir(root, root, String::new(), 1, &mut out);
+    let mut out = Scan::default();
+    scan_dir(root, String::new(), 1, &mut out, &mut Vec::new());
+    out.root_dirs.sort();
+    out.root_dirs.truncate(16);
+    out.source_dirs.sort();
+    out.file_names.sort();
     out
 }
 
-fn scan_dir(root: &Path, abs: &Path, rel: String, depth: usize, out: &mut Scan) {
-    if depth > MAX_SCAN_DEPTH || out.file_count >= MAX_SCAN_ENTRIES {
+fn scan_dir(abs: &Path, rel: String, depth: usize, out: &mut Scan, rules: &mut Vec<IgnoreRule>) {
+    if depth > MAX_SCAN_DEPTH || out.visited >= MAX_SCAN_ENTRIES {
         return;
     }
     let Ok(read) = std::fs::read_dir(abs) else {
         return;
     };
+    let inherited = rules.len();
+    rules.extend(load_ignore(abs));
     let mut dirs: Vec<(String, std::path::PathBuf)> = Vec::new();
     for entry in read.flatten() {
-        if out.file_count >= MAX_SCAN_ENTRIES {
-            return;
+        if out.visited >= MAX_SCAN_ENTRIES {
+            break;
         }
+        out.visited += 1;
         let Ok(ft) = entry.file_type() else { continue };
         let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') || is_forbidden_file(&name) || ft.is_symlink() {
+            continue;
+        }
+        let child_rel = if rel.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel}/{name}")
+        };
+        if ignored_by(rules, &name, &child_rel, ft.is_dir()) {
+            continue;
+        }
         if ft.is_dir() {
             // Same exclusions as the explorer: never traverse build/VCS dirs.
             if is_excluded_dir(&name) {
                 continue;
             }
-            let child_rel = if rel.is_empty() {
-                name.clone()
-            } else {
-                format!("{rel}/{name}")
-            };
+            if depth == 1 {
+                out.root_dirs.push(name.clone());
+            }
             // A directory named src/lib/app/pkg (top two levels) is a source root.
             if depth <= 2 && matches!(name.as_str(), "src" | "lib" | "app" | "source" | "sources") {
                 out.source_dirs.push(child_rel.clone());
             }
             dirs.push((child_rel, entry.path()));
-        } else {
-            if is_forbidden_file(&name) {
-                continue;
-            }
+        } else if ft.is_file() {
             out.file_count += 1;
-            if out.file_names.len() < 400 {
-                out.file_names.push(if rel.is_empty() {
-                    name
-                } else {
-                    format!("{rel}/{name}")
-                });
-            }
+            out.file_names.push(child_rel);
         }
     }
-    // Breadth-first: siblings first, then descend (bounded).
+    dirs.sort_by(|a, b| a.0.cmp(&b.0));
     for (child_rel, path) in dirs {
-        if out.file_count >= MAX_SCAN_ENTRIES {
-            return;
+        if out.visited >= MAX_SCAN_ENTRIES {
+            break;
         }
-        scan_dir(root, &path, child_rel, depth + 1, out);
+        scan_dir(&path, child_rel, depth + 1, out, rules);
     }
+    rules.truncate(inherited);
 }
 
 fn has_file(scan: &Scan, name: &str) -> bool {
@@ -197,12 +208,16 @@ fn detect(scan: &Scan) -> Vec<ProjectKind> {
         ],
     ) || scan.file_names.iter().any(|f| f.ends_with(".py"))
     {
-        let package_manager = if has_file(scan, "poetry.lock") || has_file(scan, "pyproject.toml") {
+        let package_manager = if has_file(scan, "uv.lock") {
+            Some("uv".to_string())
+        } else if has_file(scan, "poetry.lock") {
             Some("poetry".to_string())
         } else if has_file(scan, "Pipfile") {
             Some("pipenv".to_string())
-        } else {
+        } else if has_file(scan, "requirements.txt") || has_file(scan, "setup.py") {
             Some("pip".to_string())
+        } else {
+            None
         };
         kinds.push(ProjectKind {
             language: "python".into(),
@@ -274,66 +289,51 @@ const MANIFEST_NAMES: &[&str] = &[
     "CMakeLists.txt",
 ];
 
-fn manifests(scan: &Scan) -> Vec<String> {
-    let mut out = Vec::new();
-    for name in MANIFEST_NAMES {
-        if has_file(scan, name) {
-            out.push((*name).to_string());
-        }
-    }
-    // .csproj / .sln files have dynamic names.
-    for f in &scan.file_names {
-        if f.ends_with(".csproj") || f.ends_with(".sln") {
-            out.push(f.clone());
-            if out.len() >= 6 {
-                break;
-            }
-        }
-    }
-    out
+// Match basenames, but always report the exact path we observed. A nested
+// manifest or index file does not imply there is one at the project root.
+fn matching_paths(scan: &Scan, matches: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut paths: Vec<_> = scan
+        .file_names
+        .iter()
+        .filter(|path| matches(path.rsplit('/').next().unwrap_or_default()))
+        .cloned()
+        .collect();
+    paths.sort_by_key(|path| path.matches('/').count());
+    paths.truncate(12);
+    paths
 }
 
-/// Likely entry points from the scanned names (bounded, stable order).
-fn entry_points(scan: &Scan, kinds: &[ProjectKind]) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    let primary = kinds.first().map(|k| k.language.as_str()).unwrap_or("");
-    let candidates: &[&str] = match primary {
-        "rust" => &["src/main.rs", "src/lib.rs"],
-        "javascript" => &[
-            "src/main.tsx",
-            "src/main.ts",
-            "src/main.jsx",
-            "src/main.js",
-            "src/index.tsx",
-            "src/index.ts",
-            "src/index.jsx",
-            "src/index.js",
-            "index.js",
-            "index.ts",
-            "app.js",
-            "server.js",
-        ],
-        "python" => &["main.py", "app.py", "manage.py", "src/main.py"],
-        "go" => &["main.go", "cmd/main.go", "src/main.go"],
-        "java" => &["src/main/java/Main.java"],
-        "csharp" => &["Program.cs", "src/Program.cs"],
-        "c" => &["src/main.c", "main.c"],
-        _ => &[],
-    };
-    for c in candidates {
-        if has_file(scan, c.rsplit('/').next().unwrap_or(c)) {
-            // Confirm the full rel path exists among scanned names when possible.
-            if scan.file_names.iter().any(|f| f == *c)
-                || has_file(scan, c.rsplit('/').next().unwrap())
-            {
-                out.push((*c).to_string());
-            }
-            if out.len() >= 3 {
-                break;
-            }
-        }
-    }
-    out
+fn manifests(scan: &Scan) -> Vec<String> {
+    matching_paths(scan, |name| {
+        MANIFEST_NAMES.contains(&name) || name.ends_with(".csproj") || name.ends_with(".sln")
+    })
+}
+
+fn entry_points(scan: &Scan) -> Vec<String> {
+    const ENTRIES: &[&str] = &[
+        "main.rs",
+        "lib.rs",
+        "main.tsx",
+        "main.ts",
+        "main.jsx",
+        "main.js",
+        "index.tsx",
+        "index.ts",
+        "index.jsx",
+        "index.js",
+        "index.html",
+        "app.js",
+        "server.js",
+        "main.py",
+        "app.py",
+        "manage.py",
+        "main.go",
+        "Main.java",
+        "Program.cs",
+        "main.c",
+        "main.cpp",
+    ];
+    matching_paths(scan, |name| ENTRIES.contains(&name))
 }
 
 /// Parse a bounded dependency list from a manifest head. Only well-known
@@ -451,14 +451,36 @@ fn parse_dependencies(root: &Path, scan: &Scan, max: usize) -> Vec<Dependency> {
 
 /// Build the full `ProjectInfo` for a canonical project root.
 pub fn project_info(root: &Path, name: &str) -> ProjectInfo {
+    build_info(root, name, true)
+}
+
+/// Automatic turn context needs only the layout, filtered by ignore rules.
+/// No manifest bodies, dependency lists or source code enter the snapshot.
+pub fn project_overview(root: &Path, name: &str) -> ProjectInfo {
+    build_info(root, name, false)
+}
+
+fn build_info(root: &Path, name: &str, include_dependencies: bool) -> ProjectInfo {
     let s = scan(root);
     let kinds = detect(&s);
-    let deps = parse_dependencies(root, &s, 20);
+    let deps = if include_dependencies {
+        parse_dependencies(root, &s, 20)
+    } else {
+        Vec::new()
+    };
     ProjectInfo {
         name: name.to_string(),
         manifests: manifests(&s),
-        entry_points: entry_points(&s, &kinds),
-        source_dirs: s.source_dirs.clone(),
+        entry_points: entry_points(&s),
+        root_files: s
+            .file_names
+            .iter()
+            .filter(|path| !path.contains('/'))
+            .take(16)
+            .cloned()
+            .collect(),
+        root_dirs: s.root_dirs,
+        source_dirs: s.source_dirs,
         kinds,
         dependencies: deps,
         file_count: s.file_count,
@@ -474,6 +496,50 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn turn_overview_preserves_nested_paths_and_skips_file_contents() {
+        let dir = tmp("nested");
+        for folder in ["web/src", "api/src", "target", ".hidden", "node_modules"] {
+            std::fs::create_dir_all(dir.join(folder)).unwrap();
+        }
+        for file in [
+            "README.md",
+            "credentials.json",
+            "private.key",
+            ".hidden/main.py",
+            "target/main.c",
+            "web/package.json",
+            "web/src/main.tsx",
+            "api/Cargo.toml",
+            "api/src/main.rs",
+        ] {
+            std::fs::write(dir.join(file), "").unwrap();
+        }
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"dependencies":{"example":"1"}}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join(".gitignore"), "private/\n*.local\n").unwrap();
+        std::fs::create_dir_all(dir.join("private")).unwrap();
+        std::fs::write(dir.join("private/main.py"), "").unwrap();
+        std::fs::write(dir.join("web/notes.local"), "").unwrap();
+        std::fs::write(dir.join("web/.gitignore"), "server.js\n").unwrap();
+        std::fs::write(dir.join("web/server.js"), "").unwrap();
+        let info = project_overview(&dir, "nested");
+        assert_eq!(info.root_dirs, ["api", "web"]);
+        assert_eq!(info.root_files, ["README.md", "package.json"]);
+        assert_eq!(info.source_dirs, ["api/src", "web/src"]);
+        assert_eq!(
+            info.manifests,
+            ["package.json", "api/Cargo.toml", "web/package.json"]
+        );
+        assert_eq!(info.entry_points, ["api/src/main.rs", "web/src/main.tsx"]);
+        assert_eq!(info.file_count, 6);
+        assert!(info.dependencies.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

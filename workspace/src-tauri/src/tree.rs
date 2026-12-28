@@ -28,7 +28,7 @@ pub struct TreeNode {
 
 /// A gitignore matcher for one directory: compiled from its `.gitignore` file.
 #[derive(Debug)]
-struct IgnoreRule {
+pub(crate) struct IgnoreRule {
     /// Raw pattern with `!` stripped (negation tracked separately).
     #[allow(dead_code)]
     pattern: String,
@@ -124,9 +124,12 @@ mod globset_like {
 }
 
 /// Load the `.gitignore` rules for one directory (empty when absent).
-fn load_ignore(dir: &Path) -> Vec<IgnoreRule> {
+pub(crate) fn load_ignore(dir: &Path) -> Vec<IgnoreRule> {
     let mut out = Vec::new();
     let path = dir.join(".gitignore");
+    if !path.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+        return out;
+    }
     let Ok(content) = std::fs::read_to_string(&path) else {
         return out;
     };
@@ -163,7 +166,7 @@ fn load_ignore(dir: &Path) -> Vec<IgnoreRule> {
 }
 
 /// Does one directory's rule set ignore this entry?
-fn ignored_by(rules: &[IgnoreRule], name: &str, rel: &str, is_dir: bool) -> bool {
+pub(crate) fn ignored_by(rules: &[IgnoreRule], name: &str, rel: &str, is_dir: bool) -> bool {
     let mut ignored = false;
     for rule in rules {
         let hits = if rule.any_level {

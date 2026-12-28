@@ -5,7 +5,7 @@ import { ExternalLink, AlertTriangle, Ban, ChevronRight, Sparkles, Search, Globe
 import { thinkingTopic, type Activity, type ActivityGroup, type ActivityStatus, type TurnSegment } from '../lib/activity'
 import { SubagentTaskCard } from './SubagentTaskCard'
 import { Markdown } from './Markdown'
-import { streamingMarkdown } from '../lib/chatExperience'
+import { assistantProse, streamingMarkdown } from '../lib/chatExperience'
 import { ActivityFold } from './ActivityFold'
 import { ActivityChoices, useDisclosure } from '../lib/activityChoices'
 import { activityFamily, describeSteps, emptyThinking, fmtElapsed, groupSteps, recordedDuration, running, savedSegments, setup, showSegment, type Step, type ToolStep } from '../lib/activityDisplay'
@@ -84,12 +84,14 @@ export function ActivityLine({ id, label, detail, output, changeId, status, star
 export function ThinkingLine({ activity, autoOpen }: { activity: Activity; autoOpen?: boolean }) {
   const ui = useChatUi()
   const active = activity.status === 'active' || activity.status === 'queued'
-  const text = activity.text ?? ''
+  const text = assistantProse(activity.text ?? '')
   const parts = text.slice(-2048).trim().split(/\n\s*\n/)
   const current = parts.at(-1) ?? ''
   const previous = parts.at(-2)
   const heading = previous && /^\*\*[^*]+\*\*$/.test(previous) && !current.startsWith('**') ? previous : ''
-  const topic = thinkingTopic(active ? text : heading || text)
+  // Freeze the last visible checkpoint on handoff. An earlier bold heading
+  // should never replace the newest topic when answer text starts arriving.
+  const topic = thinkingTopic(text)
   const hasText = Boolean(text.trim())
   const { open, manual, toggle } = useDisclosure(activity.id, Boolean(active && autoOpen && hasText))
   const elapsed = fmtElapsed(activity.startedAt, activity.endedAt)
@@ -241,7 +243,7 @@ export function TurnTimeline({ segments, streaming, lastEventAt, onViewSubagent,
       }
       const live = streaming && i === blocks.length - 1
       return <div key={`text-${i}`} className={`md chat-prose text-ink-800 [overflow-wrap:anywhere] ${ui.largerText ? 'chat-prose-large' : ''}`}>
-        <Markdown streaming={live} content={live ? streamingMarkdown(block.text) : block.text} />
+        <Markdown streaming={live} content={live ? streamingMarkdown(assistantProse(block.text)) : assistantProse(block.text)} />
       </div>
     })}
     {standalone && !active && silent && <WorkingLine since={at} />}

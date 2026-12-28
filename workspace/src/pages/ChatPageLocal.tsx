@@ -58,7 +58,7 @@ import { enableLocalToolBridge, disableLocalToolBridge } from '../lib/localTools
 import { beginAgentRun, enableAgentToolBridge, disableAgentToolBridge, setApprovalResolver, setAgentSettleListener, setAgentResultListener } from '../lib/agentTools'
 import { EditReviewBar } from '../components/EditReviewBar'
 import { conversationTitle } from '../lib/chatExperience'
-import { precedingCommentary, subToolArguments } from '../lib/activityDisplay'
+import { emptyThinking, precedingCommentary, subToolArguments } from '../lib/activityDisplay'
 import { TurnProgress } from '../components/TurnProgress'
 import { ArtifactCard } from '../components/ArtifactCard'
 import { binarySource, artifactsByTurn, watchArtifactWrites } from '../lib/artifactPreview'
@@ -868,25 +868,28 @@ function ChatSession({ saved, restartKey }: { saved: RestartDrafts | null; resta
       ? pendingProject
       : null
 
-  useEffect(() => {
+  const selectedPath = activeProject?.path
+  const selectedProjectPath = useRef(selectedPath)
+  const projectReady = useRef(Promise.resolve())
+  useLayoutEffect(() => {
+    selectedProjectPath.current = selectedPath
     if (!isDesktop()) return
     let cancelled = false
-    void (async () => {
-      if (activeProject) {
+    setProject(null)
+    projectReady.current = (async () => {
+      if (selectedPath) {
         try {
-          const ws = await workspaceApi.setWorkspace(activeProject.path)
-          if (!cancelled) await setProject(ws)
+          const ws = await workspaceApi.setWorkspace(selectedPath)
+          if (!cancelled) setProject(ws)
         } catch {
-          if (!cancelled) await setProject(null)
+          if (!cancelled) setProject(null)
         }
-      } else {
-        await setProject(null)
       }
     })()
     return () => {
       cancelled = true
     }
-  }, [activeId, activeProject?.path])
+  }, [draftId, selectedPath])
 
   const applyProjectFolderToChat = useCallback(
     async (ws: WorkspaceInfo | null) => {
@@ -903,7 +906,7 @@ function ChatSession({ saved, restartKey }: { saved: RestartDrafts | null; resta
       } else {
         setPendingProject(ws)
       }
-      await setProject(ws)
+      if (activeRef.current === cid) setProject(ws)
     },
     [accountId],
   )
@@ -930,8 +933,7 @@ function ChatSession({ saved, restartKey }: { saved: RestartDrafts | null; resta
     if (existing) return
     const now = Date.now()
     const proj = pendingProject
-    if (proj) setPendingProject(null)
-    await convStore.putConversation(accountId, {
+    const conversation: LocalConversation = {
       id,
       accountId,
       title,
@@ -942,7 +944,13 @@ function ChatSession({ saved, restartKey }: { saved: RestartDrafts | null; resta
       createdAt: now,
       updatedAt: now,
       ...(proj ? { projectPath: proj.path, projectName: proj.name } : {}),
-    })
+    }
+    await convStore.putConversation(accountId, conversation)
+    // Keep the draft's folder selected while the sidebar list refreshes.
+    if (proj && selectedDraft.current === id) {
+      setConversations((prev) => [conversation, ...prev.filter((c) => c.id !== id)])
+      setPendingProject(null)
+    }
   }
 
   const refreshList = async () => {
@@ -1168,10 +1176,10 @@ function ChatSession({ saved, restartKey }: { saved: RestartDrafts | null; resta
       content,
     )
     const streamId = newId()
-    const projectPath = activeProject?.path
+    // Queued sends can outlive the render that captured the original folder.
+    const projectPath = isDesktop() && selectedDraft.current === convId ? selectedProjectPath.current : undefined
     const ownsProject = () => !run.disposed && streamTargetRef.current === streamId &&
-      selectedDraft.current === convId && currentWorkspace()?.path === projectPath
-    const projectHeader = isDesktop() && projectPath && currentWorkspace()?.path === projectPath ? projectContextLines() : null
+      selectedDraft.current === convId && selectedProjectPath.current === projectPath && currentWorkspace()?.path === projectPath
     // Project intelligence (desktop only): route project-tool requests through
     // the same local tool bridge so the model's calls execute against the
     // opened project. Registered per-turn alongside the local-data tools.
@@ -1408,23 +1416,23 @@ function ChatSession({ saved, restartKey }: { saved: RestartDrafts | null; resta
       if (lastUser && lastUser.content.trim() === content.trim()) excludeId = lastUser.id
     }
     // Read independent tool state while preparing the conversation history.
-    const [build, toolContext] = await Promise.all([
+    const [build, toolContext, projectHeader] = await Promise.all([
       prepareContextForTurn(accountId, convId, content, selectedModel, {
         keepRecentWindow: 14, excludeMessageId: excludeId, signal: preparation.signal,
       }),
       conversationToolContext(accountId, convId),
+      projectPath ? projectReady.current.then(() => {
+        const workspace = currentWorkspace()
+        return workspace && projectContextLines(workspace, ownsProject)
+      }) : null,
       initializeMcp(),
     ])
     if (preparation.signal.aborted || streamTargetRef.current !== streamId) return
     const context = build.context.map((c) => ({ role: c.role, content: c.content }))
     context.unshift({ role: toolContext.role, content: toolContext.content })
-    // Project intelligence (desktop): when a project is open, give the model its
-    // name/root/stack and the read-only tool roster as a context line so
-    // it can investigate with the tools instead of guessing.
     if (isDesktop()) {
       const mcp = mcpContextLines()
       if (mcp) context.unshift(mcp)
-      if (projectHeader) context.unshift(projectHeader)
     }
     pushActivity({ id: 'context-prep', kind: 'context', label: 'Conversation context ready', detail: toolContext.detail, status: 'completed', startedAt: contextStartedAt, endedAt: Date.now() })
     if (trace) trace.contextEndMs = performance.now()
@@ -1625,6 +1633,13 @@ function ChatSession({ saved, restartKey }: { saved: RestartDrafts | null; resta
     const memories = personalized && allowMemory.current
       ? await memoryContext(accountId, content).catch(() => []) : []
     if (preparation.signal.aborted || streamTargetRef.current !== streamId || run.disposed) return
+    if (projectHeader && ownsProject()) {
+      // Keep the snapshot next to this turn. inferChat removes the exact
+      // trailing copy of the user message before the server appends it.
+      const last = context.at(-1)
+      const beforeRequest = last?.role === 'user' && last.content === content
+      context.splice(context.length - Number(beforeRequest), 0, projectHeader)
+    }
     const cancelFn = inferChat(
       convId,
       model,
@@ -1734,8 +1749,13 @@ function ChatSession({ saved, restartKey }: { saved: RestartDrafts | null; resta
           const first = !thinkingPhaseRef.current
           if (first) thinkingPhaseRef.current = `thinking-${++thinkingPhaseSeq.current}`
           pendingThinking += u.text ?? ''
-          if (first) applyAssistantUI()
-          else uiThrottle.schedule(applyAssistantUI)
+          // A start signal may have opened an empty phase long before the first
+          // public words. Publish that first update and each new checkpoint now.
+          const phase = turnSegmentsRef.current.at(-1)
+          if (first || (phase?.kind === 'thinking' && phase.text.length < 32 && emptyThinking(phase)) || pendingThinking.includes('\n\n')) {
+            uiThrottle.stop()
+            applyAssistantUI()
+          } else uiThrottle.schedule(applyAssistantUI)
         } else if (u.type === 'activity' && u.activity) {
           if (['Continuing the work', 'Verifying the answer', 'Reviewing the answer'].includes(u.activity) && thinkingPhaseRef.current) {
             const phase = thinkingPhaseRef.current
@@ -3007,7 +3027,7 @@ function ChatSession({ saved, restartKey }: { saved: RestartDrafts | null; resta
                 ))}
                 {pending && <div className="space-y-6 px-2" data-testid="send-acknowledgment">
                   <div dir="auto" className="user-prompt ml-auto w-fit max-w-[90%] whitespace-pre-wrap rounded-2xl bg-surface-2 px-4 py-2.5 text-ink-900 [overflow-wrap:anywhere]">{pending.text}</div>
-                  <TurnProgress startedAt={pending.startedAt} streaming />
+                  <TurnProgress startedAt={pending.startedAt} request={pending.text} streaming />
                 </div>}
               </div>
             )}
@@ -3259,9 +3279,11 @@ function ChatSession({ saved, restartKey }: { saved: RestartDrafts | null; resta
           {showProject && (
             <aside className="fixed inset-y-0 right-0 z-40 hidden w-[min(760px,58vw)] lg:block" aria-label="Project explorer">
             <WorkspaceExplorer
+              key={draftId + '/' + selectedPath}
+              workspace={activeProject}
               embedded
               onClose={() => setShowProject(false)}
-              onProjectChanged={(ws) => void applyProjectFolderToChat(ws)}
+              onProjectChanged={applyProjectFolderToChat}
             />
             </aside>
           )}

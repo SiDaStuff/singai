@@ -1,4 +1,4 @@
-import { streamingMarkdown } from '../lib/chatExperience'
+import { assistantProse, streamingMarkdown } from '../lib/chatExperience'
 import { TurnProgress } from './TurnProgress'
 import { RecoveryNotice } from './RecoveryNotice'
 import { AlertTriangle, BrainCircuit, Check, Copy, ExternalLink, FileText, GitBranch, Pencil, RefreshCw, RotateCcw, ThumbsDown, ThumbsUp, Trash2 } from 'lucide-react'
@@ -149,7 +149,9 @@ function CollapsibleText({ text }: { text: string }) {
   )
 }
 
-function MessageBubbleInner({ message, prompt, currentTask, detailedActivity, previewFile, artifactCards, mediaAccountId, streaming, activityGroups, turnSegments, lastEventAt, onViewSubagent, onRegenerate, canRegenerate, onFork, onRevert, onThinkMore, onEditMessage, onContinue, onAskUserAnswer, showPendingQuestion = true, onOpenLightbox, onOpenAttachment, onRemoveAttachment, onReuseAttachment, onFeedback, feedback }: MessageBubbleProps) {
+function MessageBubbleInner({ message: original, prompt, currentTask, detailedActivity, previewFile, artifactCards, mediaAccountId, streaming, activityGroups, turnSegments, lastEventAt, onViewSubagent, onRegenerate, canRegenerate, onFork, onRevert, onThinkMore, onEditMessage, onContinue, onAskUserAnswer, showPendingQuestion = true, onOpenLightbox, onOpenAttachment, onRemoveAttachment, onReuseAttachment, onFeedback, feedback }: MessageBubbleProps) {
+  const cleanContent = useMemo(() => original.role === 'assistant' ? assistantProse(original.content) : original.content, [original.role, original.content])
+  const message = cleanContent === original.content ? original : { ...original, content: cleanContent }
   const { copied, copy, label } = useCopy(message.content)
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState('')
@@ -175,13 +177,13 @@ function MessageBubbleInner({ message, prompt, currentTask, detailedActivity, pr
   // During a multi-pass turn, earlier prose belongs at its original position.
   // Only the last text is rendered as the answer outside the collapsible history.
   const answer = local && streaming && turnSegments?.some(step => step.kind !== 'text' && step.id !== 'context-prep')
-    ? tail?.kind === 'text' ? tail.text : ''
+    ? tail?.kind === 'text' ? assistantProse(tail.text) : ''
     : message.content
   const progress = (children?: React.ReactNode) => (
     <TurnProgress groups={activityGroups} segments={turnSegments} streaming={!!streaming} startedAt={message.createdAt}
       elapsedMs={message.trace?.elapsedMs} lastEventAt={lastEventAt} rate={message.passRate} answer={answer}
       interrupted={message.trace?.stopped || message.outputTruncated || message.failed || message.emptyResponse} detailed={detailedActivity}
-      currentTask={currentTask} stage={message.thinkingTitle} onViewSubagent={onViewSubagent} preview={previewFile} commentary={message.trace?.commentary}>
+      request={prompt} currentTask={currentTask} stage={message.thinkingTitle} onViewSubagent={onViewSubagent} preview={previewFile} commentary={message.trace?.commentary}>
       {children}
     </TurnProgress>
   )

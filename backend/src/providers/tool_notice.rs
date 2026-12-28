@@ -1,6 +1,6 @@
 //! Some relays stream assistant text but buffer native function arguments until
 //! the end of a response. An optional leading notice can start the same live
-//! row earlier. Public focus lines use the same leading header, even on a
+//! row earlier. Public focus lines use the same reserved syntax, even on a
 //! text answer. Neither kind constructs a call, changes arguments or grants access.
 use futures::{Stream, StreamExt};
 
@@ -14,12 +14,12 @@ const MAX_TOPICS: usize = 8;
 const MAX_HEADER: usize = 256;
 const MAX_NOTICES: usize = 32;
 const FOCUS_GUIDE: &str = concat!(
-    "\nLive progress: For substantial work, begin with [[focus:TOPIC]] on a separate line before tool notices or answer text when a new milestone starts. ",
+    "\nLive progress: For substantial work, send [[focus:TOPIC]] on its own line as your first output. Update it promptly when the task changes, including between tool calls. ",
     "Replace TOPIC with a short public activity label in the reply language, such as Checking the page layout. ",
     "Describe current work only. Omit reasoning, private data, names, code, and commands. Skip simple replies and repeated updates. Never send progress alone. ",
 );
 const TOOL_GUIDE: &str = concat!(
-    "\nTool streaming: Before native calls, send one [[sing:TOOL]] line per call in order, using the exact tool name. ",
+    "\nTool streaming: Before native calls, send one [[sing:TOOL]] line per call in order, using the exact tool name. Keep notices separate from answer prose. ",
     "For file tools use [[sing:TOOL|FILENAME]] with only the relative filename. Immediately issue the actual native calls in the SAME response. ",
     "Put name or path first and content or replace last in file arguments. Omit notices if mixed text and calls are unsupported. Never send a notice alone or in a final answer."
 );
@@ -31,13 +31,56 @@ struct Notice {
     id: Option<String>,
 }
 
+// Track Markdown delimiters across reads so code samples stay literal.
+#[derive(Default)]
+struct CodeSpans {
+    open: Option<(u8, usize)>,
+    run: Option<(u8, usize)>,
+}
+
+impl CodeSpans {
+    fn next_marker(&mut self, text: &str) -> usize {
+        for (i, b) in text.bytes().enumerate() {
+            if let Some((ch, n)) = self.run {
+                if b == ch {
+                    self.run = Some((ch, n + 1));
+                    continue;
+                }
+                self.run = None;
+                match self.open {
+                    Some((c, size)) if c == ch && (n == size || (size >= 3 && n >= size)) => {
+                        self.open = None
+                    }
+                    None if ch == b'`' || n >= 3 => self.open = Some((ch, n)),
+                    _ => {}
+                }
+            }
+            if matches!(b, b'`' | b'~') {
+                self.run = Some((b, 1));
+            } else if b == b'\n' && matches!(self.open, Some((_, 1 | 2))) {
+                self.open = None;
+            } else if b == b'[' && self.open.is_none() {
+                let tail = &text[i..];
+                if PREFIXES
+                    .iter()
+                    .any(|p| tail.starts_with(p) || p.starts_with(tail))
+                {
+                    return i;
+                }
+            }
+        }
+        text.len()
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Notices {
     permitted: Vec<String>,
     pending: String,
     slots: Vec<Notice>,
     seen_notice: bool,
-    past_header: bool,
+    in_prose: bool,
+    code: CodeSpans,
     skipping_header: bool,
     topics: Vec<String>,
     has_summary: bool,
@@ -101,7 +144,7 @@ impl Notices {
         Some(event)
     }
 
-    fn header(&mut self, mut text: String) -> Vec<StreamEvent> {
+    fn scan(&mut self, mut text: String) -> Vec<StreamEvent> {
         if !self.pending.is_empty() {
             self.pending.push_str(&text);
             text = std::mem::take(&mut self.pending);
@@ -124,7 +167,7 @@ impl Notices {
                 self.skipping_header = false;
                 continue;
             }
-            if self.seen_notice {
+            if self.seen_notice && !self.in_prose {
                 rest = rest.trim_start_matches(['\r', '\n']);
             }
             if rest.is_empty() {
@@ -132,16 +175,27 @@ impl Notices {
             }
             // A relay may send a blank line or indentation as its own delta.
             // Only consume that whitespace when a complete marker follows.
-            let candidate = rest.trim_start();
+            let candidate = if self.in_prose {
+                rest
+            } else {
+                rest.trim_start()
+            };
+            if !self.in_prose
+                && rest.len() < MAX_HEADER
+                && PREFIXES.iter().any(|p| p.starts_with(candidate))
+            {
+                self.pending.push_str(rest);
+                break;
+            }
+            let len = self.code.next_marker(rest);
+            if len > 0 && (self.in_prose || !rest[..len].trim().is_empty() || len == rest.len()) {
+                self.in_prose = true;
+                events.push(StreamEvent::Delta(rest[..len].to_owned()));
+                rest = &rest[len..];
+                continue;
+            }
             let Some(prefix) = PREFIXES.into_iter().find(|p| candidate.starts_with(p)) else {
-                if rest.len() < MAX_HEADER && PREFIXES.iter().any(|p| p.starts_with(candidate)) {
-                    self.pending.push_str(rest);
-                } else {
-                    // Once normal output starts, even literal markers in code
-                    // or quoted examples are plain assistant text.
-                    self.past_header = true;
-                    events.push(StreamEvent::Delta(rest.to_owned()));
-                }
+                self.pending.push_str(rest);
                 break;
             };
             self.seen_notice = true;
@@ -236,17 +290,14 @@ impl Notices {
             let mut has_output = false;
             while let Some(item) = input.next().await {
                 let mut event = item?;
-                if !notices.past_header {
-                    if let StreamEvent::Delta(text) = event {
-                        for part in notices.header(text) {
-                            if let StreamEvent::Delta(ref text) = part { has_output |= !text.trim().is_empty(); }
-                            yield part;
-                        }
-                        continue;
+                if let StreamEvent::Delta(text) = event {
+                    for part in notices.scan(text) {
+                        if let StreamEvent::Delta(ref text) = part { has_output |= !text.trim().is_empty(); }
+                        yield part;
                     }
+                    continue;
                 }
                 match &mut event {
-                    StreamEvent::Delta(text) if !has_output => has_output = !text.trim().is_empty(),
                     StreamEvent::Thinking(text) if !text.is_empty() => {
                         if notices.last_was_focus && !text.starts_with("\n\n") {
                             text.insert_str(0, "\n\n");
@@ -333,7 +384,7 @@ mod tests {
             ),
             StreamEvent::Delta(format!("[[focus:{}]", "x".repeat(MAX_HEADER))),
             StreamEvent::Delta(
-                "]\n[[focus:unterminated\nAnswer with literal [[focus:example]]".into(),
+                "]\n[[focus:unterminated\nAnswer with literal `[[focus:example]]`".into(),
             ),
             done(),
         ])
@@ -342,7 +393,7 @@ mod tests {
         .unwrap();
         assert!(
             matches!(out.as_slice(), [StreamEvent::Delta(answer), StreamEvent::Done { finish_reason: FinishReason::Stop, .. }]
-            if answer == "Answer with literal [[focus:example]]")
+            if answer == "Answer with literal `[[focus:example]]`")
         );
     }
 
@@ -466,6 +517,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn notices_after_prose_never_reach_the_answer_or_execute() {
+        let reply = "I’ll make an offline game. [[sing:create_artifact|block-grove.html]]";
+        for split in reply.char_indices().map(|(i, _)| i).chain([reply.len()]) {
+            let out = observe(vec![
+                StreamEvent::Delta(reply[..split].into()),
+                StreamEvent::Delta(reply[split..].into()),
+                StreamEvent::Delta("More text.[[focus:Testing controls]]".into()),
+                StreamEvent::Delta("[[sing:web_search|incomplete".into()),
+                done(),
+            ])
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+            let mut answer = String::new();
+            let mut previews = 0;
+            let mut topics = 0;
+            for part in out {
+                match part {
+                    StreamEvent::Delta(t) => answer.push_str(&t),
+                    StreamEvent::ToolProgress { name, file, .. } => {
+                        assert_eq!(name, "create_artifact");
+                        assert_eq!(file.as_deref(), Some("block-grove.html"));
+                        previews += 1;
+                    }
+                    StreamEvent::Thinking(t) if t == "Testing controls" => topics += 1,
+                    StreamEvent::Done {
+                        finish_reason: FinishReason::Stop,
+                        ..
+                    } => {}
+                    _ => panic!("unexpected event"),
+                }
+            }
+            assert_eq!((previews, topics), (1, 1));
+            assert_eq!(answer, "I’ll make an offline game. More text.");
+        }
+    }
+
+    #[tokio::test]
     async fn preserves_ordinary_text_code_and_partial_brackets() {
         for text in [
             "[",
@@ -474,7 +563,8 @@ mod tests {
             "\n   [Ordinary link](#link)",
             "   indented text",
             "```\n[[sing:web_search]]\n```",
-            "Here's an example\n[[sing:web_search]]",
+            "Here's an example\n`[[sing:web_search]]`",
+            "~~~text\n[[focus:Checking]]\n~~~",
         ] {
             let mut events: Vec<_> = text
                 .chars()

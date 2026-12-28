@@ -748,7 +748,7 @@ fn zip_entries(bytes: &[u8]) -> Option<Vec<(String, Vec<u8>, bool)>> {
     const MAX_TOTAL: usize = 80 * 1024 * 1024;
     for i in 0..reader.len() {
         let mut file = reader.by_index(i).ok()?;
-        let name = file.name().to_string();
+        let name = file.name().ok()?.into_owned();
         let is_dir = file.is_dir();
         let mut content = Vec::new();
         std::io::Read::read_to_end(&mut file, &mut content).ok()?;

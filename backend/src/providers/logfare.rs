@@ -965,9 +965,9 @@ fn stream_openai_events(
                         sent_thinking_start = true;
                         yield StreamEvent::Thinking(text);
                     }
-                    LineOutcome::Thinking(text) => {
+                    LineOutcome::ThinkingStarted => {
                         // Raw reasoning only signals that the phase has started.
-                        if !sent_thinking_start && !text.trim().is_empty() {
+                        if !sent_thinking_start {
                             sent_thinking_start = true;
                             yield StreamEvent::ThinkingStarted;
                         }
@@ -1582,7 +1582,7 @@ struct LineOutcomes {
 enum LineOutcome {
     PublicSummary(String),
     Delta(String),
-    Thinking(String),
+    ThinkingStarted,
     /// One or more COMPLETE tool calls (emitted when `finish_reason` signals the
     /// argument streaming has finished).
     ToolCalls(Vec<ProviderToolCall>),
@@ -1923,27 +1923,25 @@ fn parse_response_data_line(
                 out.push(LineOutcome::Delta(delta.to_string()));
             }
         }
-        // OpenAI Responses API also sends "response.content_part.delta" events
-        // for text streaming in some configurations.
-        "response.content_part.delta" => {
-            if let Some(delta) = event
-                .get("delta")
-                .and_then(|d| d.get("text"))
-                .and_then(|v| v.as_str())
-                .filter(|v| !v.is_empty())
-            {
-                *saw_text_delta = true;
-                out.push(LineOutcome::Delta(delta.to_string()));
-            }
-        }
-        // Handle content_part.done which may carry the final text
-        "response.content_part.done" => {
-            if let Some(part) = event.get("part") {
-                if let Some(text) = part.get("text").and_then(|v| v.as_str()) {
-                    if !text.is_empty() && !*saw_text_delta {
-                        out.push(LineOutcome::Delta(text.to_string()));
-                        *saw_text_delta = true;
+        // Some relays use the generic content part channel for both output
+        // and summaries. A summary must never mark the actual answer as seen.
+        "response.content_part.delta" | "response.content_part.done" => {
+            let snapshot = event_type.ends_with(".done");
+            let part = &event[if snapshot { "part" } else { "delta" }];
+            if let Some(text) = part["text"].as_str().filter(|s| !s.is_empty()) {
+                match part["type"].as_str() {
+                    Some("summary_text") => {
+                        if let Some(delta) = tools.reasoning_text(&event, text, snapshot) {
+                            out.push(LineOutcome::PublicSummary(delta));
+                        }
                     }
+                    Some("output_text" | "text" | "refusal") | None
+                        if !snapshot || !*saw_text_delta =>
+                    {
+                        *saw_text_delta = true;
+                        out.push(LineOutcome::Delta(text.to_string()));
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1962,6 +1960,28 @@ fn parse_response_data_line(
             if let Some(text) = event.pointer("/part/text").and_then(|v| v.as_str()) {
                 if let Some(delta) = tools.reasoning_text(&event, text, true) {
                     out.push(LineOutcome::PublicSummary(delta));
+                }
+            }
+        }
+        "response.output_item.added" | "response.output_item.done"
+            if event.pointer("/item/type").and_then(|v| v.as_str()) == Some("reasoning") =>
+        {
+            // An empty item can precede the first summary token by several seconds.
+            // Only explicitly public summary parts are displayable.
+            if event_type.ends_with(".added") {
+                out.push(LineOutcome::ThinkingStarted);
+            }
+            if let Some(parts) = event.pointer("/item/summary").and_then(|v| v.as_array()) {
+                for (index, part) in parts.iter().enumerate() {
+                    if part["type"] != "summary_text" {
+                        continue;
+                    }
+                    if let Some(text) = part["text"].as_str() {
+                        let key = serde_json::json!({"item_id":event["item"]["id"], "output_index":event["output_index"], "summary_index":index});
+                        if let Some(delta) = tools.reasoning_text(&key, text, true) {
+                            out.push(LineOutcome::PublicSummary(delta));
+                        }
+                    }
                 }
             }
         }
@@ -2015,10 +2035,10 @@ fn parse_response_data_line(
 /// testable. Handles `data:`/`data: `, `[DONE]`, reasoning `delta` ("thinking"),
 /// final content `delta`s, and incoming function `tool_calls`.
 ///
-/// Every recognized output field in a chunk is preserved: reasoning → `Thinking`,
+/// Every recognized output field in a chunk is preserved: reasoning → `ThinkingStarted`,
 /// content → `Delta`, tool-call fragments → assembled, and the finish reason is
 /// surfaced. A single chunk carrying both a reasoning tail and the first answer
-/// token therefore yields BOTH a Thinking and a Delta (in order), instead of
+/// token therefore yields BOTH a ThinkingStarted and a Delta (in order), instead of
 /// dropping the content (the original bug).
 #[allow(clippy::question_mark)]
 fn parse_data_line(
@@ -2072,10 +2092,22 @@ fn parse_data_line(
         if let Some(text) = d
             .get("reasoning_summary")
             .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
             .or_else(|| d.get("summary_text").and_then(|v| v.as_str()))
+            .filter(|s| !s.is_empty())
+            .or_else(|| d.pointer("/reasoning/summary").and_then(|v| v.as_str()))
             .filter(|s| !s.is_empty())
         {
             out.push(LineOutcome::PublicSummary(text.to_owned()));
+        } else if let Some(parts) = d["reasoning_summary"]
+            .as_array()
+            .or_else(|| d.pointer("/reasoning/summary").and_then(|v| v.as_array()))
+        {
+            for part in parts.iter().filter(|v| v["type"] == "summary_text") {
+                if let Some(text) = part["text"].as_str().filter(|s| !s.is_empty()) {
+                    out.push(LineOutcome::PublicSummary(text.to_owned()));
+                }
+            }
         } else if let Some(details) = d.get("reasoning_details").and_then(|v| v.as_array()) {
             for detail in details.iter().filter(|v| v["type"] == "reasoning.summary") {
                 if let Some(text) = detail["summary"].as_str().filter(|s| !s.is_empty()) {
@@ -2089,8 +2121,8 @@ fn parse_data_line(
             .or_else(|| d.get("reasoning"))
             .and_then(|v| v.as_str())
     }) {
-        if !t.is_empty() {
-            out.push(LineOutcome::Thinking(t.to_string()));
+        if !t.trim().is_empty() {
+            out.push(LineOutcome::ThinkingStarted);
         }
     }
     // Streaming tool calls: accumulate argument fragments; emit only when the
@@ -2517,7 +2549,7 @@ mod tests {
             2,
             "both reasoning and content must be preserved: {ev:?}"
         );
-        assert!(matches!(&ev[0], LineOutcome::Thinking(t) if t == "thinking..."));
+        assert!(matches!(&ev[0], LineOutcome::ThinkingStarted));
         assert!(matches!(&ev[1], LineOutcome::Delta(d) if d == "Answer"));
 
         // The `reasoning` alias behaves the same.
@@ -2527,7 +2559,7 @@ mod tests {
             &mut asm,
         );
         assert_eq!(ev.len(), 2);
-        assert!(matches!(&ev[0], LineOutcome::Thinking(t) if t == "r"));
+        assert!(matches!(&ev[0], LineOutcome::ThinkingStarted));
         assert!(matches!(&ev[1], LineOutcome::Delta(d) if d == "A"));
     }
 
@@ -2542,7 +2574,7 @@ mod tests {
             &mut asm,
         );
         assert_eq!(ev.len(), 1);
-        assert!(matches!(ev.remove(0), LineOutcome::Thinking(t) if t == "Hmm"));
+        assert!(matches!(ev.remove(0), LineOutcome::ThinkingStarted));
         // content-only → exactly one Delta.
         let mut ev = parse(
             br#"data: {"choices":[{"delta":{"content":"Answer"}}]}"#,
@@ -2766,7 +2798,7 @@ mod tests {
             &mut asm,
         );
         assert!(
-            ev.iter().any(|e| matches!(e, LineOutcome::Thinking(_))),
+            ev.iter().any(|e| matches!(e, LineOutcome::ThinkingStarted)),
             "reasoning preserved: {ev:?}"
         );
         assert!(
@@ -2982,6 +3014,8 @@ mod http_tests {
         let mut tools = ToolCallAssembler::default();
         for payload in [
             r#"{"reasoning_summary":"Checking dates","reasoning_content":"private"}"#,
+            r#"{"reasoning":{"text":"private","summary":"Checking dates"}}"#,
+            r#"{"reasoning_summary":[{"type":"reasoning_text","text":"private"},{"type":"summary_text","text":"Checking dates"}]}"#,
             r#"{"summary_text":"Checking dates","reasoning":"private"}"#,
             r#"{"reasoning_details":[{"type":"reasoning.text","text":"private"},{"type":"reasoning.summary","summary":"Checking dates"}]}"#,
         ] {
@@ -3144,6 +3178,10 @@ mod http_tests {
         let mut saw_text = false;
         let mut summary = String::new();
         for event in [
+            serde_json::json!({ "type": "response.content_part.delta", "item_id":"r0", "delta":{"type":"reasoning_text","text":"private"} }),
+            serde_json::json!({ "type": "response.content_part.delta", "item_id":"r0", "delta":{"type":"summary_text","text":"**Checking"} }),
+            serde_json::json!({ "type": "response.output_item.added", "item": {"type":"reasoning","id":"r0","summary":[{"type":"summary_text","text":"**Checking files**"},{"type":"reasoning_text","text":"private"}]} }),
+            serde_json::json!({ "type": "response.output_item.done", "item": {"type":"reasoning","id":"r0","summary":[{"type":"summary_text","text":"**Checking files**"}]} }),
             serde_json::json!({ "type": "response.reasoning_summary_text.delta", "item_id": "r1", "summary_index": 0, "delta": "**Preparing frontend review**" }),
             serde_json::json!({ "type": "response.reasoning_summary_text.done", "item_id": "r1", "summary_index": 0, "text": "**Preparing frontend review**" }),
             serde_json::json!({ "type": "response.reasoning_summary_text.delta", "item_id": "r1", "summary_index": 1, "delta": "**Capturing command" }),
@@ -3167,7 +3205,8 @@ mod http_tests {
                 }
             }
         }
-        assert_eq!(summary, "**Preparing frontend review**\n\n**Capturing command output**\n\n**Checking the result**");
+        assert!(!saw_text);
+        assert_eq!(summary, "**Checking files**\n\n**Preparing frontend review**\n\n**Capturing command output**\n\n**Checking the result**");
     }
 
     #[test]

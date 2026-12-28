@@ -372,10 +372,12 @@ fn run_tool_sync(name: &str, args: &serde_json::Value) -> ToolEnvelope {
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_else(|| "project".to_string());
-                Ok(
-                    serde_json::to_value(crate::discovery::project_info(&root, &name))
-                        .unwrap_or(serde_json::Value::Null),
-                )
+                let info = if args.get("overview_only").and_then(|v| v.as_bool()) == Some(true) {
+                    crate::discovery::project_overview(&root, &name)
+                } else {
+                    crate::discovery::project_info(&root, &name)
+                };
+                Ok(serde_json::to_value(info).unwrap_or(serde_json::Value::Null))
             }
             Err(e) => Err(e),
         },
@@ -804,7 +806,14 @@ pub async fn run_command(
                 )
                 .await
             } else {
-                run_in_directory(directory, &command, risk.risk_string(), $approved_now, timeout_secs).await
+                run_in_directory(
+                    directory,
+                    &command,
+                    risk.risk_string(),
+                    $approved_now,
+                    timeout_secs,
+                )
+                .await
             }
         };
     }

@@ -3597,8 +3597,8 @@ mod tests {
                             .into_response();
                     }
                     if wait {
-                        // The real function call is unavailable until our *outgoing*
-                        // SSE consumer has received the early tool preview.
+                        // The next frame is unavailable until our outgoing SSE
+                        // consumer has received the preview or public summary.
                         let frames = async_stream::stream! {
                             for (i, event) in reply.into_iter().enumerate() {
                                 if i == 1 { gate.notified().await; }
@@ -3689,7 +3689,10 @@ mod tests {
             let mut bytes = Vec::new();
             while let Some(chunk) = body.next().await {
                 let chunk = chunk.unwrap();
-                if gate_first_call && chunk.starts_with(b"event: tool_progress\n") {
+                if gate_first_call
+                    && (chunk.starts_with(b"event: tool_progress\n")
+                        || chunk.starts_with(b"event: thinking_summary\n"))
+                {
                     received.notify_one();
                 }
                 bytes.extend_from_slice(&chunk);
@@ -3826,6 +3829,27 @@ mod tests {
             .contains("Effort mode: ULTRA"));
         assert!(text.contains("The result is 4."));
         assert_eq!(text.matches("event: done").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn summary_is_live_before_answer_and_inline_notices_stay_out_of_final_content() {
+        use serde_json::json;
+        let (stream, _) = responses_turn_fixture(vec![vec![
+            json!({"type":"response.reasoning_summary_text.delta", "item_id":"r1", "delta":"**Preparing offline DDA raycasting**"}),
+            json!({"type":"response.output_text.delta", "delta":"[[focus:Building a playable block sandbox]]\n"}),
+            json!({"type":"response.output_text.delta", "delta":"An offline HTML file. [[si"}),
+            json!({"type":"response.output_text.delta", "delta":"ng:create_artifact|block-grove.html]]"}),
+            response_complete(json!([])),
+        ]], true, None, None, "low", true, "Describe a block sandbox").await;
+        assert_eq!(stream.matches("event: thinking_summary").count(), 2);
+        assert!(
+            stream.find("Preparing offline").unwrap() < stream.find("Building a playable").unwrap()
+        );
+        assert!(stream.find("Building a playable").unwrap() < stream.find("event: delta").unwrap());
+        assert!(!stream.contains("[[sing:") && !stream.contains("[[focus:"));
+        let done = stream.split("event: done").last().unwrap();
+        assert!(done.contains("An offline HTML file.") && !done.contains("block-grove.html"));
+        assert!(!stream.contains("event: tool\n"));
     }
 
     #[tokio::test]

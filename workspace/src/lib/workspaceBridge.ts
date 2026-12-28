@@ -86,8 +86,11 @@ export const workspaceApi = {
     return selectWorkspace(() => invoke<WorkspaceInfo | null>('open_folder'))
   },
   async setWorkspace(path: string): Promise<WorkspaceInfo> {
-    const { invoke } = await import('@tauri-apps/api/core')
-    return selectWorkspace(() => invoke<WorkspaceInfo>('set_workspace', { path }))
+    // Queue the selection before any explorer effect can enqueue a tree read.
+    return selectWorkspace(async () => {
+      const { invoke } = await import('@tauri-apps/api/core')
+      return invoke<WorkspaceInfo>('set_workspace', { path })
+    })
   },
   async getWorkspace(): Promise<WorkspaceInfo | null> {
     const { invoke } = await import('@tauri-apps/api/core')

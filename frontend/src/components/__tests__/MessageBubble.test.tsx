@@ -178,6 +178,19 @@ describe('MessageBubble — sent-message controls', () => {  it('renders copy an
 
 
 describe('MessageBubble — unified activity narrative', () => {
+  it('cleans legacy assistant notices without changing literal examples or user text', () => {
+    const marker = '[[sing:create_artifact|block-grove.html]]'
+    const content = `Here is an offline game. ${marker}[[focus:Building]]`
+    const { rerender } = renderMsg({ content }, { prompt: 'Build a game' })
+    expect(screen.getByTestId('md')).toHaveTextContent('Here is an offline game.')
+    expect(screen.getByTestId('md')).not.toHaveTextContent(/\[\[sing:|\[\[focus:/)
+    const sample = '```html\n' + marker + '\n```\n`' + marker + '`'
+    rerender(<MessageBubble message={{ ...base, content: sample }} />)
+    expect(screen.getByTestId('md').textContent).toBe(sample)
+    rerender(<MessageBubble message={{ ...base, role: 'user', content }} />)
+    expect(screen.getByText(content)).toBeInTheDocument()
+  })
+
   it('does NOT fabricate a "Searching the web…" label from reasoning that merely mentions search', () => {
     renderMsg({ thinkingActive: true, thinking: 'I should consider whether searching the web for results would help here, then answer directly.' })
     // The label must be a truthful phrase, never a guessed "Searching the web…".

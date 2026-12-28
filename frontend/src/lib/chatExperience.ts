@@ -45,6 +45,35 @@ export function conversationTitle(prompt: string): string {
   return shortLabel(title, 60) || 'New conversation'
 }
 
+/** Brief, explicitly labelled context while a provider has no public summary.
+ * Never use attachment bodies, a previous chat, or inferred model actions. */
+export function requestContext(prompt?: string) {
+  if (prompt === undefined) return undefined
+  const line = prompt.slice(0, 240).trim().split(/[\r\n]/, 1)[0].replace(/\s+/g, ' ')
+  if (!line || /[`<>{}@]|\[\[|:\/\/|\b(?:password|secret|token|api[_ -]?key)\b|\S{36}/i.test(line)) return undefined
+  return shortLabel(line, 76)
+}
+
+/** Older servers saved reserved notices after prose. Hide them in assistant
+ * display and copy, preserving examples inside inline and fenced code. */
+export function assistantProse(text: string): string {
+  if (!text.includes('[[sing:') && !text.includes('[[focus:')) return text
+  let code = '', result = '', start = 0
+  for (const match of text.matchAll(/`+|~{3,}|\n|\[\[(?:sing|focus):[^\r\n]*?(?:\]\]|(?=\r|\n|$))/g)) {
+    const token = match[0]
+    if (token[0] === '[') {
+      if (!code) {
+        result += text.slice(start, match.index)
+        start = match.index + token.length
+      }
+    } else if (token === '\n') {
+      if (code.length < 3) code = ''
+    } else if (!code) code = token
+    else if (token === code || (code.length >= 3 && token.startsWith(code))) code = ''
+  }
+  return start ? result + text.slice(start) : text
+}
+
 /** Only tidy the unfinished tail while streaming. Persist, copy and render the
  * exact provider text at completion. Never rewrite fenced or inline code. */
 export function streamingMarkdown(text: string): string {

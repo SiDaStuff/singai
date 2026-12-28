@@ -1,4 +1,5 @@
-import type { ActivityGroup, TurnSegment } from './activity'
+import { thinkingTopic, type ActivityGroup, type TurnSegment } from './activity'
+import { assistantProse } from './chatExperience'
 
 export type Step = Exclude<TurnSegment, { kind: 'text' }>
 export type ToolStep = Extract<Step, { kind: 'activity' }>
@@ -7,7 +8,7 @@ export const setup = (s: TurnSegment) => s.kind === 'activity' && (s.id === 'con
 
 /** A private reasoning signal is a live status, never a completed step.
  * Keep public summaries, failures and cancellations in the timeline. */
-export const emptyThinking = (s: TurnSegment) => s.kind === 'thinking' && !s.text.trim()
+export const emptyThinking = (s: TurnSegment) => s.kind === 'thinking' && (running(s) ? !thinkingTopic(assistantProse(s.text.slice(-2048))) : !s.text.trim())
 export const showSegment = (s: TurnSegment) => s.kind === 'text' || s.status !== 'completed' || !emptyThinking(s)
 
 /** Older traces may lack the overall elapsed time. Include hidden pauses but
