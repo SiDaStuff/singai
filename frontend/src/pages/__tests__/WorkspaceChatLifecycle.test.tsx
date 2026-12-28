@@ -14,7 +14,7 @@ import { putMessage } from '../../../../workspace/src/lib/storage/messages'
 import { workspaceApi } from '../../../../workspace/src/lib/workspaceBridge'
 import { selectWorkspace } from '../../../../workspace/src/lib/projectScope'
 import { projectContextLines } from '../../../../workspace/src/lib/projectTools'
-import { inferChat, metaApi, getLocalToolHandler, type StreamUpdate } from '../../../../workspace/src/lib/api'
+import { inferChat, metaApi, getLocalToolHandler, postToolResult, type StreamUpdate } from '../../../../workspace/src/lib/api'
 
 // jsdom has no native event loop. Leave the chat and tool bridge real.
 const nativeInvoke = vi.hoisted(() => vi.fn())
@@ -70,6 +70,25 @@ function mount() {
 }
 
 describe('desktop chat startup and bridge ownership', () => {
+  it('skips a choices-only question in the live Workspace stream without sending a choice', async () => {
+    mount()
+    fireEvent.click(screen.getByText('Send fixture'))
+    await waitFor(() => expect(inferChat).toHaveBeenCalledOnce())
+    const onEvent = vi.mocked(inferChat).mock.calls[0][4]
+    act(() => onEvent({ type: 'ask_user', askUser: {
+      pending_id: 'design', request_id: 'choice', question: 'Pick a color?', options: ['Blue', 'Gold'], allow_free_text: false, conversation_id: 0,
+    } }))
+    expect(screen.queryByLabelText('Answer the question')).toBeNull()
+    const skip = await screen.findByRole('button', { name: 'Skip' })
+    fireEvent.click(skip)
+    fireEvent.click(skip)
+    await waitFor(() => expect(screen.queryByTestId('ask-user-panel')).toBeNull())
+    expect(postToolResult).toHaveBeenCalledExactlyOnceWith('choice', { answer: null, skipped: true })
+    expect(inferChat).toHaveBeenCalledOnce()
+    act(() => onEvent({ type: 'done', status: 'success', content: 'Kept the existing color.' }))
+    await screen.findByText('Kept the existing color.')
+  })
+
   it('shows the chat folder in the explorer and clears it for an unbound chat', async () => {
     const workspace = await selectWorkspace(async () => ({ path: '/notes', name: 'notes' }))
     vi.mocked(workspaceApi.listTree).mockResolvedValueOnce([{ name: 'hello.txt', rel: 'hello.txt', is_dir: false, children: null }])

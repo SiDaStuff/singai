@@ -2076,14 +2076,15 @@ export function ChatPageLocal() {
   }
 
 
-  /** Resume a paused `ask_user` generation with the user's answer (exactly once). */
+  /** Only the explicit Skip action passes null. An empty reply is never a skip. */
   const handleAskUserAnswer = async (
     pendingId: string,
     conversationId: string,
-    answerText: string,
+    answerText: string | null,
   ) => {
-    const answer = answerText.trim()
-    if (!answer) return
+    const answer = answerText === null ? null : answerText.trim()
+    if (answer === '') return
+    const result = answer === null ? { skipped: true, answer: null } : { answer }
     // Idempotency: prevent the same pending question from being answered twice
     // (double-submit / double-resume).
     if (answeringRef.current === pendingId) return
@@ -2096,21 +2097,21 @@ export function ChatPageLocal() {
       if (!pendingBefore || pendingBefore.conversationId !== conversationId) return
       let deliveredLive = false
       if (live?.requestId && turnConvRef.current === conversationId && stopRef.current) {
-        deliveredLive = await postToolResult(live.requestId, { answer })
+        deliveredLive = await postToolResult(live.requestId, result)
         if (!deliveredLive) {
           // An ambiguous delivery must not launch a duplicate inference turn.
-          toast.error('Could not deliver your answer. Please try again, or stop the request first.')
+          toast.error(answer === null ? 'Could not skip this question. Please try again.' : 'Could not deliver your answer. Please try again, or stop the request first.')
           return
         }
       }
       if (!deliveredLive && (streaming || turnConvRef.current || !navigator.onLine)) {
-        toast.error('Reconnect and wait for the current response to finish before answering.')
+        toast.error('Reconnect and wait for the current response to finish before continuing.')
         return
       }
       // Keep the decision available to later turns and compaction, without creating a chat bubble.
       await msgStore.putMessage(accountId, {
         id: 'ans-' + pendingId, accountId, conversationId, role: 'tool',
-        content: JSON.stringify({ question: pendingBefore.question, answer }), createdAt: Date.now(),
+        content: JSON.stringify({ question: pendingBefore.question, ...result }), createdAt: Date.now(),
       })
       messageViewCache.invalidate(accountId, conversationId)
       // If the question had paused a task, resume it to `in_progress` (exactly
@@ -2141,7 +2142,10 @@ export function ChatPageLocal() {
       )
       if (!deliveredLive) {
         const paused = messages.find((m) => m.pendingQuestion?.pendingId === pendingId)
-        await sendIn(conversationId, "Proceed with the original task using the user's answer above.", {
+        const resume = answer === null
+          ? 'The user skipped this question. Continue the original task without asking it again. Use a reasonable default for optional details. No approval was given.'
+          : "Proceed with the original task using the user's answer above."
+        await sendIn(conversationId, resume, {
           appendUser: false,
           continuePartial: paused ? { assistantId: paused.id, priorContent: paused.content } : undefined,
         })
@@ -2681,7 +2685,7 @@ export function ChatPageLocal() {
                 ))}
                 {pending && <div className="space-y-6 px-2" data-testid="send-acknowledgment">
                   <div dir="auto" className="user-prompt ml-auto w-fit max-w-[90%] whitespace-pre-wrap rounded-2xl bg-surface-2 px-4 py-2.5 text-ink-900 [overflow-wrap:anywhere]">{pending.text}</div>
-                  <TurnProgress startedAt={pending.startedAt} request={pending.text} streaming />
+                  <TurnProgress startedAt={pending.startedAt} streaming />
                 </div>}
               </div>
             )}

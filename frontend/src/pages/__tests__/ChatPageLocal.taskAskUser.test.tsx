@@ -76,7 +76,7 @@ function emitAsk(pendingId = 'turn:ask:call') {
 }
 
 describe('ask_user pauses an active task and resumes it', () => {
-  it('sets the in-progress task + plan to waiting_user and resumes on answer', async () => {
+  it.each(['answer', 'skip'])('sets the in-progress task + plan to waiting_user and resumes on %s', async (choice) => {
     const user = userEvent.setup()
     renderPage()
     const input = screen.getByLabelText('Message Sing AI')
@@ -114,24 +114,25 @@ describe('ask_user pauses an active task and resumes it', () => {
     expect(pending[0].planId).toBe(planId)
     expect(pending[0].taskId).toBe(created.plan!.tasks[0].id)
 
-    // Answer it.
-    const free = screen.getByPlaceholderText(/write your answer/i)
-    await user.click(free)
-    await user.type(free, 'red')
-    await user.keyboard('{Enter}')
+    const result = choice === 'skip' ? { skipped: true, answer: null } : { answer: 'red' }
+    if (choice === 'skip') {
+      await user.click(screen.getByRole('button', { name: 'Skip' }))
+    } else {
+      const free = screen.getByPlaceholderText(/write your answer/i)
+      await user.type(free, 'red{Enter}')
+    }
 
     // The task returned to in_progress (exactly once) and inference resumed.
     await waitFor(async () => {
       const plan = await tp.getTaskPlan(AID, planId)
       expect(plan!.tasks[0].status).toBe('in_progress')
     })
-    await waitFor(() => expect(postToolResult).toHaveBeenCalledWith('live-question-1', { answer: 'red' }))
+    await waitFor(() => expect(postToolResult).toHaveBeenCalledWith('live-question-1', result))
     expect(inferCalls).toBe(1) // answer resumes the same in-flight request
     // Answer appeared exactly once, pending question consumed.
     const rows = await msgs.listMessages(AID, convId)
-    expect(rows.filter((m) => m.role === 'tool' && JSON.parse(m.content).answer === 'red').length).toBe(1)
+    expect(rows.filter((m) => m.role === 'tool').map((m) => JSON.parse(m.content))).toEqual([{ question: 'Which color?', ...result }])
     expect((await pq.listPendingQuestions(AID)).length).toBe(0)
-    // The real answer also resumes the task in the same turn.
     expect((await tp.getTaskPlan(AID, planId))!.tasks[0].status).toBe('in_progress')
   })
 

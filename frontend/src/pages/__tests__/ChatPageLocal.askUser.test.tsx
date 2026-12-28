@@ -94,6 +94,53 @@ describe('ask_user pause/resume through ChatPageLocal', () => {
     expect(screen.queryByText(/Modern/)).toBeNull()
   })
 
+  it('skips without submitting a draft and keeps the panel available when delivery fails', async () => {
+    const user = userEvent.setup()
+    vi.mocked(postToolResult).mockResolvedValueOnce(false)
+    renderPage()
+    await user.type(screen.getByLabelText('Message Sing AI'), 'Choose a style{Enter}')
+    await waitFor(() => expect(latest).not.toBeNull())
+    emitAsk()
+    const input = await screen.findByLabelText('Answer the question')
+    await user.type(input, 'Draft only')
+    const skip = screen.getByRole('button', { name: 'Skip' })
+    await user.click(skip)
+    await screen.findByText(/Could not skip this question/)
+    expect(input).toHaveValue('Draft only')
+    const [pending] = await pq.listPendingQuestions('9')
+    await user.click(skip)
+    await waitFor(() => expect(screen.queryByTestId('ask-user-panel')).toBeNull())
+    expect(postToolResult).toHaveBeenLastCalledWith('live-question', { skipped: true, answer: null })
+    expect(inferCalls).toHaveLength(1)
+    const rows = await msgs.listMessages('9', pending.conversationId)
+    expect(rows.filter((m) => m.role === 'tool').map((m) => JSON.parse(m.content))).toEqual([
+      { question: 'Which style?', skipped: true, answer: null },
+    ])
+    expect(await pq.listPendingQuestions('9')).toHaveLength(0)
+    emitNormal('Done.')
+    await screen.findByText('Done.')
+  })
+
+  it('resumes a restored question once without inventing an answer or approval', async () => {
+    const user = userEvent.setup()
+    const page = renderPage()
+    await user.type(screen.getByLabelText('Message Sing AI'), 'Choose a style{Enter}')
+    await waitFor(() => expect(latest).not.toBeNull())
+    emitAsk()
+    await waitFor(async () => expect(await pq.listPendingQuestions('9')).toHaveLength(1))
+    page.unmount()
+    renderPage()
+    await user.click(await screen.findByRole('button', { name: 'Skip' }))
+    await waitFor(() => expect(inferChat).toHaveBeenCalledTimes(2))
+    expect(postToolResult).not.toHaveBeenCalled()
+    const [, , prompt, context] = vi.mocked(inferChat).mock.calls[1]
+    expect(prompt).toMatch(/skipped.*No approval/)
+    expect(context.filter((m) => m.content.includes('"skipped":true'))).toHaveLength(1)
+    expect(await pq.listPendingQuestions('9')).toHaveLength(0)
+    emitNormal('Continued.')
+    await screen.findByText('Continued.')
+  })
+
   it('keeps an undelivered answer editable without saving a chat message or restarting the stream', async () => {
     const user = userEvent.setup()
     vi.mocked(postToolResult).mockResolvedValueOnce(false)

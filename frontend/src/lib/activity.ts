@@ -532,33 +532,56 @@ export function segmentsText(segs: TurnSegment[]): string {
     .join('')
 }
 
-/** A single line from the latest provider-designated public summary. Never
- * infer a topic from the request or expose a private reasoning channel. */
-export function thinkingTopic(text?: string): string | undefined {
+/** Rank recent public summary lines. Prefer short, action-led checkpoints over
+ * explanations, but let older topics age out as the summary moves forward. */
+export function selectThinkingTopic(text?: string) {
   if (!text) return undefined
-  // Keep work bounded as a long summary streams. Checkpoints can be headings,
-  // single newlines, or several sentences in the same paragraph.
+  // Retain separator lengths so each line has a stable stream offset.
   const parts = text.slice(-2048)
-    .replace(/```[\s\S]*?(?:```|$)/g, ' ')
-    .replace(/\[([^\]\n]+)\]\([^\n)]*\)/g, '$1')
-    .replace(/[*`]+|(?<!\w)_+|_+(?!\w)/g, '')
-    .split(/[\r\n]+|(?<=[.!?])\s+|(?<=[。！？])/u)
-  let fragment: string | undefined
-  for (let i = parts.length - 1; i >= 0; i--) {
-    const line = parts[i].trim().replace(/^(?:#{1,6}|>|[-+•]|\d+[.)])\s+/, '')
+    .replace(/```[\s\S]*?(?:```|$)/g, block => ' '.repeat(block.length))
+    .split(/([\r\n]+|(?<=[.!?;])\s+|(?<=[。！？；]))/u)
+  let offset = text.length
+  let best: { line: string; checkpoint: number } | undefined
+  let high = -Infinity
+  let age = 0
+  for (let i = parts.length - 1; i >= 0 && age < 5; i--) {
+    offset -= parts[i].length
+    const raw = parts[i].trim()
+    if (!raw) continue
+    const heading = /^(?:#{1,6}\s|\*\*[^*]+\*\*$)/.test(raw)
+    let line = raw.replace(/^(?:#{1,6}|>|[-+•]|\d+[.)])\s+/, '')
+      .replace(/\[([^\]\n]+)\]\([^\n)]*\)/g, '$1')
+      .replace(/[*`]+|(?<!\w)_+|_+(?!\w)/g, '')
+      .replace(/^(?:thinking|progress|status)\s*[:·–—-]\s*/i, '')
       .replace(/\s+/g, ' ').replace(/[.,;:。]+$/, '').trim()
-    if (!/[\p{L}\p{N}]/u.test(line)) continue
-    // Don't switch back to a bare label (or a single letter) as the next
-    // heading starts arriving. The first topic can appear immediately.
-    fragment ??= line
-    if (line.length < 4 && !/\P{ASCII}/u.test(line)) continue
-    if (line.length <= 96) return line
-    // A long unpunctuated sentence should still move as new words arrive.
-    const tail = Array.from(line).slice(-88).join('')
-    const space = tail.indexOf(' ')
-    return '…' + (space >= 0 && space < 22 ? tail.slice(space + 1) : tail)
+    // Suppress incomplete headings, prompt recaps, code and generic labels.
+    if (!/\p{L}/u.test(line) || /^(?:request|user(?:'s)? (?:request|prompt)|prompt|last step)\s*[:·–—-]/i.test(line)
+      || /^(?:the user (?:wants|asked|needs)|i (?:want|would like)|you (?:asked|want))\b/i.test(line)
+      || /^(?:thinking|working|plan|analysis|summary|reasoning|next|current request|let me)[.…]*$/i.test(line)
+      || /\[\[(?:sing|focus):|https?:\/\/|[{}]|^\s*(?:const|let|var|import|function)\s/.test(line)) continue
+    const compactScript = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}]/u.test(line)
+    if (compactScript ? line.length < 2 : line.length < 5 || (!line.includes(' ') && !heading)) continue
+    if (!compactScript && /^\S+\s+(?:a|an|the|for|with|to|and|of|in|on|\p{L})$/iu.test(line)) continue
+    const action = /^\p{L}{2,}ing\s/iu.test(line)
+    const score = (action ? 4 : 0) + (heading ? 1 : 0) + (line.length <= 72 ? 2 : 0) - age * 2
+    age++
+    if (score <= high) continue
+    high = score
+    // Keep the line identity stable as more tokens arrive. An identical
+    // opening verb in a new sentence still marks a new checkpoint.
+    const checkpoint = i === 0 ? 0 : offset
+    if (line.length > 80) {
+      const words = Array.from(line).slice(-72).join('')
+      const space = words.indexOf(' ')
+      line = '…' + (space >= 0 && space < 22 ? words.slice(space + 1) : words)
+    }
+    best = { line, checkpoint }
   }
-  return fragment
+  return best
+}
+
+export function thinkingTopic(text?: string): string | undefined {
+  return selectThinkingTopic(text)?.line
 }
 
 function truncate(s: string, n: number): string {

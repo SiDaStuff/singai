@@ -799,9 +799,10 @@ describe('ChatPageLocal — generation reaches a terminal state and clears the i
     await waitFor(() => expect(latest).not.toBeNull())
 
     act(() => latest!.onEvent({ type: 'thinking_start' }))
-    expect(screen.getByTestId('thinking-context')).toHaveTextContent('Request · review the output')
+    expect(screen.getByTestId('turn-footer')).toHaveTextContent('Thinking')
+    expect(screen.getByTestId('turn-footer')).not.toHaveTextContent(/request|review the output/i)
     act(() => latest!.onEvent({ type: 'thinking', text: '**' }))
-    expect(screen.getByTestId('thinking-context')).toBeVisible()
+    expect(screen.getByTestId('turn-footer')).not.toHaveTextContent(/request|review the output/i)
     act(() => latest!.onEvent({ type: 'thinking', text: 'Preparing frontend review**' }))
     expect(screen.queryByTestId('thinking-text')).not.toBeInTheDocument()
     expect(screen.getByTestId('thinking-topic')).toHaveTextContent('Preparing frontend review')

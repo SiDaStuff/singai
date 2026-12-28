@@ -45,15 +45,6 @@ export function conversationTitle(prompt: string): string {
   return shortLabel(title, 60) || 'New conversation'
 }
 
-/** Brief, explicitly labelled context while a provider has no public summary.
- * Never use attachment bodies, a previous chat, or inferred model actions. */
-export function requestContext(prompt?: string) {
-  if (prompt === undefined) return undefined
-  const line = prompt.slice(0, 240).trim().split(/[\r\n]/, 1)[0].replace(/\s+/g, ' ')
-  if (!line || /[`<>{}@]|\[\[|:\/\/|\b(?:password|secret|token|api[_ -]?key)\b|\S{36}/i.test(line)) return undefined
-  return shortLabel(line, 76)
-}
-
 /** Older servers saved reserved notices after prose. Hide them in assistant
  * display and copy, preserving examples inside inline and fenced code. */
 export function assistantProse(text: string): string {

@@ -110,7 +110,7 @@ interface MessageBubbleProps {
   /** Continue generating after an output-limit truncation. */
   onContinue?: () => void
   /** Submit an answer to a paused `ask_user` question. */
-  onAskUserAnswer?: (pendingId: string, answer: string) => void
+  onAskUserAnswer?: (pendingId: string, answer: string | null) => void
   /** Keep the legacy inline renderer available for isolated consumers/tests. */
   showPendingQuestion?: boolean
   /** Open the full-screen image viewer for the assistant's output image at index. */
@@ -183,7 +183,7 @@ function MessageBubbleInner({ message: original, prompt, currentTask, detailedAc
     <TurnProgress groups={activityGroups} segments={turnSegments} streaming={!!streaming} startedAt={message.createdAt}
       elapsedMs={message.trace?.elapsedMs} lastEventAt={lastEventAt} rate={message.passRate} answer={answer}
       interrupted={message.trace?.stopped || message.outputTruncated || message.failed || message.emptyResponse} detailed={detailedActivity}
-      request={prompt} currentTask={currentTask} stage={message.thinkingTitle} onViewSubagent={onViewSubagent} preview={previewFile} commentary={message.trace?.commentary}>
+      currentTask={currentTask} stage={message.thinkingTitle} onViewSubagent={onViewSubagent} preview={previewFile} commentary={message.trace?.commentary}>
       {children}
     </TurnProgress>
   )
@@ -491,7 +491,11 @@ function MessageBubbleInner({ message: original, prompt, currentTask, detailedAc
         )}
         {showPendingQuestion && message.pendingQuestion && (
           <div className="mt-2 max-w-sm rounded-xl border border-brand-500/25 bg-surface-1 p-3">
-            <div className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-brand-600">Question</div>
+            <div className="mb-1 flex items-center justify-between gap-2">
+              <span className="text-[11px] font-semibold uppercase tracking-wide text-brand-600">Question</span>
+              {onAskUserAnswer && <button type="button" className="rounded-lg px-2 py-1 text-sm font-medium text-ink-600 hover:bg-surface-2"
+                onClick={() => onAskUserAnswer(message.pendingQuestion!.pendingId, null)}>Skip</button>}
+            </div>
             <p className="text-sm text-ink-800">{message.pendingQuestion.question}</p>
             <div className="mt-2 flex flex-wrap gap-1.5">
               {message.pendingQuestion.options.map((opt) => (

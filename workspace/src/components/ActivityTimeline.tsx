@@ -1,9 +1,9 @@
-import { useContext, useEffect, useState } from 'react'
+import { useContext, useEffect, useEffectEvent, useState } from 'react'
 import { useChatUi } from '../lib/chatUi'
 import { useDevMode } from '../lib/devMode'
 import { ExternalLink, AlertTriangle, Ban, ChevronRight, Sparkles, Search, Globe, Terminal, Calculator, Code2, FileText, Image, Bot, Wrench, Clock3, ShieldCheck, ListChecks, BookOpen } from 'lucide-react'
 import { assistantProse, streamingMarkdown } from '../lib/chatExperience'
-import { thinkingTopic, type Activity, type ActivityGroup, type ActivityStatus, type TurnSegment } from '../lib/activity'
+import { selectThinkingTopic, type Activity, type ActivityGroup, type ActivityStatus, type TurnSegment } from '../lib/activity'
 import { SubagentTaskCard } from './SubagentTaskCard'
 import { Markdown } from './Markdown'
 import { ChangeDiff } from './EditReviewBar'
@@ -104,6 +104,20 @@ export function ActivityLine({ id, label, detail, output, changeId, status, star
   </li>
 }
 
+/** Show new checkpoints immediately. Sample a growing line at most once
+ * per second, even if the provider never pauses between tokens. */
+function TopicText({ topic }: { topic: string }) {
+  const [visible, setVisible] = useState(topic)
+  const update = useEffectEvent(() => setVisible(topic))
+  const pending = visible !== topic
+  useEffect(() => {
+    if (!pending) return
+    const timer = window.setTimeout(update, 1000)
+    return () => window.clearTimeout(timer)
+  }, [pending, visible])
+  return visible
+}
+
 /** Only provider-designated public summaries arrive in activity.text. */
 export function ThinkingLine({ activity, autoOpen }: { activity: Activity; autoOpen?: boolean }) {
   const ui = useChatUi()
@@ -115,7 +129,8 @@ export function ThinkingLine({ activity, autoOpen }: { activity: Activity; autoO
   const heading = previous && /^\*\*[^*]+\*\*$/.test(previous) && !current.startsWith('**') ? previous : ''
   // Freeze the last visible checkpoint on handoff. An earlier bold heading
   // should never replace the newest topic when answer text starts arriving.
-  const topic = thinkingTopic(text)
+  const selected = selectThinkingTopic(text)
+  const topic = selected?.line
   const hasText = Boolean(text.trim())
   const { open, manual, toggle } = useDisclosure(activity.id, Boolean(active && autoOpen && hasText))
   const elapsed = fmtElapsed(activity.startedAt, activity.endedAt)
@@ -128,10 +143,10 @@ export function ThinkingLine({ activity, autoOpen }: { activity: Activity; autoO
       <button type="button" className="activity-action max-w-full" disabled={!hasText} onClick={toggle} aria-expanded={hasText ? open : undefined}>
         <Sparkles size={14} aria-hidden="true" />
         {topic && (active || !open) ? <>
-          {active && <span className="sr-only">Thinking</span>}
+          {active && <span className="shrink-0">Thinking · </span>}
           <span data-testid="thinking-topic" title={topic} dir="auto" aria-live={active ? 'polite' : undefined} aria-atomic="true"
             className={`min-w-0 truncate ${active && ui.showTypingIndicator ? 'thinking-shimmer-text' : ''}`}>
-            {topic}
+            {active ? <TopicText key={selected.checkpoint} topic={topic} /> : topic}
           </span>
         </> : <span className={active && ui.showTypingIndicator ? 'thinking-shimmer-text' : ''}>Thinking</span>}
         {hasText && <ChevronRight size={12} className={open ? 'activity-chevron open' : 'activity-chevron'} />}

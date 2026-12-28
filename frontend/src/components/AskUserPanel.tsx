@@ -10,7 +10,7 @@ export interface AskUserPanelQuestion {
 
 interface AskUserPanelProps {
   question: AskUserPanelQuestion
-  onAnswer: (answer: string) => void
+  onAnswer: (answer: string | null) => void
 }
 
 /** A focused decision surface for ask_user pauses. Kept outside the transcript so
@@ -34,9 +34,16 @@ export function AskUserPanel({ question, onAnswer }: AskUserPanelProps) {
             <CircleHelp size={17} />
           </div>
           <div className="min-w-0 flex-1">
-            <div className="text-[11px] font-semibold uppercase tracking-[0.12em] text-brand-600">Your input is needed</div>
+            <div className="text-[11px] font-semibold uppercase tracking-[0.12em] text-brand-600">Question</div>
             <p className="mt-1 text-[15px] leading-6 text-ink-900">{question.question}</p>
           </div>
+          <button
+            type="button"
+            onClick={() => onAnswer(null)}
+            className="-my-1.5 shrink-0 rounded-lg px-3 py-2 text-sm font-medium text-ink-600 hover:bg-surface-2 hover:text-ink-900 focus-visible:ring-2 focus-visible:ring-brand-500"
+          >
+            Skip
+          </button>
         </div>
         {question.options.length > 0 && (
           <div className="grid gap-2 px-4 py-3 sm:grid-cols-2">

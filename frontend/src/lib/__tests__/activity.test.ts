@@ -338,6 +338,14 @@ describe('thinkingTopic', () => {
     expect(thinkingTopic('**Preparing frontend review**\n\n**Capturing command output**')).toBe('Capturing command output')
   })
 
+  it('prefers recent action lines to restatements, filler and partial headings', () => {
+    expect(thinkingTopic('Request · I want more fun like a racing game')).toBeUndefined()
+    expect(thinkingTopic('I want more fun like a racing game')).toBeUndefined()
+    expect(thinkingTopic('**Creating game design doc**\nThe user wants a game.\nIt needs a clear goal.\n**T')).toBe('Creating game design doc')
+    expect(thinkingTopic('**Creating game design doc**\nIt needs a clear goal.\nTesting the controls.')).toBe('Testing the controls')
+    expect(thinkingTopic('Checking details.\n```js\nconst x = 42')).toBe('Checking details')
+  })
+
   it('returns undefined for empty reasoning', () => {
     expect(thinkingTopic(undefined)).toBeUndefined()
     expect(thinkingTopic('   ')).toBeUndefined()

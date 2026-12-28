@@ -21,11 +21,11 @@ afterEach(() => act(() => setChatUi(DEFAULT_CHAT_UI)))
 for (const [surface, Progress] of [['web', TurnProgress], ['workspace', DesktopProgress]] as const) {
   describe(`${surface} tool timing`, () => {
     it('keeps one live line from startup through split headings, tools and new checkpoints', () => {
-      const view = (segments: TurnSegment[]) => <ThemeProvider><Progress streaming request="Build an offline game" segments={segments} /></ThemeProvider>
+      const view = (segments: TurnSegment[]) => <ThemeProvider><Progress streaming segments={segments} /></ThemeProvider>
       const { rerender } = render(view([]))
-      expect(screen.getByTestId('thinking-context')).toHaveTextContent('Request · Build an offline game')
+      expect(screen.getByTestId('turn-footer')).toHaveTextContent(/^Thinking$/)
       rerender(view([{ ...thinking, text: '**' }]))
-      expect(screen.getByTestId('thinking-context')).toBeVisible()
+      expect(screen.getByTestId('turn-footer')).toHaveTextContent(/^Thinking$/)
       rerender(view([{ ...thinking, text: '**Preparing offline DDA raycasting**' }]))
       expect(screen.queryByTestId('thinking-context')).toBeNull()
       const row = screen.getByTestId('thinking-topic')
@@ -40,16 +40,32 @@ for (const [surface, Progress] of [['web', TurnProgress], ['workspace', DesktopP
       rerender(view([tool]))
       expect(screen.queryByTestId('turn-footer')).toBeNull()
       rerender(view([{ ...tool, status: 'completed' }, { ...thinking, text: '', startedAt: Date.now() }]))
-      expect(screen.getByTestId('thinking-context')).toHaveTextContent('Last step · Creating block-grove.html')
+      expect(screen.queryByText(/Last step/)).toBeNull()
       rerender(view([{ ...tool, status: 'completed' }, { ...thinking, text: 'Checking controls' }]))
       expect(screen.getByTestId('thinking-topic')).toHaveTextContent('Checking controls')
       expect(screen.queryByTestId('turn-footer')).toBeNull()
     })
 
-    it('does not repeat secrets or hidden prompt lines in the fallback', () => {
-      render(<ThemeProvider><Progress streaming request={'Use this API key abc\nprivate notes'} /></ThemeProvider>)
-      expect(screen.getByTestId('thinking-context')).toHaveTextContent('Current request')
-      expect(screen.getByTestId('turn-footer')).not.toHaveTextContent(/abc|private/)
+    it('samples growing lines without postponing updates or flashing a partial new step', () => {
+      vi.useFakeTimers()
+      try {
+        const view = (text: string) => <ThemeProvider><Progress streaming segments={[{ ...thinking, text }]} /></ThemeProvider>
+        const { rerender } = render(view('Creating game design'))
+        const row = screen.getByTestId('thinking-row')
+        expect(row).toHaveTextContent('Thinking · Creating game design')
+        rerender(view('Creating game design do'))
+        act(() => vi.advanceTimersByTime(750))
+        rerender(view('Creating game design document'))
+        expect(row).not.toHaveTextContent('document')
+        act(() => vi.advanceTimersByTime(250))
+        expect(row).toHaveTextContent('Thinking · Creating game design document')
+        rerender(view('Creating game design document\n**Tes'))
+        expect(row).toHaveTextContent('Creating game design document')
+        rerender(view('Creating game design document\n**Testing the controls**'))
+        expect(row).toHaveTextContent('Thinking · Testing the controls')
+        expect(screen.getByText(/Thinking ·/)).toBeVisible()
+        expect(screen.getByText(/Thinking ·/)).not.toHaveClass('sr-only')
+      } finally { vi.useRealTimers() }
     })
 
     it('updates one compact public topic in place and keeps the full summary available on demand', async () => {
@@ -82,7 +98,7 @@ for (const [surface, Progress] of [['web', TurnProgress], ['workspace', DesktopP
     it('labels an active task as context until a public topic arrives', () => {
       const view = (text: string) => <ThemeProvider><Progress streaming currentTask="Check navigation" segments={[{ ...thinking, text }]} /></ThemeProvider>
       const { rerender } = render(view(''))
-      expect(screen.getByTestId('thinking-task')).toHaveTextContent('Task · Check navigation')
+      expect(screen.getByTestId('thinking-task')).toHaveTextContent('Check navigation')
       rerender(view('Checking anchor targets'))
       expect(screen.queryByTestId('thinking-task')).toBeNull()
       expect(screen.getByTestId('thinking-topic')).toHaveTextContent('Checking anchor targets')
@@ -154,14 +170,14 @@ describe('progressive turn disclosure', () => {
     expect(screen.getByText('project root')).toBeVisible()
     rerender(turn([...inspect, thinking]))
     expect(screen.getByTestId('work-summary')).toHaveTextContent('Ran 2 file searches, listed 1 directory')
-    expect(screen.getByTestId('thinking-topic')).toHaveTextContent('There are two candidate files')
+    expect(screen.getByTestId('thinking-topic')).toHaveTextContent('Checking paths')
     expect(screen.queryByTestId('thinking-text')).toBeNull()
     const terminal = [...inspect, { ...thinking, status: 'completed' as const, endedAt: 4000 }, { kind: 'text' as const, text: 'Result' }]
     rerender(turn(terminal, false))
     expect(screen.queryByTestId('turn-footer')).toBeNull()
     expect(screen.queryByTestId('turn-timeline')).toBeNull()
     await user.click(screen.getByRole('button', { name: 'Completed 4 steps in 14s' }))
-    expect(screen.getByTestId('thinking-topic')).toHaveTextContent('There are two candidate files')
+    expect(screen.getByTestId('thinking-topic')).toHaveTextContent('Checking paths')
     expect(screen.getAllByText('Result')).toHaveLength(1)
     await user.click(screen.getByTestId('work-summary').querySelector('button')!)
     await user.click(screen.getByRole('button', { name: /Listing project root/ }))
@@ -174,9 +190,9 @@ describe('progressive turn disclosure', () => {
     await user.click(screen.getByRole('button', { name: /Searching files/ }))
     rerender(turn([...inspect, thinking]))
     expect(screen.getByLabelText('Tool response')).toHaveTextContent('Found app.ts')
-    await user.click(screen.getByRole('button', { name: /two candidate files/, expanded: true }))
+    await user.click(screen.getByRole('button', { name: /Checking paths/, expanded: true }))
     expect(screen.queryByTestId('thinking-text')).toBeNull()
-    await user.click(screen.getByRole('button', { name: /two candidate files/ }))
+    await user.click(screen.getByRole('button', { name: /Checking paths/ }))
     rerender(turn([...inspect, { ...thinking, status: 'completed' }], false))
     expect(screen.getByTestId('thinking-text')).toHaveTextContent('two candidate files')
     expect(screen.getByTestId('turn-summary')).toHaveAttribute('aria-expanded', 'true')

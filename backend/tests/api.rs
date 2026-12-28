@@ -2936,13 +2936,18 @@ async fn local_tool_bridge_task_tool_then_answer_completes_to_done() {
         "the turn must reach a terminal done after the task-tool round-trip"
     );
 }
-/// Stateless inference surfaces an output-limit (`length`) finish so the UI can
-/// The stateless path surfaces `ask_user` as an application-level PAUSE: an
-/// `ask_user` event is emitted, the generation returns promptly with status
-/// "paused" (NOT blocking on a live request, NOT guessing an answer), and the
-/// question carries a stable pending id.
 #[tokio::test]
 async fn stateless_infer_ask_user_awaits_real_answer_without_ending_the_turn() {
+    check_question_resume(serde_json::json!({"answer": "Modern"})).await;
+}
+
+#[tokio::test]
+async fn stateless_infer_ask_user_skip_resumes_without_an_answer() {
+    check_question_resume(serde_json::json!({"skipped": true, "answer": null})).await;
+}
+
+// Both responses must resume the original stream under the same reservation.
+async fn check_question_resume(result: serde_json::Value) {
     let srv = TestServer::new().await;
     let token = srv.register_and_login("ask").await;
     let resp = srv
@@ -2998,7 +3003,7 @@ async fn stateless_infer_ask_user_awaits_real_answer_without_ending_the_turn() {
                         "/api/chat/tool-result",
                         Some(&token),
                         Some(serde_json::json!({
-                            "request_id": question["request_id"], "result": {"answer": "Modern"}
+                            "request_id": question["request_id"], "result": result
                         })),
                     )
                     .await;
@@ -3006,7 +3011,7 @@ async fn stateless_infer_ask_user_awaits_real_answer_without_ending_the_turn() {
                 answered = true;
             }
             if event == "done" {
-                assert!(answered, "no terminal may precede the real answer");
+                assert!(answered, "no terminal may precede the user's decision");
                 let terminal: serde_json::Value = serde_json::from_str(&data).unwrap();
                 assert_eq!(terminal["status"], "success");
                 assert_eq!(terminal["finish_reason"], "stop");

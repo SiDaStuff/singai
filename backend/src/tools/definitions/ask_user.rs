@@ -20,7 +20,7 @@ pub fn register(reg: &mut ToolRegistry) {
         id: "ask_user",
         display_name: "Ask the user",
         description:
-            "Ask the user only when a missing decision or fact blocks safe, correct work. First resolve details that are already available in the conversation or project. Ask one focused question; include concise, non-overlapping options when useful and set allow_free_text when the user may need another answer. The tool pauses for the user's reply; never invent or imply an answer.",
+            "Ask the user only when a missing decision or fact blocks safe, correct work. First resolve details already available in the conversation or project. Ask one focused question with concise, non-overlapping options when useful. Set allow_free_text when the user may need another answer. If the result has skipped=true, continue without repeating the question. Use a reasonable default for optional details and leave anything requiring explicit approval undone. Never invent an answer or treat a skip as consent.",
         params: p,
         timeout: std::time::Duration::from_secs(300),
         run: |_ctx: &ToolContext, args: Value| {
