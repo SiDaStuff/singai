@@ -10,5 +10,12 @@ fn main() {
             panic!("After Android init, run python scripts/sync-android-updater.py from workspace before building");
         }
     }
-    tauri_build::build()
+    tauri_build::build();
+    // Make Tauri's generated resource.lib available to the Windows test harness.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
+        let out = std::env::var("OUT_DIR").unwrap();
+        println!("cargo:rustc-link-search=native={out}");
+    }
 }

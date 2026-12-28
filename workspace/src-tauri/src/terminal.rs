@@ -727,20 +727,27 @@ mod desktop {
                 assert!(sessions
                     .read("owner", Path::new("other-root"), &start.session_id, 0, 0)
                     .is_err());
-                let typed = sessions.write_text(
-                    "owner",
-                    &root,
-                    &start.session_id,
-                    "hel",
-                    start.cursor,
-                    1000,
-                )?;
+                // ConPTY can return a cursor query before Read-Host starts.
+                // Wait for the prompt so the fixture never types into startup.
+                let mut text = start.output;
+                let mut cursor = start.cursor;
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !text.contains("fixture-input:") {
+                    let next = sessions.read("owner", &root, &start.session_id, cursor, 1000)?;
+                    text.push_str(&next.output);
+                    cursor = next.cursor;
+                    if !next.running || Instant::now() >= deadline {
+                        return Err(format!("PTY fixture did not prompt: {text}"));
+                    }
+                }
+                let first =
+                    sessions.write_text("owner", &root, &start.session_id, "hel", cursor, 1000)?;
                 let typed = sessions.write_text(
                     "owner",
                     &root,
                     &start.session_id,
                     "lo",
-                    typed.cursor,
+                    first.cursor,
                     1000,
                 )?;
                 let sent = sessions.write_key(
@@ -751,8 +758,10 @@ mod desktop {
                     typed.cursor,
                     1000,
                 )?;
-                let mut text = start.output + &typed.output + &sent.output;
-                let mut cursor = sent.cursor;
+                text.push_str(&first.output);
+                text.push_str(&typed.output);
+                text.push_str(&sent.output);
+                cursor = sent.cursor;
                 for _ in 0..10 {
                     let next = sessions.read("owner", &root, &start.session_id, cursor, 1000)?;
                     text.push_str(&next.output);

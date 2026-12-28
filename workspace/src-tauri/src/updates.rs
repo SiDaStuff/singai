@@ -281,15 +281,26 @@ pub mod desktop {
     mod tests {
         use super::*;
 
+        // tauri-build 2.7 only attaches the Common Controls v6 manifest to
+        // binaries. The Windows test harness also imports TaskDialogIndirect.
+        #[cfg(all(windows, target_env = "msvc"))]
+        #[link(name = "resource")]
+        extern "C" {}
+
         #[test]
         fn signed_fixture_requires_matching_bytes_and_release_version() {
             // A disposable test key signed this fixture with the same Tauri CLI
             // command as release-assets.mjs. No network or installer is used.
             const KEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDFERjA3QjdENTFFNkMxOTMKUldTVHdlWlJmWHZ3SFVvbFNHbmJvbGFLaVR6dXluWmVrK1RPQTB5cjhIdnY3VGRZbENaMTJ0TlYK";
             const SIG: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTVHdlWlJmWHZ3SFI4VmtJQXpaSTliTEVNT0FtMHMrd05jZzJtSGwzeFE3dSs3cFdtRmVTNzJMaXZzdE43MHlINVlHRHk4S0pIOTdEdm1zeWhoVW9PNEpsZ0FkNzVhTEFFPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NDA4MjUxCWZpbGU6V29ya3NwYWNlLTEuMi4zLXdpbmRvd3MteDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjEuMi4zCjBKTG52c3RwdTExVlZKNUIvZUJuRkJiemtFL0RoaDhjTVd4VmRvVzN5bC9WdGZhQkpPelcrd3JOVDRtaG9rRUkyYm5JTktIb21LYWI3Uk1pa2VMRkJnPT0K";
+            let mut context = tauri::test::mock_context(tauri::test::noop_assets());
+            context.config_mut().plugins.0.insert(
+                "updater".into(),
+                serde_json::json!({ "pubkey": KEY, "requireSignedVersion": true }),
+            );
             let app = tauri::test::mock_builder()
-                .plugin(tauri_plugin_updater::Builder::new().pubkey(KEY).build())
-                .build(tauri::test::mock_context(tauri::test::noop_assets()))
+                .plugin(tauri_plugin_updater::Builder::new().build())
+                .build(context)
                 .unwrap();
             let updater = app
                 .updater_builder()
