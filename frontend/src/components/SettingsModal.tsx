@@ -5,6 +5,7 @@ import { Bug, Check, ChevronRight, Cpu, Database, Gauge, Palette, Shield, User, 
 import { useAuth } from '../lib/auth'
 import { useTheme, type ThemeMode } from '../lib/theme'
 import { setDevMode, notifyDevMode, useDevMode } from '../lib/devMode'
+import { haptic } from '../lib/haptics'
 import { useChatUi, setChatUi, type ChatUiPreferences } from '../lib/chatUi'
 import { LocalStoragePane } from './LocalStoragePane'
 import { UsageSection } from './UsageSection'
@@ -340,6 +341,7 @@ export function SettingsModal({
                     <ToggleRow testId="set-focus" label="Focus view" hint="Hide completed activity and collapse Workspace. Errors and live work remain visible." checked={chatUi.focusMode} onChange={(v) => setUi({ focusMode: v })} />
                     <ToggleRow testId="set-compact" label="Compact messages" hint="Tighter spacing between messages." checked={chatUi.compactMode} onChange={(v) => setUi({ compactMode: v })} />
                     <ToggleRow testId="set-show-avatar" label="Assistant avatar" hint="Show the Sing AI mark next to responses." checked={chatUi.showAvatar} onChange={(v) => setUi({ showAvatar: v })} />
+                    <ToggleRow testId="set-haptics" label="Haptic feedback" hint="Feel taps and response alerts on supported devices." checked={chatUi.haptics} onChange={(v) => { setUi({ haptics: v }); if (v) haptic('tap') }} />
                     <ToggleRow testId="set-reduce-motion" label="Reduce motion" hint="Turn off pulses and transitions." checked={chatUi.reduceMotion} onChange={(v) => setUi({ reduceMotion: v })} />
                   </div>
                 </div>

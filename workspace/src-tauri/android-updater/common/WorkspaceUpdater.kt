@@ -1,6 +1,8 @@
 package com.singdevelopments.workspace
 
 import android.app.Activity
+import android.os.Build
+import android.view.HapticFeedbackConstants as Feedback
 import app.tauri.annotation.Command
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
@@ -10,6 +12,21 @@ import com.google.android.play.core.install.model.UpdateAvailability
 
 @TauriPlugin
 class WorkspaceUpdater(private val activity: Activity) : Plugin(activity) {
+    @Command
+    fun haptic(invoke: Invoke) {
+        val kind = invoke.getArgs().getString("kind")
+        val effect = when {
+            kind == "error" && Build.VERSION.SDK_INT >= 30 -> Feedback.REJECT
+            kind == "success" && Build.VERSION.SDK_INT >= 30 -> Feedback.CONFIRM
+            kind == "tap" -> Feedback.CLOCK_TICK
+            else -> Feedback.VIRTUAL_KEY
+        }
+        activity.runOnUiThread {
+            if (activity.hasWindowFocus()) activity.window.decorView.performHapticFeedback(effect)
+            invoke.resolve()
+        }
+    }
+
     @Command
     fun checkStore(invoke: Invoke) {
         if (!Updates.isPlayManaged(activity)) {

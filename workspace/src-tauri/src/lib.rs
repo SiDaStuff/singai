@@ -58,15 +58,18 @@ pub struct McpState {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // A separate, immutable sandbox document keeps executable previews out of
-    // the privileged app CSP. It never serves project files or accepts paths.
+    // Serve only the two bundled, isolated viewers. Never resolve paths on disk.
     let builder =
-        tauri::Builder::default().register_uri_scheme_protocol("sing-sandbox", |_ctx, _request| {
+        tauri::Builder::default().register_uri_scheme_protocol("sing-sandbox", |_ctx, request| {
+            let html: &[u8] = match request.uri().path() {
+                "/media.html" => include_bytes!("../../public/sandbox/media.html"),
+                _ => include_bytes!("../../public/sandbox/index.html"),
+            };
             tauri::http::Response::builder()
                 .header("Content-Type", "text/html; charset=utf-8")
                 .header("X-Content-Type-Options", "nosniff")
                 .header("Cache-Control", "no-store")
-                .body(include_bytes!("../../public/sandbox/index.html").to_vec())
+                .body(html.to_vec())
                 .expect("static sandbox response")
         });
 
@@ -192,6 +195,8 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            #[cfg(target_os = "android")]
+            android_updates::workspace_haptic,
             #[cfg(any(desktop, target_os = "android"))]
             app_updates::workspace_check_update,
             #[cfg(any(desktop, target_os = "android"))]

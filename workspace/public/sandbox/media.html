@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src https:; media-src https:; base-uri 'none'; form-action 'none'">
+<title>Media preview</title>
+<style>
+  html,body { margin:0; height:100%; color-scheme:dark; background:#141416 }
+  body { display:grid; place-items:center; color:#eee; font:14px system-ui; text-align:center }
+  img,video,audio { position:absolute; width:100%; height:100%; object-fit:contain }
+  audio { height:44px; width:95% }
+</style>
+<body>
+<script>
+  // No navigation, HTML interpolation, origin access, or automatic playback.
+  if (parent !== window && window.origin === 'null') {
+    window.addEventListener('message', function receive(event) {
+      if (event.source !== parent || event.data?.type !== 'sing-media') return
+      window.removeEventListener('message', receive)
+      const { kind, src, label } = event.data
+      const url = new URL(src)
+      if (url.protocol !== 'https:' || url.username || url.password || !['image','video','audio'].includes(kind)) return
+      const player = document.createElement(kind === 'image' ? 'img' : kind)
+      player.setAttribute('aria-label', label)
+      player.alt = label
+      player.controls = true
+      player.playsInline = true
+      player.preload = 'metadata'
+      player.onerror = () => { document.body.textContent = 'Preview unavailable. Open the source to view it.' }
+      document.body.replaceChildren(player)
+      player.src = url.href
+    })
+  }
+</script>
+</body>
+</html>

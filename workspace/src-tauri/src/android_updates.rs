@@ -52,6 +52,18 @@ pub fn init() -> TauriPlugin<Wry> {
         .build()
 }
 
+// The shared Android bridge is present in both APK and Play builds. Feedback
+// must never wait on the updater's network or installation lock.
+#[tauri::command]
+pub async fn workspace_haptic(app: AppHandle, kind: String) -> Result<(), String> {
+    let state = app.state::<Updater>();
+    let bridge = state.bridge.as_ref().ok_or("Android bridge unavailable")?;
+    bridge
+        .run_mobile_plugin_async("haptic", json!({"kind":kind}))
+        .await
+        .map_err(|_| "Haptic feedback unavailable".into())
+}
+
 #[derive(Deserialize)]
 struct Store {
     play: bool,

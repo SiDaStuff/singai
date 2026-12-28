@@ -43,7 +43,7 @@ const inventory = (dir) => new Set(sourceFiles(dir).map((path) => relative(dir, 
 const webFiles = inventory(web)
 const workspaceFiles = inventory(workspace)
 const failures = []
-for (const path of ['public/sandbox/index.html', 'public/sandbox-popup.js']) {
+for (const path of ['public/sandbox/index.html', 'public/sandbox/media.html', 'public/sandbox-popup.js']) {
   if (text(join(root, 'frontend', path)) !== text(join(root, 'workspace', path))) failures.push(path)
 }
 let identical = 0

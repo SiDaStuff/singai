@@ -9,6 +9,7 @@ import { Menu, PanelRight, AlertTriangle, FolderTree, MoreHorizontal, Eye, EyeOf
 import { metaApi, ApiError, getLocalToolHandler, inferChat, transcribeAudio, feedbackApi, postToolResult, type LimitInfo, type ModelInfo, type ToolActivity, type AttachmentInput } from '../lib/api'
 import { Composer, type ComposerDraft, type PendingAttachment } from '../components/Composer'
 import { AskUserPanel } from '../components/AskUserPanel'
+import { haptic } from '../lib/haptics'
 import { MessageBubble } from '../components/MessageBubble'
 import { Sidebar } from '../components/Sidebar'
 import { CommandPalette } from '../components/CommandPalette'
@@ -1229,6 +1230,7 @@ function ChatSession({ saved, restartKey }: { saved: RestartDrafts | null; resta
     const continuePartial = opts?.continuePartial
 
     if (activeRef.current === convId) setError(null)
+    if (activeRef.current === convId) haptic('send')
     setStreaming(true)
     userCancelledRef.current = false
     lastEventAtRef.current = Date.now()
@@ -2020,6 +2022,7 @@ function ChatSession({ saved, restartKey }: { saved: RestartDrafts | null; resta
           // partial answer for Continue.
           setReconnectNotice(u.status ?? 'Connection lost — reconnecting…')
         } else if (u.type === 'error') {
+          if (activeRef.current === convId) haptic('error')
           // A terminal backend error (provider failure, insufficient credit, …).
           setReconnectNotice(null)
           // Surface the backend's explanation instead of a generic failure, and
@@ -2046,6 +2049,7 @@ function ChatSession({ saved, restartKey }: { saved: RestartDrafts | null; resta
           return
         } else if (u.type === 'done') {
           const mediaOnly = receivedOutputImage && u.status === 'empty'
+          if (activeRef.current === convId && u.status === 'paused') haptic('send')
           if (u.status && u.status !== 'success' && u.status !== 'completed' && !mediaOnly) run.pause()
           setStreaming(false)
           setReconnectNotice(null)
@@ -2078,6 +2082,7 @@ function ChatSession({ saved, restartKey }: { saved: RestartDrafts | null; resta
           }
           stopRef.current = null
           const ok = mediaOnly || u.status === undefined || u.status === 'success' || u.status === 'completed'
+          if (ok && activeRef.current === convId) haptic('success')
           // An explicit empty completion: the turn finished normally but produced
           // no user-facing text AND no tool/subagent work. Only show the
           // "finished without generating a response" recoverable state when the turn

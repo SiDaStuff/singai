@@ -35,6 +35,7 @@ export interface ChatUiPreferences {
   openNewChatOnStart: boolean
   /** Reduce motion in UI (pulsing indicators, transitions). */
   reduceMotion: boolean
+  haptics: boolean
   /** Show followed-up replies queued while the previous turn is still running. */
   queueWhileBusy: boolean
   focusMode: boolean
@@ -59,6 +60,7 @@ export const DEFAULT_CHAT_UI: ChatUiPreferences = {
   enterToSend: true,
   openNewChatOnStart: false,
   reduceMotion: false,
+  haptics: true,
   queueWhileBusy: true,
   focusMode: false,
   compactWorkspace: false,
