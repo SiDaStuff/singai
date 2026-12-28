@@ -308,7 +308,7 @@ mod test_mocked_http {
         .await
         .unwrap();
         let mut cfg = Config::load();
-        cfg.credential_master_key = Some([7u8; 32]);
+        cfg.credential_master_key = Some(rand::Rng::gen(&mut rand::rngs::OsRng));
         let config = std::sync::Arc::new(cfg);
         let out = run_transcribe(&db, &config, uid, std::sync::Arc::new(vec![]), json!({})).await;
         assert!(out.is_err());
@@ -362,7 +362,7 @@ mod test_mocked_http {
             .execute(&db)
             .await
             .unwrap();
-        crate::tools::definitions::image_common::seed_test_endpoint(
+        let master_key = crate::tools::definitions::image_common::seed_test_endpoint(
             &db,
             &format!("http://{addr}"),
             "sk-test",
@@ -370,7 +370,7 @@ mod test_mocked_http {
         .await;
 
         let mut cfg = Config::load();
-        cfg.credential_master_key = Some([7u8; 32]);
+        cfg.credential_master_key = Some(master_key);
         let config = std::sync::Arc::new(cfg);
         let audio = crate::chat::stream::GenerateAttachment {
             id: "test-1".into(),

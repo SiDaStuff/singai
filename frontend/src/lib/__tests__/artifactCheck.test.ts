@@ -49,6 +49,13 @@ describe('checkArtifact (script-disabled preview verification)', () => {
     expect(checkArtifact('html', '<link rel="stylesheet" href="style.css"><script src="app.js"></script>').warning).toBeUndefined()
   })
 
+  it('parses script end-tag whitespace and ignores script-looking comments', () => {
+    expect(checkArtifact('html', '<script data-value=">">x.textContent = "value";</script >').warning).toMatch(/inject/i)
+    expect(checkArtifact('html', '<!-- <script>x.textContent = "value";</script> -->').warning).toBeUndefined()
+    expect(checkArtifact('html', '<script>window.__artifactExecuted = true; x.textContent = "value";</script>').warning).toMatch(/inject/i)
+    expect((window as unknown as Record<string, unknown>).__artifactExecuted).toBeUndefined()
+  })
+
   it('flags unbalanced container tags', () => {
     const html = '<!DOCTYPE html><html><body><section><h1>X</h1></body></html>'
     const r = checkArtifact('html', html)

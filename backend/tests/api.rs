@@ -32,7 +32,7 @@ impl TestServer {
         // be present in the developer's `backend/.env`.
         config.logfare.api_key = None;
         config.freeinference.api_key = None;
-        config.credential_master_key = Some([7u8; 32]);
+        config.credential_master_key = Some(rand::Rng::gen(&mut rand::rngs::OsRng));
         // Use a large, fixed body limit in tests so per-file upload-limit checks
         // (not the body limit) govern the attachment tests deterministically.
         config.max_body_bytes = 64 * 1024 * 1024;

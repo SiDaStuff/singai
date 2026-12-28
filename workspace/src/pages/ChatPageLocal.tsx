@@ -2718,17 +2718,9 @@ function ChatSession({ saved, restartKey }: { saved: RestartDrafts | null; resta
   const openAttachment = async (mediaId: string) => {
     const attachment = await attStore.getAttachment(accountId, mediaId)
     if (!attachment) { toast.error('This attachment is no longer available.'); return }
-    const url = URL.createObjectURL(attachment.blob)
-    const opened = window.open(url, '_blank', 'noopener,noreferrer')
-    if (!opened) {
-      const link = document.createElement('a')
-      link.href = url
-      link.download = attachment.name || 'sing-ai-file'
-      document.body.appendChild(link)
-      link.click()
-      link.remove()
-    }
-    window.setTimeout(() => URL.revokeObjectURL(url), 60_000)
+    const result = await attStore.downloadAttachment(attachment)
+    if (result === 'saved') toast.success('File saved.')
+    else if (result === 'failed') toast.error('Could not save the file. Please try again.')
   }
 
   const reuseAttachment = async (mediaId: string) => {

@@ -173,9 +173,11 @@ mod test_mocked_http {
             .await
             .unwrap();
 
-        crate::tools::definitions::image_common::seed_test_endpoint(&db, &base, "sk-test").await;
+        let master_key =
+            crate::tools::definitions::image_common::seed_test_endpoint(&db, &base, "sk-test")
+                .await;
         let mut cfg = Config::load();
-        cfg.credential_master_key = Some([7u8; 32]);
+        cfg.credential_master_key = Some(master_key);
         let config = std::sync::Arc::new(cfg);
 
         let out = run_generate(

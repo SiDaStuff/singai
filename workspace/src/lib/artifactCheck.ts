@@ -5,7 +5,7 @@
 // the host app. This checker scans the source and returns a short, concrete,
 // actionable warning the model sees in the document-tool result, so it can fix
 // the artifact on the next loop pass instead of shipping a page the user can't
-// see. It is intentionally pure + deterministic (no DOM, no network), bounded in
+// see. It is intentionally deterministic (inert parsing, no script execution), bounded in
 // size, and cheap — run synchronously after create/edit_document.
 
 import { brokenSectionLinks } from './artifactPreview'
@@ -52,14 +52,11 @@ function countJsHiddenBlocks(content: string): number {
 /** Count <script> blocks that inject visible text the markup can't show without
  *  them. */
 function countContentInjectingScripts(content: string): number {
-  const css = unescape(content)
-  const block = /<script\b[^>]*>([\s\S]*?)<\/script>/gi
-  let n = 0
-  let m: RegExpExecArray | null
-  while ((m = block.exec(css)) !== null) {
-    if (/textContent\s*=|\.innerHTML\s*=|document\.write/.test(m[1])) n++
-  }
-  return n
+  // DOMParser creates an inert document: scripts are inspected, never executed.
+  const doc = new DOMParser().parseFromString(unescape(content), 'text/html')
+  return Array.from(doc.querySelectorAll('script')).filter((script) =>
+    /textContent\s*=|\.innerHTML\s*=|document\.write/.test(script.textContent ?? ''),
+  ).length
 }
 
 function countTags(s: string, tag: string): { open: number; close: number } {

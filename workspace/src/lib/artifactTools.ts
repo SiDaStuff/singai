@@ -101,8 +101,10 @@ export function indexArtifactSections(content: string): ArtifactSection[] {
 
 function codeSectionTitle(line: string): string | null {
   const t = line.trim()
-  // A comment banner line, e.g. `// Foo`, `# Foo`, `-- Foo`, `<!-- Foo -->`.
-  const m = t.match(/^\s*(?:\/\/|#|\/-\/|\*\s|--|;\s|\/\*\s|<!--)\s*(.+?)\s*$/)
+  // HTML comments are recognized literally, not by an HTML-filtering regexp.
+  if (t.startsWith('<!--')) return t.slice(4).trim() || null
+  // Other code comment banners.
+  const m = t.match(/^\s*(?:\/\/|#|\/-\/|\*\s|--|;\s|\/\*\s)\s*(.+?)\s*$/)
   if (m?.[1] && m[1].length >= 3) return m[1]
   // A function/class declaration (fallback heading readers can use).
   const decl = t.match(/^(?:export\s+|async\s+)*(?:function|class|const|let|fun|def|pub\s+fn)\s+([A-Za-z_][A-Za-z0-9_]*)\(/)
@@ -127,12 +129,16 @@ function sectionTitleOf(line: string, next?: string): string {
   const t = line.trim()
   const atx = t.match(/^#{1,6}\s+(.*)$/)
   if (atx) return atx[1]
-  const html = t.match(/^<h[1-6][^>]*>(.*?)<\/h[1-6]>\s*$/i)
-  if (html) return html[1]
+  // Parse only in an inert document; return text, never serialized markup.
+  if (/^<h[1-6][\s>]/i.test(t)) {
+    const doc = new DOMParser().parseFromString(t, 'text/html')
+    const heading = doc.body.firstElementChild
+    if (heading && /^H[1-6]$/.test(heading.tagName)) return heading.textContent ?? ''
+  }
   if (next !== undefined && /^=+\s*$/.test(next.trim())) return t
   if (next !== undefined && /^-{2,}\s*$/.test(next.trim())) return t
   // Code comment banner → strip the leading comment marker.
-  const banner = t.match(/^\s*(?:\/\/|#|\/-\/|\*\s|--|;\s|\/\*\s|<!--)\s*(.+?)\s*$/)
+  const banner = t.match(/^\s*(?:\/\/|#|\/-\/|\*\s|--|;\s|\/\*\s)\s*(.+?)\s*$/)
   if (banner) return banner[1]
   // Function/class/const declaration → use the declared name as the title.
   const decl = t.match(/^(?:export\s+|async\s+|pub\s+)*\s*(?:function|class|fun|def|fn)\s+([A-Za-z_][A-Za-z0-9_]*)/)

@@ -134,16 +134,14 @@ async function blobBytesToDataUrl(mime: string, blob: Blob): Promise<string> {
   }
 }
 
-/**
- * Download a locally-stored attachment blob as a file.
- */
-export function downloadAttachment(a: LocalAttachment): void {
+/** Download through the native destination picker in the app, never silently. */
+export async function downloadAttachment(a: LocalAttachment): Promise<import('../nativeSave').SaveResult> {
+  const { saveImageSource } = await import('../nativeSave')
   const url = URL.createObjectURL(a.blob)
-  const el = document.createElement('a')
-  el.href = url
-  el.download = a.name || 'sing-ai-file'
-  document.body.appendChild(el)
-  el.click()
-  el.remove()
-  setTimeout(() => URL.revokeObjectURL(url), 0)
+  try {
+    // The source saver handles arbitrary binary bytes, not only images.
+    return await saveImageSource(url, a.name || 'sing-ai-file')
+  } finally {
+    URL.revokeObjectURL(url)
+  }
 }

@@ -38,6 +38,13 @@ describe('indexArtifactSections', () => {
     expect(sections.map((s) => s.title)).toEqual(['Home', 'About'])
   })
 
+  it('parses quoted angle brackets and nested heading text without executing markup', () => {
+    const content = '<h2 title="a > b"><em>Safe</em> &amp; sound</h2>'
+    expect(indexArtifactSections(content)[0].title).toBe('Safe & sound')
+    expect(indexArtifactSections('<h2 onclick="window.__ran = true">Safe</h2>')[0].title).toBe('Safe')
+    expect((window as unknown as Record<string, unknown>).__ran).toBeUndefined()
+  })
+
   it('indexes setext headings', () => {
     const content = ['Title', '=====', 'body', '', 'Sub', '----', 'more'].join('\n')
     expect(indexArtifactSections(content).map((s) => s.title)).toEqual(['Title', 'Sub'])

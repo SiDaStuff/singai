@@ -13,7 +13,6 @@
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use rand::rngs::OsRng;
-use rand::RngCore;
 
 /// A master key for credential encryption (32 bytes).
 #[derive(Clone)]
@@ -27,10 +26,10 @@ impl CredentialCipherkey {
         CredentialCipherkey { key }
     }
 
-    /// A key derived only for tests (never used in production).
+    /// A fresh OS-random key used only by a single test fixture.
     #[cfg(test)]
     pub fn test_key() -> Self {
-        CredentialCipherkey { key: [7u8; 32] }
+        Self::from_key(Aes256Gcm::generate_key(&mut OsRng).into())
     }
 }
 
@@ -39,8 +38,7 @@ pub fn encrypt(cipher: &CredentialCipherkey, plaintext: &str) -> anyhow::Result<
     let cipher_engine = Aes256Gcm::new_from_slice(&cipher.key)
         .map_err(|_| anyhow::anyhow!("invalid cipher key"))?;
 
-    let mut nonce_bytes = [0u8; 12];
-    OsRng.fill_bytes(&mut nonce_bytes);
+    let nonce_bytes: [u8; 12] = rand::Rng::gen(&mut OsRng);
     let nonce = Nonce::from_slice(&nonce_bytes);
 
     let ciphertext = cipher_engine
@@ -94,7 +92,7 @@ mod tests {
     #[test]
     fn wrong_key_fails() {
         let enc = encrypt(&CredentialCipherkey::test_key(), "zzz").unwrap();
-        let wrong = CredentialCipherkey { key: [9u8; 32] };
+        let wrong = CredentialCipherkey::test_key();
         assert!(decrypt(&wrong, &enc).is_err());
     }
 }

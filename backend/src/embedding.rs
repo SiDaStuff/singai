@@ -1338,7 +1338,7 @@ mod tests {
         database::run_migrations(&db).await.unwrap();
 
         let mut cfg = crate::config::Config::load();
-        cfg.credential_master_key = Some([7u8; 32]);
+        cfg.credential_master_key = Some(rand::Rng::gen(&mut rand::rngs::OsRng));
         let set = EmbeddingConfig {
             enabled: true,
             endpoint: "http://127.0.0.1:9/v1".into(),

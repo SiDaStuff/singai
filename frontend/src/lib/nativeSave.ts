@@ -77,7 +77,7 @@ export async function saveTextFile(
       const { invoke } = await import('@tauri-apps/api/core')
       const bytes = new TextEncoder().encode(content)
       const saved = await invoke<boolean>('save_data_file', {
-        name,
+        fileName: name,
         dataBase64: bytesToBase64(bytes),
       })
       return saved ? 'saved' : 'cancelled'
@@ -111,23 +111,12 @@ export async function saveImageSource(src: string, filename: string): Promise<Sa
     try {
       const { bytes } = src.startsWith('data:') ? dataUrlToBytes(src) : await fetchSourceBytes(src)
       const { invoke } = await import('@tauri-apps/api/core')
-      const saved = await invoke<boolean>('save_data_file', { name, dataBase64: bytesToBase64(bytes) })
+      const saved = await invoke<boolean>('save_data_file', { fileName: name, dataBase64: bytesToBase64(bytes) })
       return saved ? 'saved' : 'cancelled'
     } catch (e) {
       console.error('save_data_file failed:', e)
-      // Last resort in the shell: try the webview download path (it may work on
-      // platforms where wry shows its own download UI).
-      try {
-        const a = document.createElement('a')
-        a.href = src
-        a.download = name
-        document.body.appendChild(a)
-        a.click()
-        a.remove()
-        return 'saved'
-      } catch {
-        return 'failed'
-      }
+      // Never bypass the destination picker with a silent webview download.
+      return 'failed'
     }
   }
   // Web: data URLs download directly; remote sources are fetched to a blob

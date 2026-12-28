@@ -174,11 +174,8 @@ function detectUnclosedFence(md: string): { before: string; language: string; co
 function looksLikeUnfencedHtmlDocument(md: string): { language: string; content: string } | null {
   const trimmed = md.trimStart()
   if (!/^(<!doctype html|<!DOCTYPE html|<html)/.test(trimmed)) return null
-  // Only treat as a document when it has little Markdown markup (mostly HTML).
-  const hash = trimmed.replace(/<[^>]*>/g, '')
-  const markup = (trimmed.match(/<[^>]*>/g) ?? []).length
-  const textLen = hash.replace(/\s+/g, '').length
-  if (markup < 3 || textLen > markup * 30) return null
+  // A document prefix is sufficient. Keep the original source as a React text
+  // child; never strip tags or treat a stripped string as sanitized HTML.
   return { language: 'html', content: trimmed }
 }
 

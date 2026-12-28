@@ -7,7 +7,7 @@ UNSIGNED release APK — which Android refuses to install ("App not installed as
 package appears to be invalid"). This script:
 
   1. decodes the base64 keystore into `gen/android/workspace-release.keystore`;
-  2. writes `gen/android/keystore.properties`; and
+  2. reads signing passwords from the Gradle process environment (never disk); and
   3. inserts a `signingConfigs { create("release") { ... } }` block plus
      `signingConfig = signingConfigs.getByName("release")` into the release
      build type of `app/build.gradle.kts`.
@@ -35,23 +35,14 @@ import sys
 SIGNING_BLOCK = """android {
     signingConfigs {
         create("release") {
-            val keystorePropsFile = rootProject.file("keystore.properties")
-            val keystoreProps = Properties()
-            if (keystorePropsFile.exists()) {
-                keystorePropsFile.inputStream().use { keystoreProps.load(it) }
-            }
-            storeFile = file(keystoreProps.getProperty("storeFile"))
-            storePassword = keystoreProps.getProperty("storePassword")
-            keyAlias = keystoreProps.getProperty("keyAlias")
-            keyPassword = keystoreProps.getProperty("keyPassword")
+            storeFile = rootProject.file("workspace-release.keystore")
+            storePassword = providers.environmentVariable("ANDROID_KEYSTORE_PASSWORD")
+                .orElse(providers.environmentVariable("ANDROID_KEY_PASSWORD")).get()
+            keyAlias = providers.environmentVariable("ANDROID_KEY_ALIAS").get()
+            keyPassword = providers.environmentVariable("ANDROID_KEY_PASSWORD").get()
         }
     }
 """
-
-# The generated script already imports java.util.Properties, but keep the
-# injection self-sufficient: if that import is ever dropped, add it.
-PROPERTIES_IMPORT = "import java.util.Properties\n"
-
 
 def require_env(name: str) -> str:
     value = os.environ.get(name, "")
@@ -70,63 +61,59 @@ def main() -> int:
     if not os.path.isfile(app_kts):
         sys.exit(f"error: {app_kts} not found (run `tauri android init` first)")
 
-    alias = require_env("ANDROID_KEY_ALIAS")
-    key_password = require_env("ANDROID_KEY_PASSWORD")
-    store_password = os.environ.get("ANDROID_KEYSTORE_PASSWORD") or key_password
+    require_env("ANDROID_KEY_ALIAS")
+    require_env("ANDROID_KEY_PASSWORD")
     keystore_b64 = require_env("ANDROID_KEYSTORE_BASE64")
 
-    # 1) Decode the keystore.
+    # Validate and patch Gradle before creating a private key file.
+    with open(app_kts, encoding="utf-8") as fh:
+        src = fh.read()
+    configured = "signingConfigs" in src and "signingConfig = signingConfigs" in src
+    if configured:
+        # Migrate only our legacy properties-based block. Preserve custom signing
+        # configurations by failing closed instead of silently replacing them.
+        legacy_start = src.find(SIGNING_BLOCK.splitlines()[0] + "\n    signingConfigs {")
+        legacy_end = src.find("\n    }", legacy_start)
+        if "keystorePropsFile" in src and legacy_start >= 0 and legacy_end >= 0:
+            src = src[:legacy_start] + SIGNING_BLOCK.rstrip("\n") + src[legacy_end + len("\n    }"):]
+        elif SIGNING_BLOCK.strip() not in src:
+            sys.exit("error: unrecognized signing config; migrate it to environment-based signing")
+    else:
+        if not re.search(r"^android \{", src, re.M):
+            sys.exit("error: could not find `android {` in app/build.gradle.kts")
+        if not re.search(r'getByName\("release"\)\s*\{', src):
+            sys.exit('error: could not find getByName("release") build type')
+        src = re.sub(r"^android \{", lambda _: SIGNING_BLOCK.rstrip("\n"), src, count=1, flags=re.M)
+        src = re.sub(
+            r'(getByName\("release"\)\s*\{)',
+            r'\1\n            signingConfig = signingConfigs.getByName("release")',
+            src,
+            count=1,
+        )
+
     try:
         keystore_bytes = base64.b64decode(keystore_b64, validate=True)
-    except Exception as exc:  # noqa: BLE001 - surface any decode failure clearly
+    except Exception as exc:
         sys.exit(f"error: ANDROID_KEYSTORE_BASE64 is not valid base64: {exc}")
     if not keystore_bytes:
         sys.exit("error: decoded keystore is empty")
 
+    # The encrypted keystore is needed by Gradle; restrict it to the build user.
+    # The CI runner must also use a private workspace/ACL on Windows.
     keystore_path = os.path.join(gen, "workspace-release.keystore")
-    with open(keystore_path, "wb") as fh:
+    fd = os.open(keystore_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        os.chmod(keystore_path, 0o600)
         fh.write(keystore_bytes)
 
-    # 2) Write keystore.properties (storeFile is relative to the app/ module).
+    # Remove clear-text properties left by older versions of this script.
     props_path = os.path.join(gen, "keystore.properties")
-    with open(props_path, "w", encoding="utf-8") as fh:
-        fh.write(
-            "storeFile=../workspace-release.keystore\n"
-            f"storePassword={store_password}\n"
-            f"keyAlias={alias}\n"
-            f"keyPassword={key_password}\n"
-        )
-
-    # 3) Patch app/build.gradle.kts.
-    src = open(app_kts, encoding="utf-8").read()
-    if "signingConfigs" in src and "signingConfig = signingConfigs" in src:
-        print("signing already configured; nothing to do")
-        return 0
-
-    if not re.search(r"^android \{", src, re.M):
-        sys.exit("error: could not find `android {` in app/build.gradle.kts")
-
-    # `Properties` must be imported; the generated template imports it, but add
-    # it if a future template drops the import (else `Properties()` is unresolved).
-    if not re.search(r"^import java\.util\.Properties$", src, re.M):
-        src = PROPERTIES_IMPORT + src
-
-    src = re.sub(r"^android \{", SIGNING_BLOCK, src, count=1, flags=re.M)
-
-    if not re.search(r'getByName\("release"\)', src):
-        sys.exit('error: could not find getByName("release") build type')
-    src = re.sub(
-        r'(getByName\("release"\)\s*\{)',
-        r'\1\n            signingConfig = signingConfigs.getByName("release")',
-        src,
-        count=1,
-    )
-
+    if os.path.isfile(props_path):
+        os.remove(props_path)
     with open(app_kts, "w", encoding="utf-8") as fh:
         fh.write(src)
 
-    print(f"injected release signingConfig into {app_kts}")
-    print(f"keystore: {keystore_path}")
+    print(f"configured environment-based release signing in {app_kts}")
     return 0
 
 

@@ -206,8 +206,9 @@ pub async fn resolve_model_for(
 /// Test helper: store an enabled `logfare` endpoint row with an encrypted key so
 /// image tools resolve the endpoint from the DB (the production path).
 #[cfg(test)]
-pub async fn seed_test_endpoint(db: &SqlitePool, base_url: &str, key: &str) {
-    let cipher = crate::providers::credentials::CredentialCipherkey::from_key([7u8; 32]);
+pub async fn seed_test_endpoint(db: &SqlitePool, base_url: &str, key: &str) -> [u8; 32] {
+    let master_key = rand::Rng::gen(&mut rand::rngs::OsRng);
+    let cipher = crate::providers::credentials::CredentialCipherkey::from_key(master_key);
     let enc = crate::providers::credentials::encrypt(&cipher, key).unwrap();
     sqlx::query(
         "INSERT INTO provider_connections
@@ -225,6 +226,7 @@ pub async fn seed_test_endpoint(db: &SqlitePool, base_url: &str, key: &str) {
     .execute(db)
     .await
     .unwrap();
+    master_key
 }
 
 /// Build a short-lived HTTP client with sane timeouts for an image call.
@@ -962,10 +964,10 @@ mod tests {
             .execute(&db)
             .await
             .unwrap();
-        seed_test_endpoint(&db, "https://example.test/v1", "sk-test").await;
+        let master_key = seed_test_endpoint(&db, "https://example.test/v1", "sk-test").await;
 
         let mut cfg = Config::load();
-        cfg.credential_master_key = Some([7u8; 32]);
+        cfg.credential_master_key = Some(master_key);
         let config = std::sync::Arc::new(cfg);
 
         let resolved = resolve_model_for(&db, &config, uid, "vision", &["vision"]).await;

@@ -1230,7 +1230,8 @@ async fn infer_chat(
     if body.context.len() > 100 {
         return Err(ApiError::bad_request("conversation context is too large"));
     }
-    let mut context = Vec::with_capacity(body.context.len());
+    // Allocate only the validated, fixed maximum, not a request-derived size.
+    let mut context = Vec::with_capacity(100);
     for m in &body.context {
         let role = match m.role.as_str() {
             "user" => crate::providers::traits::ChatRole::User,
