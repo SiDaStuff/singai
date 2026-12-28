@@ -252,6 +252,9 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      - name: Test Android signing configuration
+        run: python3 -m unittest discover -s scripts -p test_android_signing.py -v
+
       - name: Accept Android SDK licenses
         run: |
           ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"

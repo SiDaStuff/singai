@@ -30,6 +30,7 @@ import argparse
 import base64
 import os
 import re
+import subprocess
 import sys
 
 SIGNING_BLOCK = """android {
@@ -37,6 +38,7 @@ SIGNING_BLOCK = """android {
         create("release") {
             storeFile = rootProject.file("workspace-release.keystore")
             storePassword = providers.environmentVariable("ANDROID_KEYSTORE_PASSWORD")
+                .map { it.ifEmpty { providers.environmentVariable("ANDROID_KEY_PASSWORD").get() } }
                 .orElse(providers.environmentVariable("ANDROID_KEY_PASSWORD")).get()
             keyAlias = providers.environmentVariable("ANDROID_KEY_ALIAS").get()
             keyPassword = providers.environmentVariable("ANDROID_KEY_PASSWORD").get()
@@ -49,6 +51,31 @@ def require_env(name: str) -> str:
     if not value:
         sys.exit(f"error: {name} is required to sign the Android release build")
     return value
+
+
+def verify_keystore(keystore_path: str) -> None:
+    """Check the store password and alias without logging or persisting secrets."""
+    env = os.environ.copy()
+    env["ANDROID_KEYSTORE_PASSWORD"] = (
+        env.get("ANDROID_KEYSTORE_PASSWORD") or require_env("ANDROID_KEY_PASSWORD")
+    )
+    try:
+        result = subprocess.run(
+            ["keytool", "-list", "-keystore", keystore_path,
+             "-storepass:env", "ANDROID_KEYSTORE_PASSWORD",
+             "-alias", require_env("ANDROID_KEY_ALIAS")],
+            env=env, capture_output=True, timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        sys.exit("error: keystore preflight could not run; install Java/keytool and retry")
+    if result.returncode:
+        # Do not echo tool output: aliases and provider diagnostics can contain
+        # sensitive data. Never try other passwords or replace the signing key.
+        sys.exit(
+            "error: keystore preflight failed; check ANDROID_KEYSTORE_BASE64, "
+            "ANDROID_KEY_ALIAS and ANDROID_KEYSTORE_PASSWORD (falls back to "
+            "ANDROID_KEY_PASSWORD when unset or empty). Keep the existing release key."
+        )
 
 
 def main() -> int:
@@ -76,6 +103,15 @@ def main() -> int:
         legacy_end = src.find("\n    }", legacy_start)
         if "keystorePropsFile" in src and legacy_start >= 0 and legacy_end >= 0:
             src = src[:legacy_start] + SIGNING_BLOCK.rstrip("\n") + src[legacy_end + len("\n    }"):]
+        elif SIGNING_BLOCK.replace(
+            '                .map { it.ifEmpty { providers.environmentVariable("ANDROID_KEY_PASSWORD").get() } }\n',
+            "",
+        ).strip() in src:
+            old_block = SIGNING_BLOCK.replace(
+                '                .map { it.ifEmpty { providers.environmentVariable("ANDROID_KEY_PASSWORD").get() } }\n',
+                "",
+            ).strip()
+            src = src.replace(old_block, SIGNING_BLOCK.strip(), 1)
         elif SIGNING_BLOCK.strip() not in src:
             sys.exit("error: unrecognized signing config; migrate it to environment-based signing")
     else:
@@ -105,6 +141,8 @@ def main() -> int:
     with os.fdopen(fd, "wb") as fh:
         os.chmod(keystore_path, 0o600)
         fh.write(keystore_bytes)
+
+    verify_keystore(keystore_path)
 
     # Remove clear-text properties left by older versions of this script.
     props_path = os.path.join(gen, "keystore.properties")
