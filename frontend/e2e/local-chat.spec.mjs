@@ -58,7 +58,7 @@ async function runBody({ base, afterFirstReply } = {}) {
 
   // ---- Register ----
   async function signUp(tab, email) {
-    await tab.goto(BASE + '/#/register', { waitUntil: 'networkidle' });
+    await tab.goto(BASE + '/register', { waitUntil: 'networkidle' });
     await tab.getByRole('checkbox').check();
     await tab.getByLabel('Email', { exact: true }).fill(email);
     await tab.getByLabel('Password', { exact: true }).fill(PASSWORD);

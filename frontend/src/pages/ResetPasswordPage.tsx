@@ -1,14 +1,16 @@
+import { AppLink } from '../components/AppLink'
+import { emailToken } from '../lib/navigation'
 import { RecoveryNotice } from '../components/RecoveryNotice'
 import { useState } from 'react'
 import { AuthShell, Field, inputClass, useSubmit } from '../components/AuthShell'
 import { authApi } from '../lib/api'
 import { CheckCircle2, XCircle } from 'lucide-react'
 
-/** Opened from the emailed reset link (`#/reset-password?token=...`). Requires no
+/** Opened from the emailed reset link (`/reset-password#token=...`). Requires no
  *  session. After a successful reset the backend revokes the user's sessions, so
  *  we point them back to login. */
 export function ResetPasswordPage() {
-  const token = new URLSearchParams(window.location.hash.split('?')[1] ?? '').get('token') ?? ''
+  const token = emailToken()
   const [password, setPassword] = useState('')
   const [confirm, setConfirm] = useState('')
   const [done, setDone] = useState(false)
@@ -26,9 +28,9 @@ export function ResetPasswordPage() {
         subtitle="This link is missing a reset token."
         footer={
           <>
-            <a href="#/login" className="text-brand-600 hover:underline">
+            <AppLink href="/login" className="text-brand-600 hover:underline">
               Back to sign in
-            </a>
+            </AppLink>
           </>
         }
       >
@@ -41,12 +43,12 @@ export function ResetPasswordPage() {
             </p>
           </div>
         </div>
-        <a
-          href="#/forgot-password"
+        <AppLink
+          href="/forgot-password"
           className="mt-4 block rounded-xl bg-brand-600 py-2.5 text-center font-medium text-white transition-colors hover:bg-brand-500"
         >
           Request a new link
-        </a>
+        </AppLink>
       </AuthShell>
     )
   }
@@ -57,9 +59,9 @@ export function ResetPasswordPage() {
       subtitle="Enter a new password for your account."
       footer={
         <>
-          <a href="#/login" className="text-brand-600 hover:underline">
+          <AppLink href="/login" className="text-brand-600 hover:underline">
             Back to sign in
-          </a>
+          </AppLink>
         </>
       }
     >
@@ -75,16 +77,16 @@ export function ResetPasswordPage() {
               </p>
             </div>
           </div>
-          <a
-            href="#/login"
+          <AppLink
+            href="/login"
             className="block rounded-xl bg-brand-600 py-2.5 text-center font-medium text-white transition-colors hover:bg-brand-500"
           >
             Sign in
-          </a>
+          </AppLink>
         </div>
       ) : (
         <form onSubmit={submit} className="space-y-4">
-          {error && <RecoveryNotice message={error}><a href="#/login">Back to sign in</a><a href="#/support">Get help</a></RecoveryNotice>}
+          {error && <RecoveryNotice message={error}><AppLink href="/login">Back to sign in</AppLink><AppLink href="/support">Get help</AppLink></RecoveryNotice>}
           <Field label="New password">
             <input
               type="password"

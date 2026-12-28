@@ -1,3 +1,4 @@
+import { AppLink } from './AppLink'
 import type { ReactNode } from 'react'
 import { SingAIMark } from '../components/SingAILogo'
 
@@ -28,9 +29,9 @@ export function LegalShell({
             <div className="text-sm font-semibold text-ink-900">Sing AI</div>
             <div className="text-xs text-ink-400">One assistant. Many capabilities.</div>
           </div>
-          <a href="#/" className="text-sm text-brand-600 hover:underline">
+          <AppLink href="/" className="text-sm text-brand-600 hover:underline">
             Back to chat
-          </a>
+          </AppLink>
         </div>
       </header>
       <main className="mx-auto max-w-3xl px-6 py-8">

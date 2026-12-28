@@ -71,8 +71,8 @@ try {
       await page.getByRole('menuitem', { name: title, exact: true }).click()
     }
     try {
-      await page.goto(origin + '/#/?prompt=Hello%20world')
-      await page.waitForURL('**/#/')
+      await page.goto(origin + '/?prompt=Hello%20world')
+      await page.waitForURL(origin + '/')
       await page.waitForFunction(() => document.querySelector('textarea')?.value === 'Hello world')
       if (width < 1024) {
         await checkTouchTarget(button('Open sidebar'))

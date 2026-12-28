@@ -581,14 +581,9 @@ async fn google_callback(
         }
     };
     delete_google_flow(&state, &state_hash).await;
-    let redirect_to = if flow.2 == "signup" {
-        format!(
-            "{}/#/starting",
-            state.config.app_base_url.trim_end_matches('/')
-        )
-    } else {
-        format!("{}/#/", state.config.app_base_url.trim_end_matches('/'))
-    };
+    let base = state.config.app_base_url.trim_end_matches('/');
+    let page = if flow.2 == "signup" { "starting" } else { "" };
+    let redirect_to = format!("{base}/{page}");
     let mut response = axum::response::Redirect::temporary(&redirect_to).into_response();
     if let Ok(cookie) = session_cookie(&token, is_secure(&state)).parse() {
         response.headers_mut().insert(header::SET_COOKIE, cookie);
@@ -764,7 +759,7 @@ fn google_callback_error(
         };
         return no_store(
             axum::response::Redirect::temporary(&format!(
-                "{}/#/{route}?google_error={error}",
+                "{}/{route}?google_error={error}",
                 state.config.app_base_url.trim_end_matches('/')
             ))
             .into_response(),

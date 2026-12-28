@@ -80,7 +80,7 @@ try {
     }
     throw new Error(label + ' timed out. ' + (await page.locator('body').innerText()).slice(-500))
   }
-  await page.goto(origin + '/#/')
+  await page.goto(origin + '/')
   const input = page.getByLabel('Message Sing AI', { exact: true })
   await input.fill(prompt)
   await page.getByRole('button', { name: 'Send', exact: true }).click()

@@ -26,7 +26,17 @@ never sent to the browser or desktop app.
    `SING_GOOGLE_*` settings must be provided together. If all three are absent,
    Google sign-in is disabled by the backend.
 
-`SING_APP_BASE_URL` is where successful browser sign-ins return. The desktop app
+Set `SING_APP_BASE_URL` to the website origin without a page or fragment.
+The backend sends browser sign-ins to `/` and new accounts to `/starting`.
+Failures return to `/login` or `/register` with a `google_error` query parameter.
+For production, the callback is `https://alpha.singdevelopments.com/api/auth/google/callback`
+and the website origin is `https://ai.singdevelopments.com`.
+
+Cloudflare Pages serves the app on direct page loads using its default SPA
+fallback. Keep the top-level `404.html` absent. On other static hosts, serve
+`index.html` for page requests after checking for real files and API routes.
+
+The desktop app
 uses the same callback but opens Google in the system browser and receives the
 result through a short-lived, one-time backend flow. For local browser testing,
 set `SING_APP_BASE_URL` to the local frontend origin (for example

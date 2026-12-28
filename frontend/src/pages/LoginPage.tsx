@@ -1,6 +1,7 @@
+import { AppLink } from '../components/AppLink'
 import { GoogleMark } from '../components/GoogleMark'
 import { RecoveryNotice } from '../components/RecoveryNotice'
-import { googleErrorFromHash } from '../lib/googleErrors'
+import { googleErrorFromUrl } from '../lib/googleErrors'
 import { useState } from 'react'
 import { AuthShell, Field, inputClass, useSubmit } from '../components/AuthShell'
 import { useAuth } from '../lib/auth'
@@ -12,7 +13,7 @@ export function LoginPage({ onDone }: { onDone: () => void }) {
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [googleBusy, setGoogleBusy] = useState(false)
-  const [googleError, setGoogleError] = useState<string | null>(googleErrorFromHash)
+  const [googleError, setGoogleError] = useState<string | null>(googleErrorFromUrl)
   const { busy, error, submit } = useSubmit(async () => {
     await login(email, password)
     onDone()
@@ -42,16 +43,16 @@ export function LoginPage({ onDone }: { onDone: () => void }) {
       footer={
         <>
           Don't have an account?{' '}
-          <a href="#/register" className="text-brand-600 hover:underline">
+          <AppLink href="/register" className="text-brand-600 hover:underline">
             Register
-          </a>
+          </AppLink>
         </>
       }
     >
       <form onSubmit={submit} className="space-y-4">
         {(error || googleError) && (
           <RecoveryNotice message={googleError || error || undefined}>
-            <a href="#/support">Get help</a>
+            <AppLink href="/support">Get help</AppLink>
           </RecoveryNotice>
         )}
         <button
@@ -91,9 +92,9 @@ export function LoginPage({ onDone }: { onDone: () => void }) {
           />
         </Field>
         <div className="text-right">
-          <a href="#/forgot-password" className="text-xs text-brand-600 hover:underline">
+          <AppLink href="/forgot-password" className="text-xs text-brand-600 hover:underline">
             Forgot password?
-          </a>
+          </AppLink>
         </div>
         <button
           type="submit"

@@ -13,7 +13,7 @@ vi.mock('../../lib/storage/settings', () => ({ setSettings: mocks.setSettings })
 
 beforeEach(() => {
   localStorage.clear()
-  window.history.replaceState(null, '', '#/starting')
+  window.history.replaceState(null, '', '/starting')
   mocks.user = null
   vi.clearAllMocks()
   mocks.createGuestSession.mockResolvedValue({ id: 42, role: 'guest', personalization_enabled: true })
@@ -38,7 +38,7 @@ it('offers a single setup page with optional name and appearance and opens a bla
   await visitor.click(screen.getByRole('button', { name: 'Dark' }))
   await visitor.click(screen.getByRole('switch'))
   await visitor.click(screen.getByRole('button', { name: 'Start chatting' }))
-  await waitFor(() => expect(window.location.hash).toBe('#/chat'))
+  await waitFor(() => expect(window.location.pathname).toBe('/chat'))
   expect(mocks.setSettings).toHaveBeenCalledWith('42', { assistantName: 'Nova', accentColor: '#5b3df5', theme: 'dark' })
   expect(mocks.updateProfile).toHaveBeenCalledWith({ personalization_enabled: false })
   expect(mocks.createGuestSession).toHaveBeenCalledWith('balanced')
@@ -46,7 +46,7 @@ it('offers a single setup page with optional name and appearance and opens a bla
 })
 
 it('retains an existing account and its privacy choice on reopening setup', async () => {
-  window.history.replaceState(null, '', '#/starting?from=settings')
+  window.history.replaceState(null, '', '/starting?from=settings')
   mocks.user = { id: 71, role: 'user', personalization_enabled: false, onboarding_completed: true }
   setup()
   expect(screen.getByRole('switch')).not.toBeChecked()
@@ -73,7 +73,7 @@ it('can retry after a failed start and accepts defaults without any interaction'
   await userEvent.click(screen.getByRole('button', { name: 'Start chatting' }))
   expect(await screen.findByRole('alert')).toHaveTextContent('Offline')
   await userEvent.click(screen.getByRole('button', { name: 'Start chatting' }))
-  await waitFor(() => expect(window.location.hash).toBe('#/chat'))
+  await waitFor(() => expect(window.location.pathname).toBe('/chat'))
 })
 
 it('respects a disabled preference that arrives after the first render', async () => {

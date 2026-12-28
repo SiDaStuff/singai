@@ -1,4 +1,5 @@
-import { Component, lazy, Suspense, useEffect, useState, type ReactNode } from 'react'
+import { navigate, usePageUrl } from './lib/navigation'
+import { Component, lazy, Suspense, type ReactNode } from 'react'
 import { AuthProvider, useAuth } from './lib/auth'
 import { ThemeProvider } from './lib/theme'
 import { ToastProvider } from './lib/toast'
@@ -28,22 +29,12 @@ function LoadingScreen() {
   return <div role="status" className="flex h-full items-center justify-center bg-surface-0 text-sm text-ink-400">Loading…</div>
 }
 
-function useHashRoute() {
-  const [hash, setHash] = useState(() => window.location.hash)
-  useEffect(() => {
-    const onChange = () => setHash(window.location.hash)
-    window.addEventListener('hashchange', onChange)
-    return () => window.removeEventListener('hashchange', onChange)
-  }, [])
-  return hash
-}
-
 function Screens() {
   const { user, loading } = useAuth()
-  const hash = useHashRoute()
+  const page = usePageUrl()
   // Derive synchronously: an admin/legal deep link must not briefly mount the
   // chat screen and start restoring a conversation before the route effect runs.
-  const route = hash.split('?')[0].split('/')[1] || 'chat'
+  const route = page.pathname.split('/')[1] || 'chat'
 
   // Public legal pages don't require auth.
   if (route === 'terms') return <TermsPage />
@@ -54,9 +45,9 @@ function Screens() {
   // Password-recovery flows are public: the emailed token authenticates the
   // action, so a signed-out user can still land here and complete it.
   if (route === 'forgot-password') return <ForgotPasswordPage />
-  if (route === 'reset-password') return <ResetPasswordPage />
+  if (route === 'reset-password') return <ResetPasswordPage key={page.hash} />
   // Email verification is public too (the token itself is the credential).
-  if (route === 'verify-email') return <VerifyEmailPage />
+  if (route === 'verify-email') return <VerifyEmailPage key={page.hash} />
 
   const setup = route === 'starting' || route === 'onboarding'
   if (loading) {
@@ -67,15 +58,10 @@ function Screens() {
   if (setup) return <OnboardingFlow />
 
   // New visitors try the assistant before reaching account creation.
-  if (!user) {
-    if (route === 'register') return <RegisterPage onDone={() => (window.location.hash = '#/starting?next=verify')} />
-    if (route === 'login') return <LoginPage onDone={() => (window.location.hash = '#/')} />
-    return <HomePage />
-  }
-
-  if (user.role === 'guest') {
-    if (route === 'login') return <LoginPage onDone={() => (window.location.hash = '#/')} />
-    if (route === 'register') return <RegisterPage onDone={() => (window.location.hash = '#/starting?next=verify')} />
+  if (!user || user.role === 'guest') {
+    if (route === 'register') return <RegisterPage key={page.search} onDone={() => navigate('/starting?next=verify')} />
+    if (route === 'login') return <LoginPage key={page.search} onDone={() => navigate('/')} />
+    if (!user) return <HomePage />
     if (route === 'save') return <SaveAssistantPage />
     return <ChatPageLocal key={user.id} />
   }

@@ -121,7 +121,7 @@ try {
     if (width === 1440 || width === 390) {
       // Separate signed-in fixture to verify balances across the two navigation layouts.
       user = { id: 95, role: 'user', name: 'Avery', username: 'avery', email: 'avery@example.test', email_verified: true, onboarding_completed: true }
-      await page.goto(base + '/#/chat')
+      await page.goto(base + '/chat')
       await page.reload()
       await input.waitFor()
       if (width === 390) await button('Open sidebar').click()

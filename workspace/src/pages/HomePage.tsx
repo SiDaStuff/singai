@@ -1,3 +1,4 @@
+import { AppLink } from '../components/AppLink'
 import { useState } from 'react'
 import { ArrowRight, Globe, ListChecks, Pencil } from 'lucide-react'
 import { SingAIMark } from '../components/SingAILogo'
@@ -49,9 +50,9 @@ export function HomePage() {
   return (
     <div className="welcome-page">
       <header className="welcome-bar">
-        <a className="welcome-logo" href="#/"><SingAIMark size={35} />Sing AI</a>
+        <AppLink className="welcome-logo" href="/"><SingAIMark size={35} />Sing AI</AppLink>
         <nav aria-label="Main">
-          <a href={user ? '#/chat' : '#/login'} className="welcome-outline">{user ? 'Open chat' : 'Sign in'}</a>
+          <AppLink href={user ? '/chat' : '/login'} className="welcome-outline">{user ? 'Open chat' : 'Sign in'}</AppLink>
         </nav>
       </header>
       <main className="welcome-hero">
@@ -59,8 +60,8 @@ export function HomePage() {
           <h1>What will you<br /><em>make today?</em></h1>
           <p>Turn a rough idea into a first draft, a clear plan, or a working website. Build it with Sing AI, one conversation at a time.</p>
           <div className="welcome-actions">
-            <a href="#/starting" className="welcome-primary">{user ? 'Open setup' : 'Get started'} <ArrowRight size={18} /></a>
-            {(!user || user.role === 'guest') && <a className="welcome-link" href="#/register">Create account</a>}
+            <AppLink href="/starting" className="welcome-primary">{user ? 'Open setup' : 'Get started'} <ArrowRight size={18} /></AppLink>
+            {(!user || user.role === 'guest') && <AppLink className="welcome-link" href="/register">Create account</AppLink>}
           </div>
           {!user && <small>No account needed to try Sing AI.</small>}
         </div>
@@ -68,7 +69,7 @@ export function HomePage() {
       </main>
       <footer className="welcome-footer">
         <span>© Sing Developments</span><nav aria-label="Resources">
-          <a href="#/support">Support</a><a href="#/privacy">Privacy</a><a href="#/terms">Terms</a>
+          <AppLink href="/support">Support</AppLink><AppLink href="/privacy">Privacy</AppLink><AppLink href="/terms">Terms</AppLink>
         </nav>
       </footer>
     </div>

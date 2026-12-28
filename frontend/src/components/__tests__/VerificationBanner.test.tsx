@@ -26,7 +26,7 @@ describe('VerificationBanner', () => {
     const user = userEvent.setup()
     render(<VerificationBanner />)
 
-    expect(screen.getByRole('link', { name: /verify person@example.com/i })).toHaveAttribute('href', '#/verify')
+    expect(screen.getByRole('link', { name: /verify person@example.com/i })).toHaveAttribute('href', '/verify')
     await user.click(screen.getByRole('button', { name: 'Resend' }))
     expect(mocks.resendVerification).toHaveBeenCalledOnce()
     expect(await screen.findByText('Link sent')).toBeInTheDocument()

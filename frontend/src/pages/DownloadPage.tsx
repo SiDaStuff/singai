@@ -1,8 +1,9 @@
-// Download page (`#/download`): a public, styled page listing the current
+// Download page (`/download`): a public, styled page listing the current
 // Workspace desktop app builds per platform, reading metadata served by the
 // backend (`GET /api/releases`). Designed to convert: a hero banner, platform
 // cards with icons + direct installer links, and a "check for updates" note.
 import { useEffect, useState } from 'react'
+import { AppLink } from '../components/AppLink'
 import {
   Download,
   Monitor,
@@ -59,21 +60,21 @@ export function DownloadPage() {
     <div className="min-h-full bg-surface-0">
       <header className="border-b border-surface-2 px-6 py-4">
         <div className="mx-auto flex max-w-4xl items-center gap-3">
-          <a href="#/home" className="flex items-center gap-3">
+          <AppLink href="/home" className="flex items-center gap-3">
             <SingAIMark size={26} variant="idle" />
             <div>
               <div className="text-sm font-semibold text-ink-900">Workspace</div>
               <div className="text-xs text-ink-500">Desktop coding environment</div>
             </div>
-          </a>
+          </AppLink>
           <div className="ml-auto flex items-center gap-3">
-            <a href="#/home" className="text-sm font-medium text-ink-600 transition-colors hover:text-ink-900">Home</a>
-            <a
-              href="#/login"
+            <AppLink href="/home" className="text-sm font-medium text-ink-600 transition-colors hover:text-ink-900">Home</AppLink>
+            <AppLink
+              href="/login"
               className="rounded-lg bg-brand-600 px-3.5 py-1.5 text-sm font-medium text-white transition-colors hover:bg-brand-500"
             >
               Sign in
-            </a>
+            </AppLink>
           </div>
         </div>
       </header>
@@ -163,13 +164,13 @@ export function DownloadPage() {
                 </div>
               )
             })}
-            <a
-              href="#/support"
+            <AppLink
+              href="/support"
               className="group flex items-center justify-center gap-3 rounded-xl border border-dashed border-surface-3 p-5 text-sm text-ink-600 transition-colors hover:border-brand-500/40 hover:text-brand-600"
             >
               <LifeBuoy size={18} />
               Something not listed? Visit Support
-            </a>
+            </AppLink>
           </div>
         ) : !cfg && !error ? (
           <div className="flex items-center justify-center gap-2 py-16 text-sm text-ink-500">
@@ -205,8 +206,8 @@ export function DownloadPage() {
 
       <footer className="border-t border-surface-2 px-6 py-4 text-center text-xs text-ink-500">
         Workspace · Desktop coding environment · by Sing Developments ·{' '}
-        <a href="#/terms" className="text-brand-600 hover:underline">Terms</a> ·{' '}
-        <a href="#/privacy" className="text-brand-600 hover:underline">Privacy</a>
+        <AppLink href="/terms" className="text-brand-600 hover:underline">Terms</AppLink> ·{' '}
+        <AppLink href="/privacy" className="text-brand-600 hover:underline">Privacy</AppLink>
       </footer>
     </div>
   )

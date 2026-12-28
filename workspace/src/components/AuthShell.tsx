@@ -1,3 +1,4 @@
+import { AppLink } from './AppLink'
 import { useState, type FormEvent, type ReactNode } from 'react'
 import { useTheme } from '../lib/theme'
 import { useToast } from '../lib/toast'
@@ -48,8 +49,8 @@ export function AuthShell({ title, subtitle, children, footer }: { title: string
       <footer className="px-6 py-4 text-center text-xs text-ink-400">
         <div>Sing AI · One assistant. Many capabilities. · by Sing Developments</div>
         <div className="mt-1 flex items-center justify-center gap-3">
-          <a href="#/terms" className="opacity-80 hover:text-ink-300 hover:underline">Terms</a>
-          <a href="#/privacy" className="opacity-80 hover:text-ink-300 hover:underline">Privacy</a>
+          <AppLink href="/terms" className="opacity-80 hover:text-ink-300 hover:underline">Terms</AppLink>
+          <AppLink href="/privacy" className="opacity-80 hover:text-ink-300 hover:underline">Privacy</AppLink>
         </div>
       </footer>
     </div>

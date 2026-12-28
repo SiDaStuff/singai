@@ -1,5 +1,7 @@
-export function googleErrorFromHash(): string | null {
-  const code = new URLSearchParams(window.location.hash.split('?')[1] ?? '').get('google_error')
+import { pageUrl } from './navigation'
+
+export function googleErrorFromUrl(): string | null {
+  const code = pageUrl().searchParams.get('google_error')
   if (!code) return null
   return googleFailureMessage(code)
 }

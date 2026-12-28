@@ -1,5 +1,7 @@
+import { AppLink } from '../components/AppLink'
+import { emailToken } from '../lib/navigation'
 import { RecoveryNotice } from '../components/RecoveryNotice'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { AuthShell } from '../components/AuthShell'
 import { authApi } from '../lib/api'
 import { useAuth } from '../lib/auth'
@@ -10,15 +12,17 @@ type State =
   | { kind: 'error'; message: string }
   | { kind: 'done' }
 
-/** Landing page for the emailed verification link (`#/verify-email?token=...`).
+/** Landing page for the emailed verification link (`/verify-email#token=...`).
  *  Runs the token through the backend, then refreshes the signed-in profile.
  *  No active session is required; the token itself authenticates the action. */
 export function VerifyEmailPage() {
-  const token = new URLSearchParams(window.location.hash.split('?')[1] ?? '').get('token') ?? ''
+  const token = emailToken()
   const { user, markVerified } = useAuth()
-  const destination = user ? '#/done' : '#/login'
+  const destination = user ? '/done' : '/login'
   const [state, setState] = useState<State>({ kind: 'working' })
 
+  // Strict Mode can replay the effect. Share the single-use token request.
+  const verification = useRef<Promise<void> | null>(null)
   useEffect(() => {
     let active = true
     async function run() {
@@ -27,7 +31,8 @@ export function VerifyEmailPage() {
         return
       }
       try {
-        await authApi.verifyEmail(token)
+        verification.current ??= authApi.verifyEmail(token)
+        await verification.current
         if (active) {
           await markVerified()
           setState({ kind: 'done' })
@@ -48,9 +53,9 @@ export function VerifyEmailPage() {
       subtitle="Confirm this email belongs to your Sing AI account."
       footer={
         state.kind === 'done' ? (
-          <a href={destination} className="text-brand-600 hover:underline">
+          <AppLink href={destination} className="text-brand-600 hover:underline">
             {user ? 'Continue to Sing AI' : 'Sign in to continue'}
-          </a>
+          </AppLink>
         ) : undefined
       }
     >
@@ -71,24 +76,24 @@ export function VerifyEmailPage() {
               </p>
             </div>
           </div>
-          <a
+          <AppLink
             href={destination}
             className="block rounded-xl bg-brand-600 py-2.5 text-center font-medium text-white transition-colors hover:bg-brand-500"
           >
             {user ? 'Continue to Sing AI' : 'Sign in to continue'}
-          </a>
+          </AppLink>
         </div>
       )}
 
       {state.kind === 'error' && (
         <div className="space-y-3">
           <RecoveryNotice message={state.message} />
-          <a
-            href="#/login"
+          <AppLink
+            href="/login"
             className="block rounded-xl bg-brand-600 py-2.5 text-center font-medium text-white transition-colors hover:bg-brand-500"
           >
             Sign in to request a new link
-          </a>
+          </AppLink>
         </div>
       )}
     </AuthShell>

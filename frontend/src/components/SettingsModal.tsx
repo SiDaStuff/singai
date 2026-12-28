@@ -1,3 +1,5 @@
+import { AppLink } from './AppLink'
+import { navigate } from '../lib/navigation'
 import { useEffect, useRef, useState } from 'react'
 import { Bug, Check, ChevronRight, Cpu, Database, Gauge, Palette, Shield, User, X } from 'lucide-react'
 import { useAuth } from '../lib/auth'
@@ -247,7 +249,7 @@ export function SettingsModal({
                     <div className="rounded-2xl border border-surface-3 bg-surface-0 p-4">
                       <div className="text-sm font-semibold text-ink-900">{readAssistantSetup().name}</div>
                       <p className="mt-1 text-xs text-ink-500">An account secures your identity; chats stay in this browser.</p>
-                      <button type="button" onClick={() => { window.location.hash = '#/save' }} className="mt-3 rounded-lg bg-brand-600 px-3 py-2 text-sm font-medium text-white hover:bg-brand-500">
+                      <button type="button" onClick={() => { navigate('/save') }} className="mt-3 rounded-lg bg-brand-600 px-3 py-2 text-sm font-medium text-white hover:bg-brand-500">
                         Save my assistant
                       </button>
                     </div>
@@ -370,7 +372,7 @@ export function SettingsModal({
                       <h4 className="text-sm font-medium text-ink-800">Chat setup</h4>
                       <p className="mt-1 text-xs text-ink-500">Change your assistant’s name, appearance and personalization.</p>
                     </div>
-                    <a href="#/starting?from=settings" onClick={onClose} className="shrink-0 rounded-lg border border-surface-3 px-3 py-2 text-sm hover:bg-surface-2">Open setup</a>
+                    <AppLink href="/starting?from=settings" onClick={onClose} className="shrink-0 rounded-lg border border-surface-3 px-3 py-2 text-sm hover:bg-surface-2">Open setup</AppLink>
                   </div>
                   {assistantSetupSaved && <p role="status" className="text-xs text-emerald-600">Assistant settings saved.</p>}
                   {assistantSetupError && <p role="alert" className="text-xs text-red-600">{assistantSetupError}</p>}

@@ -1,3 +1,5 @@
+import { AppLink } from './AppLink'
+import { navigate, pageUrl } from '../lib/navigation'
 import { useState, type FormEvent } from 'react'
 import { ArrowLeft, ArrowRight, Monitor, Moon, Sun } from 'lucide-react'
 import { useAuth } from '../lib/auth'
@@ -23,8 +25,9 @@ export function OnboardingFlow({ authLoading = false }: { authLoading?: boolean 
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const needsConsent = user?.role === 'user' && user.onboarding_completed === false
-  const fromSettings = window.location.hash.includes('from=settings')
-  const destination = window.location.hash.includes('next=verify') ? '#/verify' : '#/chat'
+  const params = pageUrl().searchParams
+  const fromSettings = params.get('from') === 'settings'
+  const destination = params.get('next') === 'verify' ? '/verify' : '/chat'
 
   async function finish(event: FormEvent) {
     event.preventDefault()
@@ -41,7 +44,7 @@ export function OnboardingFlow({ authLoading = false }: { authLoading?: boolean 
       await setSettings(String(account.id), { assistantName: next.name, accentColor: next.accentColor, theme: appearance })
       persistAssistantSetup(next)
       setMode(appearance)
-      window.location.hash = destination
+      navigate(destination)
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not save your setup. Please try again.')
       setBusy(false)
@@ -51,8 +54,8 @@ export function OnboardingFlow({ authLoading = false }: { authLoading?: boolean 
   return (
     <div className="welcome-page">
       <header className="welcome-bar">
-        <a className="welcome-logo" href="#/"><SingAIMark size={35} />Sing AI</a>
-        {!needsConsent && <a className="welcome-link" href={user ? destination : '#/home'}><ArrowLeft size={15} />{!user ? 'Back home' : destination === '#/verify' ? 'Skip setup' : 'Back to chat'}</a>}
+        <AppLink className="welcome-logo" href="/"><SingAIMark size={35} />Sing AI</AppLink>
+        {!needsConsent && <AppLink className="welcome-link" href={user ? destination : '/home'}><ArrowLeft size={15} />{!user ? 'Back home' : destination === '/verify' ? 'Skip setup' : 'Back to chat'}</AppLink>}
       </header>
       <main className="setup-main">
         <form onSubmit={finish} className="setup-sheet">
@@ -71,15 +74,15 @@ export function OnboardingFlow({ authLoading = false }: { authLoading?: boolean 
                 <span>Personalization<small>Use your name and remember preferences across chats. You can edit or delete memories in Settings.</small></span>
                 <input type="checkbox" role="switch" aria-label="Personalization" checked={personalize} onChange={(e) => setPersonalize(e.target.checked)} />
               </label>
-              {needsConsent && <label className="mb-4 flex items-start gap-2 text-xs"><input className="mt-0.5" type="checkbox" checked={accepted} required onChange={e => setAccepted(e.target.checked)} /><span>I agree to the <a href="#/terms" className="underline">Terms</a> and <a href="#/privacy" className="underline">Privacy Policy</a>.</span></label>}
+              {needsConsent && <label className="mb-4 flex items-start gap-2 text-xs"><input className="mt-0.5" type="checkbox" checked={accepted} required onChange={e => setAccepted(e.target.checked)} /><span>I agree to the <AppLink href="/terms" className="underline">Terms</AppLink> and <AppLink href="/privacy" className="underline">Privacy Policy</AppLink>.</span></label>}
               {error && <p className="mb-4 text-sm text-red-600 dark:text-red-400" role="alert">{error}</p>}
               <button type="submit" disabled={busy || authLoading || (needsConsent && !accepted)} className="welcome-primary w-full">
-                {authLoading ? 'Checking your session…' : busy ? 'Saving…' : fromSettings ? 'Save changes' : destination === '#/verify' ? 'Continue' : 'Start chatting'}<ArrowRight size={17} />
+                {authLoading ? 'Checking your session…' : busy ? 'Saving…' : fromSettings ? 'Save changes' : destination === '/verify' ? 'Continue' : 'Start chatting'}<ArrowRight size={17} />
               </button>
             </fieldset>
           </div>
         </form>
-        {!user && <p className="setup-signin">Already have an account? <a href="#/login" className="font-medium underline underline-offset-4">Sign in</a></p>}
+        {!user && <p className="setup-signin">Already have an account? <AppLink href="/login" className="font-medium underline underline-offset-4">Sign in</AppLink></p>}
       </main>
     </div>
   )

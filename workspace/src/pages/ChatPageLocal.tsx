@@ -1,3 +1,5 @@
+import { AppLink } from '../components/AppLink'
+import { clearChatParams, navigate, pageUrl } from '../lib/navigation'
 import { useConversationRun } from '../lib/conversationRun'
 import { MessageQueue } from '../components/MessageQueue'
 import { branchRows, linkMedia } from '../lib/storage/branch'
@@ -232,11 +234,9 @@ function ChatSession({ saved, restartKey }: { saved: RestartDrafts | null; resta
   const [conversations, setConversations] = useState<LocalConversation[]>([])
   const [activeId, setActiveId] = useState<string | null>(() => {
     try {
-      const q = typeof window !== 'undefined' && window.location.hash.includes('?')
-        ? new URLSearchParams(window.location.hash.split('?')[1])
-        : null
-      if (q?.get('conv')) return q.get('conv')
-      if (q?.get('prompt')) return null
+      const q = pageUrl().searchParams
+      if (q.get('conv')) return q.get('conv')
+      if (q.get('prompt')) return null
       if (saved) return saved.activeId
       if (getChatUi().openNewChatOnStart) return null
       return localStorage.getItem(`singai:localactive:${accountId}`) || null
@@ -515,14 +515,12 @@ function ChatSession({ saved, restartKey }: { saved: RestartDrafts | null; resta
         if (cancelled) return
         setConversations(convs)
         setDeletedConversations(allConvs.filter((conversation) => conversation.deletedAt !== undefined))
-        // Home-page / deep-link handoff: `#/?conv=<id>` opens that conversation,
-        // `#/?prompt=<text>` pre-fills the composer for a new chat. Consumed once,
+        // Home-page / deep-link handoff: `/?conv=<id>` opens that conversation,
+        // `/?prompt=<text>` pre-fills the composer for a new chat. Consumed once,
         // then the query is cleared so a refresh doesn't re-trigger it.
-        const q = window.location.hash.includes('?')
-          ? new URLSearchParams(window.location.hash.split('?')[1])
-          : null
-        const deepConv = q?.get('conv')
-        const deepPrompt = q?.get('prompt')
+        const q = pageUrl().searchParams
+        const deepConv = q.get('conv')
+        const deepPrompt = q.get('prompt')
         if (deepConv && convs.some((c) => c.id === deepConv)) {
           setActiveId(deepConv)
         } else if (deepPrompt || (activeRef.current && !convs.some((conversation) => conversation.id === activeRef.current && !conversation.archived))) {
@@ -531,7 +529,7 @@ function ChatSession({ saved, restartKey }: { saved: RestartDrafts | null; resta
         if (deepPrompt) {
           setDraftPrompt(deepPrompt)
         }
-        if (q) window.history.replaceState(null, '', '#/')
+        if (q.has('conv') || q.has('prompt')) clearChatParams()
       } catch (e) {
         if (!cancelled) setError(errorMessage(e))
       } finally {
@@ -3117,12 +3115,12 @@ function ChatSession({ saved, restartKey }: { saved: RestartDrafts | null; resta
               <span className="text-xs text-ink-500">Keep what you made.</span>
               <button
                 type="button"
-                onClick={() => { window.location.hash = '#/save' }}
+                onClick={() => { navigate('/save') }}
                 className="rounded-full border border-brand-500/30 px-3 py-1.5 text-xs font-medium text-brand-700 hover:bg-brand-500/10"
               >
                 Save my assistant
               </button>
-              <a href="#/login" className="rounded-full px-3 py-1.5 text-xs font-medium text-ink-700 hover:bg-surface-2">Sign in</a>
+              <AppLink href="/login" className="rounded-full px-3 py-1.5 text-xs font-medium text-ink-700 hover:bg-surface-2">Sign in</AppLink>
             </div>
           </div>
         )}
@@ -3130,8 +3128,8 @@ function ChatSession({ saved, restartKey }: { saved: RestartDrafts | null; resta
         {user?.role === 'guest' && limits?.credits_remaining != null && (
           <div className="mx-auto flex w-full max-w-3xl flex-wrap items-center gap-3 px-4 py-2 text-xs text-ink-500" data-testid="guest-credits">
             <span>{(limits.credits_remaining / 1_000_000).toLocaleString(undefined, { maximumFractionDigits: 3 })} guest credits available · 5 one-time starter credits</span>
-            <a href="#/register" className="rounded border border-surface-3 px-3 py-1.5 text-ink-700 hover:bg-surface-2">Create account</a>
-            <a href="#/login" className="rounded px-3 py-1.5 text-ink-700 hover:bg-surface-2">Sign in</a>
+            <AppLink href="/register" className="rounded border border-surface-3 px-3 py-1.5 text-ink-700 hover:bg-surface-2">Create account</AppLink>
+            <AppLink href="/login" className="rounded px-3 py-1.5 text-ink-700 hover:bg-surface-2">Sign in</AppLink>
           </div>
         )}
 
@@ -3266,7 +3264,7 @@ function ChatSession({ saved, restartKey }: { saved: RestartDrafts | null; resta
               await Promise.all(all.map(item => item.turnFinalizationRef.current))
             }}
             onLocalDataCleared={handleLocalDataCleared}
-            onSaveRequired={user?.role === 'guest' ? () => { window.location.hash = '#/save' } : undefined}
+            onSaveRequired={user?.role === 'guest' ? () => { navigate('/save') } : undefined}
           />
         )}
         {viewingSubagent && messages.some((m) => Boolean(m.subagents?.[viewingSubagent.callId]) || m.trace?.activities?.some((a) => a.id === `subagent-${viewingSubagent.callId}`)) && (

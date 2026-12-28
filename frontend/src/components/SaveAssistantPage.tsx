@@ -1,3 +1,5 @@
+import { AppLink } from './AppLink'
+import { navigate } from '../lib/navigation'
 import { ChevronLeft, Sparkles } from 'lucide-react'
 import { readAssistantSetup } from '../lib/assistantSetup'
 import { SingAIMark } from './SingAILogo'
@@ -23,15 +25,15 @@ export function SaveAssistantPage() {
         <div className="mt-7 flex flex-col gap-3">
           <button
             type="button"
-            onClick={() => { window.location.hash = '#/register' }}
+            onClick={() => { navigate('/register') }}
             className="w-full rounded-xl bg-brand-600 px-4 py-3 text-sm font-semibold text-white hover:bg-brand-500"
           >
             Create account
           </button>
-          <a href="#/login" className="w-full rounded-xl border border-surface-3 px-4 py-3 text-center text-sm font-semibold text-ink-700 hover:bg-surface-2">Sign in to an existing account</a>
+          <AppLink href="/login" className="w-full rounded-xl border border-surface-3 px-4 py-3 text-center text-sm font-semibold text-ink-700 hover:bg-surface-2">Sign in to an existing account</AppLink>
           <button
             type="button"
-            onClick={() => { window.location.hash = '#/chat' }}
+            onClick={() => { navigate('/chat') }}
             className="inline-flex items-center justify-center gap-1 rounded-xl px-4 py-2.5 text-sm text-ink-500 hover:bg-surface-2"
           >
             <ChevronLeft size={15} /> Maybe later

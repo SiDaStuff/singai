@@ -2,11 +2,11 @@
 
 > One assistant, many capabilities. A private, multi-model chat app by Sing Developments. Ask questions, analyze files, write and debug code, generate images, and run multi-step tasks — all in one place.
 
-- [Home / About](https://ai.singdevelopments.com/#/home)
-- [Sign in](https://ai.singdevelopments.com/#/login)
-- [Create account](https://ai.singdevelopments.com/#/register)
-- [Terms of Service](https://ai.singdevelopments.com/#/terms)
-- [Privacy Policy](https://ai.singdevelopments.com/#/privacy)
+- [Home / About](https://ai.singdevelopments.com/home)
+- [Sign in](https://ai.singdevelopments.com/login)
+- [Create account](https://ai.singdevelopments.com/register)
+- [Terms of Service](https://ai.singdevelopments.com/terms)
+- [Privacy Policy](https://ai.singdevelopments.com/privacy)
 
 ## Capabilities
 

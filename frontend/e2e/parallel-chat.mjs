@@ -89,7 +89,7 @@ try {
     assert.equal(saved.get(id).ok, true, JSON.stringify(saved.get(id)))
     t.event('tool', { id, name: 'create_document', status: 'success', result: JSON.stringify(saved.get(id)) })
   }
-  await page.goto(origin + '/#/')
+  await page.goto(origin + '/')
   const input = page.getByLabel('Message Sing AI', { exact: true })
   const submit = async text => { await input.fill(text); await input.press('Enter') }
   if (process.argv.includes('--source')) {

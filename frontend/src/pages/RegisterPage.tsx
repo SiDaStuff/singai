@@ -1,6 +1,8 @@
+import { AppLink } from '../components/AppLink'
+import { navigate } from '../lib/navigation'
 import { GoogleMark } from '../components/GoogleMark'
 import { RecoveryNotice } from '../components/RecoveryNotice'
-import { googleErrorFromHash } from '../lib/googleErrors'
+import { googleErrorFromUrl } from '../lib/googleErrors'
 import { useState } from 'react'
 import { Eye, EyeOff } from 'lucide-react'
 import { AuthShell, Field, inputClass, useSubmit } from '../components/AuthShell'
@@ -15,7 +17,7 @@ export function RegisterPage({ onDone }: { onDone: () => void }) {
   const [showPassword, setShowPassword] = useState(false)
   const [accepted, setAccepted] = useState(false)
   const [googleBusy, setGoogleBusy] = useState(false)
-  const [googleError, setGoogleError] = useState<string | null>(googleErrorFromHash)
+  const [googleError, setGoogleError] = useState<string | null>(googleErrorFromUrl)
   const valid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim()) && password.length >= 8 && password.length <= 128 && accepted
   const { busy, error, submit } = useSubmit(async () => {
     if (!accepted) throw new Error('Accept the Terms of Service and Privacy Policy before creating an account with Google or email.')
@@ -37,7 +39,7 @@ export function RegisterPage({ onDone }: { onDone: () => void }) {
       if (!refreshed || refreshed.id !== signedIn.id) {
         throw new Error('Google sign-in succeeded, but Sing AI could not load your account.')
       }
-      window.location.hash = '#/starting'
+      navigate('/starting')
     } catch (err) {
       setGoogleError(err instanceof Error ? err.message : 'Google sign-in could not be completed.')
     } finally {
@@ -51,18 +53,18 @@ export function RegisterPage({ onDone }: { onDone: () => void }) {
       subtitle="Your chats and files stay on this device."
       footer={
         <>
-          <button type="button" onClick={() => { window.location.hash = '#/chat' }} className="text-brand-600 hover:underline">
+          <button type="button" onClick={() => { navigate('/chat') }} className="text-brand-600 hover:underline">
             {user ? 'Back to chat' : 'Back home'}
           </button>
           <span className="mx-2">·</span>
-          <a href="#/login" className="text-brand-600 hover:underline">Already have an account? Sign in</a>
+          <AppLink href="/login" className="text-brand-600 hover:underline">Already have an account? Sign in</AppLink>
         </>
       }
     >
       <form onSubmit={submit} className="space-y-4">
         {(error || googleError) && (
           <RecoveryNotice message={googleError || error || undefined}>
-            <a href="#/support">Get help</a>
+            <AppLink href="/support">Get help</AppLink>
           </RecoveryNotice>
         )}
         <p id="signup-consent-help" className="text-sm leading-relaxed text-ink-700">To create an account with Google or email, first accept the Terms of Service and Privacy Policy below.</p>
@@ -77,9 +79,9 @@ export function RegisterPage({ onDone }: { onDone: () => void }) {
           />
           <span>
             I agree to the{' '}
-            <a href="#/terms" className="text-brand-600 hover:underline">Terms of Service</a>
+            <AppLink href="/terms" className="text-brand-600 hover:underline">Terms of Service</AppLink>
             {' '}and{' '}
-            <a href="#/privacy" className="text-brand-600 hover:underline">Privacy Policy</a>.
+            <AppLink href="/privacy" className="text-brand-600 hover:underline">Privacy Policy</AppLink>.
           </span>
         </label>
         <button

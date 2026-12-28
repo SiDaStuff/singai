@@ -1,3 +1,4 @@
+import { AppLink } from '../components/AppLink'
 import { RecoveryNotice } from '../components/RecoveryNotice'
 import { useState } from 'react'
 import { AuthShell, Field, inputClass, useSubmit } from '../components/AuthShell'
@@ -22,9 +23,9 @@ export function ForgotPasswordPage() {
       footer={
         <>
           Remembered it?{' '}
-          <a href="#/login" className="text-brand-600 hover:underline">
+          <AppLink href="/login" className="text-brand-600 hover:underline">
             Back to sign in
-          </a>
+          </AppLink>
         </>
       }
     >
@@ -40,16 +41,16 @@ export function ForgotPasswordPage() {
               </p>
             </div>
           </div>
-          <a
-            href="#/login"
+          <AppLink
+            href="/login"
             className="block rounded-xl bg-brand-600 py-2.5 text-center font-medium text-white transition-colors hover:bg-brand-500"
           >
             Back to sign in
-          </a>
+          </AppLink>
         </div>
       ) : (
         <form onSubmit={submit} className="space-y-4">
-          {error && <RecoveryNotice message={error}><a href="#/login">Back to sign in</a><a href="#/support">Get help</a></RecoveryNotice>}
+          {error && <RecoveryNotice message={error}><AppLink href="/login">Back to sign in</AppLink><AppLink href="/support">Get help</AppLink></RecoveryNotice>}
           <Field label="Email">
             <input
               type="email"

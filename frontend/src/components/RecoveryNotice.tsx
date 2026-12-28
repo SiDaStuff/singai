@@ -1,3 +1,4 @@
+import { AppLink } from './AppLink'
 import type { ReactNode } from 'react'
 import { AlertCircle } from 'lucide-react'
 import { explainError } from '../lib/recovery'
@@ -18,9 +19,9 @@ export function RecoveryNotice({ message, code, guest, onRetry, onDismiss, child
       </div>
       <div className="mt-3 flex flex-wrap items-center gap-2 [&>a]:rounded-lg [&>a]:border [&>a]:border-surface-3 [&>a]:px-3 [&>a]:py-1.5 [&>a]:text-xs [&>a]:font-medium [&>a:hover]:bg-surface-2">
         {onRetry && <button type="button" onClick={onRetry} className="rounded-lg border border-surface-3 px-3 py-1.5 text-xs font-medium hover:bg-surface-2">Try again</button>}
-        {info.account && <a href="#/register">Create account</a>}
-        {(info.account || info.signIn) && <a href="#/login">Sign in</a>}
-        {info.verify && <a href="#/verify">Verify email</a>}
+        {info.account && <AppLink href="/register">Create account</AppLink>}
+        {(info.account || info.signIn) && <AppLink href="/login">Sign in</AppLink>}
+        {info.verify && <AppLink href="/verify">Verify email</AppLink>}
         {children}
       </div>
     </section>

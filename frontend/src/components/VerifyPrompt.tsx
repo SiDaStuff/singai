@@ -1,3 +1,4 @@
+import { navigate } from '../lib/navigation'
 import { RecoveryNotice } from './RecoveryNotice'
 import { useState } from 'react'
 import { Mail, RefreshCw } from 'lucide-react'
@@ -29,7 +30,7 @@ export function VerifyPrompt() {
 
   async function continueToChat() {
     const refreshedUser = await refresh()
-    window.location.hash = refreshedUser?.email_verified ? '#/done' : '#/chat'
+    navigate(refreshedUser?.email_verified ? '/done' : '/chat')
   }
 
   return (
@@ -66,7 +67,7 @@ export function VerifyPrompt() {
             <button onClick={() => void continueToChat()} className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-surface-3 py-2.5 text-sm font-medium text-ink-700 transition-colors hover:bg-surface-2">
               <RefreshCw size={14} /> I&apos;ve verified — continue
             </button>
-            <button onClick={() => { window.location.hash = '#/chat' }} className="w-full rounded-xl px-3 py-2 text-sm text-brand-600 hover:bg-brand-500/5">
+            <button onClick={() => { navigate('/chat') }} className="w-full rounded-xl px-3 py-2 text-sm text-brand-600 hover:bg-brand-500/5">
               Skip for now — keep chatting
             </button>
             <div className="text-center text-xs text-ink-400">Not showing up? Check spam, or use the link from the email.</div>

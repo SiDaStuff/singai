@@ -9,12 +9,12 @@ Sing AI is a private, multi-model chat app by Sing Developments. Visitors can as
 
 ## Public pages
 
-- Product home: https://ai.singdevelopments.com/#/home
+- Product home: https://ai.singdevelopments.com/home
 - Start using the assistant: https://ai.singdevelopments.com/
-- Sign in: https://ai.singdevelopments.com/#/login
-- Create an account: https://ai.singdevelopments.com/#/register
-- Terms: https://ai.singdevelopments.com/#/terms
-- Privacy: https://ai.singdevelopments.com/#/privacy
+- Sign in: https://ai.singdevelopments.com/login
+- Create an account: https://ai.singdevelopments.com/register
+- Terms: https://ai.singdevelopments.com/terms
+- Privacy: https://ai.singdevelopments.com/privacy
 
 ## Guidance
 

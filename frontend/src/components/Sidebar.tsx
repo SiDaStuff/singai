@@ -1,3 +1,5 @@
+import { AppLink } from './AppLink'
+import { navigate } from '../lib/navigation'
 import {
   LogOut,
   FileText,
@@ -453,7 +455,7 @@ export function Sidebar({
                   >
                     <Settings size={15} /> Settings
                   </button>
-                  {user?.role === 'admin' && <button role="menuitem" onClick={() => { setMenuOpen(false); window.location.hash = '#/admin' }} className="flex w-full items-center gap-2 px-3 py-2 text-sm text-ink-700 hover:bg-surface-2"><Shield size={15} /> Admin dashboard</button>}
+                  {user?.role === 'admin' && <button role="menuitem" onClick={() => { setMenuOpen(false); navigate('/admin') }} className="flex w-full items-center gap-2 px-3 py-2 text-sm text-ink-700 hover:bg-surface-2"><Shield size={15} /> Admin dashboard</button>}
                   <div className="border-t border-surface-2 px-3 pb-1 pt-2 text-[10px] font-semibold uppercase tracking-wide text-ink-400">Appearance</div>
                   {[{ id: 'light', label: 'Light', icon: Sun }, { id: 'dark', label: 'Dark', icon: Moon }, { id: 'system', label: 'Match system', icon: Monitor }].map(({ id, label, icon: Icon }) => <button key={id} role="menuitemradio" aria-checked={mode === id} onClick={() => { setMode(id as 'light' | 'dark' | 'system'); setMenuOpen(false) }} className={`flex w-full items-center gap-2 px-3 py-2 text-sm hover:bg-surface-2 ${mode === id ? 'text-brand-600' : 'text-ink-700'}`}><Icon size={15} />{label}</button>)}
                   {user?.role !== 'guest' && <button
@@ -472,9 +474,9 @@ export function Sidebar({
           </div>
           <div className={`border-t border-surface-2 px-3 py-2 text-[11px] text-ink-400 ${collapsed ? 'lg:hidden' : ''}`}>
             <div className="flex gap-3">
-              <a href="#/terms" className="hover:text-ink-300 hover:underline">Terms</a>
-              <a href="#/privacy" className="hover:text-ink-300 hover:underline">Privacy</a>
-              <a href="#/support" className="hover:text-ink-300 hover:underline" data-testid="support-link">Support</a>
+              <AppLink href="/terms" className="hover:text-ink-300 hover:underline">Terms</AppLink>
+              <AppLink href="/privacy" className="hover:text-ink-300 hover:underline">Privacy</AppLink>
+              <AppLink href="/support" className="hover:text-ink-300 hover:underline" data-testid="support-link">Support</AppLink>
             </div>
           </div>
         </div>

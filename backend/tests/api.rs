@@ -6098,7 +6098,7 @@ async fn google_callback_failure_redirects_to_an_actionable_public_page() {
     assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
     assert_eq!(
         response.headers()["location"],
-        "https://app.example.test/#/register?google_error=access%5Fdenied"
+        "https://app.example.test/register?google_error=access%5Fdenied"
     );
     assert_eq!(response.headers()["cache-control"], "no-store");
     let invalid = client
@@ -6110,10 +6110,10 @@ async fn google_callback_failure_redirects_to_an_actionable_public_page() {
         .await
         .unwrap();
     assert_eq!(invalid.status(), StatusCode::TEMPORARY_REDIRECT);
-    assert!(invalid.headers()["location"]
-        .to_str()
-        .unwrap()
-        .contains("/#/login?google_error=invalid%5Fstate"));
+    assert_eq!(
+        invalid.headers()["location"],
+        "https://app.example.test/login?google_error=invalid%5Fstate"
+    );
 }
 
 #[tokio::test]

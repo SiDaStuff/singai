@@ -36,7 +36,7 @@ function renderPage() {
 }
 
 beforeEach(() => {
-  window.history.replaceState(null, '', '#/register')
+  window.history.replaceState(null, '', '/register')
   localStorage.clear()
   sessionStorage.clear()
   mocks.register.mockReset().mockResolvedValue({ id: 1, role: 'user' })
@@ -93,10 +93,10 @@ describe('RegisterPage', () => {
 
 
 it('shows a Google callback conflict with an actionable sign-in link', () => {
-  window.history.replaceState(null, '', '#/register?google_error=google_account_exists')
+  window.history.replaceState(null, '', '/register?google_error=google_account_exists')
   renderPage()
   expect(screen.getByTestId('recovery-notice')).toHaveTextContent('already have an account')
-  expect(screen.getByRole('link', { name: 'Sign in', exact: true })).toHaveAttribute('href', '#/login')
+  expect(screen.getByRole('link', { name: 'Sign in', exact: true })).toHaveAttribute('href', '/login')
 })
 
 it('explains the consent requirement and blocks even a programmatic email submission without it', async () => {

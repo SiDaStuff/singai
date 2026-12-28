@@ -1,3 +1,4 @@
+import { navigate } from '../lib/navigation'
 import { Check, ShieldCheck } from 'lucide-react'
 import { readAssistantSetup } from '../lib/assistantSetup'
 import { useAuth } from '../lib/auth'
@@ -27,7 +28,7 @@ export function AccountDonePage() {
         </ul>
         <button
           type="button"
-          onClick={() => { window.location.hash = '#/chat' }}
+          onClick={() => { navigate('/chat') }}
           className="mt-7 w-full rounded-xl bg-brand-600 px-4 py-3 text-sm font-semibold text-white hover:bg-brand-500"
         >
           Open Sing AI

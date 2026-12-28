@@ -1,3 +1,4 @@
+import { AppLink } from '../components/AppLink'
 import { useEffect, useMemo, useState } from 'react'
 import { ArrowLeft, Search, Shield } from 'lucide-react'
 import {
@@ -42,7 +43,7 @@ export function AdminPage() {
       <div className="flex h-full flex-col items-center justify-center bg-surface-0 p-6 text-center">
         <Shield size={32} className="mb-3 text-ink-400" />
         <p className="text-ink-500">Admin access required.</p>
-        <a href="#/" className="mt-3 text-sm text-brand-600 hover:underline">† Back to chat</a>
+        <AppLink href="/" className="mt-3 text-sm text-brand-600 hover:underline">† Back to chat</AppLink>
       </div>
     )
   }
@@ -52,9 +53,9 @@ export function AdminPage() {
       <header className="sticky top-0 z-10 border-b border-surface-2 bg-surface-0/90 px-6 py-3 pt-[max(var(--safe-top),0.75rem)] backdrop-blur">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-3">
-            <a href="#/" className="rounded-lg p-2 text-ink-500 hover:bg-surface-2">
+            <AppLink href="/" className="rounded-lg p-2 text-ink-500 hover:bg-surface-2">
               <ArrowLeft size={18} />
-            </a>
+            </AppLink>
             <div className="flex items-center gap-2 text-lg font-semibold text-ink-900">
               <SingAIMark size={24} variant="idle" />
               <div className="flex flex-col leading-tight">

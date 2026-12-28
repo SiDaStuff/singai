@@ -1,3 +1,4 @@
+import { AppLink } from './AppLink'
 import { assistantProse, streamingMarkdown } from '../lib/chatExperience'
 import { TurnProgress } from './TurnProgress'
 import { RecoveryNotice } from './RecoveryNotice'
@@ -361,7 +362,7 @@ function MessageBubbleInner({ message: original, prompt, currentTask, detailedAc
           {artifactCards}
           <RecoveryNotice message={message.errorMessage || (message.emptyResponse ? 'The assistant finished without generating a response. Please try again.' : undefined)} code={message.errorCode} guest={message.isGuest} onRetry={canRegenerate && onRegenerate ? onRegenerate : undefined}>
             {message.content && <button type="button" onClick={copy} className="rounded-lg border border-surface-3 px-3 py-1.5 text-xs hover:bg-surface-2" title="Copy response"><span aria-live="polite">{label}</span></button>}
-            <a href="#/support">Get help</a>
+            <AppLink href="/support">Get help</AppLink>
           </RecoveryNotice>
         </div>
       </div>
