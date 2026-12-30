@@ -405,14 +405,11 @@ pub struct UploadConfig {
 impl UploadConfig {
     pub fn from_env() -> Self {
         UploadConfig {
-            // Raised from 15 MB → 50 MB per file so users can attach larger
-            // documents, code files, PDFs and media without hitting the cap.
-            max_per_file_bytes: env_uint("SING_UPLOAD_MAX_FILE", 50 * 1024 * 1024),
-            // Total budget across all attachments in one message. Raised to
-            // 200 MB so ten 20 MB files (or a mix of larger files) can be sent
-            // together while still bounding total per-turn memory.
-            max_total_bytes: env_uint("SING_UPLOAD_MAX_TOTAL", 200 * 1024 * 1024),
-            max_files: env_int("SING_UPLOAD_MAX_FILES", 10) as usize,
+            // Larger media and datasets remain bounded independently of text prompts.
+            max_per_file_bytes: env_uint("SING_UPLOAD_MAX_FILE", 128 * 1024 * 1024),
+            // Total decoded bytes per request, before base64 and JSON overhead.
+            max_total_bytes: env_uint("SING_UPLOAD_MAX_TOTAL", 256 * 1024 * 1024),
+            max_files: env_int("SING_UPLOAD_MAX_FILES", 32) as usize,
             max_concurrent_uploads: env_int("SING_UPLOAD_MAX_CONCURRENT", 8) as usize,
         }
     }
@@ -517,7 +514,7 @@ impl Config {
         // Body limit must fit the base64-expanded form of a full attachment batch
         // (a 200 MiB decoded total → ~267 MiB of base64) plus the conversation
         // context. The decoded total is still bounded by `SING_UPLOAD_MAX_TOTAL`.
-        let max_body_bytes = env_uint("SING_MAX_BODY_BYTES", 300 * 1024 * 1024);
+        let max_body_bytes = env_uint("SING_MAX_BODY_BYTES", 512 * 1024 * 1024);
 
         // Fail fast on clearly broken values before the server binds.
         if credential_master_key

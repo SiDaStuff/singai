@@ -11,58 +11,21 @@ use serde_json::Value;
 use super::params;
 use crate::tools::errors::ToolError;
 use crate::tools::registry::{ToolContext, ToolExecution, ToolRegistry};
-use crate::tools::schemas::{Param, ParamType};
 
 pub fn register(reg: &mut ToolRegistry) {
-    let mut params = vec![
+    let params = vec![
         params::string("code", "Python 3 code to run", true),
-        params::strings(
-            "packages",
-            "optional PyPI packages to install with micropip (max 5)",
-            false,
-        ),
-        params::integer(
-            "timeout_seconds",
-            "execution time limit in seconds (1-60; default 20)",
-            false,
-            20,
-        ),
-        params::integer(
-            "max_output_chars",
-            "combined stdout/stderr limit (1000-20000; default 8000)",
-            false,
-            8000,
-        ),
+        params::strings("packages", "Optional PyPI packages installed with micropip. Pure Python and Pyodide-compatible wheels are supported. Package setup needs a connection.", false),
+        params::integer("timeout_seconds", "Execution time budget in seconds, 1-600, default 60. Runtime startup and installation have separate deadlines.", false, 60),
     ];
-    // The backend adds this hidden param (never shown to the model) so the
-    // browser-side executor receives the current turn's uploaded text files.
-    params.push(Param {
-        name: "_attachments",
-        ty: ParamType::Json,
-        description: "internal: uploaded file texts for this turn (keyed by filename). Not a user-facing argument.",
-        required: false,
-        default: None,
-        custom_schema: Some(serde_json::json!({
-            "type": "object",
-            "additionalProperties": {
-                "type": "object",
-                "properties": {
-                    "id": { "type": "string" },
-                    "name": { "type": "string" },
-                    "mime": { "type": "string" },
-                    "text": { "type": "string" },
-                    "data_url": { "type": "string" }
-                }
-            }
-        })),
-    });
     reg.register(ToolExecution {
         id: "run_python",
         display_name: "Run Python",
         description:
-            "Run Python 3 in local Pyodide. Optional packages install from PyPI with micropip (max 5; package installation needs network access). Execution accepts model-set timeout_seconds (1-60, default 20) and max_output_chars (1000-20000, default 8000). Uploaded extractable files are available as uploads keyed by filename and files_by_id keyed by attachment id; entries include id, name, mime, and text. Current conversation artifacts are available read-only as complete text in artifacts keyed by filename. Check omitted_artifacts for filenames that did not fit the combined 4 MiB UTF-8 limit. Use known attachment ids to select files. Call singai_render_png(base64_string) to render a PNG inline. No general filesystem or shell access.",
+            "Run Python 3 in an isolated local Pyodide filesystem on web, desktop or Android. Original uploaded bytes are mounted under /uploads. files_by_id maps upload IDs to metadata including name, mime, size and path. upload_paths maps filenames to paths. Use open(path, 'rb') or pathlib.Path(path).read_bytes() for MP3, images, archives and any binary file. uploads retains decoded UTF-8 text for compatible files. Conversation artifacts are mounted under /artifacts, with artifact_paths and full text artifacts available. Print output without an application character cap. Write deliverables under /outputs (including subfolders), or call singai_export_file(path, name=None) to copy an existing local file into /outputs. Output files are saved as downloadable artifacts and returned as names and sizes, never base64 in the model prompt. Use singai_render_png(base64_string) for inline PNGs. No access to the device filesystem or shell. Native executables and packages without compatible wheels are unavailable. Inspect installed codec support before promising media conversion.",
+
         params,
-        timeout: std::time::Duration::from_secs(60),
+        timeout: std::time::Duration::from_secs(750),
         run: |_ctx: &ToolContext, _args: Value| {
             Box::pin(async move {
                 Err(ToolError::unavailable(

@@ -83,14 +83,12 @@ for (const [surface, present, narrative] of [
   })
 })
 
-it('keeps the local command log and sends a bounded excerpt with the diagnostic and exit code', () => {
+it('keeps complete command output in the model result', () => {
   const noise = 'x'.repeat(30000)
   const log = 'begin\n' + noise + '\nmain.ts(14,7): error TS2304: Missing name\n' + noise + '\nend'
   const captured = { ok: false, exit_code: 2, stdout: log, stderr: '\u0000'.repeat(64000) }
   const sent = commandResultForModel(captured)
-  expect(sent).toMatchObject({ ok: false, exit_code: 2, truncated: true })
-  expect(sent.stdout).toMatch(/^begin[\s\S]*characters omitted[\s\S]*error TS2304[\s\S]*end$/)
-  expect(new TextEncoder().encode(JSON.stringify(sent)).length).toBeLessThan(128 * 1024)
+  expect(sent).toEqual(captured)
   expect(captured.stdout).toBe(log)
   expect(commandResultForModel({ ok: true, stdout: 'Done' })).toEqual({ ok: true, stdout: 'Done' })
 })

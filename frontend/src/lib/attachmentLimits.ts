@@ -3,18 +3,18 @@
 // client), so these are UI convenience + a single source of truth for the client.
 
 /** Maximum files a single message may carry. */
-export const MAX_FILES_PER_MESSAGE = 10
+export const MAX_FILES_PER_MESSAGE = 32
 
 /** Maximum files kept in the conversation's automatic context. Every uploaded
  *  file stays available to the model on later turns; when more than this many
  *  have been uploaded, the most recent ones win. */
-export const MAX_CONTEXT_FILES = 10
+export const MAX_CONTEXT_FILES = 32
 
 /** Per-file byte cap (mirrors the server's SING_UPLOAD_MAX_FILE default). */
-export const MAX_FILE_BYTES = 50 * 1024 * 1024
+export const MAX_FILE_BYTES = 128 * 1024 * 1024
 
 /** Total bytes across all files in one message (mirrors SING_UPLOAD_MAX_TOTAL). */
-export const MAX_TOTAL_BYTES = 200 * 1024 * 1024
+export const MAX_TOTAL_BYTES = 256 * 1024 * 1024
 
 /** Human-readable byte size, e.g. "1.4 MB". */
 export function formatBytes(bytes: number): string {

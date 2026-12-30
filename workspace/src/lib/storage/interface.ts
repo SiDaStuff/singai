@@ -71,7 +71,7 @@ export interface LocalMessage {
   /**
    * Persisted turn trace (optional → backwards compatible): public summary text
    * and the tool/subagent activity rows so a reload shows the full working
-   * narrative, not just the final answer. Bounded when written.
+   * narrative, including complete tool output.
    */
   trace?: {
     /** Total time from submit to terminal response, including preparation. */
@@ -82,7 +82,7 @@ export interface LocalMessage {
     thinking?: string
     /** The model-generated one-line "what I'm doing" title. */
     thinkingTitle?: string
-    /** Bounded commentary in chronological order, indexed by the following activity. */
+    /** Commentary in chronological order, indexed by the following activity. */
     commentary?: Array<{ before: string; text: string }>
     /** The ordered activity rows (tools, subagents, stages) for the turn. */
     activities?: Array<{

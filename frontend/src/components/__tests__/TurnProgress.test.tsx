@@ -248,9 +248,9 @@ describe('progressive turn disclosure', () => {
     expect(screen.getAllByText('Result')).toHaveLength(1)
     expect(screen.queryByTestId('thinking-row')).toBeNull()
   })
-  it('stores only bounded commentary and never duplicates a final answer', () => {
+  it('stores complete commentary and never duplicates a final answer', () => {
     const history = precedingCommentary([{ kind: 'text', text: 'Checking.' }, ...inspect, { kind: 'text', text: 'Result' }], 'Result')
     expect(history).toEqual([{ before: 'a', text: 'Checking.' }])
-    expect(precedingCommentary([{ kind: 'text', text: 'x'.repeat(30000) }, ...inspect], 'Result')?.[0].text).toHaveLength(20000)
+    expect(precedingCommentary([{ kind: 'text', text: 'x'.repeat(30000) }, ...inspect], 'Result')?.[0].text).toHaveLength(30000)
   })
 })

@@ -1,4 +1,5 @@
 import { runPython } from './python'
+import { pythonFiles, savePythonFiles } from './pythonFiles'
 import { preferenceTurn, unsafeMemory } from './memoryPolicy'
 // Local-data tool executor (Part 1 bridge). Given a backend `client_tool_request`
 // for a local-data tool (personal memory / conversation search / historical
@@ -22,15 +23,7 @@ import {
 } from './api'
 
 const MAX_RESULTS = 25
-const MAX_PREVIEW_CHARS = 200
 
-/** Max characters of document content returned by a single `read_document` call.
- *  Documents can be up to 512 KB; returning that in one tool message overflows the
- *  model's context window, so reads are paged via `offset`/`next_offset`. */
-const MAX_DOC_READ_CHARS = 40_000
-// Leave space for the request ID and JSON wrapper added by postToolResult.
-const MAX_LOCAL_RESULT_BYTES = 128 * 1024 - 256
-const MAX_PYTHON_ARTIFACT_BYTES = 4 * 1024 * 1024
 
 /** Snap a UTF-16 index forward off a lone low surrogate so a paged document
  *  window never starts in the middle of an astral character. */
@@ -152,13 +145,13 @@ export async function executeLocalTool(
           const value = String(args['value'] ?? '')
           if (!key) return { error: 'key is required' }
           if (unsafeMemory(key, value)) return { error: 'Keep project and task details in this conversation. Only durable, non-sensitive personal preferences can be saved.' }
-          await mem.putMemory(accountId, key, value.slice(0, 4096))
+          await mem.putMemory(accountId, key, value)
           return { ok: true, saved: key }
         }
         if (op === 'get' || op === 'retrieve') {
           const key = String(args['key'] ?? '')
           const m = await mem.getMemory(accountId, key)
-          return m ? { found: true, key: m.key, value: m.value.slice(0, MAX_PREVIEW_CHARS) } : { found: false, key }
+          return m ? { found: true, key: m.key, value: m.value } : { found: false, key }
         }
         if (op === 'edit') {
           // Mirror the backend schema's `edit` operation: update an EXISTING memory's
@@ -170,8 +163,8 @@ export async function executeLocalTool(
           const existing = await mem.getMemory(accountId, key)
           if (!existing) return { found: false, key }
           if (unsafeMemory(key, value)) return { error: 'Keep project and task details in this conversation. Only durable, non-sensitive personal preferences can be saved.' }
-          await mem.putMemory(accountId, key, value.slice(0, 4096))
-          return { ok: true, edited: key, value: value.slice(0, MAX_PREVIEW_CHARS) }
+          await mem.putMemory(accountId, key, value)
+          return { ok: true, edited: key, value: value }
         }
         if (op === 'delete') {
           const key = String(args['key'] ?? '')
@@ -182,11 +175,11 @@ export async function executeLocalTool(
           const q = String(args['query'] ?? args['q'] ?? '').trim()
           if (!q) return { error: 'query is required' }
           const rows = (await mem.searchMemories(accountId, q)).slice(0, MAX_RESULTS)
-          return rows.map((m) => ({ key: m.key, value: m.value.slice(0, MAX_PREVIEW_CHARS), updatedAt: m.updatedAt }))
+          return rows.map((m) => ({ key: m.key, value: m.value, updatedAt: m.updatedAt }))
         }
         if (op === 'list') {
           const rows = (await mem.listMemories(accountId)).slice(0, MAX_RESULTS)
-          return rows.map((m) => ({ key: m.key, value: m.value.slice(0, MAX_PREVIEW_CHARS) }))
+          return rows.map((m) => ({ key: m.key, value: m.value }))
         }
         return { error: `unknown operation: ${op}` }
       }
@@ -201,7 +194,7 @@ export async function executeLocalTool(
         return hits.map((m) => ({
           conversationId: m.conversationId,
           role: m.role,
-          preview: m.content.slice(0, MAX_PREVIEW_CHARS),
+          preview: m.content,
           createdAt: m.createdAt,
         }))
       }
@@ -220,7 +213,7 @@ export async function executeLocalTool(
           .map((m) => ({
             conversationId: m.conversationId,
             role: m.role,
-            content: m.content.slice(0, MAX_PREVIEW_CHARS),
+            content: m.content,
             createdAt: m.createdAt,
           }))
         return matches
@@ -404,7 +397,6 @@ export async function executeLocalTool(
         // raw text would be mojibake — the note below steers the model to text.
         const rawKind = String(args['kind'] ?? '')
         const kind = (rawKind || name.split('.').pop() || 'text') as docs.DocumentKind
-        if (content.length > 512 * 1024) return { error: 'document too large (max 512 KB)' }
         const existing = await docs.getDocument(accountId, name, conversationId)
         const now = Date.now()
         const doc: docs.LocalDocument = {
@@ -449,15 +441,12 @@ export async function executeLocalTool(
               : { hint: 'No documents exist in this conversation yet — call create_document first.' }),
           }
         }
-        // Bound what goes back to the model: a document may be up to 512 KB, and
-        // dumping that into one tool message overflows the context window and makes
-        // the whole turn fail. Return a paged window plus explicit paging metadata
-        // so the model can fetch the rest instead of guessing.
+        // Return complete text by default. Callers may select an explicit window.
         const total = doc.content.length
         const rawOffset = Math.max(0, Math.min(Number(args['offset'] ?? 0) || 0, total))
         const limit = Math.max(
           1,
-          Math.min(Number(args['limit'] ?? MAX_DOC_READ_CHARS) || MAX_DOC_READ_CHARS, MAX_DOC_READ_CHARS),
+          Number(args['limit']) || total,
         )
         const offset = snapForward(doc.content, rawOffset)
         let end = snapBackward(doc.content, Math.min(offset + limit, total))
@@ -486,16 +475,7 @@ export async function executeLocalTool(
             : {}),
           artifact_check: artifactRead.warning,
         })
-        let result = page()
-        const encoder = new TextEncoder()
-        // JSON escapes and UTF-8 can exceed the bridge's byte cap even when
-        // the character window fits. Shrink the read, never the stored file.
-        while (encoder.encode(JSON.stringify(result)).length > MAX_LOCAL_RESULT_BYTES) {
-          if (end - offset <= 2) return { error: 'document metadata exceeds the tool result size limit' }
-          end = snapBackward(doc.content, offset + Math.floor((end - offset) / 2))
-          result = page()
-        }
-        return result
+        return page()
       }
       case 'edit_document':
       case 'edit_artifact':
@@ -556,7 +536,6 @@ export async function executeLocalTool(
         const content = args['content']
         const rawKind = String(args['kind'] ?? '')
         const kind = (rawKind || name.split('.').pop() || 'text') as docs.DocumentKind
-        if (content.length > 512 * 1024) return { error: 'artifact too large (max 512 KB)' }
         const existing = await docs.getDocument(accountId, name, conversationId)
         const now = Date.now()
         const doc: docs.LocalDocument = {
@@ -604,7 +583,7 @@ export async function executeLocalTool(
         const rawOffset = Math.max(0, Math.min(Number(args['offset'] ?? 0) || 0, total))
         const limit = Math.max(
           1,
-          Math.min(Number(args['limit'] ?? MAX_DOC_READ_CHARS) || MAX_DOC_READ_CHARS, MAX_DOC_READ_CHARS),
+          Number(args['limit']) || total,
         )
         const offset = snapForward(doc.content, rawOffset)
         let end = snapBackward(doc.content, Math.min(offset + limit, total))
@@ -630,14 +609,7 @@ export async function executeLocalTool(
             : {}),
           artifact_check: artifactRead.warning,
         })
-        let result = page()
-        const encoder = new TextEncoder()
-        while (encoder.encode(JSON.stringify(result)).length > MAX_LOCAL_RESULT_BYTES) {
-          if (end - offset <= 2) return { error: 'artifact metadata exceeds the tool result size limit' }
-          end = snapBackward(doc.content, offset + Math.floor((end - offset) / 2))
-          result = page()
-        }
-        return result
+        return page()
       }
       case 'list_artifact_sections': {
         if (!conversationId) return { error: 'no active conversation for an artifact' }
@@ -708,7 +680,7 @@ export async function executeLocalTool(
           end = range.end
         }
         // Page a long section.
-        const limit = Math.max(1, Math.min(Number(args['limit'] ?? 30_000) || 30_000, 30_000))
+        const limit = Math.max(1, Number(args['limit']) || end - start)
         const cursor = explicitFrom > start ? Math.min(Math.floor(explicitFrom), end) : start
         const sliceStart = snapForward(doc.content, cursor)
         let sliceEnd = snapBackward(doc.content, Math.min(sliceStart + limit, end))
@@ -728,46 +700,19 @@ export async function executeLocalTool(
           truncated: sliceEnd < end,
           ...(sliceEnd < end ? { next_offset: sliceEnd, hint: 'Call view_artifact_section with the same section or line range and from_char = next_offset to read the rest.' } : {}),
         })
-        let result = page()
-        const viewEncoder = new TextEncoder()
-        while (viewEncoder.encode(JSON.stringify(result)).length > MAX_LOCAL_RESULT_BYTES) {
-          if (sliceEnd - sliceStart <= 2) return { error: 'section metadata exceeds the tool result size limit' }
-          sliceEnd = snapBackward(doc.content, sliceStart + Math.floor((sliceEnd - sliceStart) / 2))
-          result = page()
-        }
-        return result
+        return page()
       }
       case 'run_python': {
         const code = String(args['code'] ?? '')
         if (!code.trim()) return { error: 'code is required' }
-        if (code.length > 20_000) return { error: 'code is too large' }
-        const packages = Array.isArray(args['packages']) ? args['packages'].map(String).slice(0, 5) : []
+        if (!conversationId) return { error: 'no active conversation for Python' }
+        const packages = Array.isArray(args['packages']) ? args['packages'].map(String) : []
         if (packages.some((name) => !/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(name))) return { error: 'packages must be valid PyPI package names' }
-        const timeoutSeconds = Math.max(1, Math.min(60, Number(args['timeout_seconds']) || 20))
-        const maxOutputChars = Math.max(1000, Math.min(20_000, Number(args['max_output_chars']) || 8000))
+        const timeoutSeconds = Math.max(1, Math.min(600, Number(args['timeout_seconds']) || 60))
         try {
-          const uploads = args['_attachments']
-          const rows = conversationId ? await docs.listConversationDocuments(accountId, conversationId) : []
-          // Prefer recent files and always pass whole sources. A partial file
-          // would let code silently inspect or execute a different program.
-          const encoder = new TextEncoder()
-          let remaining = MAX_PYTHON_ARTIFACT_BYTES
-          const omittedArtifacts: string[] = []
-          const included = rows.sort((a, b) => b.updatedAt - a.updatedAt).filter(doc => {
-            const bytes = encoder.encode(doc.content).byteLength
-            if (bytes > remaining) {
-              omittedArtifacts.push(doc.name)
-              return false
-            }
-            remaining -= bytes
-            return true
-          })
-          return await runPython({
-            code, packages, timeoutSeconds, maxOutputChars,
-            uploads: uploads && typeof uploads === 'object' ? uploads : {},
-            artifacts: Object.fromEntries(included.map(doc => [doc.name, doc.content])),
-            omittedArtifacts,
-          })
+          const input = await pythonFiles(accountId, conversationId)
+          const result = await runPython({ code, packages, timeoutSeconds, ...input })
+          return await savePythonFiles(accountId, conversationId, result)
         } catch (e) {
           return { ok: false, error: e instanceof Error ? e.message : String(e) }
         }
@@ -795,7 +740,7 @@ function summarizePlan(plan: import('./storage/taskPlans').TaskPlanRecord) {
       title: t.title,
       status: t.status,
       dependencies: t.dependencies,
-      result: t.result ? String(t.result).slice(0, MAX_PREVIEW_CHARS) : undefined,
+      result: t.result ? String(t.result) : undefined,
     })),
   }
 }

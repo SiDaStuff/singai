@@ -15,12 +15,12 @@
 
 import * as att from './storage/attachments'
 import type { LocalAttachment } from './storage/interface'
-import { MAX_CONTEXT_FILES, dataUrlByteSize } from './attachmentLimits'
+import { MAX_CONTEXT_FILES, MAX_TOTAL_BYTES, dataUrlByteSize } from './attachmentLimits'
 import type { AttachmentInput } from './api'
 
 /** Decoded-byte budget for the files forwarded with one turn. Kept below the
  *  server's total cap so base64 expansion + JSON framing still fit the body. */
-export const MAX_CONTEXT_BYTES = 20 * 1024 * 1024
+export const MAX_CONTEXT_BYTES = MAX_TOTAL_BYTES
 
 function keyOf(a: { name: string; size: number }): string {
   return `${a.name}\u0000${a.size}`
@@ -62,16 +62,17 @@ export async function buildStickyAttachments(
     return true
   }
 
-  // 1. This message's files (newest, and the ones the user is talking about).
-  for (const a of explicit) push(a)
-
-  // 2. Earlier uploads in this conversation, newest first.
   let stored: LocalAttachment[] = []
-  try {
-    stored = await att.listConversationUploads(accountId, conversationId)
-  } catch {
-    stored = []
+  try { stored = await att.listConversationUploads(accountId, conversationId) } catch { /* storage is unavailable */ }
+
+  // Resolve each manifest ID to the same local Blob Python will mount. Explicit
+  // files were already saved by the send path before this function is called.
+  for (const a of explicit) {
+    const local = stored.find(file => file.id === a.id) ?? stored.find(file => keyOf(file) === keyOf(a))
+    push({ ...a, id: local?.id ?? a.id })
   }
+
+  // Earlier uploads in this conversation, newest first.
   for (const a of stored) {
     if (out.length >= MAX_CONTEXT_FILES) break
     if (bytes >= MAX_CONTEXT_BYTES) break
@@ -80,7 +81,7 @@ export async function buildStickyAttachments(
     if (bytes + a.size > MAX_CONTEXT_BYTES) continue
     try {
       const dataUrl = await att.blobToDataUrl(a)
-      push({ name: a.name, mime: a.mime, size: a.size, dataUrl })
+      push({ id: a.id, name: a.name, mime: a.mime, size: a.size, dataUrl })
     } catch {
       /* a missing/corrupt record must not break the turn */
     }

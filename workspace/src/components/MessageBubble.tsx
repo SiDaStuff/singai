@@ -1,3 +1,4 @@
+import { RichContent } from '../lib/richContent'
 import { AppLink } from './AppLink'
 import { assistantProse, streamingMarkdown } from '../lib/chatExperience'
 import { TurnProgress } from './TurnProgress'
@@ -90,6 +91,7 @@ interface MessageBubbleProps {
   artifactCards?: React.ReactNode
   message: BubbleMessage
   mediaAccountId?: string
+  mediaRevision?: number
   streaming?: boolean
   /** Optional unified activity timeline for this assistant response (ephemeral). */
   activityGroups?: import('../lib/activity').ActivityGroup[]
@@ -614,4 +616,8 @@ function MessageBubbleInner({ message: original, prompt, currentTask, detailedAc
  *  memoized <Markdown> child for unchanged content, and memoizing this component
  *  on data-only props would serve stale callback closures (breaking message
  *  editing/regeneration). */
-export const MessageBubble = MessageBubbleInner
+export function MessageBubble(props: MessageBubbleProps) {
+  const conversationId = props.message.conversationId ?? props.message.conversation_id
+  const context = useMemo(() => ({ accountId: props.mediaAccountId, conversationId: conversationId === undefined ? undefined : String(conversationId), revision: props.mediaRevision, previewFile: props.previewFile }), [props.mediaAccountId, conversationId, props.mediaRevision, props.previewFile])
+  return <RichContent.Provider value={context}><MessageBubbleInner {...props} /></RichContent.Provider>
+}

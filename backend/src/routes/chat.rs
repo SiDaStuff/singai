@@ -207,77 +207,24 @@ struct AttachmentReq {
     data_url: String,
 }
 
-/// Server-side media validation: allowlist MIME types and the configured per-file
+/// Server-side media validation of MIME syntax and the configured per-file
 /// cap. This runs regardless of what the client sent — the client checks are just
 /// UI convenience. Returns an error message on the first violation.
 fn validate_attachments(attachments: &[AttachmentReq], max_per_file: u64) -> Result<(), String> {
-    // A broad allowlist of common image/text/document types. Binary containers
-    // (PDF/DOCX/XLSX/…) are accepted for storage-in-memory + forwarding; the
-    // file_analysis tool still only extracts text from text-based formats and
-    // reports a clear message for binary ones it can't safely parse.
-    //
-    // Any `text/*` subtype is also accepted (code files report types like
-    // `text/x-python`, `text/typescript`, `text/x-c++`), so a user can attach
-    // source files without the client having to enumerate every language.
-    const ALLOWED: &[&str] = &[
-        // images
-        "image/png",
-        "image/jpeg",
-        "image/webp",
-        "image/gif",
-        "image/heic",
-        "image/heif",
-        "image/avif",
-        "image/svg+xml",
-        // text / code
-        "text/plain",
-        "text/csv",
-        "text/markdown",
-        "text/html",
-        "text/x-markdown",
-        "application/json",
-        "application/x-json",
-        "application/xml",
-        "text/xml",
-        "text/javascript",
-        "application/javascript",
-        "text/x-python",
-        "text/x-rust",
-        "text/x-sh",
-        "application/toml",
-        "application/graphql",
-        "application/manifest+json",
-        // documents
-        "application/pdf",
-        "application/vnd.openxmlformats-officedocument.wordprocessingml.document", // docx
-        "application/msword",                                                      // doc
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",       // xlsx
-        "application/vnd.ms-excel",                                                // xls
-        "application/vnd.openxmlformats-officedocument.presentationml.presentation", // pptx
-        "application/vnd.ms-powerpoint",                                           // ppt
-        "application/vnd.oasis.opendocument.text",                                 // odt
-        "application/vnd.oasis.opendocument.spreadsheet",                          // ods
-        // archives / misc
-        "application/zip",
-        "application/x-7z-compressed",
-        "application/gzip",
-        "audio/mpeg",
-        "audio/wav",
-        "audio/ogg",
-        // MediaRecorder's default container on Chromium/Android (mic recordings).
-        "audio/webm",
-        // Safari's MediaRecorder output.
-        "audio/mp4",
-        "video/mp4",
-        "video/webm",
-    ];
+    // Accept arbitrary files as inert bytes. Parsers and providers choose supported formats.
     for a in attachments {
         let mime = a.mime.to_ascii_lowercase();
-        if !ALLOWED.contains(&mime.as_str()) && !mime.starts_with("text/") {
-            return Err(format!(
-                "Unsupported attachment type \"{}\"; allowed: images, text/code files, PDF, DOCX, XLSX, PPTX, ZIP, audio and MP4/WebM.",
-                a.mime
-            ));
+        let token = |value: &str| {
+            !value.is_empty()
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"!#$&^_.+-".contains(&b))
+        };
+        if !mime
+            .split_once('/')
+            .is_some_and(|(major, minor)| token(major) && token(minor))
+        {
+            return Err(format!("Invalid attachment MIME type \"{}\".", a.mime));
         }
         if a.size == 0 || a.size > max_per_file {
             let limit_mb = max_per_file / (1024 * 1024);
@@ -570,10 +517,6 @@ async fn tool_result(
     AuthUser(user): AuthUser,
     Json(body): Json<ToolResultReq>,
 ) -> Result<StatusCode, ApiError> {
-    // Bound the result payload so the browser can never feedback-loop a large blob.
-    if body.result.to_string().len() > 128 * 1024 {
-        return Err(ApiError::bad_request("tool result too large"));
-    }
     // Resolve (consume) the pending request for this user. Returns false if the
     // request_id is unknown, already used, expired, or bound to another account.
     let delivered = state
@@ -969,7 +912,7 @@ async fn stream_chat(
         (internal_ref, None)
     };
 
-    // Channel attachments through server-side validation (MIME allowlist + size
+    // Channel attachments through server-side validation (MIME syntax + size
     // cap) regardless of what the client sent. Bytes are decoded into bounded
     // in-memory buffers, never persisted.
     if let Err(msg) =
@@ -1185,7 +1128,7 @@ async fn infer_chat(
         .await
         .unwrap_or_default();
     if let Some(job) = &mut body.organize {
-        if !body.attachments.is_empty() || !body.context.is_empty() || body.content.len() > 24000 {
+        if !body.attachments.is_empty() || !body.context.is_empty() {
             return Err(ApiError::bad_request(
                 "Only a short text exchange can be organized",
             ));
@@ -1227,11 +1170,8 @@ async fn infer_chat(
     }
 
     // Validate context (roles + bounded size) BEFORE allocating.
-    if body.context.len() > 100 {
-        return Err(ApiError::bad_request("conversation context is too large"));
-    }
-    // Allocate only the validated, fixed maximum, not a request-derived size.
-    let mut context = Vec::with_capacity(100);
+    // The HTTP body budget bounds allocations independently of model context.
+    let mut context = Vec::with_capacity(body.context.len());
     for m in &body.context {
         let role = match m.role.as_str() {
             "user" => crate::providers::traits::ChatRole::User,
@@ -1242,9 +1182,6 @@ async fn infer_chat(
             // be sent as `user`/`assistant` context, never promoted to `system`.
             _ => return Err(ApiError::bad_request("invalid message role in context")),
         };
-        if m.content.len() > 1_000_000 {
-            return Err(ApiError::bad_request("context message too large"));
-        }
         context.push(crate::providers::traits::ChatMessage::new(role, &m.content));
     }
 
@@ -1459,6 +1396,37 @@ mod guest_limit_tests {
     use super::{check_guest_inference_limit, thinking_effort};
     use crate::{auth, config::Config, database};
     use std::sync::Arc;
+
+    #[test]
+    fn arbitrary_binary_uploads_keep_bytes_and_validate_mime_and_size() {
+        let attachment = |mime: &str| super::AttachmentReq {
+            id: Some("audio".into()),
+            name: "sample.mp3".into(),
+            mime: mime.into(),
+            size: 6,
+            data_url: "data:audio/mpeg;base64,SUQzAP+A".into(),
+        };
+        for mime in [
+            "audio/mpeg",
+            "audio/flac",
+            "video/x-matroska",
+            "application/octet-stream",
+            "application/vnd.apache.parquet",
+        ] {
+            let input = vec![attachment(mime)];
+            assert!(super::validate_attachments(&input, 128 * 1024 * 1024).is_ok());
+            let decoded =
+                super::decode_attachments(&input, 128 * 1024 * 1024, 256 * 1024 * 1024, 32)
+                    .unwrap();
+            assert_eq!(decoded[0].bytes, [73, 68, 51, 0, 255, 128]);
+        }
+        assert!(super::validate_attachments(
+            &[attachment("application/octet-stream/invalid")],
+            100
+        )
+        .is_err());
+        assert!(super::validate_attachments(&[attachment("application/octet-stream")], 5).is_err());
+    }
 
     #[test]
     fn user_effort_levels_keep_ultra_as_workflow_marker() {

@@ -4,7 +4,6 @@ import type { LimitInfo, ModelInfo } from '../lib/api'
 import { useChatUi } from '../lib/chatUi'
 import { attachmentPrompts } from '../lib/suggestions'
 import { mimeForExtension } from '../lib/fileKinds'
-import { compressImage } from '../lib/imageCompression'
 import { AccuracyInfo, ContextIndicator, type ContextIndicatorData } from './ContextIndicator'
 import { CameraCaptureModal } from './CameraCaptureModal'
 import {
@@ -65,95 +64,17 @@ interface ComposerProps {
   onCommand?: (action: CommandAction) => void
 }
 
-/** MIME types the backend accepts. Anything else is rejected before upload so the
- *  user gets an immediate, specific message instead of a failed turn. */
-const ACCEPTED_MIME: Record<string, true> = {
-  'image/png': true,
-  'image/jpeg': true,
-  'image/webp': true,
-  'image/gif': true,
-  'image/heic': true,
-  'image/heif': true,
-  'image/avif': true,
-  'image/svg+xml': true,
-  'text/plain': true,
-  'text/csv': true,
-  'text/markdown': true,
-  'text/html': true,
-  'text/xml': true,
-  'text/javascript': true,
-  'text/typescript': true,
-  'text/x-python': true,
-  'text/x-rust': true,
-  'text/x-go': true,
-  'text/x-c': true,
-  'text/x-c++': true,
-  'text/x-java-source': true,
-  'text/x-csharp': true,
-  'text/x-ruby': true,
-  'text/x-php': true,
-  'text/x-kotlin': true,
-  'text/x-swift': true,
-  'text/x-scala': true,
-  'text/x-lua': true,
-  'text/x-r': true,
-  'text/x-perl': true,
-  'text/x-sql': true,
-  'text/x-scss': true,
-  'text/x-sass': true,
-  'text/x-less': true,
-  'text/x-rst': true,
-  'text/x-tex': true,
-  'text/css': true,
-  'text/jsx': true,
-  'text/tsx': true,
-  'text/yaml': true,
-  'text/tab-separated-values': true,
-  'text/powershell': true,
-  'text/bat': true,
-  'text/rtf': true,
-  'application/json': true,
-  'application/xml': true,
-  'application/javascript': true,
-  'application/graphql': true,
-  'application/toml': true,
-  'application/x-sh': true,
-  'application/manifest+json': true,
-  'application/pdf': true,
-  'application/msword': true,
-  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': true,
-  'application/vnd.ms-excel': true,
-  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': true,
-  'application/vnd.ms-powerpoint': true,
-  'application/vnd.openxmlformats-officedocument.presentationml.presentation': true,
-  'application/vnd.oasis.opendocument.text': true,
-  'application/vnd.oasis.opendocument.spreadsheet': true,
-  'application/zip': true,
-  'application/x-7z-compressed': true,
-  'application/gzip': true,
-  'audio/mpeg': true,
-  'audio/wav': true,
-  'audio/ogg': true,
-  // MediaRecorder (mic) output on Chromium/Android and Safari.
-  'audio/webm': true,
-  'audio/mp4': true,
-  'video/mp4': true,
-  'video/webm': true,
-}
-
 /** Resolve a usable MIME type. Browsers report an EMPTY type for many code and
  *  text files (`.md`, `.py`, `.ts`, …), so fall back to the extension map. */
 function resolveMime(file: File): string {
   const reported = (file.type || '').toLowerCase()
   if (reported && reported !== 'application/octet-stream') return reported
-  return mimeForExtension(file.name)
+  return mimeForExtension(file.name) || 'application/octet-stream'
 }
 
 /** True when the resolved MIME is one the backend accepts. */
 function isAcceptedMime(mime: string): boolean {
-  if (ACCEPTED_MIME[mime]) return true
-  // Any other text/* subtype is a text file the backend can fold into context.
-  return mime.startsWith('text/')
+  return /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/i.test(mime)
 }
 
 /** The "/" command menu: quick prompts or actions. Commands with `action` trigger
@@ -435,15 +356,10 @@ export function Composer({
           errors.push(`"${file.name}" has an unsupported type (${mime || 'unknown'}).`)
           continue
         }
-        let blob: Blob = file
-        let finalMime = mime
-        try {
-          const compressed = await compressImage(file, mime)
-          blob = compressed.blob
-          finalMime = compressed.mime
-        } catch {
-          // Keep the original if the native image encoder cannot decode it.
-        }
+        // Keep the original bytes for tools and exports. Uploads are never resized
+        // or transcoded silently before they reach the conversation's Blob store.
+        const blob: Blob = file
+        const finalMime = mime
         if (blob.size > MAX_FILE_BYTES) {
           errors.push(`"${file.name}" is ${formatBytes(blob.size)} - the limit is ${formatBytes(MAX_FILE_BYTES)}.`)
           continue
@@ -464,7 +380,6 @@ export function Composer({
           })
           const next = [...attachmentsRef.current, { name: file.name, mime: finalMime, size: blob.size, dataUrl }]
           attachmentsRef.current = next
-          setAttachments(next)
         } catch {
           errors.push(`Could not read "${file.name}". Try attaching it again.`)
         }
@@ -474,6 +389,7 @@ export function Composer({
       setFileErr('Could not prepare the attachments. Try again.')
     }).finally(() => {
       pendingBatches.current -= 1
+      if (mounted.current) setAttachments([...attachmentsRef.current])
       setPreparingFiles(pendingBatches.current > 0)
     })
   }

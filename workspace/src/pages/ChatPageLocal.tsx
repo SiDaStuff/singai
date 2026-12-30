@@ -1478,17 +1478,10 @@ function ChatSession({ saved, restartKey }: { saved: RestartDrafts | null; resta
     const buildTrace = (): import('../lib/storage/interface').LocalMessage['trace'] => {
       const liveMsg = run.state.messages.find((m) => m.id === assistantId)
       const commentary = precedingCommentary(turnSegmentsRef.current, assistantContent)
-      let summaryBudget = 20_000
-      const publicSummary = (text?: string) => {
-        if (!text || summaryBudget <= 0) return undefined
-        const summary = text.slice(-summaryBudget)
-        summaryBudget -= summary.length
-        return summary
-      }
+      const publicSummary = (text?: string) => text || undefined
       const thinkingTitle = liveMsg?.thinkingTitle
       const activities = activityTrace.current.items
         .filter(a => a.kind !== 'request' && !(a.kind === 'thinking' && a.status === 'completed' && !a.text?.trim()))
-        .slice(0, 200)
         .map((a) => ({
           id: a.id,
           kind: a.kind,
@@ -1498,7 +1491,7 @@ function ChatSession({ saved, restartKey }: { saved: RestartDrafts | null; resta
           detail: a.detail,
           status: a.status,
           // Bound tool output so a huge result never bloats the row.
-          output: typeof a.output === 'string' ? a.output.slice(0, 4000) : undefined,
+          output: typeof a.output === 'string' ? a.output : undefined,
           startedAt: a.startedAt,
           endedAt: a.endedAt,
         }))
@@ -2976,6 +2969,7 @@ function ChatSession({ saved, restartKey }: { saved: RestartDrafts | null; resta
                     artifactCards={artifactCards.get(m.id)?.map((file) => (
                       <ArtifactCard key={file.id} file={file} active={file.id === previewingDoc?.id} onOpen={setPreviewingDoc} />
                     ))}
+                    mediaRevision={documents.reduce((latest, file) => Math.max(latest, file.updatedAt), 0)}
                     mediaAccountId={accountId}
                     streaming={m.streaming}
                     activityGroups={

@@ -23,8 +23,8 @@ pub struct TerminalSnapshot {
 /// Terminal input is one complete line, never raw keystrokes or fragments that
 /// could assemble a forbidden command behind the safety checker's back.
 pub fn validate_input(input: &str) -> Result<(), String> {
-    if input.len() > 8192 || input.chars().any(char::is_control) {
-        return Err("Terminal input must be one line of at most 8192 bytes, without control characters. A newline is added automatically; use stop_command to terminate the session.".into());
+    if input.chars().any(char::is_control) {
+        return Err("Terminal input must be one line without control characters. A newline is added automatically; use stop_command to terminate the session.".into());
     }
     Ok(())
 }
@@ -33,12 +33,11 @@ pub fn validate_input(input: &str) -> Result<(), String> {
 /// are allowed as text, but terminal control bytes and escape sequences are not;
 /// use the explicit terminal-key method for a small, supported set of keys.
 pub fn validate_terminal_text(input: &str) -> Result<(), String> {
-    if input.len() > 16 * 1024
-        || input
-            .chars()
-            .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\t'))
+    if input
+        .chars()
+        .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\t'))
     {
-        return Err("Terminal text must be at most 16 KB. Only line breaks and tabs are allowed as control characters; use press_terminal_key for terminal keys.".into());
+        return Err("Only line breaks and tabs are allowed as control characters; use press_terminal_key for terminal keys.".into());
     }
     Ok(())
 }
@@ -83,8 +82,6 @@ mod desktop {
     use std::sync::{mpsc, Arc, Condvar, Mutex};
     use std::time::{Duration, Instant};
 
-    const BUFFER_LIMIT: usize = 256 * 1024;
-    const PAGE_LIMIT: usize = 12 * 1024;
     const SESSION_LIMIT: usize = 8;
 
     struct Output {
@@ -113,20 +110,12 @@ mod desktop {
         fn append(&mut self, bytes: &[u8]) {
             self.total += bytes.len() as u64;
             self.bytes.extend(bytes);
-            let excess = self.bytes.len().saturating_sub(BUFFER_LIMIT);
-            self.bytes.drain(..excess);
         }
         fn page(&self, cursor: u64) -> (String, u64, bool) {
             let oldest = self.total - self.bytes.len() as u64;
             let start = cursor.max(oldest).min(self.total);
             let offset = (start - oldest) as usize;
-            let mut bytes: Vec<u8> = self
-                .bytes
-                .iter()
-                .skip(offset)
-                .take(PAGE_LIMIT)
-                .copied()
-                .collect();
+            let mut bytes: Vec<u8> = self.bytes.iter().skip(offset).copied().collect();
             // Leave an incomplete UTF-8 tail for the next read instead of splitting
             // a multi-byte code point across two pages. Invalid bytes remain lossy.
             if let Err(error) = std::str::from_utf8(&bytes) {
@@ -661,14 +650,14 @@ mod desktop {
     mod tests {
         use super::*;
         #[test]
-        fn output_pages_are_bounded_and_report_lost_output() {
+        fn output_is_complete_beyond_the_former_buffer_limit() {
             let mut out = Output::default();
-            out.append(&vec![b'x'; BUFFER_LIMIT + 100]);
+            out.append(&vec![b'x'; 300_000]);
             let (text, cursor, truncated) = out.page(0);
-            assert_eq!(text.len(), PAGE_LIMIT);
-            assert_eq!(cursor, 100 + PAGE_LIMIT as u64);
-            assert!(truncated);
-            assert_eq!(out.bytes.len(), BUFFER_LIMIT);
+            assert_eq!(text.len(), 300_000);
+            assert_eq!(cursor, 300_000);
+            assert!(!truncated);
+            assert_eq!(out.bytes.len(), 300_000);
         }
         #[test]
         fn incomplete_utf8_is_left_for_the_next_read() {
@@ -798,7 +787,7 @@ mod input_validation_tests {
     fn editor_text_allows_lines_and_tabs_but_not_escape_sequences() {
         assert!(validate_terminal_text("first line\n\tsecond line").is_ok());
         assert!(validate_terminal_text("password\x1b[A").is_err());
-        assert!(validate_terminal_text(&"x".repeat(16 * 1024 + 1)).is_err());
+        assert!(validate_terminal_text(&"x".repeat(100_000)).is_ok());
     }
 
     #[test]
@@ -827,7 +816,7 @@ mod tests {
         ] {
             assert!(validate_input(input).is_err());
         }
-        assert!(validate_input(&"x".repeat(8193)).is_err());
+        assert!(validate_input(&"x".repeat(100_000)).is_ok());
     }
     #[test]
     fn interactive_writes_keep_the_safety_floor_and_require_consent() {

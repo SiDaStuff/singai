@@ -162,7 +162,9 @@ pub fn resolve_inside(rel: &str) -> Result<PathBuf, String> {
 pub fn command_directory(rel: &str) -> Result<PathBuf, String> {
     let dir = resolve_inside(rel)?;
     let base = root()?;
-    let relative = dir.strip_prefix(&base).map_err(|_| "working_dir is outside the project")?;
+    let relative = dir
+        .strip_prefix(&base)
+        .map_err(|_| "working_dir is outside the project")?;
     if !dir.is_dir() {
         return Err("working_dir must be an existing project directory".into());
     }

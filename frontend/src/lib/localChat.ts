@@ -75,7 +75,7 @@ export async function buildContext(
     if (!m.content) continue
     // Skip the just-added user message if the caller already sent it.
     if (excludeLastUser && m.role === 'user' && m.id === excludeLastUser) continue
-    ctx.push({ role: m.role, content: m.content.slice(0, 64_000) })
+    ctx.push({ role: m.role, content: m.content })
   }
   return ctx
 }

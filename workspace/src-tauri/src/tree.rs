@@ -305,14 +305,6 @@ pub struct TreeLimits {
     pub max_entries: usize,
 }
 
-/// Bounded defaults for the read tools (declared here so the tools module and
-/// the explorer share one source of truth).
-impl TreeLimits {
-    pub const fn max_read_bytes() -> u64 {
-        512 * 1024
-    }
-}
-
 /// True when a directory/file name is one the explorer never shows or traverses.
 /// Convenience wrapper used by the tools and the tree walk alike.
 pub fn is_ignorable_name(name: &str) -> bool {

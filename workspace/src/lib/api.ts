@@ -1335,9 +1335,6 @@ export async function postToolResult(requestId: string, result: unknown): Promis
   try { body = JSON.stringify({ request_id: requestId, result }) } catch {
     body = JSON.stringify({ request_id: requestId, result: { error: 'The tool returned a non-serializable result' } })
   }
-  if (new TextEncoder().encode(body).length > 128 * 1024) {
-    body = JSON.stringify({ request_id: requestId, result: { error: 'The tool result is too large. Read a smaller range or limit command output; do not repeat a state-changing operation.' } })
-  }
   // Only delivery is retried, NEVER the operation. Request ids are consume-once.
   for (let attempt = 0; attempt < 2; attempt++) {
     const controller = new AbortController()

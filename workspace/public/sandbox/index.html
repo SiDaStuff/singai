@@ -37,7 +37,7 @@ if (parent !== self && self.origin === 'null') {
             if (data === 'installing' || data?.ready) port.postMessage(data)
             else finish(data)
           }
-          worker.postMessage(data.input, Object.values(data.input.runtime))
+          worker.postMessage(data.input, [...Object.values(data.input.runtime), ...data.input.files.map(file => file.bytes.buffer)])
           addEventListener('pagehide', () => worker.terminate(), {once:true})
         } catch (e) { finish({ok:false, error: String(e)}) }
       }

@@ -450,25 +450,24 @@ describe('local tool bridge: persistent documents', () => {
     expect(res.available_documents).toContain('exists.md')
   })
 
-  it('pages large documents instead of returning everything at once', async () => {
-    // A 512 KB document returned in one tool message would overflow the model's
-    // context window and fail the turn.
-    const body = 'x'.repeat(120_000)
+  it('returns complete large documents and supports explicit paging', async () => {
+    // Explicit paging is optional and never changes the stored source.
+    const body = 'x'.repeat(1_200_000)
     await executeLocalTool(aid, cid, req('create_document', {
       name: 'big.txt', kind: 'text', content: body,
     }))
 
-    const first = await executeLocalTool(aid, cid, req('read_document', { name: 'big.txt' })) as {
+    const first = await executeLocalTool(aid, cid, req('read_document', { name: 'big.txt', limit: 40000 })) as {
       content?: string; total_chars?: number; truncated?: boolean; next_offset?: number
     }
-    expect(first.total_chars).toBe(120_000)
+    expect(first.total_chars).toBe(body.length)
     expect(first.truncated).toBe(true)
     expect(first.content!.length).toBeLessThan(120_000)
     expect(first.next_offset).toBe(first.content!.length)
 
     // Following the cursor reaches the end and reports completion.
     const second = await executeLocalTool(aid, cid, req('read_document', {
-      name: 'big.txt', offset: first.next_offset,
+      name: 'big.txt', offset: first.next_offset, limit: 40000,
     })) as { content?: string; truncated?: boolean; next_offset?: number }
     expect(second.truncated).toBe(true)
     expect(second.next_offset).toBe(first.content!.length + second.content!.length)
@@ -477,7 +476,7 @@ describe('local tool bridge: persistent documents', () => {
       name: 'big.txt', offset: second.next_offset,
     })) as { truncated?: boolean; returned_chars?: number }
     expect(last.truncated).toBe(false)
-    expect(last.returned_chars).toBe(120_000 - second.next_offset!)
+    expect(last.returned_chars).toBe(body.length - second.next_offset!)
 
     // A small document is returned whole with no paging metadata.
     await executeLocalTool(aid, cid, req('create_document', { name: 'small.txt', kind: 'text', content: 'hi' }))
@@ -516,7 +515,7 @@ describe('local tool bridge: persistent documents', () => {
     expect(pages.join('')).toBe(body)
   })
 
-  it('keeps escaped document reads within the bridge byte limit and reconstructs the whole file', async () => {
+  it('returns escaped document text intact beyond the former bridge cap', async () => {
     const body = '\u0000'.repeat(40_000)
     await executeLocalTool(aid, cid, req('create_document', { name: 'escaped.txt', kind: 'text', content: body }))
     let offset = 0
@@ -525,7 +524,8 @@ describe('local tool bridge: persistent documents', () => {
       const page = await executeLocalTool(aid, cid, req('read_document', { name: 'escaped.txt', offset })) as {
         content: string; truncated: boolean; next_offset?: number
       }
-      expect(new TextEncoder().encode(JSON.stringify(page)).length).toBeLessThanOrEqual(128 * 1024)
+      expect(page.content).toBe(body)
+      expect(page.truncated).toBe(false)
       restored += page.content
       if (!page.truncated) break
       expect(page.next_offset).toBeGreaterThan(offset)
@@ -582,7 +582,7 @@ describe('artifact tools', () => {
   it('read_artifact returns a paged window with a cursor', async () => {
     const body = 'y'.repeat(60_000)
     await seedArtifact('big.html', 'text', body)
-    const first = await executeLocalTool(aid, cid, req('read_artifact', { name: 'big.html' })) as {
+    const first = await executeLocalTool(aid, cid, req('read_artifact', { name: 'big.html', limit: 40000 })) as {
       content?: string; truncated?: boolean; next_offset?: number
     }
     expect(first.truncated).toBe(true)
@@ -619,7 +619,7 @@ describe('artifact tools', () => {
     expect(restored).toBe(section)
   })
 
-  it('passes Python complete files beyond 20 entries and 60k characters, with explicit omissions by UTF-8 size', async () => {
+  it('passes Python complete files beyond 20 entries and 60k characters, without byte-budget omissions', async () => {
     const run = vi.spyOn(python, 'runPython').mockResolvedValue({ ok: true })
     try {
       const content = '  value += 1\r\n'.repeat(5100) + '\tend()  \r\n'
@@ -631,10 +631,11 @@ describe('artifact tools', () => {
         content: '界'.repeat(500_000), createdAt: -1, updatedAt: -1 })
       await executeLocalTool(aid, cid, req('run_python', { code: 'print(omitted_artifacts)' }))
       const input = run.mock.calls[0][0]
-      expect(Object.keys(input.artifacts)).toHaveLength(23)
+      expect(Object.keys(input.artifacts)).toHaveLength(24)
       expect(input.artifacts['2.py']).toBe(content)
       expect(input.artifacts['0.py']).toBe('🧭'.repeat(250_000))
-      expect(input.omittedArtifacts).toEqual(['old.txt'])
+      expect(input.artifacts['old.txt']).toBe('界'.repeat(500_000))
+      expect(input.files).toHaveLength(24)
     } finally {
       run.mockRestore()
     }

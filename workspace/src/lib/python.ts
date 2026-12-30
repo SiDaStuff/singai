@@ -1,4 +1,5 @@
 import worker from './pythonWorker.js?raw'
+import type { PythonFile } from './pythonFiles'
 import { connectSandbox, sandboxUrl } from './sandbox'
 
 const files = ['pyodide.js', 'pyodide.asm.js', 'pyodide.asm.wasm', 'python_stdlib.zip', 'pyodide-lock.json']
@@ -6,10 +7,9 @@ interface PythonInput {
   code: string
   packages: string[]
   timeoutSeconds: number
-  maxOutputChars: number
-  uploads: object
+  warnings?: string[]
+  files: PythonFile[]
   artifacts: Record<string, string>
-  omittedArtifacts: string[]
 }
 
 /** Each call owns a fresh, opaque worker. Transfer local assets from the
@@ -51,7 +51,7 @@ export function runPython(input: PythonInput): Promise<unknown> {
         if (abort.signal.aborted) return
         stage = 'starting'
         deadline(45_000, 'The Python interpreter could not start in 45s')
-        port?.postMessage({ type: 'python', worker, input: { ...input, runtime } }, Object.values(runtime))
+        port?.postMessage({ type: 'python', worker, input: { ...input, runtime } }, [...Object.values(runtime), ...input.files.map(file => file.bytes.buffer as ArrayBuffer)])
       } catch (error) { if (!abort.signal.aborted) fail(String(error)) }
     }
     const receive = (data: unknown) => {

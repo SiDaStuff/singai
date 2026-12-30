@@ -11,7 +11,6 @@ import { inWorkspace } from './projectScope'
 
 import { workspaceApi, type AgentMode, type CommandGate, type CommandSession } from './workspaceBridge'
 import { getAgentMode } from './agentMode'
-import { commandErrorPreview } from './toolPresentation'
 import { beginEditRun, changeSummary, recordCommandRun, type CommandRunRecord } from './editReview'
 import { postToolResult, setLocalToolHandler, getLocalToolHandler } from './api'
 
@@ -188,22 +187,9 @@ function gateToResult(gate: CommandGate): Record<string, unknown> {
   }
 }
 
-/** Keep the captured log in the local review and activity. Only send a concise
- * excerpt to the model so a verbose build cannot exhaust the delivery limit. */
+/** Preserve command output verbatim. Context compaction handles provider capacity. */
 export function commandResultForModel(result: Record<string, unknown>): Record<string, unknown> {
-  const limit = 8192
-  const brief = { ...result }
-  for (const key of ['stdout', 'stderr']) {
-    const log = result[key]
-    if (typeof log !== 'string' || log.length <= limit) continue
-    const head = log.slice(0, limit / 2).replace(/[\uD800-\uDBFF]$/, '')
-    const tail = log.slice(-limit / 2).replace(/^[\uDC00-\uDFFF]/, '')
-    const diagnostic = result.ok === false ? commandErrorPreview(log) : ''
-    const extra = diagnostic && !head.includes(diagnostic) && !tail.includes(diagnostic) ? diagnostic + '\n' : ''
-    brief[key] = head + '\n… [' + (log.length - head.length - tail.length) + ' characters omitted] …\n' + extra + tail
-    brief.truncated = true
-  }
-  return brief
+  return result
 }
 
 /** Execute one agent tool through the Tauri backend. */

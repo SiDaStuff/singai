@@ -16,14 +16,14 @@ export function SubagentTaskCard({ id, title, detail, output, status, startedAt,
   const { showTypingIndicator } = useChatUi()
   const elapsed = fmtElapsed(startedAt, endedAt)
   return <li className="activity-step" data-testid="agent-task-card" data-status={status}>
-    <div className="activity-heading">
-      <button type="button" className="activity-action" aria-expanded={onClick ? undefined : open} onClick={onClick ?? toggle}>
+    <div className="activity-heading agent-task-heading">
+      <button type="button" className="activity-action agent-task-title" title={title} aria-expanded={onClick ? undefined : open} onClick={onClick ?? toggle}>
         <GitBranch size={14} aria-hidden="true" />
         <span className="min-w-0 truncate font-medium">{title.replace(/^Delegating to /, '')}</span>
         {onClick && <ArrowUpRight size={12} aria-hidden="true"/>}
       </button>
-      {modelLabel && <span className="activity-model truncate" title={modelLabel}>{modelLabel}</span>}
-      <span className={active && showTypingIndicator ? 'thinking-shimmer-text' : ''}>{statusLabels[status]}</span>
+      {modelLabel && <span className="activity-model agent-task-model" title={modelLabel}>{modelLabel}</span>}
+      <span className={'agent-task-status ' + (active && showTypingIndicator ? 'thinking-shimmer-text' : '')}>{statusLabels[status]}</span>
       {elapsed && <span className="activity-time">{elapsed}</span>}
       {onClick && (detail || output) && <button type="button" className="activity-link" aria-label={open ? 'Hide preview' : output ? 'View result preview' : 'View current operation'} aria-expanded={open} onClick={toggle}>
         <ChevronRight size={13} className={open ? 'activity-chevron open' : 'activity-chevron'}/>

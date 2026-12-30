@@ -8,6 +8,7 @@ import remarkMath from 'remark-math'
 import rehypeKatex from 'rehype-katex'
 import 'katex/dist/katex.min.css'
 import { Check, Copy, Download, ChevronDown, ChevronUp } from 'lucide-react'
+import { RichLink, InlineMedia } from './RichContent'
 import { saveTextFile } from '../lib/nativeSave'
 import { useCopy } from '../lib/useCopy'
 
@@ -197,19 +198,8 @@ function MarkdownInner({ content }: { content: string }) {
     // Links open in a new tab (web) / the system browser (desktop & Android
     // intercept _blank externally). Without this a link navigated the whole app
     // away or was blocked in the webview.
-    a({ href, children, ...props }) {
-      return (
-        <a
-          {...props}
-          href={href}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="text-brand-600 underline underline-offset-2 hover:text-brand-500"
-        >
-          {children}
-        </a>
-      )
-    },
+    a({ href, children }) { return <RichLink href={href}>{children}</RichLink> },
+    img({ src, alt, title }) { return <InlineMedia source={typeof src === 'string' ? src : ''} label={alt ?? ''} link={title === 'link'} hint={title === 'video' || title === 'audio' || title === 'image' ? title : undefined} /> },
     table({ children, node: _node, ...props }) {
       return <MarkdownTable {...props}>{children}</MarkdownTable>
     },

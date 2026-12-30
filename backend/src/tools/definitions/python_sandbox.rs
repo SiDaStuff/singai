@@ -29,9 +29,6 @@ pub fn register(reg: &mut ToolRegistry) {
                 if code.is_empty() {
                     return Err(ToolError::validation("code is required"));
                 }
-                if code.len() > 20_000 {
-                    return Err(ToolError::validation("code is too large"));
-                }
                 run_python(code).await
             })
         },
@@ -90,6 +87,7 @@ async fn run_python(code: &str) -> Result<Value, ToolError> {
         .env_remove("PYTHONPATH")
         .env_remove("PYTHONHOME")
         .env("PYTHONIOENCODING", "utf-8")
+        .kill_on_drop(true)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -116,7 +114,7 @@ async fn run_python(code: &str) -> Result<Value, ToolError> {
         "exit_code": output.status.code(),
         "stdout": stdout,
         "stderr": stderr,
-        "truncated": stdout.len() > 8000 || stderr.len() > 8000,
+        "truncated": false,
     }))
 }
 

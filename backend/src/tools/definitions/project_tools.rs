@@ -44,7 +44,7 @@ pub fn register(reg: &mut ToolRegistry) {
         id: "read_project_file",
         display_name: "Read project file",
         description:
-            "Read a UTF-8 text source file inside the opened desktop project (bounded to the first 40 KB / 1,000 lines; .env and secret files are refused). Use the `path` verbatim from list_project_files or get_project_structure — never guess a path. The result returns 1-based line numbers (`lines[0]` is line 1) and a `truncated` flag: when `truncated` is true, the file is longer than one read, so explore the rest with search_project_files or plan a targeted edit (you almost never need the whole file). Read the file BEFORE editing it so you know the exact current text for edit_file.",
+            "Read the complete UTF-8 text of a source file in the opened desktop project. Secrets and binary files are refused. Use a verified relative path from list_project_files or get_project_structure. The result includes total_lines and complete lines with no application text cutoff. For a specific line range use read_project_file_page. Read the current source before making a targeted edit.",
         params: vec![params::string(
             "path",
             "relative file path inside the project (e.g. src/main.rs)",

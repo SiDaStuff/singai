@@ -26,7 +26,7 @@ pub fn register(reg: &mut ToolRegistry) {
         id: "create_artifact",
         display_name: "Create artifact",
         description:
-            "Save a COMPLETE persistent text file in ONE call (up to 512K characters). Supply the entire finished content in one file. Mark missing business facts visibly in the finished layout instead of inventing them. Check artifact_check after saving and correct any reported defects. Use this for substantial deliverables (code, HTML, config, notes, spec, script, report, CSV, SQL, etc.). `kind` may be html, markdown, text, or any text extension (json, css, csv, py, ts, yaml, ...). Never emit binary formats (pdf/docx/xlsx/zip/images) as text. Reusing a name REPLACES the entire file; it never appends. A short preview in the result does not mean the saved file is incomplete. Use list_artifact_sections / view_artifact_section / read_artifact / edit_artifact for subsequent inspection or real revisions.",
+            "Save a COMPLETE persistent text file in ONE call. Supply the entire finished content in one file. Mark missing business facts visibly in the finished layout instead of inventing them. Check artifact_check after saving and correct any reported defects. Use this for substantial deliverables (code, HTML, config, notes, spec, script, report, CSV, SQL, etc.). `kind` may be html, markdown, text, or any text extension (json, css, csv, py, ts, yaml, ...). Never emit binary formats (pdf/docx/xlsx/zip/images) as text. Reusing a name REPLACES the entire file; it never appends. A short preview in the result does not mean the saved file is incomplete. Use list_artifact_sections / view_artifact_section / read_artifact / edit_artifact for subsequent inspection or real revisions.",
         params: vec![
             params::string("name", "filename WITH extension (e.g. index.html, data.json, styles.css, report.md)", true),
             params::string("kind", "artifact type: html | markdown | text, or any text extension (json, css, csv, py, ts, yaml, ...)", true),
@@ -44,7 +44,7 @@ pub fn register(reg: &mut ToolRegistry) {
         params: vec![
             params::string("name", "the artifact's filename", true),
             params::integer("offset", "character offset to start reading from (default 0)", false, 0),
-            params::integer("limit", "max characters to return", false, 40000),
+            params::integer("limit", "Optional read window in characters. 0 or omitted returns the complete file", false, 0),
         ],
         timeout: std::time::Duration::from_secs(30),
         run: local_only_run,
@@ -87,7 +87,7 @@ pub fn register(reg: &mut ToolRegistry) {
             params::integer("start_line", "1-based first line to view (inclusive); use with end_line, or give `section` instead", false, 1),
             params::integer("end_line", "1-based last line to view (inclusive); omit to view one line", false, 0),
             params::integer("from_char", "absolute character cursor from next_offset for the same selection", false, 0),
-            params::integer("limit", "max characters to return in one call (paged)", false, 30000),
+            params::integer("limit", "Optional read window in characters. 0 or omitted returns the complete selection", false, 0),
         ],
         timeout: std::time::Duration::from_secs(30),
         run: local_only_run,

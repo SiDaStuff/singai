@@ -137,12 +137,12 @@ describe('compaction lifecycle', () => {
     expect(inferMock.mock.calls.every((c)=>c[3].reduce((n:number,m:{content:string})=>n+estimateTokens(m.content),0)<6464)).toBe(true)
   })
 
-  it('compacts an oversized history message even if it fits a large model token window', async () => {
+  it('preserves a long history message when it fits the selected model capacity', async () => {
     await msg('a', 'c', big(1_000_001), 'assistant', 1)
     mockSummary('Large historical file summarized; originals preserved.')
     const build = await prepareContextForTurn('a', 'c', 'next', { context_window: 1_000_000, max_output_tokens: 4096, full_id: 'large' })
-    expect(build.summary).not.toBeNull()
-    expect(build.context.every((m) => new TextEncoder().encode(m.content).length <= 1_000_000)).toBe(true)
+    expect(build.summary).toBeNull()
+    expect(build.context[0].content).toHaveLength(1_000_001)
     expect((await msgs.listMessages('a', 'c'))[0].content).toHaveLength(1_000_001)
   })
 

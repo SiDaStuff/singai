@@ -56,7 +56,7 @@ pub async fn read_dropped_file(path: String) -> Result<DroppedFile, String> {
     }
     #[cfg(desktop)]
     {
-        const MAX_DROPPED_BYTES: u64 = 50 * 1024 * 1024;
+        const MAX_DROPPED_BYTES: u64 = 128 * 1024 * 1024;
         tauri::async_runtime::spawn_blocking(move || {
             use std::io::Read;
 
@@ -67,7 +67,7 @@ pub async fn read_dropped_file(path: String) -> Result<DroppedFile, String> {
                 return Err("Only regular files can be attached".to_string());
             }
             if metadata.len() > MAX_DROPPED_BYTES {
-                return Err("Dropped files must be 50 MB or smaller".to_string());
+                return Err("Dropped files must be 128 MiB or smaller".to_string());
             }
             let name = path
                 .file_name()
@@ -85,7 +85,7 @@ pub async fn read_dropped_file(path: String) -> Result<DroppedFile, String> {
                 return Err("Dropped file is empty".to_string());
             }
             if bytes.len() as u64 > MAX_DROPPED_BYTES {
-                return Err("Dropped files must be 50 MB or smaller".to_string());
+                return Err("Dropped files must be 128 MiB or smaller".to_string());
             }
             use base64::Engine as _;
             Ok(DroppedFile {
@@ -239,10 +239,7 @@ pub async fn list_tree() -> Result<Vec<TreeNode>, String> {
 /// Read a text file inside the workspace (refuses .env / key material).
 #[tauri::command]
 pub async fn read_file(rel: String) -> Result<FileContent, String> {
-    // 2 MB display cap: larger files get a clear message instead of freezing
-    // the editor panel.
-    const MAX_DISPLAY_BYTES: u64 = 2 * 1024 * 1024;
-    let content = scope::read_file_scoped(&rel, MAX_DISPLAY_BYTES)?;
+    let content = scope::read_file_scoped(&rel, u64::MAX)?;
     let path = scope::resolve_inside(&rel)?;
     let name = path
         .file_name()
@@ -413,9 +410,6 @@ pub struct WriteResult {
     pub change: Option<crate::edit_review::Change>,
 }
 
-/// Maximum bytes a single write may produce (50 MB — generous for source work).
-const MAX_WRITE_BYTES: u64 = 50 * 1024 * 1024;
-
 /// Create or overwrite a text file inside the workspace. `.env` and credential
 /// files are refused (same policy as reading). `create_only` fails when the
 /// file already exists (used for "create new file" UX).
@@ -448,9 +442,6 @@ pub async fn write_file(
         return Err(format!("\"{rel}\" is a directory"));
     }
     let bytes = content.len() as u64;
-    if bytes > MAX_WRITE_BYTES {
-        return Err("content exceeds the 50 MB write limit".into());
-    }
     // Ensure the parent directory exists (new subfolders from the agent are fine).
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
@@ -1066,7 +1057,7 @@ async fn run_in_directory(
     timeout_secs: u64,
 ) -> Result<CommandGate, String> {
     let cmd = command.to_string();
-    // Run the shell with a hard wall-clock timeout and bounded output. A hung
+    // Run the shell with a hard wall-clock timeout and complete output. A hung
     // process (a dev server, a command awaiting stdin, a network-hanging install)
     // must never pin a blocking thread forever or leak a child. The child is
     // killed by the timeout thread below.
@@ -1101,14 +1092,12 @@ async fn run_in_directory(
         }
         .map_err(|e| format!("could not spawn the shell: {e}"))?;
 
-        // A dedicated thread drains stdout+stderr into bounded buffers while the
-        // main thread waits with a timeout, so endless-output commands cannot OOM
-        // the process and a hung command is killed after SHELL_TIMEOUT.
+        // Drain both pipes while the process runs so a full pipe cannot deadlock it.
+        // The execution timeout and cancellation remain independent of output size.
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
-        const DATA_CAP: usize = 64 * 1024;
-        let out_handle = spawn_drain(stdout, DATA_CAP);
-        let err_handle = spawn_drain(stderr, DATA_CAP);
+        let out_handle = spawn_drain(stdout);
+        let err_handle = spawn_drain(stderr);
 
         let timeout = std::time::Duration::from_secs(timeout_secs);
         let deadline = std::time::Instant::now() + timeout;
@@ -1152,42 +1141,16 @@ async fn run_in_directory(
     }))
 }
 
-/// Drain to EOF even when the display limit is reached. Closing the pipe early
-/// can break the child, and the final lines often contain the actual failure.
+/// Drain to EOF without dropping the middle of command output.
 fn spawn_drain<R: std::io::Read + Send + 'static>(
     mut pipe: Option<R>,
-    cap: usize,
 ) -> std::thread::JoinHandle<Vec<u8>> {
     std::thread::spawn(move || {
-        let Some(mut pipe) = pipe.take() else {
-            return Vec::new();
-        };
-        let head_limit = cap / 2;
-        let tail_limit = cap - head_limit;
-        let mut head = Vec::new();
-        let mut tail = std::collections::VecDeque::<u8>::new();
-        let mut chunk = [0u8; 8192];
-        let mut omitted = 0u64;
-        loop {
-            match pipe.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => {
-                    let take = n.min(head_limit - head.len());
-                    head.extend_from_slice(&chunk[..take]);
-                    tail.extend(&chunk[take..n]);
-                    let excess = tail.len().saturating_sub(tail_limit);
-                    tail.drain(..excess);
-                    omitted += excess as u64;
-                }
-                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
-            }
+        let mut output = Vec::new();
+        if let Some(ref mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut output);
         }
-        if omitted > 0 {
-            head.extend_from_slice(format!("\n… ({omitted} bytes omitted) …\n").as_bytes());
-        }
-        head.extend(tail);
-        head
+        output
     })
 }
 
@@ -1198,14 +1161,14 @@ mod command_output_tests {
 
     #[test]
     fn keeps_complete_short_output_and_the_final_diagnostic_of_large_logs() {
-        let drain = |input: Vec<u8>| spawn_drain(Some(Cursor::new(input)), 64).join().unwrap();
+        let drain = |input: Vec<u8>| spawn_drain(Some(Cursor::new(input))).join().unwrap();
         assert_eq!(drain(vec![b'x'; 64]), vec![b'x'; 64]);
         let input = format!("start{}SyntaxError: missing quote", "x".repeat(600_000));
         let log = String::from_utf8(drain(input.into_bytes())).unwrap();
         assert!(log.starts_with("start"));
-        assert!(log.contains("bytes omitted"));
+        assert!(!log.contains("bytes omitted"));
         assert!(log.ends_with("SyntaxError: missing quote"));
-        assert!(log.len() < 128);
+        assert_eq!(log.len(), 600_031);
     }
 }
 

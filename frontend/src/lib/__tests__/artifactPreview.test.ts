@@ -4,6 +4,13 @@ import { binarySource, artifactTitle, isWebsite, previewSectionLinks, artifactsB
 const site = { accountId: 'a', conversationId: 'c', id: '1', name: 'folder/my-site.html', kind: 'html', content: '<title>Miriams Bees &amp; Co.</title><main>Hello</main>', createdAt: 14, updatedAt: 21 }
 
 describe('isolated website preview', () => {
+  it('opens Python-generated files through the shared artifact workflow', () => {
+    const watch = watchArtifactWrites(10)
+    expect(watch({ name: 'run_python', id: 'python', status: 'start' })).toBeUndefined()
+    const resolve = watch({ name: 'run_python', id: 'python', status: 'success' })
+    expect(resolve?.([{ ...site, name: 'edited.mp3', kind: 'mp3' }])?.name).toBe('edited.mp3')
+    expect(resolve?.([site])).toBeUndefined()
+  })
   it('resolves only local assets and leaves original markup and script strings unchanged', () => {
     const raw = `<script>let t = '<script src="main.js">'</script><!--<script src="main.js"></script>--><script src="//example.org/main.js"></script>`
     const html = `<script defer src='./main.js?version=5'></script><link rel="stylesheet" href="../css/site.css#link">`

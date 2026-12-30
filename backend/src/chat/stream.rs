@@ -636,18 +636,12 @@ impl Generator {
         cancel_rx: watch::Receiver<bool>,
     ) -> Result<impl Stream<Item = Result<Event, std::convert::Infallible>>, ApiError> {
         // Validate the incoming context (roles + bounded size) before proceeding.
-        if context.len() > 100 {
-            return Err(ApiError::bad_request("conversation context is too large"));
-        }
         for m in &context {
             match m.role {
                 ChatRole::User | ChatRole::Assistant => {}
                 // Client context is never allowed to inject trusted system
                 // instructions (summaries/instructions are sent as user/assistant).
                 _ => return Err(ApiError::bad_request("invalid message role in context")),
-            }
-            if m.content.len() > 1_000_000 {
-                return Err(ApiError::bad_request("context message too large"));
             }
         }
         if req.content.trim().is_empty() && req.attachments.is_empty() {
@@ -871,7 +865,7 @@ fn run_tool_loop(
                 "[Files attached to this message (in context now, each with a stable id):{manifest}\n\
                  You can pull any file's full content on demand with the view_attachment tool by its id, \
                  and reference a file by id in the image/edit tools. Images are already visible to you; \
-                 use view_attachment to re-read a text file you need to act on.]"
+                 use view_attachment to re-read a text file. For original binary bytes such as MP3, call run_python and inspect upload_paths or files_by_id. All saved uploads in this conversation are mounted locally under /uploads. Write derived files under /outputs to return downloadable artifacts.]"
             ));
             for a in turn_attachments.iter() {
                 if let Some(text) = attachment_text(a) {
@@ -2254,46 +2248,12 @@ fn run_tool_loop(
                     let request_id = match validate_local_tool_args(&tools, &call.name, &call.arguments) {
                         Err(error) => Err(error),
                         Ok(args) => {
-                        // In-browser Python should be able to use the files the user
-                        // attached this turn. The browser cannot read server memory,
-                        // so fold the DECODABLE text attachments into the request
-                        // args as _attachments (bounded text + stable attachment metadata).
-                        // The Python tool can address files by id or filename; raw
-                        // binary stays in the normal attachment/image tools.
+                        // Python resolves original Blobs locally, including binary files.
+                        // Never echo payloads through SSE or trust model-supplied file data.
                         let mut args = args;
                         if call.name == "run_python" {
-                            let mut attachments_map = serde_json::Map::new();
-                            for a in turn_attachments.iter() {
-                                let text = attachment_text(a);
-                                const PY_UPLOAD_CHARS_PER_FILE: usize = 60_000;
-                                const PY_UPLOAD_CHARS_TOTAL: usize = 150_000;
-                                let mut body = text.as_deref().map(|value| value.chars().take(PY_UPLOAD_CHARS_PER_FILE).collect::<String>());
-                                if let Some(value) = text.as_deref() {
-                                    if value.chars().count() > body.as_ref().map(|v: &String| v.chars().count()).unwrap_or(0) {
-                                        body.as_mut().unwrap().push_str("\n[truncated - read the full file with view_attachment]");
-                                    }
-                                }
-                                if attachments_map.len() >= 8 {
-                                    break;
-                                }
-                                let current: usize = attachments_map.values().filter_map(|v| v.get("text")).filter_map(|v| v.as_str()).map(|s| s.chars().count()).sum();
-                                if current + body.as_ref().map(|v| v.chars().count()).unwrap_or(0) > PY_UPLOAD_CHARS_TOTAL {
-                                    break;
-                                }
-                                let key = if a.name.is_empty() {
-                                    a.id.clone()
-                                } else {
-                                    a.name.clone()
-                                };
-                                let mut entry = serde_json::json!({"id": a.id, "name": a.name, "mime": a.mime});
-                                if let Some(value) = body { entry["text"] = serde_json::Value::String(value); }
-                                if a.mime.starts_with("image/") { entry["data_url"] = serde_json::Value::String(attachment_data_url(a)); }
-                                attachments_map.insert(key, entry);
-                            }
-                            if !attachments_map.is_empty() {
-                                if let Some(obj) = args.as_object_mut() {
-                                    obj.insert("_attachments".to_string(), serde_json::Value::Object(attachments_map));
-                                }
+                            if let Some(obj) = args.as_object_mut() {
+                                obj.remove("_attachments");
                             }
                         }
                         let (rid, rx) = local_tools.register(user_id, &request_id);
@@ -2671,7 +2631,7 @@ fn take_image_events(value: &mut serde_json::Value) -> Vec<String> {
 }
 
 /// Defense in depth for other tool result shapes, including embedded images.
-fn strip_inline_base64(s: &str) -> String {
+pub(crate) fn strip_inline_base64(s: &str) -> String {
     let compact;
     let mut s = s;
     if s.contains("\"b64_json\"") || s.contains("\"base64\"") {

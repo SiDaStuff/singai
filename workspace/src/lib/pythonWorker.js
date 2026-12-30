@@ -1,8 +1,7 @@
 /* global importScripts, loadPyodide */
-// Loaded as a classic worker in the opaque sandbox. Never run generated code
-// on the app thread or reuse interpreter state between chats.
+// Each call owns an opaque worker and a fresh filesystem. No app credentials.
 self.onmessage = async ({ data }) => {
-  const { runtime, code, packages, uploads, artifacts, omittedArtifacts, maxOutputChars } = data
+  const { runtime, code, packages, files = [], artifacts = {}, warnings = [] } = data
   const base = 'https://cdn.jsdelivr.net/pyodide/v0.26.4/full/'
   const network = self.fetch.bind(self)
   const send = self.postMessage.bind(self)
@@ -29,35 +28,56 @@ self.onmessage = async ({ data }) => {
       await py.runPythonAsync('import json, micropip\nawait micropip.install(json.loads(_packages_json))')
     }
     self.fetch = () => Promise.reject(new Error('Network access is disabled during execution'))
-    py.globals.set('_input', JSON.stringify({ code, uploads, artifacts, omittedArtifacts, limit: maxOutputChars }))
+    for (const path of ['/uploads', '/artifacts', '/outputs']) py.FS.mkdirTree(path)
+    const mounted = []
+    const used = new Set()
+    for (const file of files) {
+      // Control characters in untrusted filenames must not become filesystem paths.
+      // eslint-disable-next-line no-control-regex
+      let name = file.name.replaceAll('\\', '/').split('/').pop().replace(/[\x00-\x1f\x7f]/g, '_') || 'file'
+      if (name === '.' || name === '..') name = 'file'
+      let path = '/' + file.directory + '/' + name
+      let serial = 1
+      while (used.has(path)) path = '/' + file.directory + '/' + serial++ + '-' + name
+      used.add(path)
+      py.FS.writeFile(path, file.bytes)
+      mounted.push({ id: file.id, name: file.name, mime: file.mime, size: file.bytes.length, path, directory: file.directory })
+    }
+    py.FS.chdir('/outputs')
+    py.globals.set('_input', JSON.stringify({ code, files: mounted, artifacts, warnings }))
     send({ ready: true })
     const output = await py.runPythonAsync(`
-import contextlib, io, traceback, json, base64
+import contextlib, io, traceback, json, base64, os, shutil
 _request = json.loads(_input)
-_remaining = _request['limit']
-_truncated = False
-class Output(io.StringIO):
-    def write(self, value):
-        global _remaining, _truncated
-        kept = value[:_remaining]
-        _remaining -= len(kept)
-        _truncated |= len(kept) < len(value)
-        super().write(kept)
-        return len(value)
-_out, _err = Output(), Output()
+_out, _err = io.StringIO(), io.StringIO()
 _images = []
 def singai_render_png(data_b64):
     base64.b64decode(data_b64, validate=True)
-    if len(_images) < 4 and sum(len(i['b64_json']) for i in _images) + len(data_b64) <= 96 * 1024:
-        _images.append({'b64_json': data_b64, 'mime': 'image/png'})
-    else:
-        print('Image exceeds inline limit', file=_err)
+    _images.append({'b64_json': data_b64, 'mime': 'image/png'})
     return 'data:image/png;base64,' + data_b64
-_uploads = _request['uploads']
+def singai_export_file(path, name=None):
+    source = os.path.realpath(os.fspath(path))
+    target = os.path.realpath(os.path.join('/outputs', name or os.path.basename(source)))
+    if not target.startswith('/outputs/'):
+        raise ValueError('Output filename must stay inside /outputs')
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    if source != target:
+        shutil.copyfile(source, target)
+    return target
+_uploads = [f for f in _request['files'] if f['directory'] == 'uploads']
+_upload_text = {}
+for f in _uploads:
+    try:
+        with open(f['path'], 'r', encoding='utf-8') as handle:
+            _upload_text[f['name']] = handle.read()
+    except (UnicodeError, OSError):
+        pass
 _scope = {'__name__': '__main__', 'singai_render_png': singai_render_png,
-    'uploads': {k: v.get('text', '') if isinstance(v, dict) else v for k,v in _uploads.items()},
-    'files_by_id': {v['id']: v for v in _uploads.values() if isinstance(v, dict) and v.get('id')},
-    'artifacts': _request['artifacts'], 'omitted_artifacts': _request.get('omittedArtifacts', [])}
+    'singai_export_file': singai_export_file, 'uploads': _upload_text,
+    'files_by_id': {f['id']: f for f in _uploads},
+    'upload_paths': {f['name']: f['path'] for f in _uploads},
+    'artifact_paths': {f['name']: f['path'] for f in _request['files'] if f['directory'] == 'artifacts'},
+    'artifacts': _request['artifacts'], 'artifact_warnings': _request['warnings'], 'omitted_artifacts': []}
 _ok = True
 with contextlib.redirect_stdout(_out), contextlib.redirect_stderr(_err):
     try:
@@ -65,19 +85,23 @@ with contextlib.redirect_stdout(_out), contextlib.redirect_stderr(_err):
     except BaseException:
         _ok = False
         traceback.print_exc()
-json.dumps({'ok': _ok, 'stdout': _out.getvalue(), 'stderr': _err.getvalue() + ('\\n[Output truncated]' if _truncated else ''), 'images': _images})
+json.dumps({'ok': _ok, 'stdout': _out.getvalue(), 'stderr': _err.getvalue(), 'images': _images})
 `)
     const result = JSON.parse(output)
-    if (!result.ok) result.error = result.stderr || 'Python execution failed'
-    // Escaped or multibyte output may take more space than its character count.
-    const size = () => new TextEncoder().encode(JSON.stringify(result)).length
-    while (size() > 126 * 1024 && result.images.length) result.images.pop()
-    if (!result.images.length) delete result.images
-    while (size() > 126 * 1024) {
-      for (const key of ['stdout', 'stderr', 'error']) {
-        if (result[key]) result[key] = result[key].slice(0, Math.floor(result[key].length / 2)) + '…'
+    result.files = []
+    if (warnings.length) result.warnings = warnings
+    const visit = (dir) => {
+      for (const name of py.FS.readdir(dir)) {
+        if (name === '.' || name === '..') continue
+        const path = dir + '/' + name
+        const stat = py.FS.lstat(path)
+        if (py.FS.isDir(stat.mode)) visit(path)
+        else if (py.FS.isFile(stat.mode)) result.files.push({ name: path.slice('/outputs/'.length), bytes: py.FS.readFile(path) })
       }
     }
-    send(result)
+    visit('/outputs')
+    if (!result.ok) result.error = result.stderr || 'Python execution failed'
+    if (!result.images.length) delete result.images
+    send(result, result.files.map(file => file.bytes.buffer))
   } catch (error) { send({ ok: false, error: String(error) }) }
 }

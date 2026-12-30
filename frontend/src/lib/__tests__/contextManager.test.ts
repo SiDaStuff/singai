@@ -145,10 +145,12 @@ describe('context manager', () => {
     expect(build.context.some((m) => m.content.includes('stale decisions'))).toBe(false)
   })
 
-  it('compacts message-count pressure even for an unknown or very large model window', async () => {
+  it('preserves long histories when model capacity does not require compaction', async () => {
     for (let i=1; i<=100; i++) await msg('a', 'c', `small ${i}`, 'user', i)
     for (const model of [{}, {context_window:1_000_000}]) {
-      expect((await buildContextForTurn('a', 'c', 'next', model)).needsCompaction).toBe(true)
+      const built = await buildContextForTurn('a', 'c', 'next', model)
+      expect(built.needsCompaction).toBe(false)
+      expect(built.context).toHaveLength(101)
     }
   })
 

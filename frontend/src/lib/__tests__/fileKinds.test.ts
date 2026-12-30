@@ -73,8 +73,8 @@ describe('fileKinds — MIME map breadth (download types)', () => {
     }
   })
 
-  it('falls back to text/plain for unlisted names without a kind', () => {
-    expect(mimeForExtension('readme.unknown')).toBe('text/plain')
+  it('keeps unknown uploads as binary bytes', () => {
+    expect(mimeForExtension('readme.unknown')).toBe('application/octet-stream')
   })
 
   it('prefers the real filename extension over a coarse kind', () => {

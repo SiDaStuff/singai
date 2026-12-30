@@ -27,7 +27,7 @@ pub fn register(reg: &mut ToolRegistry) {
         id: "create_document",
         display_name: "Create document",
         description:
-            "Save a COMPLETE persistent text file in ONE call (up to 512K characters). Supply the entire finished content in one file. Mark missing business facts visibly in the finished layout instead of inventing them. Check artifact_check after saving and correct any reported defects. Use this for substantial deliverables (code, HTML, config, notes, spec, script, report, CSV, SQL, etc.). `kind` may be html, markdown, text, or any text extension (json, css, csv, py, ts, yaml, ...). Never emit binary formats (pdf/docx/xlsx/zip/images) as text. Reusing a name REPLACES the entire file; it never appends. A short preview in the result does not mean the saved file is incomplete. Use read_document / edit_document for subsequent inspection or real revisions.",
+            "Save a COMPLETE persistent text file in ONE call. Supply the entire finished content in one file. Mark missing business facts visibly in the finished layout instead of inventing them. Check artifact_check after saving and correct any reported defects. Use this for substantial deliverables (code, HTML, config, notes, spec, script, report, CSV, SQL, etc.). `kind` may be html, markdown, text, or any text extension (json, css, csv, py, ts, yaml, ...). Never emit binary formats (pdf/docx/xlsx/zip/images) as text. Reusing a name REPLACES the entire file; it never appends. A short preview in the result does not mean the saved file is incomplete. Use read_document / edit_document for subsequent inspection or real revisions.",
         params: vec![
             params::string("name", "filename WITH extension (e.g. index.html, data.json, styles.css, report.md)", true),
             params::string("kind", "document type: html | markdown | text, or any text extension (json, css, csv, py, ts, yaml, ...)", true),
@@ -45,7 +45,7 @@ pub fn register(reg: &mut ToolRegistry) {
         params: vec![
             params::string("name", "the document's filename", true),
             params::integer("offset", "character offset to start reading from (default 0)", false, 0),
-            params::integer("limit", "max characters to return", false, 40000),
+            params::integer("limit", "Optional read window in characters. 0 or omitted returns the complete file", false, 0),
         ],
         timeout: std::time::Duration::from_secs(30),
         run: local_only_run,

@@ -1,5 +1,5 @@
 // Composer attachment rules:
-//   * up to 10 files per message (a multi-select beyond the cap is reported),
+//   * up to 32 files per message (a multi-select beyond the cap is reported),
 //   * non-image files (code, docs) are attachable and shown as chips,
 //   * attachments render ABOVE the message text,
 //   * a file with an empty browser MIME type is resolved from its extension.
@@ -90,21 +90,21 @@ for (const [label, ChatComposer] of [['web', Composer], ['workspace', WorkspaceC
     })
     it('serializes rapid batches and enforces their combined count', async () => {
       const { textarea } = mount()
-      const files = Array.from({ length: 14 }, (_, i) => new File(['a'], `file-${i}.txt`, { type: 'text/plain' }))
+      const files = Array.from({ length: MAX_FILES_PER_MESSAGE + 4 }, (_, i) => new File(['a'], `file-${i}.txt`, { type: 'text/plain' }))
       fireEvent.paste(textarea, { clipboardData: transfer(files.slice(0, 7)) })
       fireEvent.drop(window, { dataTransfer: transfer(files.slice(7)) })
-      await screen.findByTestId('attachment-error')
-      expect(screen.getAllByTestId('composer-attachment')).toHaveLength(10)
-      expect(screen.getAllByTestId('composer-attachment').map((node) => node.querySelector('button')?.getAttribute('title'))).toEqual(files.slice(0, 10).map((file) => `Remove ${file.name}`))
+      await screen.findByTestId('attachment-error', undefined, { timeout: 5000 })
+      expect(screen.getAllByTestId('composer-attachment')).toHaveLength(MAX_FILES_PER_MESSAGE)
+      expect(screen.getAllByTestId('composer-attachment').map((node) => node.querySelector('button')?.getAttribute('title'))).toEqual(files.slice(0, MAX_FILES_PER_MESSAGE).map((file) => `Remove ${file.name}`))
     })
-    it('rejects unsupported and oversized dropped files', async () => {
+    it('accepts arbitrary binary uploads and rejects oversized dropped files', async () => {
       mount()
       const huge = new File(['x'], 'huge.mp4', { type: 'video/mp4' })
       Object.defineProperty(huge, 'size', { value: MAX_FILE_BYTES + 1 })
       fireEvent.drop(window, { dataTransfer: transfer([new File(['MZ'], 'setup.exe', { type: 'application/x-msdownload' }), huge]) })
-      await waitFor(() => expect(screen.getByTestId('attachment-error')).toHaveTextContent(/unsupported type/))
+      await waitFor(() => expect(screen.getAllByTestId('composer-attachment')).toHaveLength(1))
       expect(screen.getByTestId('attachment-error')).toHaveTextContent(/the limit is/)
-      expect(screen.queryByTestId('composer-attachment')).toBeNull()
+      expect(screen.getByText('setup.exe')).toBeInTheDocument()
     })
     it('enforces the byte budget across consecutive drops', async () => {
       mount()
@@ -115,7 +115,7 @@ for (const [label, ChatComposer] of [['web', Composer], ['workspace', WorkspaceC
       })
       fireEvent.drop(window, { dataTransfer: transfer(files.slice(0, 3)) })
       fireEvent.drop(window, { dataTransfer: transfer(files.slice(3)) })
-      await screen.findByTestId('attachment-error')
+      await screen.findByTestId('attachment-error', undefined, { timeout: 5000 })
       expect(screen.getAllByTestId('composer-attachment')).toHaveLength(4)
       expect(screen.getByTestId('attachment-error')).toHaveTextContent(/total limit/)
     })
@@ -143,15 +143,15 @@ for (const [label, ChatComposer] of [['web', Composer], ['workspace', WorkspaceC
 }
 
 describe('Composer attachments', () => {
-  it('accepts up to ten files and reports the overflow', async () => {
+  it('accepts up to 32 files and reports the overflow', async () => {
     renderComposer()
-    const files = Array.from({ length: 12 }, (_, i) => new File([`body ${i}`], `f${i}.txt`, { type: 'text/plain' }))
+    const files = Array.from({ length: MAX_FILES_PER_MESSAGE + 2 }, (_, i) => new File([`body ${i}`], `f${i}.txt`, { type: 'text/plain' }))
     attach(files)
     await waitFor(() =>
       expect(screen.getAllByTestId('composer-attachment')).toHaveLength(MAX_FILES_PER_MESSAGE),
     )
-    expect(screen.getByTestId('attachment-count').textContent).toBe('10/10')
-    expect(screen.getByTestId('attachment-error').textContent).toMatch(/only 10 files/i)
+    expect(screen.getByTestId('attachment-count').textContent).toBe('32/32')
+    expect(screen.getByTestId('attachment-error').textContent).toMatch(/only 32 files/i)
   })
 
   it('attaches a code file whose browser MIME type is empty', async () => {
@@ -162,13 +162,13 @@ describe('Composer attachments', () => {
     expect(screen.queryByTestId('attachment-error')).toBeNull()
   })
 
-  it('rejects an unsupported binary type with a specific message', async () => {
-    renderComposer()
+  it('accepts unknown binary types without interpreting their bytes', async () => {
+    const send = renderComposer()
     attach([new File(['MZ'], 'setup.exe', { type: 'application/x-msdownload' })])
-    await waitFor(() =>
-      expect(screen.getByTestId('attachment-error').textContent).toMatch(/unsupported type/i),
-    )
-    expect(screen.queryByTestId('composer-attachment')).toBeNull()
+    await waitFor(() => expect(screen.getByText('setup.exe')).toBeInTheDocument())
+    expect(screen.queryByTestId('attachment-error')).toBeNull()
+    fireEvent.click(screen.getByTitle('Send'))
+    expect(send.mock.calls[0][3][0].dataUrl).toBe('data:application/x-msdownload;base64,TVo=')
   })
 
   it('sends the attachments and clears the pending list', async () => {

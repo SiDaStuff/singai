@@ -125,13 +125,9 @@ export async function buildContextForTurn(
   const messageTokens = context.reduce((acc, m) => acc + segmentTokens(m.content), 0)
   const estimatedTokens = systemTokens + messageTokens + reserve
   const utilization = inputUtilization(estimatedTokens, budget)
-  // The API also bounds message count and each historical message's UTF-8
-  // bytes, independently of the model window. The current turn is sent separately.
-  const history = currentMessage.trim() ? context.slice(0, -1) : context
-  const oversizedHistory = history.some((m) => m.content.length > 250_000 && new TextEncoder().encode(m.content).length > 1_000_000)
+  // Compaction follows the selected model capacity. Saved text stays complete.
   const knownWindow = budget.contextWindow > 0
-  const needsCompaction = oversizedHistory || context.length > 90 ||
-    (knownWindow && (usable === 0 || (utilization !== null && utilization >= thresholds.compact)))
+  const needsCompaction = knownWindow && (usable === 0 || (utilization !== null && utilization >= thresholds.compact))
   const excessTokens = knownWindow ? Math.max(0, estimatedTokens - usable) : 0
 
   // Older provider counts describe a different prompt after switching models or compacting.

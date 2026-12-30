@@ -114,7 +114,7 @@ export function watchArtifactWrites(since: number) {
   const writes = new Map<string, string>()
   let opened = false
   return (tool: { name: string; id: string; status: string; args?: Record<string, unknown> }) => {
-    if (!/^(?:(?:create|edit)_(?:artifact|document)|edit_artifact_section)$/.test(tool.name)) return
+    if (!/^(?:(?:create|edit)_(?:artifact|document)|edit_artifact_section|run_python)$/.test(tool.name)) return
     const name = String(tool.args?.name ?? writes.get(tool.id) ?? '').trim()
     if (tool.status === 'start') { writes.set(tool.id, name); return }
     writes.delete(tool.id)
@@ -156,8 +156,8 @@ export function brokenSectionLinks(html: string): number {
  * from the file registry, never the untrusted data URL header. */
 export function binarySource(file: FileInfo) {
   if (methodForKind(file.kind) !== 'binary') return
-  const body = /^data:[^,]{0,150};base64,([a-z\d+/=\s]+)$/i.exec(file.content.trim())?.[1]?.replace(/\s/g, '')
-  if (!body || body.length > 2_000_000) return
+  const body = /^data:[^,]{0,150};base64,([a-z\d+/=\s]*)$/i.exec(file.content.trim())?.[1]?.replace(/\s/g, '')
+  if (body === undefined) return
   try {
     const raw = atob(body)
     const type = mimeForExtension('', file.kind)

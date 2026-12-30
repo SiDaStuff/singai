@@ -43,7 +43,7 @@ export const TEXT_KINDS = [
  *  no text preview). The agent should usually produce these from base64/parsed
  *  input rather than raw text. */
 export const BINARY_KINDS = [
-  'pdf', 'docx', 'doc', 'xlsx', 'xls', 'pptx', 'ppt', 'odt', 'ods', 'odp',
+  'bin', 'dat', 'npy', 'npz', 'parquet', 'sqlite', 'db', 'wasm', 'pdf', 'docx', 'doc', 'xlsx', 'xls', 'pptx', 'ppt', 'odt', 'ods', 'odp',
   'epub', 'mobi', 'zip', 'gz', 'tar', 'bz2', '7z', 'rar',
   'png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'ico', 'heic', 'avif',
   'mp3', 'wav', 'ogg', 'flac', 'm4a', 'aac', 'wma',
@@ -129,12 +129,14 @@ export function mimeForExtension(name: string, kind?: string): string {
     zip: 'application/zip', gz: 'application/gzip', tar: 'application/x-tar',
     png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif',
     webp: 'image/webp', bmp: 'image/bmp', ico: 'image/x-icon', heic: 'image/heic',
+    flac: 'audio/flac', aac: 'audio/aac', opus: 'audio/ogg', mkv: 'video/x-matroska',
+    npy: 'application/octet-stream', npz: 'application/zip', parquet: 'application/vnd.apache.parquet', sqlite: 'application/vnd.sqlite3', db: 'application/vnd.sqlite3',
     mp3: 'audio/mpeg', wav: 'audio/wav', ogg: 'audio/ogg', m4a: 'audio/mp4',
     mp4: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime', avi: 'video/x-msvideo',
   }
   if (table[e]) return table[e]
   // Fallback: unknown extension, decide text vs binary by whether we track it.
-  return isTextKind(e) || isBinaryKind(e) ? 'application/octet-stream' : 'text/plain'
+  return isTextKind(e) ? 'text/plain' : 'application/octet-stream'
 }
 
 /** A comma-separated prose list of the text kinds (for the tool schema description). */

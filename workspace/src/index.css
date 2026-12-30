@@ -758,3 +758,11 @@ body {
 .md-section { content-visibility: auto; contain-intrinsic-block-size: auto 24rem; }
 .md-section + .md-section { margin-top: 0.85em; }
 @media print { .md-section { content-visibility: visible; } }
+
+/* Keep task status and controls legible at narrow chat widths. */
+.agent-task-heading { display: flex; flex-wrap: wrap; gap: .4rem .6rem; }
+.agent-task-title { flex: 1 1 12rem; max-width: 100%; }
+.agent-task-status { flex: none; white-space: nowrap; overflow-wrap: normal; }
+.agent-task-model { flex: 0 1 8rem; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agent-task-heading > .activity-link { flex: none; }
+.agent-task-heading > .activity-time { margin-inline-start: auto; }

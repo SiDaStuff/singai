@@ -1,7 +1,7 @@
 // Attachment limits + sticky file context.
 //
 // Product rules under test:
-//   * up to 10 files per message,
+//   * up to 32 files per message,
 //   * every uploaded file stays in the conversation's context on later turns,
 //   * de-duplication by name+size, bounded by count and decoded bytes,
 //   * a re-used image (size 0) gets its real size derived from the payload.
@@ -56,9 +56,9 @@ async function seedUpload(
 }
 
 describe('attachment limits', () => {
-  it('allows ten files per message and ten files of sticky context', () => {
-    expect(MAX_FILES_PER_MESSAGE).toBe(10)
-    expect(MAX_CONTEXT_FILES).toBe(10)
+  it('allows 32 files per message and 32 files of forwarded context', () => {
+    expect(MAX_FILES_PER_MESSAGE).toBe(32)
+    expect(MAX_CONTEXT_FILES).toBe(32)
   })
 
   it('derives the decoded byte size of a base64 data URL', () => {
@@ -91,6 +91,10 @@ describe('sticky file context', () => {
     const forwarded = await buildStickyAttachments(aid, cid, [])
     expect(forwarded.map((a) => a.name).sort()).toEqual(['data.csv', 'notes.md'])
     expect(forwarded.every((a) => a.dataUrl.startsWith('data:'))).toBe(true)
+    const saved = await att.listConversationUploads(aid, cid)
+    expect(forwarded.every(file => saved.some(local => local.id === file.id && local.name === file.name))).toBe(true)
+    const explicit = await buildStickyAttachments(aid, cid, [{ name: 'notes.md', mime: 'text/markdown', size: 7, dataUrl: dataUrl('# notes') }])
+    expect(explicit[0].id).toBe(saved.find(file => file.name === 'notes.md')?.id)
   })
 
   it('puts this message’s files first and never duplicates them', async () => {
@@ -104,10 +108,10 @@ describe('sticky file context', () => {
     expect(forwarded.map((a) => a.name)).toContain('old.txt')
   })
 
-  it('caps the context at ten files, newest first', async () => {
+  it('caps forwarded context at 32 files, newest first', async () => {
     const aid = 'acct-1'
     const cid = newId()
-    for (let i = 0; i < 14; i++) {
+    for (let i = 0; i < MAX_CONTEXT_FILES + 4; i++) {
       await seedUpload(aid, cid, `file-${i}.txt`, `body ${i}`)
       // Distinct createdAt ordering (the store sorts newest-first).
       await new Promise((r) => setTimeout(r, 2))
@@ -115,7 +119,7 @@ describe('sticky file context', () => {
     const forwarded = await buildStickyAttachments(aid, cid, [])
     expect(forwarded).toHaveLength(MAX_CONTEXT_FILES)
     // The newest upload is included; the oldest are dropped.
-    expect(forwarded.map((a) => a.name)).toContain('file-13.txt')
+    expect(forwarded.map((a) => a.name)).toContain('file-' + (MAX_CONTEXT_FILES + 3) + '.txt')
     expect(forwarded.map((a) => a.name)).not.toContain('file-0.txt')
   })
 

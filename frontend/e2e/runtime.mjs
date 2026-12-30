@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
 import { build } from 'vite'
 import react from '@vitejs/plugin-react'
+import tailwindcss from '@tailwindcss/vite'
 import { chromium } from 'playwright-core'
 import { releaseCsp } from '../../workspace/scripts/release-csp.mjs'
 import { pythonRuntime } from '../../workspace/scripts/python-runtime.mjs'
@@ -16,16 +17,23 @@ const root = fileURLToPath(new URL('../../workspace/', import.meta.url))
 const entry = join(root, 'runtime-check.jsx').replaceAll('\\', '/')
 const headers = await readFile(new URL('../public/_headers', import.meta.url), 'utf8')
 const policies = [...headers.matchAll(/^  Content-Security-Policy: (.+)$/gm)].map(match => match[1].trim())
-const csp = android ? releaseCsp() : policies[0]
+const csp = android || process.argv.includes('--native-csp') ? releaseCsp() : policies[0]
 const { output } = await build({
   root, configFile: false, envFile: false, logLevel: 'error',
-  plugins: [react(), pythonRuntime(), {
+  plugins: [react(), tailwindcss(), pythonRuntime(), {
     name: 'runtime-check',
     resolveId(id) { if (id === entry) return entry },
     load(id) {
       if (id !== entry) return
       return `
 import React from 'react'
+import './src/index.css'
+import { RichContent } from './src/lib/richContent'
+import { MarkdownImpl } from './src/components/MarkdownImpl'
+import { SubagentTaskCard } from './src/components/SubagentTaskCard'
+import { putAttachment } from './src/lib/storage/attachments'
+import { getDocument } from './src/lib/storage/documents'
+
 import { createRoot } from 'react-dom/client'
 import { ThemeProvider } from './src/lib/theme'
 import { HtmlPreviewModal } from './src/components/HtmlPreviewModal'
@@ -33,7 +41,12 @@ import { executeLocalTool } from './src/lib/localTools'
 if (location.hostname === 'tauri.localhost') window.__TAURI_INTERNALS__ = {}
 const root = createRoot(document.getElementById('root'))
 window.preview = props => root.render(<ThemeProvider><HtmlPreviewModal {...props} onClose={() => {}} /></ThemeProvider>)
-window.python = args => executeLocalTool('fixture', undefined, {tool_id:'run_python', request_id:'fixture', args})
+window.python = args => executeLocalTool('fixture', 'fixture-chat', {tool_id:'run_python', request_id:'fixture', args})
+window.seed = async files => { for (const file of files) await putAttachment(file.accountId || 'fixture', { ...file, accountId:file.accountId || 'fixture', conversationId:file.conversationId || 'fixture-chat', blob:new Blob([new Uint8Array(file.bytes)],{type:file.mime}), size:file.bytes.length, kind:'upload', createdAt:Date.now() }) }
+window.readArtifact = name => getDocument('fixture', name, 'fixture-chat')
+window.rich = content => root.render(<ThemeProvider><RichContent.Provider value={{accountId:'fixture',conversationId:'fixture-chat',previewFile:name => () => document.body.dataset.opened = name}}><div className="md" style={{padding:16}}><MarkdownImpl content={content} /></div></RichContent.Provider></ThemeProvider>)
+window.task = () => root.render(<ThemeProvider><div style={{padding:16}}><ul><SubagentTaskCard id="a" title={'Independently review beginner mixing and mastering pitfalls '.repeat(15)} modelLabel="Automatic model" status="active" startedAt={Date.now()-14000} onClick={()=>{}} /></ul></div></ThemeProvider>)
+
 `
     },
   }],
@@ -41,8 +54,9 @@ window.python = args => executeLocalTool('fixture', undefined, {tool_id:'run_pyt
 })
 const assets = new Map(output.map(item => ['/' + item.fileName, item.code ?? item.source]))
 const script = output.find(item => item.isEntry).fileName
-for (const file of ['sandbox/index.html', 'sandbox-popup.js']) assets.set('/' + file, await readFile(join(root, 'public', file)))
-assets.set('/index.html', `<!doctype html><html><meta charset="utf-8"><link rel="icon" href="data:,"><body><div id="root"></div><script type="module" src="/${script}"></script></body></html>`)
+const css = output.filter(item => item.fileName.endsWith('.css')).map(item => '<link rel="stylesheet" href="/' + item.fileName + '">').join('')
+for (const file of ['sandbox/index.html', 'sandbox/media.html', 'sandbox-popup.js']) assets.set('/' + file, await readFile(join(root, 'public', file)))
+assets.set('/index.html', `<!doctype html><html><meta charset="utf-8"><link rel="icon" href="data:,"><body>${css}<div id="root"></div><script type="module" src="/${script}"></script></body></html>`)
 const server = createServer((req, res) => {
   const file = req.url.split('?')[0]
   const asset = assets.get(file)
@@ -54,7 +68,7 @@ const server = createServer((req, res) => {
     res.setHeader('Cross-Origin-Resource-Policy', 'same-origin')
   }
   res.setHeader('Cache-Control', 'no-store')
-  res.setHeader('Content-Type', file.endsWith('.html') ? 'text/html; charset=utf-8' : file.endsWith('.js') ? 'text/javascript' : 'application/octet-stream')
+  res.setHeader('Content-Type', file.endsWith('.html') ? 'text/html; charset=utf-8' : file.endsWith('.js') ? 'text/javascript' : file.endsWith('.css') ? 'text/css' : 'application/octet-stream')
   res.end(asset)
 })
 await new Promise(resolve => server.listen(android ? 38419 : 0, '127.0.0.1', resolve))
@@ -102,6 +116,7 @@ try {
   console.log('PASS isolated HTML, linked JavaScript and CSS, storage, standalone CSS and JS')
   const python = args => page.evaluate(args => window.python(args), args)
   const start = Date.now()
+  await page.evaluate(() => window.seed([{ id:'f',name:'input.txt',mime:'text/plain',bytes:[111,107] }, {id:'audio', name:'sample.mp3', mime:'audio/mpeg',bytes:[73,68,51,0,255,128,1,2]}, {id:'private', name:'private.mp3',mime:'audio/mpeg',bytes:[9],accountId:'someone-else'}, {id:'other',name:'other.mp3',mime:'audio/mpeg',bytes:[8],conversationId:'other-chat'}]))
   const first = await python({ code: `import statistics\nprint(statistics.mean([40,44]),uploads['input.txt'],files_by_id['f']['name'])\nsingai_render_png('iVBORw0KGgo=')`, _attachments: { 'input.txt': { id:'f', name:'input.txt', text:'ok' } } })
   assert.equal(first.ok, true, first.error)
   assert.equal(first.stdout, '42 ok input.txt\n')
@@ -112,8 +127,17 @@ try {
   const timeout = await python({ code:'while True: pass', timeout_seconds:1 })
   assert.match(timeout.error, /exceeded its 1s/)
   const retry = await python({ code:'print("x"*9000)', max_output_chars:1000 })
-  assert.equal(retry.stdout.length, 1000)
-  assert.match(retry.stderr, /truncated/)
+  assert.equal(retry.stdout.length, 9001)
+  assert.equal(retry.stderr, '')
+  const binary = await python({code: "from pathlib import Path\nassert 'private.mp3' not in upload_paths and 'other.mp3' not in upload_paths\ndata=Path(upload_paths['sample.mp3']).read_bytes()\nassert data == bytes([73,68,51,0,255,128,1,2])\nPath('/outputs/edited.mp3').write_bytes(data[::-1])\nPath('/outputs/report.csv').write_text('size,bytes\\nfile,8\\n')\nprint('exported')"})
+  assert.equal(binary.ok, true, binary.error)
+  assert.equal(binary.files.length, 2)
+  assert.equal(binary.files.some(file => 'bytes' in file || 'content' in file), false)
+  const saved = await page.evaluate(() => window.readArtifact('edited.mp3'))
+  assert.deepEqual([...Buffer.from(saved.content.split(',')[1], 'base64')], [2,1,128,255,0,51,68,73])
+  const reread = await python({code: "from pathlib import Path\nprint(list(Path(artifact_paths['edited.mp3']).read_bytes()))"})
+  assert.equal(reread.stdout, '[2, 1, 128, 255, 0, 51, 68, 73]\n')
+  console.log('PASS original binary uploads, account/chat isolation, output artifacts and exact byte round trip')
   const wasm = '/runtime/python/pyodide.asm.wasm'
   const original = assets.get(wasm)
   assets.set(wasm, '<!doctype html><title>App fallback</title>')
@@ -125,9 +149,46 @@ try {
     assert.equal(result.stdout, '42\n', result.error)
     console.log('PASS optional numpy installation and execution')
   }
+  if (!android) {
+    await page.evaluate(() => window.task())
+    for (const width of [320, 480, 1100]) {
+      await page.setViewportSize({width,height:800})
+      const row = page.getByTestId('agent-task-card')
+      const layout = await row.evaluate(el => {
+        const status = el.querySelector('.agent-task-status')
+        const rect = status.getBoundingClientRect()
+        const range = document.createRange(); range.selectNodeContents(status)
+        return { nowrap:getComputedStyle(status).whiteSpace, lines:range.getClientRects().length, right:rect.right, width:document.documentElement.clientWidth, scroll:document.documentElement.scrollWidth }
+      })
+      assert.equal(layout.nowrap, 'nowrap')
+      assert.equal(layout.lines, 1)
+      assert.ok(layout.right <= layout.width, JSON.stringify(layout))
+      assert.ok(layout.scroll <= layout.width, JSON.stringify(layout))
+    }
+    await page.evaluate(() => window.rich('[Get file](#artifact/edited.mp3)\n\n![Listen](#attachment/sample.mp3)'))
+    await page.getByRole('button',{name:'Open artifact'}).click()
+    assert.equal(await page.evaluate(() => document.body.dataset.opened), 'edited.mp3')
+    await page.locator('audio').waitFor()
+    assert.match(await page.locator('audio').getAttribute('src'), /^blob:/)
+    let remote = 0
+    await page.route('https://media.example/cover.png', route => {
+      remote++
+      assert.equal(route.request().headers()['cookie'], undefined)
+      assert.equal(route.request().headers()['referer'], undefined)
+      return route.fulfill({status:200, headers:{'Access-Control-Allow-Origin':'*'}, contentType:'image/png', body:Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9ZQmcAAAAASUVORK5CYII=', 'base64')})
+    })
+    await page.evaluate(() => window.rich('![Cover](https://media.example/cover.png)'))
+    await page.getByRole('button',{name:/Load image preview/}).waitFor()
+    assert.equal(remote, 0)
+    await page.getByRole('button',{name:/Load image preview/}).click()
+    await page.frameLocator('iframe').locator('img').waitFor()
+    assert.equal(remote, 1)
+    assert.equal(await page.frameLocator('iframe').locator('img').evaluate(() => window.origin), 'null')
+    console.log('PASS responsive task rows, artifact openers, inline audio and click-to-load opaque external previews')
+  }
   assert.deepEqual(errors, [])
   assert.equal(await page.locator('iframe[title="Python sandbox"]').count(), 0)
-  console.log('PASS Python, uploads, PNG transport, exceptions, hard timeout, retry and output limits')
+  console.log('PASS Python, uploads, PNG transport, exceptions, hard timeout, retry and complete output')
 } finally {
   await browser?.close()
   server.closeAllConnections()

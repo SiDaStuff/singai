@@ -22,6 +22,7 @@
       if (url.protocol !== 'https:' || url.username || url.password || !['image','video','audio'].includes(kind)) return
       const player = document.createElement(kind === 'image' ? 'img' : kind)
       player.setAttribute('aria-label', label)
+      player.crossOrigin = 'anonymous'
       player.alt = label
       player.controls = true
       player.playsInline = true

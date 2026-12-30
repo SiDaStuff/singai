@@ -39,11 +39,8 @@ pub const MAX_CONCURRENT_SUBAGENTS: usize = 6;
 /// A subagent's own per-delegation tool-call budget (it cannot loop forever).
 pub const SUBAGENT_MAX_TOOL_CALLS: usize = 200;
 
-/// Bound on a subagent's returned text (safety: no unbounded output).
-pub const SUBAGENT_MAX_OUTPUT_CHARS: usize = 80_000;
-
 /// Output-token ceiling used to size a subagent credit reservation. The subagent
-/// request itself caps output at 2000 tokens; this is a generous upper bound that
+/// request leaves output capacity to the provider; this reservation estimate is
 /// is settled down to actual usage.
 const DEFAULT_SUBAGENT_OUTPUT_CEILING: u64 = 8_000;
 
@@ -354,7 +351,7 @@ impl SubagentRunner {
         context: Option<&str>,
         sink: &dyn SubagentSink,
     ) -> Value {
-        let role_label: String = task.trim().chars().take(160).collect();
+        let role_label: String = task.trim().to_owned();
         let emit = |status: &'static str, message: Option<String>, retryable: Option<bool>| {
             sink.emit(&SubagentStatus {
                 call_id: call_id.to_string(),
@@ -431,7 +428,7 @@ impl SubagentRunner {
         {
             Ok(out) => {
                 emit("completed", Some("produced output".into()), None);
-                json!({ "ok": true, "agent": task.trim().chars().take(160).collect::<String>(), "output": out })
+                json!({ "ok": true, "agent": task.trim().to_owned(), "output": out })
             }
             Err(msg) => {
                 let (reason, retryable) = classify_failure(&msg);
@@ -525,7 +522,7 @@ impl SubagentRunner {
 
         // Feed-emit closures bound to this delegation's call_id, used to stream
         // thinking / deltas / tool calls live to the main UI loop.
-        let role_label: String = task.trim().chars().take(160).collect();
+        let role_label: String = task.trim().to_owned();
         let emit_delta = |delta: &str| {
             sink.emit(&SubagentStatus {
                 call_id: call_id.to_string(),
@@ -600,7 +597,7 @@ impl SubagentRunner {
                 public_progress: true,
                 model: self.model.clone(),
                 messages: messages.clone(),
-                max_output_tokens: Some(8000),
+                max_output_tokens: None,
                 think_more: false,
                 reasoning_effort: None,
                 tools: if model_tools.is_empty() {
@@ -744,10 +741,6 @@ impl SubagentRunner {
             if let Some(error) = pass_error {
                 return Err(error);
             }
-            // Bound the output.
-            if output.chars().count() > SUBAGENT_MAX_OUTPUT_CHARS {
-                output = output.chars().take(SUBAGENT_MAX_OUTPUT_CHARS).collect();
-            }
 
             // Record usage for this nested inference.
             let _ = usage::record_usage(
@@ -795,7 +788,10 @@ impl SubagentRunner {
                 // the buffered partial answer in context; no tool budget is
                 // consumed, so bound these recovery passes independently.
                 if !matches!(finish_reason, crate::providers::traits::FinishReason::Stop)
-                    && output_recovery_passes < 2
+                    && (matches!(
+                        finish_reason,
+                        crate::providers::traits::FinishReason::Length
+                    ) || output_recovery_passes < 2)
                 {
                     output_recovery_passes += 1;
                     messages.push(ChatMessage::new(ChatRole::Assistant, pass_out));
@@ -846,7 +842,7 @@ impl SubagentRunner {
                 }
                 let finish = |status: &str, text: &str| {
                     let mut event = SubagentToolCall::event(&call.id, &call.name, status);
-                    event.result = Some(text.chars().take(1000).collect());
+                    event.result = Some(text.to_owned());
                     emit_tool(event);
                 };
                 let is_local = crate::chat::stream::LOCAL_DATA_TOOLS.contains(&call.name.as_str());
@@ -873,7 +869,7 @@ impl SubagentRunner {
                         Err(e) => {
                             let txt = format!("{}", e.message);
                             finish("error", &txt);
-                            let node = json!({ "tool": call.name, "out": txt.chars().take(4000).collect::<String>() });
+                            let node = json!({ "tool": call.name, "out": txt });
                             tool_results.push(node.to_string());
                             continue;
                         }
@@ -932,7 +928,10 @@ impl SubagentRunner {
                     .await
                 };
                 let (txt, status) = match result {
-                    Ok(v) => (v.to_string(), "success"),
+                    Ok(v) => (
+                        crate::chat::stream::strip_inline_base64(&v.to_string()),
+                        "success",
+                    ),
                     Err(ref e) => (e.message.clone(), "error"),
                 };
                 // Keep built-in guides in model context, out of the public activity log.
@@ -943,7 +942,7 @@ impl SubagentRunner {
                         txt
                     } else {
                         finish(status, &txt);
-                        txt.chars().take(4000).collect::<String>()
+                        txt
                     };
                 let node = json!({ "tool": call.name, "out": out });
                 tool_results.push(node.to_string());
@@ -1263,6 +1262,70 @@ mod tests {
             statuses.iter().any(|s| s.delta.is_some()),
             "expected content feed events"
         );
+    }
+
+    struct FullTextProvider;
+
+    #[async_trait::async_trait]
+    impl Provider for FullTextProvider {
+        fn name(&self) -> &str {
+            "full-text-test"
+        }
+        async fn models(&self) -> anyhow::Result<Vec<ModelInfo>> {
+            Ok(Vec::new())
+        }
+        fn availability(&self) -> ProviderAvailability {
+            MockProvider::new(true).availability()
+        }
+        async fn complete(&self, _: ChatRequest) -> anyhow::Result<ChatCompletion> {
+            anyhow::bail!("stream only")
+        }
+        async fn stream(
+            &self,
+            request: ChatRequest,
+            _: watch::Receiver<bool>,
+        ) -> anyhow::Result<futures::stream::BoxStream<'static, anyhow::Result<StreamEvent>>>
+        {
+            assert!(request.max_output_tokens.is_none());
+            assert!(request
+                .messages
+                .last()
+                .unwrap()
+                .content
+                .contains(&"context🧭".repeat(20_000)));
+            Ok(Box::pin(futures::stream::iter(vec![
+                Ok(StreamEvent::Delta("complete🧭".repeat(20_000))),
+                Ok(StreamEvent::Done {
+                    input_tokens: None,
+                    output_tokens: None,
+                    reasoning_tokens: None,
+                    cached_input_tokens: None,
+                    finish_reason: crate::providers::traits::FinishReason::Stop,
+                }),
+            ])))
+        }
+    }
+
+    #[tokio::test]
+    async fn delegated_text_and_context_are_complete_beyond_old_cutoffs() {
+        let mut runner = make_runner();
+        runner.provider = Arc::new(FullTextProvider);
+        let task = "Inspect the complete file ".repeat(100);
+        let (result, statuses) = run_one(
+            &runner,
+            Role::Coder,
+            &task,
+            Some(&"context🧭".repeat(20_000)),
+        )
+        .await;
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(result["agent"], task.trim());
+        assert_eq!(result["output"], "complete🧭".repeat(20_000));
+        let live = statuses
+            .iter()
+            .filter_map(|s| s.delta.as_deref())
+            .collect::<String>();
+        assert_eq!(live, result["output"].as_str().unwrap());
     }
 
     #[tokio::test]

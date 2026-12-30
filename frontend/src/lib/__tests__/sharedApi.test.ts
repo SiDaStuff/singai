@@ -283,11 +283,11 @@ for (const [name, api] of [['web', web], ['workspace', workspace]] as const) {
       expect(fetch.mock.calls[0][1].body).toBe(fetch.mock.calls[1][1].body)
     })
 
-    it('bounds oversized tool results before sending them to the backend', async () => {
+    it('preserves complete tool results beyond the old transport cutoff', async () => {
       const fetch=vi.fn().mockResolvedValue(new Response(null,{status:204}))
       vi.stubGlobal('fetch',fetch)
       expect(await api.postToolResult('r1',{stdout:'x'.repeat(150000)})).toBe(true)
-      expect(JSON.parse(fetch.mock.calls[0][1].body).result.error).toContain('too large')
+      expect(JSON.parse(fetch.mock.calls[0][1].body).result).toEqual({stdout:'x'.repeat(150000)})
     })
 
     it('preserves the desktop bearer token when /auth/session returns no replacement', async () => {

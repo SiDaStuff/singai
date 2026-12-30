@@ -4097,7 +4097,7 @@ async fn oversized_upload_is_rejected_safely() {
 // rejected with a clear message rather than a generic failure.
 // --------------------------------------------------------------------------
 #[tokio::test]
-async fn ten_attachments_are_accepted_and_eleven_are_rejected() {
+async fn expanded_attachment_count_is_accepted_and_overflow_is_rejected() {
     let srv = TestServer::new().await;
     let token = srv.register_and_login("tenfiles").await;
     let (_, conv) = srv
@@ -4121,8 +4121,8 @@ async fn ten_attachments_are_accepted_and_eleven_are_rejected() {
         })
     };
 
-    // Exactly ten files: accepted.
-    let ten: Vec<_> = (0..10).map(make).collect();
+    // Exactly 32 files: accepted.
+    let ten: Vec<_> = (0..32).map(make).collect();
     let resp = srv
         .client
         .post(format!("{}/api/chat/stream", srv.base))
@@ -4139,14 +4139,14 @@ async fn ten_attachments_are_accepted_and_eleven_are_rejected() {
     assert_eq!(
         resp.status(),
         StatusCode::OK,
-        "ten attachments must be accepted"
+        "32 attachments must be accepted"
     );
     let mut stream = resp.bytes_stream();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     while let Ok(Some(_)) = tokio::time::timeout_at(deadline.into(), stream.next()).await {}
 
-    // Eleven files: rejected as a client error with a specific message.
-    let eleven: Vec<_> = (0..11).map(make).collect();
+    // 33 files: rejected as a client error with a specific message.
+    let eleven: Vec<_> = (0..33).map(make).collect();
     let resp = srv
         .client
         .post(format!("{}/api/chat/stream", srv.base))

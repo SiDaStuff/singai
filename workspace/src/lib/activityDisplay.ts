@@ -44,14 +44,11 @@ export function savedSegments(groups: ActivityGroup[], commentary?: Array<{ befo
 export function precedingCommentary(segments: TurnSegment[], answer: string) {
   const result: Array<{ before: string; text: string }> = []
   let text = ''
-  let remaining = 20_000
   for (const step of segments) {
-    if (remaining <= 0 || result.length >= 200) break
     if (step.kind === 'text') {
-      if (step.text !== answer) text += step.text.slice(0, remaining - text.length)
+      if (step.text !== answer) text += step.text
     } else if (text && !setup(step) && showSegment(step)) {
       result.push({ before: step.id, text })
-      remaining -= text.length
       text = ''
     }
   }
